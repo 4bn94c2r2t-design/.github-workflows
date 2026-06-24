@@ -13,7 +13,7 @@ import (
 func TestBuildEpisodeDataIncludesToolCalls(t *testing.T) {
 	runs := []RunData{
 		{
-			DatabaseID:   101,
+			RunID:        101,
 			WorkflowName: "my-workflow",
 			Status:       "completed",
 			Conclusion:   "success",
@@ -79,10 +79,72 @@ func TestBuildEpisodeDataIncludesToolCalls(t *testing.T) {
 	assert.Empty(t, tc1.Error, "no error expected")
 }
 
+func TestBuildEpisodeDataSetsBlockedAtCapWhenFirewallCountHitsCap(t *testing.T) {
+	runs := []RunData{
+		{
+			RunID:        401,
+			WorkflowName: "firewall-heavy",
+			Status:       "completed",
+			CreatedAt:    time.Date(2024, 1, 1, 12, 0, 0, 0, time.UTC),
+		},
+	}
+	processedRuns := []ProcessedRun{
+		{
+			Run: WorkflowRun{
+				DatabaseID:   401,
+				WorkflowName: "firewall-heavy",
+			},
+			FirewallAnalysis: &FirewallAnalysis{
+				TotalRequests:   100,
+				BlockedRequests: firewallBlockedRequestCap, // exactly at the proxy cap
+				AllowedRequests: 50,
+			},
+		},
+	}
+
+	episodes, _ := buildEpisodeData(runs, processedRuns)
+	require.Len(t, episodes, 1, "expected one episode")
+
+	ep := episodes[0]
+	assert.Equal(t, firewallBlockedRequestCap, ep.BlockedRequestCount, "blocked count should be accumulated")
+	assert.True(t, ep.BlockedRequestAtCap, "BlockedRequestAtCap should be true when count == cap")
+}
+
+func TestBuildEpisodeDataDoesNotSetBlockedAtCapBelowThreshold(t *testing.T) {
+	runs := []RunData{
+		{
+			RunID:        402,
+			WorkflowName: "low-block",
+			Status:       "completed",
+			CreatedAt:    time.Date(2024, 1, 1, 12, 0, 0, 0, time.UTC),
+		},
+	}
+	processedRuns := []ProcessedRun{
+		{
+			Run: WorkflowRun{
+				DatabaseID:   402,
+				WorkflowName: "low-block",
+			},
+			FirewallAnalysis: &FirewallAnalysis{
+				TotalRequests:   100,
+				BlockedRequests: 8,
+				AllowedRequests: 92,
+			},
+		},
+	}
+
+	episodes, _ := buildEpisodeData(runs, processedRuns)
+	require.Len(t, episodes, 1, "expected one episode")
+
+	ep := episodes[0]
+	assert.Equal(t, 8, ep.BlockedRequestCount, "blocked count should be accumulated")
+	assert.False(t, ep.BlockedRequestAtCap, "BlockedRequestAtCap should be false when count is below cap")
+}
+
 func TestBuildEpisodeDataNoToolCallsWhenMCPUsageAbsent(t *testing.T) {
 	runs := []RunData{
 		{
-			DatabaseID:   200,
+			RunID:        200,
 			WorkflowName: "no-mcp-workflow",
 			Status:       "completed",
 			CreatedAt:    time.Date(2024, 1, 1, 12, 0, 0, 0, time.UTC),
@@ -105,12 +167,43 @@ func TestBuildEpisodeDataNoToolCallsWhenMCPUsageAbsent(t *testing.T) {
 	assert.Empty(t, ep.ToolCalls, "tool_calls should be absent when no MCP usage data")
 }
 
+func TestBuildEpisodeDataAggregatesAIC(t *testing.T) {
+	runs := []RunData{
+		{
+			RunID:        501,
+			WorkflowName: "effective-a",
+			Status:       "completed",
+			AIC:          1.2,
+			CreatedAt:    time.Date(2024, 1, 1, 12, 0, 0, 0, time.UTC),
+		},
+		{
+			RunID:        502,
+			WorkflowName: "effective-b",
+			Status:       "completed",
+			AIC:          0.345,
+			CreatedAt:    time.Date(2024, 1, 1, 12, 1, 0, 0, time.UTC),
+		},
+	}
+
+	episodes, _ := buildEpisodeData(runs, nil)
+	require.Len(t, episodes, 2, "expected one episode per unrelated run")
+
+	byRunID := make(map[int64]EpisodeData, len(episodes))
+	for _, episode := range episodes {
+		require.Len(t, episode.RunIDs, 1, "each unrelated run should produce its own episode")
+		byRunID[episode.RunIDs[0]] = episode
+	}
+
+	assert.InDelta(t, 1.2, byRunID[501].TotalAIC, 1e-9, "episode should preserve AIC from run 501")
+	assert.InDelta(t, 0.345, byRunID[502].TotalAIC, 1e-9, "episode should preserve AIC from run 502")
+}
+
 func TestBuildEpisodeDataAggregatesToolCallsAcrossRuns(t *testing.T) {
 	// Two runs belonging to the same episode (via dispatch)
 	workflowCallID := "dispatch:wc-42"
 	runs := []RunData{
 		{
-			DatabaseID:   301,
+			RunID:        301,
 			WorkflowName: "orchestrator",
 			Status:       "completed",
 			CreatedAt:    time.Date(2024, 1, 1, 12, 0, 0, 0, time.UTC),
@@ -119,7 +212,7 @@ func TestBuildEpisodeDataAggregatesToolCallsAcrossRuns(t *testing.T) {
 			},
 		},
 		{
-			DatabaseID:   302,
+			RunID:        302,
 			WorkflowName: "worker",
 			Status:       "completed",
 			CreatedAt:    time.Date(2024, 1, 1, 12, 1, 0, 0, time.UTC),
@@ -241,6 +334,246 @@ func TestMCPToolCallToEpisodeToolCall(t *testing.T) {
 			assert.Equal(t, tt.expectedDurMS, got.DurationMS, "DurationMS should match")
 			assert.Equal(t, tt.expectedStatus, got.Status, "Status should match")
 			assert.Equal(t, tt.expectedError, got.Error, "Error should match")
+		})
+	}
+}
+
+func TestCompareEpisodeSeedsPrefersKindThenConfidence(t *testing.T) {
+	tests := []struct {
+		name     string
+		left     episodeSeed
+		right    episodeSeed
+		expected int
+	}{
+		{
+			name: "workflow call beats dispatch",
+			left: episodeSeed{
+				EpisodeID:  "workflow_call:123",
+				Kind:       "workflow_call",
+				Confidence: "medium",
+			},
+			right: episodeSeed{
+				EpisodeID:  "dispatch:123",
+				Kind:       "dispatch_workflow",
+				Confidence: "high",
+			},
+			expected: 1,
+		},
+		{
+			name: "higher confidence wins within same kind",
+			left: episodeSeed{
+				EpisodeID:  "dispatch:high",
+				Kind:       "dispatch_workflow",
+				Confidence: "high",
+			},
+			right: episodeSeed{
+				EpisodeID:  "dispatch:low",
+				Kind:       "dispatch_workflow",
+				Confidence: "low",
+			},
+			expected: 1,
+		},
+		{
+			name: "episode id breaks ties deterministically",
+			left: episodeSeed{
+				EpisodeID:  "standalone:200",
+				Kind:       "standalone",
+				Confidence: "high",
+			},
+			right: episodeSeed{
+				EpisodeID:  "standalone:100",
+				Kind:       "standalone",
+				Confidence: "high",
+			},
+			expected: 1,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.expected, compareEpisodeSeeds(tt.left, tt.right), "seed precedence should be deterministic")
+		})
+	}
+}
+
+func TestFilterLineageCandidatesPrefersSingleNonNestedCandidate(t *testing.T) {
+	child := RunData{
+		RunID:     30,
+		Event:     "workflow_run",
+		CreatedAt: time.Date(2024, 1, 1, 12, 10, 0, 0, time.UTC),
+	}
+	runs := []RunData{
+		{
+			RunID:      10,
+			Event:      "push",
+			Repository: "github/gh-aw",
+			HeadSHA:    "abc123",
+			Branch:     "main",
+			CreatedAt:  time.Date(2024, 1, 1, 12, 0, 0, 0, time.UTC),
+		},
+		{
+			RunID:      20,
+			Event:      "workflow_run",
+			Repository: "github/gh-aw",
+			HeadSHA:    "abc123",
+			Branch:     "main",
+			CreatedAt:  time.Date(2024, 1, 1, 12, 5, 0, 0, time.UTC),
+		},
+	}
+
+	candidates := filterLineageCandidates(runs, child, func(candidate RunData) bool {
+		return candidate.Repository == "github/gh-aw" && candidate.HeadSHA == "abc123" && candidate.Branch == "main"
+	})
+
+	require.Len(t, candidates, 1, "one non-nested candidate should be preferred")
+	assert.Equal(t, int64(10), candidates[0].RunID, "the non-workflow_run parent should be selected")
+}
+
+func TestBuildWorkflowRunEpisodeEdgeReturnsNoEdgeForAmbiguousCandidates(t *testing.T) {
+	child := RunData{
+		RunID:      300,
+		Event:      "workflow_run",
+		Repository: "github/gh-aw",
+		HeadSHA:    "abc123",
+		Branch:     "main",
+		CreatedAt:  time.Date(2024, 1, 1, 12, 10, 0, 0, time.UTC),
+	}
+	runs := []RunData{
+		{
+			RunID:      100,
+			Event:      "push",
+			Repository: "github/gh-aw",
+			HeadSHA:    "abc123",
+			Branch:     "main",
+			CreatedAt:  time.Date(2024, 1, 1, 12, 0, 0, 0, time.UTC),
+		},
+		{
+			RunID:      200,
+			Event:      "pull_request",
+			Repository: "github/gh-aw",
+			HeadSHA:    "abc123",
+			Branch:     "main",
+			CreatedAt:  time.Date(2024, 1, 1, 12, 5, 0, 0, time.UTC),
+		},
+		child,
+	}
+
+	_, ok := buildWorkflowRunEpisodeEdge(child, runs)
+	assert.False(t, ok, "an edge should not be created when multiple upstream candidates match")
+}
+
+func TestBuildDispatchEpisodeEdgeReturnsNoEdgeForInvalidRunID(t *testing.T) {
+	run := RunData{
+		RunID: 500,
+		AwContext: &AwContext{
+			RunID:          "not-a-number",
+			WorkflowCallID: "500-1",
+		},
+	}
+	runsByID := map[int64]RunData{
+		500: run,
+	}
+
+	_, ok := buildDispatchEpisodeEdge(run, runsByID)
+	assert.False(t, ok, "dispatch edge should not be created when context.run_id is invalid")
+}
+
+func TestBuildDispatchEpisodeEdgeReturnsNoEdgeWhenSourceRunMissing(t *testing.T) {
+	run := RunData{
+		RunID: 501,
+		AwContext: &AwContext{
+			RunID:          "999",
+			WorkflowCallID: "501-1",
+		},
+	}
+	runsByID := map[int64]RunData{
+		501: run,
+	}
+
+	_, ok := buildDispatchEpisodeEdge(run, runsByID)
+	assert.False(t, ok, "dispatch edge should not be created when the parent run is not present")
+}
+
+func TestClassifyEpisodeEscalationThresholds(t *testing.T) {
+	tests := []struct {
+		name           string
+		episode        EpisodeData
+		expectedOK     bool
+		expectedReason string
+	}{
+		{
+			name:           "repeated risky runs escalate",
+			episode:        EpisodeData{RiskyNodeCount: 2},
+			expectedOK:     true,
+			expectedReason: "repeated_risky_runs",
+		},
+		{
+			name:           "repeated new mcp failures escalate",
+			episode:        EpisodeData{NewMCPFailureRunCount: 2},
+			expectedOK:     true,
+			expectedReason: "repeated_new_mcp_failures",
+		},
+		{
+			name:           "repeated blocked request increases escalate",
+			episode:        EpisodeData{BlockedRequestIncreaseRunCount: 2},
+			expectedOK:     true,
+			expectedReason: "repeated_blocked_request_increase",
+		},
+		{
+			name:           "repeated resource heavy runs escalate",
+			episode:        EpisodeData{ResourceHeavyNodeCount: 2},
+			expectedOK:     true,
+			expectedReason: "repeated_resource_heavy_for_domain",
+		},
+		{
+			name:           "repeated poor control escalates",
+			episode:        EpisodeData{PoorControlNodeCount: 2},
+			expectedOK:     true,
+			expectedReason: "repeated_poor_agentic_control",
+		},
+		{
+			name:           "single signals do not escalate",
+			episode:        EpisodeData{RiskyNodeCount: 1, ResourceHeavyNodeCount: 1, PoorControlNodeCount: 1},
+			expectedOK:     false,
+			expectedReason: "",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ok, reason := classifyEpisodeEscalation(tt.episode)
+			assert.Equal(t, tt.expectedOK, ok, "escalation eligibility should match threshold behavior")
+			assert.Equal(t, tt.expectedReason, reason, "escalation reason should match threshold behavior")
+		})
+	}
+}
+
+func TestBuildSuggestedRoutePreferenceOrder(t *testing.T) {
+	tests := []struct {
+		name     string
+		episode  EpisodeData
+		expected string
+	}{
+		{
+			name:     "primary workflow wins",
+			episode:  EpisodeData{PrimaryWorkflow: "orchestrator", WorkflowNames: []string{"worker-a", "worker-b"}},
+			expected: "workflow:orchestrator",
+		},
+		{
+			name:     "first workflow name is fallback",
+			episode:  EpisodeData{WorkflowNames: []string{"worker-a", "worker-b"}},
+			expected: "workflow:worker-a",
+		},
+		{
+			name:     "repo owners fallback when no workflows known",
+			episode:  EpisodeData{},
+			expected: "repo:owners",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.expected, buildSuggestedRoute(tt.episode), "suggested route should follow the documented preference order")
 		})
 	}
 }

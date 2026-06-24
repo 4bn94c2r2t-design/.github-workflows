@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/github/gh-aw/pkg/logger"
+	"github.com/github/gh-aw/pkg/stats"
 )
 
 var auditCrossRunLog = logger.New("cli:audit_cross_run")
@@ -16,7 +17,7 @@ const mcpErrorRateThreshold = 0.10
 // before it is flagged as unreliable due to low connectivity.
 const mcpConnectionRateThreshold = 0.75
 
-// spikeDetectionMultiplier is the ratio above which a run's cost or token usage is
+// spikeDetectionMultiplier is the ratio above which a run's token usage is
 // flagged as a spike relative to the cross-run average (e.g., 2.0 → >2x avg).
 const spikeDetectionMultiplier = 2.0
 
@@ -44,27 +45,36 @@ type CrossRunSummary struct {
 	UniqueDomains   int     `json:"unique_domains"`
 }
 
-// MetricsTrendData contains aggregated cost, token, turn, and duration statistics
+// MetricsTrendData contains aggregated token, turn, and duration statistics
 // across multiple runs, with spike detection for anomalous runs.
+//
+// Token counts (MinTokens, MaxTokens, AvgTokens) are stored as int to preserve
+// integer semantics consistent with the source data; MedianTokens and StdDevTokens
+// use float64 because statistical measures of integer quantities can be fractional.
+//
+// Duration fields only aggregate runs where timing data was recorded (duration > 0),
+// so the duration statistics may cover fewer runs than the token/turn statistics.
+// All stddev fields use the sample standard deviation (Bessel's correction).
 type MetricsTrendData struct {
-	TotalCost   float64 `json:"total_cost"`
-	AvgCost     float64 `json:"avg_cost"`
-	MinCost     float64 `json:"min_cost"`
-	MaxCost     float64 `json:"max_cost"`
-	TotalTokens int     `json:"total_tokens"`
-	AvgTokens   int     `json:"avg_tokens"`
-	MinTokens   int     `json:"min_tokens"`
-	MaxTokens   int     `json:"max_tokens"`
-	TotalTurns  int     `json:"total_turns"`
-	AvgTurns    float64 `json:"avg_turns"`
-	MaxTurns    int     `json:"max_turns"`
-	// Duration statistics (stored as nanoseconds for JSON portability)
-	AvgDurationNs int64   `json:"avg_duration_ns"`
-	MinDurationNs int64   `json:"min_duration_ns"`
-	MaxDurationNs int64   `json:"max_duration_ns"`
-	CostSpikes    []int64 `json:"cost_spikes,omitempty"`  // Run IDs with cost > 2x avg
-	TokenSpikes   []int64 `json:"token_spikes,omitempty"` // Run IDs with tokens > 2x avg
-	RunsWithCost  int     `json:"runs_with_cost"`         // Runs that reported non-zero cost
+	TotalTokens  int     `json:"total_tokens"`
+	AvgTokens    int     `json:"avg_tokens"`
+	MedianTokens float64 `json:"median_tokens"` // float64: median of integer counts can be fractional
+	StdDevTokens float64 `json:"stddev_tokens"` // float64: stddev is always fractional
+	MinTokens    int     `json:"min_tokens"`
+	MaxTokens    int     `json:"max_tokens"`
+	TotalTurns   int     `json:"total_turns"`
+	AvgTurns     float64 `json:"avg_turns"`
+	MedianTurns  float64 `json:"median_turns"`
+	StdDevTurns  float64 `json:"stddev_turns"`
+	MaxTurns     int     `json:"max_turns"`
+	// Duration statistics (stored as nanoseconds for JSON portability).
+	// Only runs with duration > 0 contribute; runs without timing data are excluded.
+	AvgDurationNs    int64   `json:"avg_duration_ns"`
+	MedianDurationNs int64   `json:"median_duration_ns"`
+	StdDevDurationNs int64   `json:"stddev_duration_ns"`
+	MinDurationNs    int64   `json:"min_duration_ns"`
+	MaxDurationNs    int64   `json:"max_duration_ns"`
+	TokenSpikes      []int64 `json:"token_spikes,omitempty"` // Run IDs with tokens > 2x avg
 }
 
 // MCPServerCrossRunHealth describes the health of a single MCP server across runs.
@@ -106,7 +116,7 @@ type DomainRunStatus struct {
 }
 
 // PerRunFirewallBreakdown is a summary row for a single run within the cross-run report.
-// It extends the firewall view with cost, token, turn, and MCP error information.
+// It extends the firewall view with token, turn, and MCP error information.
 type PerRunFirewallBreakdown struct {
 	RunID         int64         `json:"run_id"`
 	WorkflowName  string        `json:"workflow_name"`
@@ -117,13 +127,11 @@ type PerRunFirewallBreakdown struct {
 	Blocked       int           `json:"blocked"`
 	DenyRate      float64       `json:"deny_rate"` // 0.0–1.0
 	UniqueDomains int           `json:"unique_domains"`
-	Cost          float64       `json:"cost"`
 	Tokens        int           `json:"tokens"`
 	Turns         int           `json:"turns"`
 	MCPErrors     int           `json:"mcp_errors"`
 	ErrorCount    int           `json:"error_count"`
 	HasData       bool          `json:"has_data"`
-	CostSpike     bool          `json:"cost_spike,omitempty"`  // True if cost > 2x avg
 	TokenSpike    bool          `json:"token_spike,omitempty"` // True if tokens > 2x avg
 }
 
@@ -144,327 +152,348 @@ type crossRunInput struct {
 func buildCrossRunAuditReport(inputs []crossRunInput) *CrossRunAuditReport {
 	auditCrossRunLog.Printf("Building cross-run audit report: %d inputs", len(inputs))
 
-	report := &CrossRunAuditReport{
-		RunsAnalyzed: len(inputs),
-	}
+	report := &CrossRunAuditReport{RunsAnalyzed: len(inputs)}
+	domainMap := make(map[string]*crossRunDomainAgg)
+	runIDs := collectCrossRunRunIDs(inputs)
+	metricsRows, mcpServerMap := collectCrossRunInputs(report, inputs, domainMap)
 
-	// Aggregate per-domain data across all runs
-	type domainAgg struct {
-		totalAllowed int
-		totalBlocked int
-		perRun       []DomainRunStatus
-	}
-	domainMap := make(map[string]*domainAgg)
+	finalizeCrossRunSummary(report)
+	applyCrossRunMetricsTrend(report, metricsRows)
+	report.MCPHealth = buildCrossRunMCPHealth(mcpServerMap, len(inputs))
+	finalizeCrossRunErrorTrend(report, len(inputs))
+	buildCrossRunDomainInventory(report, domainMap, runIDs)
 
-	// Ordered list of run IDs for deterministic per-run status
+	auditCrossRunLog.Printf("Cross-run audit report built: runs=%d, with_data=%d, unique_domains=%d, mcp_servers=%d",
+		report.RunsAnalyzed, report.RunsWithData, report.Summary.UniqueDomains, len(report.MCPHealth))
+
+	report.Drain3Insights = buildDrain3InsightsFromCrossRunInputs(inputs)
+	return report
+}
+
+type crossRunDomainAgg struct {
+	totalAllowed int
+	totalBlocked int
+	perRun       []DomainRunStatus
+}
+
+type crossRunMCPServerAgg struct {
+	totalCalls  int
+	totalErrors int
+	runsSeen    map[int64]bool
+}
+
+func collectCrossRunRunIDs(inputs []crossRunInput) []int64 {
 	runIDs := make([]int64, 0, len(inputs))
 	for _, in := range inputs {
 		runIDs = append(runIDs, in.RunID)
 	}
+	return runIDs
+}
 
-	// --- Phase 1: build per-run breakdowns and collect raw values for aggregation ---
-
-	var metricsRows []metricsRawRow
-
-	// MCP server aggregation: server name → aggregate across runs
-	type mcpServerAgg struct {
-		totalCalls  int
-		totalErrors int
-		runsSeen    map[int64]bool
-	}
-	mcpServerMap := make(map[string]*mcpServerAgg)
+func collectCrossRunInputs(
+	report *CrossRunAuditReport,
+	inputs []crossRunInput,
+	domainMap map[string]*crossRunDomainAgg,
+) ([]metricsRawRow, map[string]*crossRunMCPServerAgg) {
+	metricsRows := make([]metricsRawRow, 0, len(inputs))
+	mcpServerMap := make(map[string]*crossRunMCPServerAgg)
 
 	for _, in := range inputs {
-		breakdown := PerRunFirewallBreakdown{
-			RunID:        in.RunID,
-			WorkflowName: in.WorkflowName,
-			Conclusion:   in.Conclusion,
-			Duration:     in.Duration,
-			Cost:         in.Metrics.EstimatedCost,
-			Tokens:       in.Metrics.TokenUsage,
-			Turns:        in.Metrics.Turns,
-			ErrorCount:   in.ErrorCount,
-		}
-
-		// Count MCP errors for this run
-		breakdown.MCPErrors = len(in.MCPFailures)
-		if in.MCPToolUsage != nil {
-			for _, srv := range in.MCPToolUsage.Servers {
-				breakdown.MCPErrors += srv.ErrorCount
-
-				// Aggregate server-level stats
-				agg, ok := mcpServerMap[srv.ServerName]
-				if !ok {
-					agg = &mcpServerAgg{runsSeen: make(map[int64]bool)}
-					mcpServerMap[srv.ServerName] = agg
-				}
-				agg.totalCalls += srv.ToolCallCount
-				agg.totalErrors += srv.ErrorCount
-				agg.runsSeen[in.RunID] = true
-			}
-		}
-
-		if in.FirewallAnalysis != nil {
-			report.RunsWithData++
-			breakdown.HasData = true
-			breakdown.TotalRequests = in.FirewallAnalysis.TotalRequests
-			breakdown.Allowed = in.FirewallAnalysis.AllowedRequests
-			breakdown.Blocked = in.FirewallAnalysis.BlockedRequests
-			if breakdown.TotalRequests > 0 {
-				breakdown.DenyRate = float64(breakdown.Blocked) / float64(breakdown.TotalRequests)
-			}
-			breakdown.UniqueDomains = len(in.FirewallAnalysis.RequestsByDomain)
-
-			report.Summary.TotalRequests += breakdown.TotalRequests
-			report.Summary.TotalAllowed += breakdown.Allowed
-			report.Summary.TotalBlocked += breakdown.Blocked
-
-			for domain, stats := range in.FirewallAnalysis.RequestsByDomain {
-				agg, exists := domainMap[domain]
-				if !exists {
-					agg = &domainAgg{}
-					domainMap[domain] = agg
-				}
-				agg.totalAllowed += stats.Allowed
-				agg.totalBlocked += stats.Blocked
-				agg.perRun = append(agg.perRun, DomainRunStatus{
-					RunID:   in.RunID,
-					Status:  domainStatus(stats),
-					Allowed: stats.Allowed,
-					Blocked: stats.Blocked,
-				})
-			}
-		} else {
-			report.RunsWithoutData++
-		}
-
-		// Collect metrics for trend aggregation
+		breakdown := newPerRunFirewallBreakdown(in)
+		aggregateCrossRunMCPData(&breakdown, in, mcpServerMap)
+		applyCrossRunFirewallData(report, &breakdown, in, domainMap)
 		metricsRows = append(metricsRows, metricsRawRow{
 			runID:    in.RunID,
-			cost:     in.Metrics.EstimatedCost,
 			tokens:   in.Metrics.TokenUsage,
 			turns:    in.Metrics.Turns,
 			duration: in.Duration,
 		})
-
-		// Error trend
-		if in.ErrorCount > 0 {
-			report.ErrorTrend.RunsWithErrors++
-			report.ErrorTrend.TotalErrors += in.ErrorCount
-		}
-
+		updateCrossRunErrorTrend(&report.ErrorTrend, in.ErrorCount)
 		report.PerRunBreakdown = append(report.PerRunBreakdown, breakdown)
 	}
 
-	// --- Phase 2: compute overall firewall summary ---
+	return metricsRows, mcpServerMap
+}
+
+func newPerRunFirewallBreakdown(in crossRunInput) PerRunFirewallBreakdown {
+	return PerRunFirewallBreakdown{
+		RunID:        in.RunID,
+		WorkflowName: in.WorkflowName,
+		Conclusion:   in.Conclusion,
+		Duration:     in.Duration,
+		Tokens:       in.Metrics.TokenUsage,
+		Turns:        in.Metrics.Turns,
+		ErrorCount:   in.ErrorCount,
+	}
+}
+
+func aggregateCrossRunMCPData(
+	breakdown *PerRunFirewallBreakdown,
+	in crossRunInput,
+	mcpServerMap map[string]*crossRunMCPServerAgg,
+) {
+	breakdown.MCPErrors = len(in.MCPFailures)
+	if in.MCPToolUsage == nil {
+		return
+	}
+
+	for _, srv := range in.MCPToolUsage.Servers {
+		breakdown.MCPErrors += srv.ErrorCount
+		agg, ok := mcpServerMap[srv.ServerName]
+		if !ok {
+			agg = &crossRunMCPServerAgg{runsSeen: make(map[int64]bool)}
+			mcpServerMap[srv.ServerName] = agg
+		}
+		agg.totalCalls += srv.ToolCallCount
+		agg.totalErrors += srv.ErrorCount
+		agg.runsSeen[in.RunID] = true
+	}
+}
+
+func applyCrossRunFirewallData(
+	report *CrossRunAuditReport,
+	breakdown *PerRunFirewallBreakdown,
+	in crossRunInput,
+	domainMap map[string]*crossRunDomainAgg,
+) {
+	if in.FirewallAnalysis == nil {
+		report.RunsWithoutData++
+		return
+	}
+
+	report.RunsWithData++
+	breakdown.HasData = true
+	breakdown.TotalRequests = in.FirewallAnalysis.TotalRequests
+	breakdown.Allowed = in.FirewallAnalysis.AllowedRequests
+	breakdown.Blocked = in.FirewallAnalysis.BlockedRequests
+	if breakdown.TotalRequests > 0 {
+		breakdown.DenyRate = float64(breakdown.Blocked) / float64(breakdown.TotalRequests)
+	}
+	breakdown.UniqueDomains = len(in.FirewallAnalysis.RequestsByDomain)
+
+	report.Summary.TotalRequests += breakdown.TotalRequests
+	report.Summary.TotalAllowed += breakdown.Allowed
+	report.Summary.TotalBlocked += breakdown.Blocked
+
+	for domain, stats := range in.FirewallAnalysis.RequestsByDomain {
+		agg, exists := domainMap[domain]
+		if !exists {
+			agg = &crossRunDomainAgg{}
+			domainMap[domain] = agg
+		}
+		agg.totalAllowed += stats.Allowed
+		agg.totalBlocked += stats.Blocked
+		agg.perRun = append(agg.perRun, DomainRunStatus{
+			RunID:   in.RunID,
+			Status:  classifyFirewallDomainStatus(stats),
+			Allowed: stats.Allowed,
+			Blocked: stats.Blocked,
+		})
+	}
+}
+
+func updateCrossRunErrorTrend(trend *ErrorTrendData, errorCount int) {
+	if errorCount <= 0 {
+		return
+	}
+	trend.RunsWithErrors++
+	trend.TotalErrors += errorCount
+}
+
+func finalizeCrossRunSummary(report *CrossRunAuditReport) {
 	if report.Summary.TotalRequests > 0 {
 		report.Summary.OverallDenyRate = float64(report.Summary.TotalBlocked) / float64(report.Summary.TotalRequests)
 	}
+}
 
-	// --- Phase 3: compute metrics trends ---
+func applyCrossRunMetricsTrend(report *CrossRunAuditReport, metricsRows []metricsRawRow) {
 	report.MetricsTrend = buildMetricsTrend(metricsRows)
 
-	// Mark cost/token spikes on per-run breakdowns
-	spikeRunIDs := make(map[int64]bool, len(report.MetricsTrend.CostSpikes))
-	for _, rid := range report.MetricsTrend.CostSpikes {
-		spikeRunIDs[rid] = true
-	}
-	tokenSpikeRunIDs := make(map[int64]bool, len(report.MetricsTrend.TokenSpikes))
+	tokenSpikes := make(map[int64]bool, len(report.MetricsTrend.TokenSpikes))
 	for _, rid := range report.MetricsTrend.TokenSpikes {
-		tokenSpikeRunIDs[rid] = true
+		tokenSpikes[rid] = true
 	}
+
 	for i := range report.PerRunBreakdown {
-		if spikeRunIDs[report.PerRunBreakdown[i].RunID] {
-			report.PerRunBreakdown[i].CostSpike = true
-		}
-		if tokenSpikeRunIDs[report.PerRunBreakdown[i].RunID] {
-			report.PerRunBreakdown[i].TokenSpike = true
-		}
+		run := &report.PerRunBreakdown[i]
+		run.TokenSpike = tokenSpikes[run.RunID]
+	}
+}
+
+func buildCrossRunMCPHealth(mcpServerMap map[string]*crossRunMCPServerAgg, totalRuns int) []MCPServerCrossRunHealth {
+	if len(mcpServerMap) == 0 {
+		return nil
 	}
 
-	// --- Phase 4: compute MCP health ---
-	if len(mcpServerMap) > 0 {
-		sortedServers := make([]string, 0, len(mcpServerMap))
-		for name := range mcpServerMap {
-			sortedServers = append(sortedServers, name)
-		}
-		sort.Strings(sortedServers)
+	auditCrossRunLog.Printf("Building MCP health for %d server(s) across %d run(s)", len(mcpServerMap), totalRuns)
 
-		for _, name := range sortedServers {
-			agg := mcpServerMap[name]
-			connected := len(agg.runsSeen)
-			var errorRate float64
-			if agg.totalCalls > 0 {
-				errorRate = float64(agg.totalErrors) / float64(agg.totalCalls)
-			}
-			unreliable := errorRate > mcpErrorRateThreshold || (len(inputs) > 0 && float64(connected)/float64(len(inputs)) < mcpConnectionRateThreshold)
-			report.MCPHealth = append(report.MCPHealth, MCPServerCrossRunHealth{
-				ServerName:    name,
-				RunsConnected: connected,
-				TotalRuns:     len(inputs),
-				TotalCalls:    agg.totalCalls,
-				TotalErrors:   agg.totalErrors,
-				ErrorRate:     errorRate,
-				Unreliable:    unreliable,
-			})
+	sortedServers := make([]string, 0, len(mcpServerMap))
+	for name := range mcpServerMap {
+		sortedServers = append(sortedServers, name)
+	}
+	sort.Strings(sortedServers)
+
+	health := make([]MCPServerCrossRunHealth, 0, len(sortedServers))
+	for _, name := range sortedServers {
+		agg := mcpServerMap[name]
+		connected := len(agg.runsSeen)
+		errorRate := 0.0
+		if agg.totalCalls > 0 {
+			errorRate = float64(agg.totalErrors) / float64(agg.totalCalls)
 		}
+		unreliable := errorRate > mcpErrorRateThreshold
+		if totalRuns > 0 && float64(connected)/float64(totalRuns) < mcpConnectionRateThreshold {
+			unreliable = true
+		}
+		health = append(health, MCPServerCrossRunHealth{
+			ServerName:    name,
+			RunsConnected: connected,
+			TotalRuns:     totalRuns,
+			TotalCalls:    agg.totalCalls,
+			TotalErrors:   agg.totalErrors,
+			ErrorRate:     errorRate,
+			Unreliable:    unreliable,
+		})
 	}
 
-	// --- Phase 5: compute error trend averages ---
-	if len(inputs) > 0 {
-		report.ErrorTrend.AvgErrorsPerRun = float64(report.ErrorTrend.TotalErrors) / float64(len(inputs))
-	}
+	return health
+}
 
-	// --- Phase 6: build domain inventory sorted by domain name ---
+func finalizeCrossRunErrorTrend(report *CrossRunAuditReport, totalRuns int) {
+	if totalRuns > 0 {
+		report.ErrorTrend.AvgErrorsPerRun = float64(report.ErrorTrend.TotalErrors) / float64(totalRuns)
+	}
+}
+
+func buildCrossRunDomainInventory(
+	report *CrossRunAuditReport,
+	domainMap map[string]*crossRunDomainAgg,
+	runIDs []int64,
+) {
 	sortedDomains := make([]string, 0, len(domainMap))
 	for domain := range domainMap {
 		sortedDomains = append(sortedDomains, domain)
 	}
 	sort.Strings(sortedDomains)
 
+	auditCrossRunLog.Printf("Building domain inventory: %d unique domain(s) across %d run(s)", len(sortedDomains), len(runIDs))
+
 	report.Summary.UniqueDomains = len(sortedDomains)
-
 	for _, domain := range sortedDomains {
-		agg := domainMap[domain]
-		presentRuns := make(map[int64]bool, len(agg.perRun))
-		for _, prs := range agg.perRun {
-			presentRuns[prs.RunID] = true
-		}
+		report.DomainInventory = append(report.DomainInventory, buildCrossRunDomainEntry(domain, domainMap[domain], runIDs))
+	}
+}
 
-		// Build full per-run status including "absent" for runs without this domain
-		fullPerRun := make([]DomainRunStatus, 0, len(runIDs))
-		for _, rid := range runIDs {
-			if presentRuns[rid] {
-				for _, prs := range agg.perRun {
-					if prs.RunID == rid {
-						fullPerRun = append(fullPerRun, prs)
-						break
-					}
-				}
-			} else {
-				fullPerRun = append(fullPerRun, DomainRunStatus{
-					RunID:  rid,
-					Status: "absent",
-				})
-			}
-		}
-
-		entry := DomainInventoryEntry{
-			Domain:        domain,
-			SeenInRuns:    len(agg.perRun),
-			TotalAllowed:  agg.totalAllowed,
-			TotalBlocked:  agg.totalBlocked,
-			OverallStatus: domainStatus(DomainRequestStats{Allowed: agg.totalAllowed, Blocked: agg.totalBlocked}),
-			PerRunStatus:  fullPerRun,
-		}
-		report.DomainInventory = append(report.DomainInventory, entry)
+func buildCrossRunDomainEntry(domain string, agg *crossRunDomainAgg, runIDs []int64) DomainInventoryEntry {
+	presentRuns := make(map[int64]DomainRunStatus, len(agg.perRun))
+	for _, status := range agg.perRun {
+		presentRuns[status.RunID] = status
 	}
 
-	auditCrossRunLog.Printf("Cross-run audit report built: runs=%d, with_data=%d, unique_domains=%d, mcp_servers=%d",
-		report.RunsAnalyzed, report.RunsWithData, report.Summary.UniqueDomains, len(report.MCPHealth))
+	fullPerRun := make([]DomainRunStatus, 0, len(runIDs))
+	for _, rid := range runIDs {
+		status, ok := presentRuns[rid]
+		if !ok {
+			status = DomainRunStatus{RunID: rid, Status: "absent"}
+		}
+		fullPerRun = append(fullPerRun, status)
+	}
 
-	// --- Phase 7: drain3 multi-run pattern analysis ---
-	report.Drain3Insights = buildDrain3InsightsFromCrossRunInputs(inputs)
-
-	return report
+	return DomainInventoryEntry{
+		Domain:        domain,
+		SeenInRuns:    len(agg.perRun),
+		TotalAllowed:  agg.totalAllowed,
+		TotalBlocked:  agg.totalBlocked,
+		OverallStatus: classifyFirewallDomainStatus(DomainRequestStats{Allowed: agg.totalAllowed, Blocked: agg.totalBlocked}),
+		PerRunStatus:  fullPerRun,
+	}
 }
 
 // metricsRawRow holds per-run raw metric values for aggregation.
 type metricsRawRow struct {
 	runID    int64
-	cost     float64
 	tokens   int
 	turns    int
 	duration time.Duration
 }
 
-// buildMetricsTrend computes aggregate metrics (min/max/avg/total, spike detection)
-// from a slice of per-run raw metric rows.
+// buildMetricsTrend computes aggregate metrics (min/max/avg/median/stddev/total, spike
+// detection) from a slice of per-run raw metric rows. Mean and variance are computed
+// using Welford's online algorithm via StatVar for numerical stability.
 func buildMetricsTrend(rows []metricsRawRow) MetricsTrendData {
 	auditCrossRunLog.Printf("Building metrics trend from %d rows", len(rows))
 	if len(rows) == 0 {
 		return MetricsTrendData{}
 	}
 
-	trend := MetricsTrendData{
-		MinCost:   rows[0].cost,
-		MaxCost:   rows[0].cost,
-		MinTokens: rows[0].tokens,
-		MaxTokens: rows[0].tokens,
+	var tokenStats, turnStats, durationStats stats.StatVar
+	trend := MetricsTrendData{}
+	for _, row := range rows {
+		accumulateMetricsTrendRow(&trend, &tokenStats, &turnStats, &durationStats, row)
 	}
 
-	var totalDuration time.Duration
-	var minDuration, maxDuration time.Duration
-
-	for i, r := range rows {
-		trend.TotalCost += r.cost
-		trend.TotalTokens += r.tokens
-		trend.TotalTurns += r.turns
-
-		if r.cost > 0 {
-			trend.RunsWithCost++
-		}
-		if r.cost < trend.MinCost {
-			trend.MinCost = r.cost
-		}
-		if r.cost > trend.MaxCost {
-			trend.MaxCost = r.cost
-		}
-		if r.tokens < trend.MinTokens {
-			trend.MinTokens = r.tokens
-		}
-		if r.tokens > trend.MaxTokens {
-			trend.MaxTokens = r.tokens
-		}
-		if r.turns > trend.MaxTurns {
-			trend.MaxTurns = r.turns
-		}
-
-		// Duration stats: only include runs where duration was measured
-		if i == 0 {
-			minDuration = r.duration
-			maxDuration = r.duration
-		} else {
-			if r.duration > 0 && (r.duration < minDuration || minDuration == 0) {
-				minDuration = r.duration
-			}
-			if r.duration > maxDuration {
-				maxDuration = r.duration
-			}
-		}
-		totalDuration += r.duration
-	}
-
-	n := len(rows)
-	if n > 0 {
-		trend.AvgCost = trend.TotalCost / float64(n)
-		trend.AvgTokens = trend.TotalTokens / n
-		trend.AvgTurns = float64(trend.TotalTurns) / float64(n)
-		trend.AvgDurationNs = int64(totalDuration) / int64(n)
-		trend.MinDurationNs = int64(minDuration)
-		trend.MaxDurationNs = int64(maxDuration)
-	}
-
-	// Spike detection: > spikeDetectionMultiplier × average
-	if trend.AvgCost > 0 {
-		for _, r := range rows {
-			if r.cost > spikeDetectionMultiplier*trend.AvgCost {
-				trend.CostSpikes = append(trend.CostSpikes, r.runID)
-			}
-		}
-	}
-	if trend.AvgTokens > 0 {
-		for _, r := range rows {
-			if r.tokens > int(spikeDetectionMultiplier*float64(trend.AvgTokens)) {
-				trend.TokenSpikes = append(trend.TokenSpikes, r.runID)
-			}
-		}
-	}
-
-	auditCrossRunLog.Printf("Metrics trend computed: avg_cost=%.4f, avg_tokens=%d, avg_turns=%.1f, cost_spikes=%d, token_spikes=%d",
-		trend.AvgCost, trend.AvgTokens, trend.AvgTurns, len(trend.CostSpikes), len(trend.TokenSpikes))
-
+	applyMetricsTrendStats(&trend, tokenStats, turnStats, durationStats)
+	applyMetricsTrendSpikes(&trend, rows)
+	auditCrossRunLog.Printf("Metrics trend computed: avg_tokens=%d, avg_turns=%.1f, token_spikes=%d",
+		trend.AvgTokens, trend.AvgTurns, len(trend.TokenSpikes))
 	return trend
+}
+
+func accumulateMetricsTrendRow(
+	trend *MetricsTrendData,
+	tokenStats *stats.StatVar,
+	turnStats *stats.StatVar,
+	durationStats *stats.StatVar,
+	row metricsRawRow,
+) {
+	trend.TotalTokens += row.tokens
+	trend.TotalTurns += row.turns
+	if row.turns > trend.MaxTurns {
+		trend.MaxTurns = row.turns
+	}
+
+	tokenStats.Add(float64(row.tokens))
+	turnStats.Add(float64(row.turns))
+	if row.duration > 0 {
+		durationStats.Add(float64(row.duration))
+	}
+}
+
+func applyMetricsTrendStats(
+	trend *MetricsTrendData,
+	tokenStats stats.StatVar,
+	turnStats stats.StatVar,
+	durationStats stats.StatVar,
+) {
+	if tokenStats.Count() > 0 {
+		trend.AvgTokens = int(tokenStats.Mean())
+		trend.MedianTokens = tokenStats.Median()
+		trend.StdDevTokens = tokenStats.SampleStdDev()
+		trend.MinTokens = int(tokenStats.Min())
+		trend.MaxTokens = int(tokenStats.Max())
+	}
+	if turnStats.Count() > 0 {
+		trend.AvgTurns = turnStats.Mean()
+		trend.MedianTurns = turnStats.Median()
+		trend.StdDevTurns = turnStats.SampleStdDev()
+	}
+	if durationStats.Count() > 0 {
+		trend.AvgDurationNs = int64(durationStats.Mean())
+		trend.MedianDurationNs = int64(durationStats.Median())
+		trend.StdDevDurationNs = int64(durationStats.SampleStdDev())
+		trend.MinDurationNs = int64(durationStats.Min())
+		trend.MaxDurationNs = int64(durationStats.Max())
+	}
+}
+
+func applyMetricsTrendSpikes(trend *MetricsTrendData, rows []metricsRawRow) {
+	if trend.AvgTokens > 0 {
+		for _, row := range rows {
+			if row.tokens > int(spikeDetectionMultiplier*float64(trend.AvgTokens)) {
+				trend.TokenSpikes = append(trend.TokenSpikes, row.runID)
+			}
+		}
+	}
 }
 
 // buildDrain3InsightsFromCrossRunInputs converts cross-run inputs to ProcessedRuns and
@@ -474,18 +503,18 @@ func buildDrain3InsightsFromCrossRunInputs(inputs []crossRunInput) []Observabili
 	if len(inputs) == 0 {
 		return nil
 	}
+	auditCrossRunLog.Printf("Building drain3 insights from %d cross-run input(s)", len(inputs))
 	runs := make([]ProcessedRun, 0, len(inputs))
 	for _, in := range inputs {
 		pr := ProcessedRun{
 			Run: WorkflowRun{
-				DatabaseID:    in.RunID,
-				WorkflowName:  in.WorkflowName,
-				Conclusion:    in.Conclusion,
-				Duration:      in.Duration,
-				Turns:         in.Metrics.Turns,
-				TokenUsage:    in.Metrics.TokenUsage,
-				EstimatedCost: in.Metrics.EstimatedCost,
-				ErrorCount:    in.ErrorCount,
+				DatabaseID:   in.RunID,
+				WorkflowName: in.WorkflowName,
+				Conclusion:   in.Conclusion,
+				Duration:     in.Duration,
+				Turns:        in.Metrics.Turns,
+				TokenUsage:   in.Metrics.TokenUsage,
+				ErrorCount:   in.ErrorCount,
 			},
 			MCPFailures: in.MCPFailures,
 		}

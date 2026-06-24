@@ -11,6 +11,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/github/gh-aw/pkg/constants"
+
 	"github.com/github/gh-aw/pkg/console"
 	"github.com/github/gh-aw/pkg/logger"
 	"github.com/github/gh-aw/pkg/parser"
@@ -42,15 +44,13 @@ func NewPRCommand() *cobra.Command {
 		Short: "Pull request utilities",
 		Long: `Pull request management utilities for transferring PRs between repositories.
 
-This command provides tools for transferring pull requests from one repository
-to another, including the code changes, title, and description. Useful for
+This command provides a tool for transferring pull requests from one repository
+to another, including the code changes, title, and body. Useful for
 migrating work from trial repositories to production repositories.
 
 Available subcommands:
-  • transfer - Transfer a PR from one repository to another
-
-Examples:
-  gh aw pr transfer https://github.com/trial/repo/pull/234
+  - transfer - Transfer a pull request to another repository`,
+		Example: `  gh aw pr transfer https://github.com/trial/repo/pull/234
   gh aw pr transfer https://github.com/source/repo/pull/123 --repo owner/target
   gh aw pr transfer https://github.com/gh-aw-trial/repo/pull/5 --repo owner/prod-repo`,
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -76,15 +76,13 @@ and creates a new pull request in the target repository with the same title and 
 
 The target repository defaults to the current repository unless --repo is specified.
 
-Examples:
-  gh aw pr transfer https://github.com/trial/repo/pull/234
-  gh aw pr transfer https://github.com/PR-OWNER/PR-REPO/pull/234 --repo owner/target-repo
-
 The command will:
 1. Fetch the PR details (title, body, changes)
 2. Apply changes as a single squashed commit
 3. Create a new PR in the target repository
-4. Copy the original title and description`,
+4. Copy the original title and body`,
+		Example: `  gh aw pr transfer https://github.com/owner/repo/pull/234
+  gh aw pr transfer https://github.com/owner/repo/pull/234 --repo owner/target-repo`,
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			prURL := args[0]
@@ -246,7 +244,7 @@ func createPatchFromPR(sourceOwner, sourceRepo string, prInfo *PRInfo, verbose b
 	// Add the actual diff content
 	patchBuilder.Write(diffContent)
 
-	if err := os.WriteFile(patchFile, []byte(patchBuilder.String()), 0644); err != nil {
+	if err := os.WriteFile(patchFile, []byte(patchBuilder.String()), constants.FilePermPublic); err != nil {
 		return "", fmt.Errorf("failed to write patch file: %w", err)
 	}
 
@@ -771,14 +769,9 @@ func createPR(branchName, title, body string, verbose bool) (int, string, error)
 	// repositories are targeted correctly instead of defaulting to github.com.
 	remoteHost := getHostFromOriginRemote()
 
-	// Build gh repo view args, adding --hostname for GHES instances.
-	repoViewArgs := []string{"repo", "view", "--json", "owner,name"}
-	if remoteHost != "github.com" {
-		repoViewArgs = append(repoViewArgs, "--hostname", remoteHost)
-	}
-
-	// Get the current repository info to ensure PR is created in the correct repo
-	repoOutput, err := workflow.RunGH("Fetching repository info...", repoViewArgs...)
+	// Get the current repository info to ensure PR is created in the correct repo.
+	// Use GH_HOST env var instead of --hostname (which is only valid for gh api, not gh repo view).
+	repoOutput, err := workflow.RunGHWithHost("Fetching repository info...", remoteHost, "repo", "view", "--json", "owner,name")
 	if err != nil {
 		return 0, "", fmt.Errorf("failed to get current repository info: %w", err)
 	}
@@ -797,14 +790,10 @@ func createPR(branchName, title, body string, verbose bool) (int, string, error)
 	repoSpec := fmt.Sprintf("%s/%s", repoInfo.Owner.Login, repoInfo.Name)
 
 	// Build gh pr create args. Explicitly specifying --repo ensures the PR is created in the
-	// current repo (not an upstream fork). For GHES instances, --hostname routes the request
-	// to the correct GitHub Enterprise host instead of defaulting to github.com.
+	// current repo (not an upstream fork). Use GH_HOST env var instead of --hostname
+	// (which is only valid for gh api, not gh pr create).
 	prCreateArgs := []string{"pr", "create", "--repo", repoSpec, "--title", title, "--body", body, "--head", branchName}
-	if remoteHost != "github.com" {
-		prCreateArgs = append(prCreateArgs, "--hostname", remoteHost)
-	}
-
-	output, err := workflow.RunGH("Creating pull request...", prCreateArgs...)
+	output, err := workflow.RunGHWithHost("Creating pull request...", remoteHost, prCreateArgs...)
 	if err != nil {
 		// Try to get stderr for better error reporting
 		var exitError *exec.ExitError

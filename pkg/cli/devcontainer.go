@@ -8,6 +8,10 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/github/gh-aw/pkg/constants"
+	"github.com/github/gh-aw/pkg/fileutil"
+	"github.com/github/gh-aw/pkg/setutil"
+
 	"github.com/github/gh-aw/pkg/gitutil"
 	"github.com/github/gh-aw/pkg/logger"
 )
@@ -66,9 +70,8 @@ func ensureDevcontainerConfig(verbose bool, additionalRepos []string) error {
 	defaultDevcontainerPath := filepath.Join(".devcontainer", "devcontainer.json")
 	devcontainerPath := defaultDevcontainerPath
 
-	// Create .devcontainer directory if it doesn't exist
 	devcontainerDir := ".devcontainer"
-	if err := os.MkdirAll(devcontainerDir, 0755); err != nil {
+	if err := fileutil.EnsureParentDir(devcontainerPath, constants.DirPermPublic); err != nil {
 		return fmt.Errorf("failed to create .devcontainer directory: %w", err)
 	}
 	devcontainerLog.Printf("Ensured directory exists: %s", devcontainerDir)
@@ -203,7 +206,7 @@ func ensureDevcontainerConfig(verbose bool, additionalRepos []string) error {
 	data = append(data, '\n')
 
 	// Use owner-only read/write permissions (0600) for security best practices
-	if err := os.WriteFile(devcontainerPath, data, 0600); err != nil {
+	if err := os.WriteFile(devcontainerPath, data, constants.FilePermSensitive); err != nil {
 		return fmt.Errorf("failed to write devcontainer.json: %w", err)
 	}
 	devcontainerLog.Printf("Wrote file: %s", devcontainerPath)
@@ -223,6 +226,7 @@ func buildRepositoryPermissions(repoName, owner string, additionalRepos []string
 		repoName: {
 			Permissions: map[string]string{
 				"actions":       "write",
+				"checks":        "write",
 				"contents":      "write",
 				"discussions":   "read",
 				"issues":        "read",
@@ -280,21 +284,24 @@ func buildRepositoryPermissions(repoName, owner string, additionalRepos []string
 
 // mergeExtensions adds new extensions to existing list, avoiding duplicates
 func mergeExtensions(existing, toAdd []string) []string {
-	extensionSet := make(map[string]bool)
+	extensionSet := make(map[string]struct {
+	})
 	result := make([]string, 0, len(existing)+len(toAdd))
 
 	// Add existing extensions
 	for _, ext := range existing {
-		if !extensionSet[ext] {
-			extensionSet[ext] = true
+		if !setutil.Contains(extensionSet, ext) {
+			extensionSet[ext] = struct {
+			}{}
 			result = append(result, ext)
 		}
 	}
 
 	// Add new extensions if not already present
 	for _, ext := range toAdd {
-		if !extensionSet[ext] {
-			extensionSet[ext] = true
+		if !setutil.Contains(extensionSet, ext) {
+			extensionSet[ext] = struct {
+			}{}
 			result = append(result, ext)
 		}
 	}

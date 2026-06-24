@@ -3,8 +3,10 @@
 package cli
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -12,8 +14,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/github/gh-aw/pkg/constants"
 	"github.com/github/gh-aw/pkg/testutil"
 	"github.com/github/gh-aw/pkg/workflow"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestIsPermissionError(t *testing.T) {
@@ -53,6 +58,21 @@ func TestIsPermissionError(t *testing.T) {
 			expected: true,
 		},
 		{
+			name:     "Not logged into any GitHub hosts error",
+			err:      errors.New("not logged into any GitHub hosts"),
+			expected: true,
+		},
+		{
+			name:     "GitHub Actions workflow auth error",
+			err:      errors.New("To use GitHub CLI in a GitHub Actions workflow, set the GH_TOKEN environment variable"),
+			expected: true,
+		},
+		{
+			name:     "gh auth login message",
+			err:      errors.New("run gh auth login to authenticate"),
+			expected: true,
+		},
+		{
 			name:     "Other error",
 			err:      errors.New("some other error"),
 			expected: false,
@@ -69,32 +89,68 @@ func TestIsPermissionError(t *testing.T) {
 	}
 }
 
+func TestIsPermissionErrorStr(t *testing.T) {
+	tests := []struct {
+		name     string
+		s        string
+		expected bool
+	}{
+		{
+			name:     "Combined message with exit status 4",
+			s:        "exit status 4 not logged into any GitHub hosts",
+			expected: true,
+		},
+		{
+			name:     "Output only contains gh auth login",
+			s:        "Run gh auth login to proceed",
+			expected: true,
+		},
+		{
+			name:     "Empty string",
+			s:        "",
+			expected: false,
+		},
+		{
+			name:     "Unrelated combined message",
+			s:        "exit status 1 unknown field",
+			expected: false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			result := isPermissionErrorStr(tt.s)
+			if result != tt.expected {
+				t.Errorf("Expected %v, got %v", tt.expected, result)
+			}
+		})
+	}
+}
+
 func TestBuildAuditData(t *testing.T) {
 	// Create test data
 	run := WorkflowRun{
-		DatabaseID:    123456,
-		WorkflowName:  "Test Workflow",
-		Status:        "completed",
-		Conclusion:    "success",
-		CreatedAt:     time.Date(2024, 1, 1, 10, 0, 0, 0, time.UTC),
-		StartedAt:     time.Date(2024, 1, 1, 10, 0, 30, 0, time.UTC),
-		UpdatedAt:     time.Date(2024, 1, 1, 10, 5, 0, 0, time.UTC),
-		Duration:      4*time.Minute + 30*time.Second,
-		Event:         "push",
-		HeadBranch:    "main",
-		URL:           "https://github.com/org/repo/actions/runs/123456",
-		TokenUsage:    1500,
-		EstimatedCost: 0.025,
-		Turns:         5,
-		ErrorCount:    2,
-		WarningCount:  1,
-		LogsPath:      testutil.TempDir(t, "test-*"),
+		DatabaseID:   123456,
+		WorkflowName: "Test Workflow",
+		Status:       "completed",
+		Conclusion:   "success",
+		CreatedAt:    time.Date(2024, 1, 1, 10, 0, 0, 0, time.UTC),
+		StartedAt:    time.Date(2024, 1, 1, 10, 0, 30, 0, time.UTC),
+		UpdatedAt:    time.Date(2024, 1, 1, 10, 5, 0, 0, time.UTC),
+		Duration:     4*time.Minute + 30*time.Second,
+		Event:        "push",
+		HeadBranch:   "main",
+		URL:          "https://github.com/org/repo/actions/runs/123456",
+		TokenUsage:   1500,
+		Turns:        5,
+		ErrorCount:   2,
+		WarningCount: 1,
+		LogsPath:     testutil.TempDir(t, "test-*"),
 	}
 
 	metrics := LogMetrics{
-		TokenUsage:    1500,
-		EstimatedCost: 0.025,
-		Turns:         5,
+		TokenUsage: 1500,
+		Turns:      5,
 		ToolCalls: []workflow.ToolCallInfo{
 			{
 				Name:          "github_issue_read",
@@ -111,7 +167,9 @@ func TestBuildAuditData(t *testing.T) {
 			Tool:         "missing_tool",
 			Reason:       "Tool not available",
 			Alternatives: "use alternative_tool instead",
-			Timestamp:    "2024-01-01T10:00:00Z",
+			ReportProvenance: ReportProvenance{
+				Timestamp: "2024-01-01T10:00:00Z",
+			},
 		},
 	}
 
@@ -127,6 +185,8 @@ func TestBuildAuditData(t *testing.T) {
 		MissingTools: missingTools,
 		MCPFailures:  mcpFailures,
 	}
+	require.NoError(t, os.WriteFile(filepath.Join(run.LogsPath, safeOutputItemsManifestFilename), []byte("{\"type\":\"create_issue\",\"repo\":\"github/gh-aw\",\"number\":17,\"temporaryId\":\"aw_alpha\",\"timestamp\":\"2024-01-01T10:00:00Z\"}\n{\"type\":\"add_comment\",\"repo\":\"github/gh-aw\",\"number\":17,\"timestamp\":\"2024-01-01T10:01:00Z\"}\n"), 0o600), "should write safe output manifest")
+	require.NoError(t, os.WriteFile(filepath.Join(run.LogsPath, constants.TemporaryIdMapFilename), []byte("{\"aw_alpha\":{\"repo\":\"github/gh-aw\",\"number\":17}}"), 0o600), "should write temporary ID map")
 
 	// Build audit data
 	auditData := buildAuditData(processedRun, metrics, nil)
@@ -154,14 +214,23 @@ func TestBuildAuditData(t *testing.T) {
 	if auditData.Metrics.TokenUsage != 1500 {
 		t.Errorf("Expected token usage 1500, got %d", auditData.Metrics.TokenUsage)
 	}
-	if auditData.Metrics.EstimatedCost != 0.025 {
-		t.Errorf("Expected estimated cost 0.025, got %f", auditData.Metrics.EstimatedCost)
-	}
 	if auditData.Metrics.ErrorCount != 2 {
 		t.Errorf("Expected error count 2, got %d", auditData.Metrics.ErrorCount)
 	}
 	if auditData.Metrics.WarningCount != 1 {
 		t.Errorf("Expected warning count 1, got %d", auditData.Metrics.WarningCount)
+	}
+	if auditData.SafeOutputSummary == nil {
+		t.Fatal("Expected safe output summary to be set")
+	}
+	if auditData.SafeOutputSummary.TemporaryIDMapStatus != temporaryIDMapStatusLoaded {
+		t.Errorf("Expected temp map status %q, got %q", temporaryIDMapStatusLoaded, auditData.SafeOutputSummary.TemporaryIDMapStatus)
+	}
+	if auditData.SafeOutputSummary.TemporaryIDMappings != 1 {
+		t.Errorf("Expected temp ID mappings 1, got %d", auditData.SafeOutputSummary.TemporaryIDMappings)
+	}
+	if auditData.SafeOutputSummary.ChainedTargetCount != 1 {
+		t.Errorf("Expected chained target count 1, got %d", auditData.SafeOutputSummary.ChainedTargetCount)
 	}
 
 	if auditData.Comparison == nil {
@@ -244,11 +313,10 @@ func TestRenderJSON(t *testing.T) {
 			URL:          "https://github.com/org/repo/actions/runs/123456",
 		},
 		Metrics: MetricsData{
-			TokenUsage:    1500,
-			EstimatedCost: 0.025,
-			Turns:         5,
-			ErrorCount:    1,
-			WarningCount:  1,
+			TokenUsage:   1500,
+			Turns:        5,
+			ErrorCount:   1,
+			WarningCount: 1,
 		},
 		Jobs: []JobData{
 			{
@@ -355,26 +423,24 @@ func TestAuditCachingBehavior(t *testing.T) {
 
 	// Create a test run
 	run := WorkflowRun{
-		DatabaseID:    12345,
-		WorkflowName:  "Test Workflow",
-		Status:        "completed",
-		Conclusion:    "success",
-		CreatedAt:     time.Now(),
-		Event:         "push",
-		HeadBranch:    "main",
-		URL:           "https://github.com/org/repo/actions/runs/12345",
-		TokenUsage:    1000,
-		EstimatedCost: 0.01,
-		Turns:         3,
-		ErrorCount:    0,
-		WarningCount:  0,
-		LogsPath:      runOutputDir,
+		DatabaseID:   12345,
+		WorkflowName: "Test Workflow",
+		Status:       "completed",
+		Conclusion:   "success",
+		CreatedAt:    time.Now(),
+		Event:        "push",
+		HeadBranch:   "main",
+		URL:          "https://github.com/org/repo/actions/runs/12345",
+		TokenUsage:   1000,
+		Turns:        3,
+		ErrorCount:   0,
+		WarningCount: 0,
+		LogsPath:     runOutputDir,
 	}
 
 	metrics := LogMetrics{
-		TokenUsage:    1000,
-		EstimatedCost: 0.01,
-		Turns:         3,
+		TokenUsage: 1000,
+		Turns:      3,
 	}
 
 	// Create and save a run summary
@@ -422,35 +488,180 @@ func TestAuditCachingBehavior(t *testing.T) {
 	// Verify that downloadRunArtifacts skips download when valid summary exists
 	// This is tested by checking that the function returns without error
 	// and doesn't attempt to call `gh run download`
-	err := downloadRunArtifacts(run.DatabaseID, runOutputDir, false, "", "", "")
+	err := downloadRunArtifacts(context.Background(), run.DatabaseID, runOutputDir, false, "", "", "", nil)
 	if err != nil {
 		t.Errorf("downloadRunArtifacts should skip download when valid summary exists, but got error: %v", err)
+	}
+}
+
+// TestAuditUsesRunSummaryCache verifies that when a valid run_summary.json exists on disk,
+// AuditWorkflowRun returns successfully using only cached data — without calling
+// fetchWorkflowRunMetadata (which would require a live GitHub API) and without
+// re-processing local log files.
+//
+// The test is structured so that, if the early-return cache path is removed, the function
+// would call fetchWorkflowRunMetadata → gh api → fail in the test environment (no credentials),
+// causing the test to fail.  Only the cache path can satisfy the call without network access.
+func TestAuditUsesRunSummaryCache(t *testing.T) {
+	tempDir := testutil.TempDir(t, "test-audit-cache-*")
+	// AuditWorkflowRun derives runOutputDir as <outputDir>/run-<runID>, so use tempDir as
+	// the outputDir and let the function build the subdirectory path.
+	const runID int64 = 99999
+	runOutputDir := filepath.Join(tempDir, fmt.Sprintf("run-%d", runID))
+	if err := os.MkdirAll(runOutputDir, 0755); err != nil {
+		t.Fatalf("Failed to create run directory: %v", err)
+	}
+
+	// Write a stub aw_info.json so the directory is non-empty
+	awInfoContent := `{"engine_id": "copilot", "workflow_name": "test-workflow"}`
+	if err := os.WriteFile(filepath.Join(runOutputDir, "aw_info.json"), []byte(awInfoContent), 0644); err != nil {
+		t.Fatalf("Failed to write aw_info.json: %v", err)
+	}
+
+	// Write a "poison" log file with a grossly inflated token count.  If the cache path is
+	// bypassed and log files are re-processed, this value would be counted and would
+	// overwrite the summary — but the test verifies that never happens.
+	poisonLog := `{"type":"agent_turn","usage":{"total_tokens":9999999}}` + "\n"
+	if err := os.WriteFile(filepath.Join(runOutputDir, "agent-stdio.log"), []byte(poisonLog), 0644); err != nil {
+		t.Fatalf("Failed to write poison log: %v", err)
+	}
+
+	// Ground-truth metrics that were captured on the first (correct) audit pass
+	cachedRun := WorkflowRun{
+		DatabaseID:   runID,
+		WorkflowName: "GPL Dependency Cleaner",
+		Status:       "completed",
+		Conclusion:   "success",
+		TokenUsage:   381270,
+		Turns:        9,
+		LogsPath:     runOutputDir,
+	}
+	cachedMetrics := LogMetrics{
+		TokenUsage: 381270,
+		Turns:      9,
+	}
+
+	cachedSummary := &RunSummary{
+		CLIVersion:   GetVersion(),
+		RunID:        runID,
+		ProcessedAt:  time.Now().Add(-time.Hour), // processed one hour ago
+		Run:          cachedRun,
+		Metrics:      cachedMetrics,
+		MissingTools: []MissingToolReport{},
+		MCPFailures:  []MCPFailureReport{},
+		JobDetails:   []JobInfoWithDuration{},
+	}
+
+	if err := saveRunSummary(runOutputDir, cachedSummary, false); err != nil {
+		t.Fatalf("Failed to save initial run summary: %v", err)
+	}
+
+	summaryPath := filepath.Join(runOutputDir, runSummaryFileName)
+	initialInfo, err := os.Stat(summaryPath)
+	if err != nil {
+		t.Fatalf("Could not stat run_summary.json: %v", err)
+	}
+	initialModTime := initialInfo.ModTime()
+
+	// Call AuditWorkflowRun — the only way this can succeed in a test environment (no GitHub
+	// credentials) is if the early-return cache path is taken, skipping fetchWorkflowRunMetadata.
+	// WorkflowPath is empty in the cached summary, so renderAuditReport will not attempt any
+	// GitHub API calls for baseline comparison either.
+	ctx := t.Context()
+	if err := AuditWorkflowRun(ctx, runID, AuditOptions{
+		OutputDir: tempDir,
+	}); err != nil {
+		t.Fatalf("AuditWorkflowRun failed — cache path not taken (fetchWorkflowRunMetadata was probably called): %v", err)
+	}
+
+	// The run_summary.json must NOT have been modified — the poison log must not have been parsed
+	currentInfo, err := os.Stat(summaryPath)
+	if err != nil {
+		t.Fatalf("Could not stat run_summary.json after AuditWorkflowRun: %v", err)
+	}
+	if !currentInfo.ModTime().Equal(initialModTime) {
+		t.Errorf("run_summary.json was modified (mtime changed from %v to %v): "+
+			"the audit must not overwrite the cache on repeated calls",
+			initialModTime, currentInfo.ModTime())
+	}
+
+	// Verify cached metrics are untouched — the poison log would have inflated these if parsed
+	loadedSummary, ok := loadRunSummary(runOutputDir, false)
+	if !ok {
+		t.Fatalf("loadRunSummary should still find a valid cached summary")
+	}
+	if loadedSummary.Metrics.TokenUsage != cachedMetrics.TokenUsage {
+		t.Errorf("Token usage mismatch: expected cached=%d, got=%d (poison log was parsed)",
+			cachedMetrics.TokenUsage, loadedSummary.Metrics.TokenUsage)
+	}
+	if loadedSummary.Metrics.Turns != cachedMetrics.Turns {
+		t.Errorf("Turns mismatch: expected cached=%d, got=%d",
+			cachedMetrics.Turns, loadedSummary.Metrics.Turns)
+	}
+}
+
+// TestRenderAuditReportUsesProvidedMetrics verifies that renderAuditReport renders the report
+// using the metrics supplied by the caller rather than re-extracting them from log files.
+// This is the key property that ensures cache-path and fresh-path produce identical output.
+func TestRenderAuditReportUsesProvidedMetrics(t *testing.T) {
+	tempDir := testutil.TempDir(t, "test-render-audit-*")
+	runOutputDir := filepath.Join(tempDir, "run-11111")
+	if err := os.MkdirAll(runOutputDir, 0755); err != nil {
+		t.Fatalf("Failed to create run directory: %v", err)
+	}
+
+	run := WorkflowRun{
+		DatabaseID:   11111,
+		WorkflowName: "Test Workflow",
+		Status:       "completed",
+		Conclusion:   "success",
+		TokenUsage:   12345,
+		Turns:        7,
+		LogsPath:     runOutputDir,
+	}
+	metrics := LogMetrics{
+		TokenUsage: 12345,
+		Turns:      7,
+	}
+	processedRun := ProcessedRun{
+		Run:          run,
+		MissingTools: []MissingToolReport{},
+		MCPFailures:  []MCPFailureReport{},
+		JobDetails:   []JobInfoWithDuration{},
+	}
+
+	// renderAuditReport should complete without error even without GitHub API access.
+	// No GitHub calls are made because WorkflowPath is empty, causing findPreviousSuccessfulWorkflowRuns
+	// to return early with an error before any network requests are issued.
+	err := renderAuditReport(context.Background(), processedRun, metrics, nil, AuditOptions{
+		OutputDir: runOutputDir,
+	})
+	if err != nil {
+		t.Errorf("renderAuditReport returned unexpected error: %v", err)
 	}
 }
 
 func TestBuildAuditDataWithFirewall(t *testing.T) {
 	// Create test data with firewall analysis
 	run := WorkflowRun{
-		DatabaseID:    123456,
-		WorkflowName:  "Test Workflow",
-		Status:        "completed",
-		Conclusion:    "success",
-		CreatedAt:     time.Date(2024, 1, 1, 10, 0, 0, 0, time.UTC),
-		Event:         "push",
-		HeadBranch:    "main",
-		URL:           "https://github.com/org/repo/actions/runs/123456",
-		TokenUsage:    1500,
-		EstimatedCost: 0.025,
-		Turns:         5,
-		ErrorCount:    0,
-		WarningCount:  0,
-		LogsPath:      testutil.TempDir(t, "test-*"),
+		DatabaseID:   123456,
+		WorkflowName: "Test Workflow",
+		Status:       "completed",
+		Conclusion:   "success",
+		CreatedAt:    time.Date(2024, 1, 1, 10, 0, 0, 0, time.UTC),
+		Event:        "push",
+		HeadBranch:   "main",
+		URL:          "https://github.com/org/repo/actions/runs/123456",
+		TokenUsage:   1500,
+		Turns:        5,
+		ErrorCount:   0,
+		WarningCount: 0,
+		LogsPath:     testutil.TempDir(t, "test-*"),
 	}
 
 	metrics := LogMetrics{
-		TokenUsage:    1500,
-		EstimatedCost: 0.025,
-		Turns:         5,
+		TokenUsage: 1500,
+		Turns:      5,
 	}
 
 	firewallAnalysis := &FirewallAnalysis{
@@ -528,11 +739,10 @@ func TestRenderJSONWithFirewall(t *testing.T) {
 			URL:          "https://github.com/org/repo/actions/runs/123456",
 		},
 		Metrics: MetricsData{
-			TokenUsage:    1500,
-			EstimatedCost: 0.025,
-			Turns:         5,
-			ErrorCount:    0,
-			WarningCount:  0,
+			TokenUsage:   1500,
+			Turns:        5,
+			ErrorCount:   0,
+			WarningCount: 0,
 		},
 		FirewallAnalysis: firewallAnalysis,
 		DownloadedFiles:  []FileInfo{},
@@ -834,5 +1044,114 @@ func TestResolveWorkflowDisplayNameFromLocalFile(t *testing.T) {
 	name := extractWorkflowNameFromYAML(content)
 	if name != "My Test Workflow" {
 		t.Errorf("extractWorkflowNameFromYAML() = %q, want %q", name, "My Test Workflow")
+	}
+}
+
+// TestRunAuditMulti_Validation verifies that runAuditMulti rejects invalid
+// argument combinations before attempting to download any run data.
+func TestRunAuditMulti_Validation(t *testing.T) {
+	tests := []struct {
+		name    string
+		args    []string
+		wantErr string
+	}{
+		{
+			name:    "self comparison rejected",
+			args:    []string{"1234567890", "1234567890"},
+			wantErr: "cannot diff a run against itself",
+		},
+		{
+			name:    "duplicate comparison run ID rejected",
+			args:    []string{"1234567890", "1111111111", "1111111111"},
+			wantErr: "duplicate comparison run ID",
+		},
+		{
+			name:    "invalid base run ID rejected",
+			args:    []string{"not-a-run-id", "1111111111"},
+			wantErr: "invalid base run",
+		},
+		{
+			name:    "invalid comparison run ID rejected",
+			args:    []string{"1234567890", "not-a-run-id"},
+			wantErr: "invalid comparison run",
+		},
+		{
+			// Job URL as base is normalized to its parent run ID (1234567890), so
+			// a self-comparison against the same run ID should still be caught.
+			name:    "base job URL normalized and self-comparison rejected",
+			args:    []string{"https://github.com/owner/repo/actions/runs/1234567890/job/9876543210", "1234567890"},
+			wantErr: "cannot diff a run against itself",
+		},
+		{
+			// Job URL as comparison is normalized to its parent run ID (1111111111),
+			// so duplicate detection should still work.
+			name:    "comparison job URL normalized and duplicate detected",
+			args:    []string{"1234567890", "https://github.com/owner/repo/actions/runs/1111111111/job/9876543210", "1111111111"},
+			wantErr: "duplicate comparison run ID",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := runAuditMulti(t.Context(), tt.args, "", "", false, false, "pretty", nil)
+			require.Error(t, err, "runAuditMulti should return an error for invalid input")
+			assert.Contains(t, err.Error(), tt.wantErr, "error message should be descriptive")
+		})
+	}
+}
+
+func TestAuditCommandStdinFlag(t *testing.T) {
+	cmd := NewAuditCommand()
+	flags := cmd.Flags()
+
+	// --stdin flag must be registered
+	stdinFlag := flags.Lookup("stdin")
+	require.NotNil(t, stdinFlag, "Should have 'stdin' flag")
+	assert.Equal(t, "bool", stdinFlag.Value.Type(), "--stdin should be a boolean flag")
+	assert.Equal(t, "false", stdinFlag.DefValue, "--stdin should default to false")
+}
+
+func TestAuditCommandStdinRejectsPositionalArgs(t *testing.T) {
+	cmd := NewAuditCommand()
+	cmd.SetArgs([]string{"1234567890", "--stdin"})
+	cmd.SetOut(nil)
+	cmd.SetErr(nil)
+	err := cmd.Execute()
+	require.Error(t, err, "audit --stdin with a positional arg should return an error")
+	assert.Contains(t, err.Error(), "positional arguments are not allowed with --stdin", "error message should explain the conflict")
+}
+
+func TestAuditCommandRequiresArgsOrStdin(t *testing.T) {
+	cmd := NewAuditCommand()
+	cmd.SetArgs([]string{})
+	cmd.SetOut(nil)
+	cmd.SetErr(nil)
+	err := cmd.Execute()
+	require.Error(t, err, "audit with no args and no --stdin should return an error")
+	assert.Contains(t, err.Error(), "at least one run ID or URL is required", "error message should prompt for required input")
+}
+
+func TestAuditCommandVariantWithoutExperiment(t *testing.T) {
+	cmd := NewAuditCommand()
+	cmd.SetArgs([]string{"1234567890", "--variant", "concise"})
+	cmd.SetOut(io.Discard)
+	cmd.SetErr(io.Discard)
+	err := cmd.Execute()
+	require.Error(t, err, "--variant without --experiment should return an error")
+	assert.Contains(t, err.Error(), "--variant requires --experiment", "error message should explain the requirement")
+}
+
+func TestAuditCommandExperimentAndVariantFlagsAreAccepted(t *testing.T) {
+	// Verifies that --experiment and --variant are registered and parseable.
+	// The command will fail before reaching GitHub API calls (no valid run ID),
+	// but the parse step must succeed without an unknown-flag error.
+	cmd := NewAuditCommand()
+	cmd.SetArgs([]string{"1234567890", "--experiment", "style", "--variant", "concise"})
+	cmd.SetOut(io.Discard)
+	cmd.SetErr(io.Discard)
+	err := cmd.Execute()
+	// Any error should NOT be an "unknown flag" error — flags must be registered.
+	if err != nil {
+		assert.NotContains(t, err.Error(), "unknown flag", "flags --experiment and --variant must be registered")
 	}
 }

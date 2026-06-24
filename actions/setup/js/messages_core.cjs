@@ -14,9 +14,9 @@
  * - {workflow_source} - Source specification (owner/repo/path@ref)
  * - {workflow_source_url} - GitHub URL for the workflow source
  * - {triggering_number} - Issue/PR/Discussion number that triggered this workflow
- * - {effective_tokens} - Raw total effective token count for the run (e.g. 1200), only present when > 0
- * - {effective_tokens_formatted} - Compact formatted effective tokens (e.g. "1.2K", "3M"), only present when > 0
- * - {effective_tokens_suffix} - Pre-formatted suffix including the ● symbol (e.g. " · ● 1.2K"), or "" when not available
+ * - {ai_credits} - Raw total AI Credits for the run, only present when > 0
+ * - {ai_credits_formatted} - Compact formatted AI Credits, only present when > 0
+ * - {ai_credits_suffix} - Pre-formatted suffix (e.g. " · 1.25 AIC"), or "" when not available
  * - {operation} - Operation name (for staged mode titles/descriptions)
  * - {event_type} - Event type description (for run-started messages)
  * - {status} - Workflow status text (for run-failure messages)
@@ -43,9 +43,11 @@ const fs = require("fs");
  * @property {string} [pullRequestCreated] - Custom template for pull request creation link. Placeholders: {item_number}, {item_url}
  * @property {string} [issueCreated] - Custom template for issue creation link. Placeholders: {item_number}, {item_url}
  * @property {string} [commitPushed] - Custom template for commit push link. Placeholders: {commit_sha}, {short_sha}, {commit_url}
+ * @property {string} [detectionWarning] - Custom detection warning message template (continue-on-error mode). Placeholders: {workflow_name}, {run_url}, {reason_text}
  * @property {string} [agentFailureIssue] - Custom footer template for agent failure tracking issues
  * @property {string} [agentFailureComment] - Custom footer template for comments on agent failure tracking issues
  * @property {string} [closeOlderDiscussion] - Custom message for closing older discussions as outdated
+ * @property {string} [bodyHeader] - Custom header text prepended to every message body (issues, comments, PRs, discussions). Placeholders: {workflow_name}, {run_url}
  * @property {boolean} [appendOnlyComments] - If true, create new comments instead of updating the activation comment
  * @property {string|boolean} [activationComments] - If false or "false", disable all activation/fallback comments entirely. Supports templatable boolean values (default: true)
  */
@@ -79,8 +81,53 @@ function getMessages() {
 function renderTemplate(template, context) {
   return template.replace(/\{(\w+)\}/g, (match, key) => {
     const value = context[key];
-    return value !== undefined && value !== null ? String(value) : match;
+    if (value === undefined || value === null) {
+      return match;
+    }
+    return String(value);
   });
+}
+
+/**
+ * Render a comma-separated files list into markdown inline code spans.
+ * - Trims each entry and drops empty segments
+ * - Accepts filenames already wrapped in backticks
+ * - Redacts unsafe/invalid entries as `redacted`
+ * @param {string[]|string|number|boolean} value
+ * @returns {string}
+ */
+function renderFilesList(value) {
+  const files = Array.isArray(value) ? value : String(value).split(",");
+  const normalizedFiles = files.map(file => String(file).trim()).filter(Boolean);
+
+  return normalizedFiles
+    .map(file => {
+      let normalized = file;
+      if (normalized.startsWith("`") && normalized.endsWith("`")) {
+        normalized = normalized.slice(1, -1).trim();
+      }
+      if (!normalized || normalized.includes("`")) {
+        normalized = "redacted";
+      }
+      return `\`${normalized}\``;
+    })
+    .join(", ");
+}
+
+/**
+ * Resolve the absolute path to a prompt template file.
+ * Prefers GH_AW_PROMPTS_DIR when set, otherwise falls back to
+ * ${RUNNER_TEMP}/gh-aw/prompts (the runtime location used in production).
+ * Throws if neither GH_AW_PROMPTS_DIR nor RUNNER_TEMP is set.
+ * @param {string} name - Template filename (e.g. "agent_timeout.md")
+ * @returns {string} Absolute path to the prompt template file
+ */
+function getPromptPath(name) {
+  const promptsDir = process.env.GH_AW_PROMPTS_DIR || (process.env.RUNNER_TEMP ? `${process.env.RUNNER_TEMP}/gh-aw/prompts` : null);
+  if (!promptsDir) {
+    throw new Error("Cannot resolve prompt path: neither GH_AW_PROMPTS_DIR nor RUNNER_TEMP is set");
+  }
+  return `${promptsDir}/${name}`;
 }
 
 /**
@@ -168,7 +215,9 @@ function buildProtectedFileList(files, githubServer, owner, repo, branch) {
 
 module.exports = {
   getMessages,
+  getPromptPath,
   renderTemplate,
+  renderFilesList,
   renderTemplateFromFile,
   toSnakeCase,
   encodePathSegments,

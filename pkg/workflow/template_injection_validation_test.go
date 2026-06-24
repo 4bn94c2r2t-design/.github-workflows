@@ -6,9 +6,23 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/goccy/go-yaml"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+// validateNoTemplateInjection is a test helper that parses YAML and validates
+// it for template injection vulnerabilities using validateNoTemplateInjectionFromParsed.
+func validateNoTemplateInjection(yamlContent string) error {
+	if !UnsafeContextPattern.MatchString(yamlContent) {
+		return nil
+	}
+	var workflow map[string]any
+	if err := yaml.Unmarshal([]byte(yamlContent), &workflow); err != nil {
+		return nil
+	}
+	return validateNoTemplateInjectionFromParsed(workflow)
+}
 
 func TestValidateNoTemplateInjection(t *testing.T) {
 	tests := []struct {
@@ -799,6 +813,47 @@ GH_AW_MCP_CONFIG_EOF`,
 	}
 }
 
+func TestStripShellLineComments(t *testing.T) {
+	tests := []struct {
+		name     string
+		input    string
+		expected string
+	}{
+		{
+			name: "full line comment stripped",
+			input: strings.Join([]string{
+				`# docs: ${{ secrets.* }}`,
+				`echo "ok"`,
+			}, "\n"),
+			expected: strings.Join([]string{
+				``,
+				`echo "ok"`,
+			}, "\n"),
+		},
+		{
+			name:     "trailing comment stripped",
+			input:    `echo "ok" # docs: ${{ github.token }}`,
+			expected: `echo "ok" `,
+		},
+		{
+			name:     "hash in double quotes is preserved",
+			input:    `echo "# docs: ${{ github.token }}"`,
+			expected: `echo "# docs: ${{ github.token }}"`,
+		},
+		{
+			name:     "escaped hash is preserved",
+			input:    `echo \# ${{ github.token }}`,
+			expected: `echo \# ${{ github.token }}`,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.expected, stripShellLineComments(tt.input))
+		})
+	}
+}
+
 // TestTemplateInjectionYAMLKeyOrdering tests that validation correctly handles
 // different YAML key orderings, particularly when env: appears after run:
 func TestTemplateInjectionYAMLKeyOrdering(t *testing.T) {
@@ -1281,6 +1336,174 @@ func TestTemplateInjectionYAMLParsingEdgeCases(t *testing.T) {
 			} else {
 				assert.NoError(t, err, tt.description)
 			}
+		})
+	}
+}
+
+func TestHasNonAllowedExpressionInRunContent(t *testing.T) {
+	tests := []struct {
+		name     string
+		yaml     string
+		expected bool
+	}{
+		{
+			name: "no expressions anywhere",
+			yaml: `jobs:
+  test:
+    steps:
+      - run: echo hello`,
+			expected: false,
+		},
+		{
+			name: "allowed runner.temp expression in run block",
+			yaml: `jobs:
+  test:
+    steps:
+      - run: node ${{ runner.temp }}/actions/foo.cjs`,
+			expected: false,
+		},
+		{
+			name: "allowed env expression in run block",
+			yaml: `jobs:
+  test:
+    steps:
+      - run: echo ${{ env.MY_VAR }}`,
+			expected: false,
+		},
+		{
+			name: "allowed vars expression in run block",
+			yaml: `jobs:
+  test:
+    steps:
+      - run: echo ${{ vars.MY_VAR }}`,
+			expected: false,
+		},
+		{
+			name: "allowed github.repository in run block",
+			yaml: `jobs:
+  test:
+    steps:
+      - run: echo ${{ github.repository }}`,
+			expected: false,
+		},
+		{
+			name: "allowed github.run_id in run block",
+			yaml: `jobs:
+  test:
+    steps:
+      - run: echo ${{ github.run_id }}`,
+			expected: false,
+		},
+		{
+			name: "allowed github.workspace in run block",
+			yaml: `jobs:
+  test:
+    steps:
+      - run: echo ${{ github.workspace }}`,
+			expected: false,
+		},
+		{
+			name: "allowed parse guard output in run block",
+			yaml: `jobs:
+  test:
+    steps:
+      - run: echo ${{ steps.parse-guard-vars.outputs.approval_labels }}`,
+			expected: false,
+		},
+		{
+			name: "allowed service port expression in run block",
+			yaml: `jobs:
+  test:
+    services:
+      redis:
+        image: redis
+    steps:
+      - run: echo ${{ job.services['redis'].ports['6379'] }}`,
+			expected: false,
+		},
+		{
+			name: "disallowed user-controlled expression in run block",
+			yaml: `jobs:
+  test:
+    steps:
+      - run: echo ${{ github.event.issue.title }}`,
+			expected: true,
+		},
+		{
+			name: "disallowed steps output expression in run block",
+			yaml: `jobs:
+  test:
+    steps:
+      - run: echo ${{ steps.foo.outputs.bar }}`,
+			expected: true,
+		},
+		{
+			name: "disallowed output from non-allow-listed step",
+			yaml: `jobs:
+  test:
+    steps:
+      - run: echo ${{ steps.other-step.outputs.value }}`,
+			expected: true,
+		},
+		{
+			name: "mixed allowed and disallowed expressions on same line",
+			yaml: `jobs:
+  test:
+    steps:
+      - run: echo ${{ env.FOO }} ${{ github.event.issue.title }}`,
+			expected: true,
+		},
+		{
+			name: "expression in env field (not in run block)",
+			yaml: `jobs:
+  test:
+    steps:
+      - env:
+          MY_VAR: ${{ github.event.issue.title }}
+        run: echo hello`,
+			expected: false,
+		},
+		{
+			name: "allowed expression in multiline run block",
+			yaml: `jobs:
+  test:
+    steps:
+      - run: |
+          node ${{ runner.temp }}/actions/foo.cjs
+          echo done`,
+			expected: false,
+		},
+		{
+			name: "disallowed expression in multiline run block",
+			yaml: `jobs:
+  test:
+    steps:
+      - run: |
+          echo "${{ github.event.issue.title }}"`,
+			expected: true,
+		},
+		{
+			name: "flow-style run step with disallowed expression",
+			yaml: `jobs:
+  test:
+    steps:
+      - { run: "echo ${{ github.actor }}" }`,
+			expected: true,
+		},
+		{
+			name: "quoted run key with disallowed expression",
+			yaml: `jobs:
+  test:
+    steps:
+      - "run": echo ${{ github.actor }}`,
+			expected: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			result := hasNonAllowedExpressionInRunContent(tt.yaml)
+			assert.Equal(t, tt.expected, result, "hasNonAllowedExpressionInRunContent() mismatch")
 		})
 	}
 }

@@ -72,7 +72,7 @@ func TestComputePermissionsForSafeOutputs(t *testing.T) {
 			},
 		},
 		{
-			name: "add-comment default - includes pull-requests and discussions",
+			name: "add-comment default - includes pull-requests, excludes discussions",
 			safeOutputs: &SafeOutputsConfig{
 				AddComments: &AddCommentsConfig{
 					BaseSafeOutputConfig: BaseSafeOutputConfig{Max: strPtr("1")},
@@ -82,7 +82,6 @@ func TestComputePermissionsForSafeOutputs(t *testing.T) {
 				PermissionContents:     PermissionRead,
 				PermissionIssues:       PermissionWrite,
 				PermissionPullRequests: PermissionWrite,
-				PermissionDiscussions:  PermissionWrite,
 			},
 		},
 		{
@@ -115,7 +114,7 @@ func TestComputePermissionsForSafeOutputs(t *testing.T) {
 			},
 		},
 		{
-			name: "add-comment with pull-requests:false - no pull-requests permission",
+			name: "add-comment with pull-requests:false - no pull-requests permission and no discussions by default",
 			safeOutputs: &SafeOutputsConfig{
 				AddComments: &AddCommentsConfig{
 					BaseSafeOutputConfig: BaseSafeOutputConfig{Max: strPtr("1")},
@@ -123,13 +122,12 @@ func TestComputePermissionsForSafeOutputs(t *testing.T) {
 				},
 			},
 			expected: map[PermissionScope]PermissionLevel{
-				PermissionContents:    PermissionRead,
-				PermissionIssues:      PermissionWrite,
-				PermissionDiscussions: PermissionWrite,
+				PermissionContents: PermissionRead,
+				PermissionIssues:   PermissionWrite,
 			},
 		},
 		{
-			name: "add-comment with issues:false - no issues permission",
+			name: "add-comment with issues:false - no issues permission and no discussions by default",
 			safeOutputs: &SafeOutputsConfig{
 				AddComments: &AddCommentsConfig{
 					BaseSafeOutputConfig: BaseSafeOutputConfig{Max: strPtr("1")},
@@ -139,7 +137,6 @@ func TestComputePermissionsForSafeOutputs(t *testing.T) {
 			expected: map[PermissionScope]PermissionLevel{
 				PermissionContents:     PermissionRead,
 				PermissionPullRequests: PermissionWrite,
-				PermissionDiscussions:  PermissionWrite,
 			},
 		},
 		{
@@ -219,6 +216,35 @@ func TestComputePermissionsForSafeOutputs(t *testing.T) {
 			},
 		},
 		{
+			name: "update-pull-request without update-branch requires contents read",
+			safeOutputs: &SafeOutputsConfig{
+				UpdatePullRequests: &UpdatePullRequestsConfig{
+					UpdateEntityConfig: UpdateEntityConfig{
+						BaseSafeOutputConfig: BaseSafeOutputConfig{Max: strPtr("1")},
+					},
+				},
+			},
+			expected: map[PermissionScope]PermissionLevel{
+				PermissionContents:     PermissionRead,
+				PermissionPullRequests: PermissionWrite,
+			},
+		},
+		{
+			name: "update-pull-request with update-branch requires contents write",
+			safeOutputs: &SafeOutputsConfig{
+				UpdatePullRequests: &UpdatePullRequestsConfig{
+					UpdateEntityConfig: UpdateEntityConfig{
+						BaseSafeOutputConfig: BaseSafeOutputConfig{Max: strPtr("1")},
+					},
+					UpdateBranch: boolPtr(true),
+				},
+			},
+			expected: map[PermissionScope]PermissionLevel{
+				PermissionContents:     PermissionWrite,
+				PermissionPullRequests: PermissionWrite,
+			},
+		},
+		{
 			name: "create-pull-request with fallback-as-issue (default) - includes issues permission",
 			safeOutputs: &SafeOutputsConfig{
 				CreatePullRequests: &CreatePullRequestsConfig{
@@ -245,15 +271,56 @@ func TestComputePermissionsForSafeOutputs(t *testing.T) {
 			},
 		},
 		{
-			name: "push-to-pull-request-branch - no issues permission",
+			name: "push-to-pull-request-branch default fallback - requires pull-requests write and administration read",
 			safeOutputs: &SafeOutputsConfig{
 				PushToPullRequestBranch: &PushToPullRequestBranchConfig{
 					BaseSafeOutputConfig: BaseSafeOutputConfig{},
 				},
 			},
 			expected: map[PermissionScope]PermissionLevel{
+				PermissionContents:       PermissionWrite,
+				PermissionPullRequests:   PermissionWrite,
+				PermissionAdministration: PermissionRead,
+			},
+		},
+		{
+			name: "push-to-pull-request-branch with fallback-as-pull-request false - no pull-requests permission but administration read",
+			safeOutputs: &SafeOutputsConfig{
+				PushToPullRequestBranch: &PushToPullRequestBranchConfig{
+					BaseSafeOutputConfig:  BaseSafeOutputConfig{},
+					FallbackAsPullRequest: boolPtr(false),
+				},
+			},
+			expected: map[PermissionScope]PermissionLevel{
+				PermissionContents:       PermissionWrite,
+				PermissionAdministration: PermissionRead,
+			},
+		},
+		{
+			name: "push-to-pull-request-branch with check-branch-protection false - no administration permission",
+			safeOutputs: &SafeOutputsConfig{
+				PushToPullRequestBranch: &PushToPullRequestBranchConfig{
+					BaseSafeOutputConfig:  BaseSafeOutputConfig{},
+					CheckBranchProtection: boolPtr(false),
+				},
+			},
+			expected: map[PermissionScope]PermissionLevel{
 				PermissionContents:     PermissionWrite,
 				PermissionPullRequests: PermissionWrite,
+			},
+		},
+		{
+			name: "push-to-pull-request-branch with check-branch-protection explicit true - includes administration read",
+			safeOutputs: &SafeOutputsConfig{
+				PushToPullRequestBranch: &PushToPullRequestBranchConfig{
+					BaseSafeOutputConfig:  BaseSafeOutputConfig{},
+					CheckBranchProtection: boolPtr(true),
+				},
+			},
+			expected: map[PermissionScope]PermissionLevel{
+				PermissionContents:       PermissionWrite,
+				PermissionPullRequests:   PermissionWrite,
+				PermissionAdministration: PermissionRead,
 			},
 		},
 		{
@@ -296,14 +363,14 @@ func TestComputePermissionsForSafeOutputs(t *testing.T) {
 			},
 		},
 		{
-			name: "upload-asset requires contents write",
+			name: "upload-asset requires contents read",
 			safeOutputs: &SafeOutputsConfig{
 				UploadAssets: &UploadAssetsConfig{
 					BaseSafeOutputConfig: BaseSafeOutputConfig{Max: strPtr("1")},
 				},
 			},
 			expected: map[PermissionScope]PermissionLevel{
-				PermissionContents: PermissionWrite,
+				PermissionContents: PermissionRead,
 			},
 		},
 		{
@@ -343,7 +410,7 @@ func TestComputePermissionsForSafeOutputs(t *testing.T) {
 			},
 		},
 		{
-			name: "create-project requires organization-projects write",
+			name: "create-project requires organization-projects write and issues read",
 			safeOutputs: &SafeOutputsConfig{
 				CreateProjects: &CreateProjectsConfig{
 					BaseSafeOutputConfig: BaseSafeOutputConfig{Max: strPtr("1")},
@@ -351,6 +418,43 @@ func TestComputePermissionsForSafeOutputs(t *testing.T) {
 			},
 			expected: map[PermissionScope]PermissionLevel{
 				PermissionContents:         PermissionRead,
+				PermissionOrganizationProj: PermissionWrite,
+				PermissionIssues:           PermissionRead,
+			},
+		},
+		{
+			name: "update-project requires organization-projects write and issues read",
+			safeOutputs: &SafeOutputsConfig{
+				UpdateProjects: &UpdateProjectConfig{
+					BaseSafeOutputConfig: BaseSafeOutputConfig{Max: strPtr("1")},
+				},
+			},
+			expected: map[PermissionScope]PermissionLevel{
+				PermissionContents:         PermissionRead,
+				PermissionOrganizationProj: PermissionWrite,
+				PermissionIssues:           PermissionRead,
+			},
+		},
+		{
+			name: "update-project does not downgrade issues write required by comment and labels handlers",
+			safeOutputs: &SafeOutputsConfig{
+				AddComments: &AddCommentsConfig{
+					BaseSafeOutputConfig: BaseSafeOutputConfig{Max: strPtr("1")},
+					Issues:               ptrBool(true),
+					PullRequests:         ptrBool(false),
+					Discussions:          ptrBool(false),
+				},
+				AddLabels: &AddLabelsConfig{
+					BaseSafeOutputConfig: BaseSafeOutputConfig{Max: strPtr("4")},
+				},
+				UpdateProjects: &UpdateProjectConfig{
+					BaseSafeOutputConfig: BaseSafeOutputConfig{Max: strPtr("1")},
+				},
+			},
+			expected: map[PermissionScope]PermissionLevel{
+				PermissionContents:         PermissionRead,
+				PermissionIssues:           PermissionWrite,
+				PermissionPullRequests:     PermissionWrite,
 				PermissionOrganizationProj: PermissionWrite,
 			},
 		},

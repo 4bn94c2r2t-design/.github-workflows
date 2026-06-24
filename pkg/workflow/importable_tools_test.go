@@ -142,9 +142,10 @@ Uses imported agentic-workflows tool.
 	workflowData := string(lockFileContent)
 
 	// Verify containerized agenticworkflows server is present (per MCP Gateway Specification v1.0.0)
-	// In dev mode, no entrypoint or entrypointArgs (uses container's defaults)
-	if strings.Contains(workflowData, `"entrypointArgs"`) {
-		t.Error("Did not expect entrypointArgs field in dev mode (uses container's CMD)")
+	// In dev mode, agenticworkflows has no entrypoint or entrypointArgs (uses container's defaults).
+	// Note: safeoutputs section always includes entrypoint = "sh" — only agenticworkflows omits it in dev mode.
+	if strings.Contains(workflowData, `"entrypointArgs": ["mcp-server", "--validate-actor"]`) {
+		t.Error("Did not expect release-mode agenticworkflows entrypointArgs in dev mode (uses container's CMD)")
 	}
 
 	if strings.Contains(workflowData, `"--cmd"`) {
@@ -157,9 +158,9 @@ Uses imported agentic-workflows tool.
 		t.Error("Expected compiled workflow to contain localhost/gh-aw:dev container for agentic-workflows in dev mode")
 	}
 
-	// Verify NO entrypoint field (uses container's default ENTRYPOINT)
-	if strings.Contains(workflowData, `"entrypoint"`) {
-		t.Error("Did not expect entrypoint field in dev mode (uses container's ENTRYPOINT)")
+	// Verify NO release-mode agenticworkflows entrypoint (uses container's default ENTRYPOINT in dev mode)
+	if strings.Contains(workflowData, `"entrypoint": "${RUNNER_TEMP}/gh-aw/gh-aw"`) {
+		t.Error("Did not expect release-mode agenticworkflows entrypoint in dev mode (uses container's ENTRYPOINT)")
 	}
 
 	// Verify ${RUNNER_TEMP}/gh-aw is always mounted read-only for security
@@ -765,5 +766,707 @@ Uses all imported neutral tools.
 		strings.Contains(workflowData, "GH_AW_STARTUP_TIMEOUT")
 	if !hasStartupTimeout {
 		t.Error("Expected compiled workflow to contain startup-timeout configuration (90 seconds)")
+	}
+}
+
+// TestBashMainWorkflowOverridesImportBashList verifies that bash: true in the main workflow
+// (unrestricted bash) takes precedence over a specific bash command list defined in an import.
+// This prevents imports from accidentally restricting the main workflow's bash permissions.
+func TestBashMainWorkflowOverridesImportBashList(t *testing.T) {
+	tempDir := testutil.TempDir(t, "test-*")
+
+	// Create a shared workflow with a restricted bash tool list
+	sharedPath := filepath.Join(tempDir, "bash-restricted.md")
+	sharedContent := `---
+description: "Shared workflow that restricts bash to specific commands"
+tools:
+  bash:
+    - "ls"
+    - "cat"
+---
+
+# Restricted Bash Import
+`
+	if err := os.WriteFile(sharedPath, []byte(sharedContent), 0644); err != nil {
+		t.Fatalf("Failed to write shared file: %v", err)
+	}
+
+	// Main workflow with bash: true (unrestricted), importing the restricted shared file
+	workflowPath := filepath.Join(tempDir, "my-workflow.md")
+	workflowContent := `---
+on: issues
+engine: copilot
+strict: false
+permissions:
+  contents: read
+  issues: read
+tools:
+  bash: true
+features:
+  dangerously-disable-sandbox-agent: "controlled environment with no internet access"
+sandbox:
+  agent: false
+imports:
+  - bash-restricted.md
+---
+
+# My Workflow
+
+This workflow needs unrestricted bash.
+`
+	if err := os.WriteFile(workflowPath, []byte(workflowContent), 0644); err != nil {
+		t.Fatalf("Failed to write workflow file: %v", err)
+	}
+
+	compiler := workflow.NewCompiler()
+	if err := compiler.CompileWorkflow(workflowPath); err != nil {
+		t.Fatalf("CompileWorkflow failed: %v", err)
+	}
+
+	lockFilePath := stringutil.MarkdownToLockFile(workflowPath)
+	lockFileContent, err := os.ReadFile(lockFilePath)
+	if err != nil {
+		t.Fatalf("Failed to read lock file: %v", err)
+	}
+
+	workflowData := string(lockFileContent)
+
+	// The compiled output must NOT contain shell(ls) or shell(cat) — those would indicate
+	// the import's restricted list won over the main workflow's bash: true.
+	restrictedCmds := []string{"shell(ls)", "shell(cat)"}
+	for _, cmd := range restrictedCmds {
+		if strings.Contains(workflowData, cmd) {
+			t.Errorf("Expected compiled workflow to NOT contain %q (bash: true in main workflow should override import's restricted bash list)", cmd)
+		}
+	}
+
+	// bash: true gets converted to unrestricted bash (["*"]), which produces --allow-all-tools.
+	if !strings.Contains(workflowData, "--allow-all-tools") {
+		t.Error("Expected compiled workflow to contain '--allow-all-tools' (unrestricted bash from bash: true in main workflow)")
+	}
+}
+
+// TestCacheMemoryMapOverridesBoolInImportChain verifies that when a parent import sets
+// tools.cache-memory: {key: "specific-key"}, and a further-nested (child) import sets
+// tools.cache-memory: true, the parent import's specific key wins.
+// This preserves custom cache isolation across workflow runs.
+func TestCacheMemoryMapOverridesBoolInImportChain(t *testing.T) {
+	tempDir := testutil.TempDir(t, "test-*")
+
+	// Create a deeply nested import that sets cache-memory: true (generic)
+	childPath := filepath.Join(tempDir, "generic-cache.md")
+	childContent := `---
+description: "A utility import that enables cache-memory generically"
+tools:
+  cache-memory: true
+---
+
+# Generic Cache Utility
+`
+	if err := os.WriteFile(childPath, []byte(childContent), 0644); err != nil {
+		t.Fatalf("Failed to write child shared file: %v", err)
+	}
+
+	// Create a parent import that sets a specific cache-memory key and imports the child
+	parentPath := filepath.Join(tempDir, "specific-cache.md")
+	parentContent := `---
+description: "Parent import with a specific cache-memory key"
+tools:
+  cache-memory:
+    key: my-specific-cache-key
+imports:
+  - generic-cache.md
+---
+
+# Specific Cache Parent
+`
+	if err := os.WriteFile(parentPath, []byte(parentContent), 0644); err != nil {
+		t.Fatalf("Failed to write parent shared file: %v", err)
+	}
+
+	// Main workflow with no cache-memory of its own, importing the parent
+	workflowPath := filepath.Join(tempDir, "my-workflow.md")
+	workflowContent := `---
+on: issues
+engine: copilot
+strict: false
+permissions:
+  contents: read
+  issues: read
+features:
+  dangerously-disable-sandbox-agent: "controlled environment with no internet access"
+sandbox:
+  agent: false
+imports:
+  - specific-cache.md
+---
+
+# My Workflow
+
+This workflow relies on the parent import's cache-memory key.
+`
+	if err := os.WriteFile(workflowPath, []byte(workflowContent), 0644); err != nil {
+		t.Fatalf("Failed to write workflow file: %v", err)
+	}
+
+	compiler := workflow.NewCompiler()
+	if err := compiler.CompileWorkflow(workflowPath); err != nil {
+		t.Fatalf("CompileWorkflow failed: %v", err)
+	}
+
+	lockFilePath := stringutil.MarkdownToLockFile(workflowPath)
+	lockFileContent, err := os.ReadFile(lockFilePath)
+	if err != nil {
+		t.Fatalf("Failed to read lock file: %v", err)
+	}
+
+	workflowData := string(lockFileContent)
+
+	// The specific key from the parent import must appear in the compiled cache key.
+	if !strings.Contains(workflowData, "my-specific-cache-key") {
+		t.Error("Expected compiled workflow to contain 'my-specific-cache-key' in the cache key (parent import's specific key should win over child's generic cache-memory: true)")
+	}
+
+	// The generic default key pattern (using GH_AW_WORKFLOW_ID_SANITIZED) must NOT be
+	// used as the cache key suffix, which would indicate cache-memory: true won.
+	// Note: GH_AW_WORKFLOW_ID_SANITIZED is also set as an env var; we look for it in the
+	// context of a "key:" line to distinguish the two.
+	if strings.Contains(workflowData, "key: memory-none-nopolicy-${{ env.GH_AW_WORKFLOW_ID_SANITIZED }}") {
+		t.Error("Expected compiled workflow cache key to NOT use the default GH_AW_WORKFLOW_ID_SANITIZED pattern (parent import's specific key should win)")
+	}
+}
+
+// TestGitHubToolFalseOverridesImport verifies that tools.github: false in the main workflow
+// takes precedence over tools.github.mode: remote (or any github tool config) from an import.
+func TestGitHubToolFalseOverridesImport(t *testing.T) {
+	tempDir := testutil.TempDir(t, "test-*")
+
+	// Create a shared workflow that enables the GitHub MCP server
+	sharedPath := filepath.Join(tempDir, "side-repository.md")
+	sharedContent := `---
+description: "Shared side-repo configuration with GitHub MCP"
+tools:
+  github:
+    mode: remote
+---
+
+# Shared Side Repository Configuration
+`
+	if err := os.WriteFile(sharedPath, []byte(sharedContent), 0644); err != nil {
+		t.Fatalf("Failed to write shared file: %v", err)
+	}
+
+	// Create main workflow that explicitly disables github tools, but imports the shared file
+	workflowPath := filepath.Join(tempDir, "my-workflow.md")
+	workflowContent := `---
+on: issues
+engine: copilot
+strict: false
+permissions:
+  contents: read
+  issues: read
+tools:
+  github: false
+features:
+  dangerously-disable-sandbox-agent: "controlled environment with no internet access"
+sandbox:
+  agent: false
+imports:
+  - side-repository.md
+---
+
+# My Workflow
+
+This workflow explicitly opts out of GitHub MCP tools.
+`
+	if err := os.WriteFile(workflowPath, []byte(workflowContent), 0644); err != nil {
+		t.Fatalf("Failed to write workflow file: %v", err)
+	}
+
+	compiler := workflow.NewCompiler()
+	if err := compiler.CompileWorkflow(workflowPath); err != nil {
+		t.Fatalf("CompileWorkflow failed: %v", err)
+	}
+
+	lockFilePath := stringutil.MarkdownToLockFile(workflowPath)
+	lockFileContent, err := os.ReadFile(lockFilePath)
+	if err != nil {
+		t.Fatalf("Failed to read lock file: %v", err)
+	}
+
+	workflowData := string(lockFileContent)
+
+	// The GitHub MCP server should NOT appear in the compiled output because
+	// tools.github: false in the main workflow must override the import.
+	githubMCPIndicators := []string{
+		"X-MCP-Toolsets",
+		"api.githubcopilot.com/mcp/",
+		"ghcr.io/github/github-mcp-server",
+	}
+	for _, indicator := range githubMCPIndicators {
+		if strings.Contains(workflowData, indicator) {
+			t.Errorf("Expected compiled workflow to NOT contain GitHub MCP server indicator %q (github MCP server should be disabled by tools.github: false)", indicator)
+		}
+	}
+}
+
+// TestGitHubModeTopLevelOverridesImport verifies that tools.github.mode in the main
+// workflow overrides imported tools.github.mode values.
+func TestGitHubModeTopLevelOverridesImport(t *testing.T) {
+	tempDir := testutil.TempDir(t, "test-*")
+
+	sharedPath := filepath.Join(tempDir, "shared.md")
+	sharedContent := `---
+tools:
+  github:
+    mode: gh-proxy
+---
+`
+	if err := os.WriteFile(sharedPath, []byte(sharedContent), 0644); err != nil {
+		t.Fatalf("Failed to write shared file: %v", err)
+	}
+
+	workflowPath := filepath.Join(tempDir, "main.md")
+	workflowContent := `---
+on: issues
+engine: copilot
+strict: false
+permissions:
+  contents: read
+  issues: read
+tools:
+  github:
+    mode: local
+imports:
+  - shared.md
+---
+
+# Main
+`
+	if err := os.WriteFile(workflowPath, []byte(workflowContent), 0644); err != nil {
+		t.Fatalf("Failed to write workflow file: %v", err)
+	}
+
+	compiler := workflow.NewCompiler()
+	if err := compiler.CompileWorkflow(workflowPath); err != nil {
+		t.Fatalf("CompileWorkflow failed: %v", err)
+	}
+
+	lockFilePath := stringutil.MarkdownToLockFile(workflowPath)
+	lockFileContent, err := os.ReadFile(lockFilePath)
+	if err != nil {
+		t.Fatalf("Failed to read lock file: %v", err)
+	}
+
+	workflowData := string(lockFileContent)
+	if strings.Contains(workflowData, "cli_proxy_prompt.md") {
+		t.Error("Expected top-level mode:local to win over imported mode:gh-proxy (cli_proxy_prompt.md should not be present)")
+	}
+	// When safe-outputs is auto-injected (no explicit safe-outputs in frontmatter), the GitHub MCP
+	// guidance uses the "with safe outputs" variant that separates reads and writes.
+	if !strings.Contains(workflowData, "github_mcp_tools_with_safeoutputs_prompt.md") {
+		t.Error("Expected GitHub MCP prompt guidance (with safe outputs variant) when top-level mode is local")
+	}
+}
+
+// TestImportEngineMCPToolTimeout tests that engine.mcp.tool-timeout can be imported
+// from a shared workflow and is applied to the compiled workflow.
+func TestImportEngineMCPToolTimeout(t *testing.T) {
+	tempDir := testutil.TempDir(t, "test-*")
+
+	// Create a shared workflow with engine.mcp.tool-timeout (no engine id)
+	sharedPath := filepath.Join(tempDir, "shared-mcp-timeout.md")
+	sharedContent := `---
+description: "Shared MCP timeout configuration"
+mcp-servers:
+  test-server:
+    url: http://127.0.0.1:8000/mcp
+    allowed:
+      - query
+engine:
+  mcp:
+    tool-timeout: "2m"
+tools:
+  timeout: 120
+  startup-timeout: 120
+---
+
+# Shared MCP Timeout Configuration
+`
+	if err := os.WriteFile(sharedPath, []byte(sharedContent), 0644); err != nil {
+		t.Fatalf("Failed to write shared file: %v", err)
+	}
+
+	workflowPath := filepath.Join(tempDir, "main-workflow.md")
+	workflowContent := `---
+on: issues
+engine: copilot
+imports:
+  - shared-mcp-timeout.md
+permissions:
+  contents: read
+---
+
+# Main Workflow
+
+Uses imported MCP timeout setting.
+`
+	if err := os.WriteFile(workflowPath, []byte(workflowContent), 0644); err != nil {
+		t.Fatalf("Failed to write workflow file: %v", err)
+	}
+
+	compiler := workflow.NewCompiler()
+	if err := compiler.CompileWorkflow(workflowPath); err != nil {
+		t.Fatalf("CompileWorkflow failed: %v", err)
+	}
+
+	lockFilePath := stringutil.MarkdownToLockFile(workflowPath)
+	lockFileContent, err := os.ReadFile(lockFilePath)
+	if err != nil {
+		t.Fatalf("Failed to read lock file: %v", err)
+	}
+
+	workflowData := string(lockFileContent)
+
+	// The imported engine.mcp.tool-timeout: "2m" should be converted to gateway seconds.
+	// in the MCP gateway JSON config embedded in the lock file.
+	if !strings.Contains(workflowData, `"toolTimeout": 120`) {
+		t.Errorf("Expected lock file to contain toolTimeout 120 seconds from imported shared workflow, got:\n%s", workflowData)
+	}
+}
+
+// TestImportMaxLimitsFromSharedWorkflow verifies that top-level max-runs can be
+// imported from a shared workflow and resolved from import-schema defaults.
+func TestImportMaxLimitsFromSharedWorkflow(t *testing.T) {
+	tempDir := testutil.TempDir(t, "test-*")
+
+	sharedPath := filepath.Join(tempDir, "shared-max-limits.md")
+	sharedContent := `---
+import-schema:
+  max-runs:
+    type: integer
+    default: 37
+
+max-runs: ${{ github.aw.import-inputs.max-runs }}
+---
+
+# Shared max limits
+`
+	if err := os.WriteFile(sharedPath, []byte(sharedContent), 0644); err != nil {
+		t.Fatalf("Failed to write shared file: %v", err)
+	}
+
+	workflowPath := filepath.Join(tempDir, "main-workflow.md")
+	workflowContent := `---
+on: issues
+engine: copilot
+imports:
+  - shared-max-limits.md
+permissions:
+  contents: read
+---
+
+# Main Workflow
+`
+	if err := os.WriteFile(workflowPath, []byte(workflowContent), 0644); err != nil {
+		t.Fatalf("Failed to write workflow file: %v", err)
+	}
+
+	compiler := workflow.NewCompiler()
+	if err := compiler.CompileWorkflow(workflowPath); err != nil {
+		t.Fatalf("CompileWorkflow failed: %v", err)
+	}
+
+	lockFilePath := stringutil.MarkdownToLockFile(workflowPath)
+	lockFileContent, err := os.ReadFile(lockFilePath)
+	if err != nil {
+		t.Fatalf("Failed to read lock file: %v", err)
+	}
+
+	lockContent := string(lockFileContent)
+	if !strings.Contains(lockContent, `\"maxRuns\":37`) {
+		t.Errorf("Expected lock file to contain apiProxy.maxRuns from imported workflow, got:\n%s", lockContent)
+	}
+}
+
+// TestImportEngineMCPToolTimeoutConsumerOverride tests that a consumer-specified
+// engine.mcp.tool-timeout takes precedence over the imported value.
+func TestImportEngineMCPToolTimeoutConsumerOverride(t *testing.T) {
+	tempDir := testutil.TempDir(t, "test-*")
+
+	// Shared workflow declares a 2m tool-timeout
+	sharedPath := filepath.Join(tempDir, "shared-mcp-timeout.md")
+	sharedContent := `---
+description: "Shared MCP timeout configuration"
+engine:
+  mcp:
+    tool-timeout: "2m"
+---
+
+# Shared MCP Timeout Configuration
+`
+	if err := os.WriteFile(sharedPath, []byte(sharedContent), 0644); err != nil {
+		t.Fatalf("Failed to write shared file: %v", err)
+	}
+
+	// Consumer explicitly overrides tool-timeout to 30s
+	workflowPath := filepath.Join(tempDir, "main-workflow.md")
+	workflowContent := `---
+on: issues
+engine:
+  id: copilot
+  mcp:
+    tool-timeout: "30s"
+imports:
+  - shared-mcp-timeout.md
+permissions:
+  contents: read
+---
+
+# Main Workflow with Consumer Override
+
+Consumer overrides the imported MCP timeout.
+`
+	if err := os.WriteFile(workflowPath, []byte(workflowContent), 0644); err != nil {
+		t.Fatalf("Failed to write workflow file: %v", err)
+	}
+
+	compiler := workflow.NewCompiler()
+	if err := compiler.CompileWorkflow(workflowPath); err != nil {
+		t.Fatalf("CompileWorkflow failed: %v", err)
+	}
+
+	lockFilePath := stringutil.MarkdownToLockFile(workflowPath)
+	lockFileContent, err := os.ReadFile(lockFilePath)
+	if err != nil {
+		t.Fatalf("Failed to read lock file: %v", err)
+	}
+
+	workflowData := string(lockFileContent)
+
+	// Consumer's 30s should win, not the imported 2m, and should be converted to seconds.
+	if !strings.Contains(workflowData, `"toolTimeout": 30`) {
+		t.Errorf("Expected consumer override toolTimeout 30 seconds to win, got:\n%s", workflowData)
+	}
+	if strings.Contains(workflowData, `"toolTimeout": 120`) {
+		t.Errorf("Expected imported toolTimeout 2m to be overridden by consumer 30s, got:\n%s", workflowData)
+	}
+}
+
+// TestImportEngineMCPToolTimeoutValidation tests that validation (10s–600s bounds)
+// applies to engine.mcp.tool-timeout values imported from shared workflows.
+func TestImportEngineMCPToolTimeoutValidation(t *testing.T) {
+	tempDir := testutil.TempDir(t, "test-*")
+
+	// Shared workflow declares an invalid tool-timeout (below the 10s minimum)
+	sharedPath := filepath.Join(tempDir, "shared-invalid-timeout.md")
+	sharedContent := `---
+description: "Shared workflow with invalid timeout"
+engine:
+  mcp:
+    tool-timeout: "5s"
+---
+
+# Shared Workflow with Invalid Timeout
+`
+	if err := os.WriteFile(sharedPath, []byte(sharedContent), 0644); err != nil {
+		t.Fatalf("Failed to write shared file: %v", err)
+	}
+
+	workflowPath := filepath.Join(tempDir, "main-workflow.md")
+	workflowContent := `---
+on: issues
+engine: copilot
+imports:
+  - shared-invalid-timeout.md
+permissions:
+  contents: read
+---
+
+# Main Workflow
+
+Should fail because imported tool-timeout is invalid.
+`
+	if err := os.WriteFile(workflowPath, []byte(workflowContent), 0644); err != nil {
+		t.Fatalf("Failed to write workflow file: %v", err)
+	}
+
+	compiler := workflow.NewCompiler()
+	err := compiler.CompileWorkflow(workflowPath)
+	if err == nil {
+		t.Fatal("Expected CompileWorkflow to fail due to invalid imported tool-timeout, but it succeeded")
+	}
+	if !strings.Contains(err.Error(), "tool-timeout") {
+		t.Errorf("Expected error to mention tool-timeout, got: %v", err)
+	}
+}
+
+// TestImportEngineMCPSessionTimeout tests that engine.mcp.session-timeout can be imported
+// from a shared workflow and is applied to the compiled workflow.
+func TestImportEngineMCPSessionTimeout(t *testing.T) {
+	tempDir := testutil.TempDir(t, "test-*")
+
+	// Create a shared workflow with engine.mcp.session-timeout (no engine id)
+	sharedPath := filepath.Join(tempDir, "shared-session-timeout.md")
+	sharedContent := `---
+description: "Shared MCP session timeout configuration"
+engine:
+  mcp:
+    session-timeout: "2h"
+---
+
+# Shared MCP Session Timeout Configuration
+`
+	if err := os.WriteFile(sharedPath, []byte(sharedContent), 0644); err != nil {
+		t.Fatalf("Failed to write shared file: %v", err)
+	}
+
+	workflowPath := filepath.Join(tempDir, "main-workflow.md")
+	workflowContent := `---
+on: issues
+engine: copilot
+imports:
+  - shared-session-timeout.md
+permissions:
+  contents: read
+---
+
+# Main Workflow
+
+Uses imported MCP session timeout setting.
+`
+	if err := os.WriteFile(workflowPath, []byte(workflowContent), 0644); err != nil {
+		t.Fatalf("Failed to write workflow file: %v", err)
+	}
+
+	compiler := workflow.NewCompiler()
+	if err := compiler.CompileWorkflow(workflowPath); err != nil {
+		t.Fatalf("CompileWorkflow failed: %v", err)
+	}
+
+	lockFilePath := stringutil.MarkdownToLockFile(workflowPath)
+	lockFileContent, err := os.ReadFile(lockFilePath)
+	if err != nil {
+		t.Fatalf("Failed to read lock file: %v", err)
+	}
+
+	workflowData := string(lockFileContent)
+
+	// The imported engine.mcp.session-timeout: "2h" should appear as "sessionTimeout": "2h"
+	// in the MCP gateway JSON config embedded in the lock file.
+	if !strings.Contains(workflowData, `"sessionTimeout": "2h"`) {
+		t.Errorf("Expected lock file to contain sessionTimeout 2h from imported shared workflow, got:\n%s", workflowData)
+	}
+}
+
+// TestImportEngineMCPSessionTimeoutConsumerOverride tests that a consumer-specified
+// engine.mcp.session-timeout takes precedence over the imported value.
+func TestImportEngineMCPSessionTimeoutConsumerOverride(t *testing.T) {
+	tempDir := testutil.TempDir(t, "test-*")
+
+	// Shared workflow declares a 2h session-timeout
+	sharedPath := filepath.Join(tempDir, "shared-session-timeout.md")
+	sharedContent := `---
+description: "Shared MCP session timeout configuration"
+engine:
+  mcp:
+    session-timeout: "2h"
+---
+
+# Shared MCP Session Timeout Configuration
+`
+	if err := os.WriteFile(sharedPath, []byte(sharedContent), 0644); err != nil {
+		t.Fatalf("Failed to write shared file: %v", err)
+	}
+
+	// Consumer explicitly overrides session-timeout to 30m
+	workflowPath := filepath.Join(tempDir, "main-workflow.md")
+	workflowContent := `---
+on: issues
+engine:
+  id: copilot
+  mcp:
+    session-timeout: "30m"
+imports:
+  - shared-session-timeout.md
+permissions:
+  contents: read
+---
+
+# Main Workflow with Consumer Override
+
+Consumer overrides the imported MCP session timeout.
+`
+	if err := os.WriteFile(workflowPath, []byte(workflowContent), 0644); err != nil {
+		t.Fatalf("Failed to write workflow file: %v", err)
+	}
+
+	compiler := workflow.NewCompiler()
+	if err := compiler.CompileWorkflow(workflowPath); err != nil {
+		t.Fatalf("CompileWorkflow failed: %v", err)
+	}
+
+	lockFilePath := stringutil.MarkdownToLockFile(workflowPath)
+	lockFileContent, err := os.ReadFile(lockFilePath)
+	if err != nil {
+		t.Fatalf("Failed to read lock file: %v", err)
+	}
+
+	workflowData := string(lockFileContent)
+
+	// Consumer's 30m should win, not the imported 2h
+	if !strings.Contains(workflowData, `"sessionTimeout": "30m"`) {
+		t.Errorf("Expected consumer override sessionTimeout 30m to win, got:\n%s", workflowData)
+	}
+	if strings.Contains(workflowData, `"sessionTimeout": "2h"`) {
+		t.Errorf("Expected imported sessionTimeout 2h to be overridden by consumer 30m, got:\n%s", workflowData)
+	}
+}
+
+// TestImportEngineMCPSessionTimeoutValidation tests that validation (minimum 5m)
+// applies to engine.mcp.session-timeout values imported from shared workflows.
+func TestImportEngineMCPSessionTimeoutValidation(t *testing.T) {
+	tempDir := testutil.TempDir(t, "test-*")
+
+	// Shared workflow declares an invalid session-timeout (below the 5m minimum)
+	sharedPath := filepath.Join(tempDir, "shared-invalid-session-timeout.md")
+	sharedContent := `---
+description: "Shared workflow with invalid session timeout"
+engine:
+  mcp:
+    session-timeout: "1m"
+---
+
+# Shared Workflow with Invalid Session Timeout
+`
+	if err := os.WriteFile(sharedPath, []byte(sharedContent), 0644); err != nil {
+		t.Fatalf("Failed to write shared file: %v", err)
+	}
+
+	workflowPath := filepath.Join(tempDir, "main-workflow.md")
+	workflowContent := `---
+on: issues
+engine: copilot
+imports:
+  - shared-invalid-session-timeout.md
+permissions:
+  contents: read
+---
+
+# Main Workflow
+
+Should fail because imported session-timeout is invalid.
+`
+	if err := os.WriteFile(workflowPath, []byte(workflowContent), 0644); err != nil {
+		t.Fatalf("Failed to write workflow file: %v", err)
+	}
+
+	compiler := workflow.NewCompiler()
+	err := compiler.CompileWorkflow(workflowPath)
+	if err == nil {
+		t.Fatal("Expected CompileWorkflow to fail due to invalid imported session-timeout, but it succeeded")
+	}
+	if !strings.Contains(err.Error(), "session-timeout") {
+		t.Errorf("Expected error to mention session-timeout, got: %v", err)
 	}
 }

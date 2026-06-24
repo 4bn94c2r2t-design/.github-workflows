@@ -1,4 +1,6 @@
 ---
+private: true
+emoji: "🔍"
 description: Structural analysis of GitHub MCP tool responses with schema evaluation and usefulness ratings for agentic work
 timeout-minutes: 15
 on:
@@ -15,6 +17,7 @@ permissions:
 engine: claude
 strict: true
 tools:
+  cli-proxy: true
   github:
     mode: local
     read-only: true
@@ -22,12 +25,14 @@ tools:
   cache-memory:
     key: mcp-response-analysis-${{ github.workflow }}
 imports:
-  - uses: shared/daily-audit-discussion.md
+  - uses: shared/daily-audit-base.md
     with:
       title-prefix: "[mcp-analysis] "
       expires: 1d
   - shared/python-dataviz.md
-  - shared/reporting.md
+
+
+  - shared/otlp.md
 ---
 # GitHub MCP Structural Analysis
 
@@ -71,7 +76,9 @@ Test ONE representative tool from each toolset with minimal parameters:
 3. **issues**: `list_issues` - List issues with perPage=1
 4. **pull_requests**: `list_pull_requests` - List PRs with perPage=1
 5. **actions**: `list_workflows` - List workflows with perPage=1
-6. **code_security**: `list_code_scanning_alerts` - List alerts with minimal params
+6. **code_security**: `list_code_scanning_alerts`
+   - Required guard params: `state: open`, `severity: critical,high`
+   - `head_limit` note: the GitHub MCP server's `list_code_scanning_alerts` tool does not support `head_limit`; use `head_limit: 20` only with custom wrappers that explicitly document support
 7. **discussions**: `list_discussions` (if available)
 8. **labels**: `get_label` - Get a single label
 9. **users**: `get_user` (if available)
@@ -247,7 +254,7 @@ Brief overview with key findings (tools analyzed, best/worst usefulness ratings,
 <details>
 <summary>Full Structural Analysis Report</summary>
 
-## Executive Summary
+### Executive Summary
 
 | Metric | Value |
 |--------|-------|
@@ -257,7 +264,7 @@ Brief overview with key findings (tools analyzed, best/worst usefulness ratings,
 | Best Rated Tool | {tool}: {rating}/5 |
 | Worst Rated Tool | {tool}: {rating}/5 |
 
-## Usefulness Ratings for Agentic Work
+### Usefulness Ratings for Agentic Work
 
 | Tool | Toolset | Rating | Assessment |
 |------|---------|--------|------------|
@@ -267,26 +274,26 @@ Brief overview with key findings (tools analyzed, best/worst usefulness ratings,
 | ... | ... | ⭐⭐ | Limited usefulness |
 | ... | ... | ⭐ | Poor for agentic tasks |
 
-## Schema Analysis
+### Schema Analysis
 
 | Tool | Type | Depth | Key Fields | Notes |
 |------|------|-------|------------|-------|
 | ... | object | 2 | login, id, name | Clean structure |
 | ... | array | 3 | number, title, labels | Nested user data |
 
-## Response Size Analysis
+### Response Size Analysis
 
 | Toolset | Avg Tokens | Tools Tested |
 |---------|------------|--------------|
 | ... | ... | ... |
 
-## Tool-by-Tool Analysis
+### Tool-by-Tool Analysis
 
 | Tool | Toolset | Tokens | Schema | Rating | Notes |
 |------|---------|--------|--------|--------|-------|
 | ... | ... | ... | ... | ... | ... |
 
-## 30-Day Trend Summary
+### 30-Day Trend Summary
 
 | Metric | Value |
 |--------|-------|
@@ -294,7 +301,7 @@ Brief overview with key findings (tools analyzed, best/worst usefulness ratings,
 | Average Daily Tokens | {avg} |
 | Average Rating Trend | {improving/declining/stable} |
 
-## Recommendations
+### Recommendations
 
 Based on the analysis:
 - **High-value tools** (rating 4-5): {list}
@@ -302,18 +309,18 @@ Based on the analysis:
 - **Context-efficient tools** (low tokens, high rating): {list}
 - **Context-heavy tools** (high tokens): {list}
 
-## Visualizations
+### Visualizations
 
-### Response Size by Toolset
+#### Response Size by Toolset
 ![Toolset Sizes](toolset_sizes.png)
 
-### Usefulness Ratings
+#### Usefulness Ratings
 ![Usefulness Ratings](usefulness_ratings.png)
 
-### Daily Token Trend
+#### Daily Token Trend
 ![Daily Trend](daily_trend.png)
 
-### Size vs Usefulness
+#### Size vs Usefulness
 ![Size vs Usefulness](size_vs_usefulness.png)
 
 </details>
@@ -342,10 +349,12 @@ Apply consistent ratings:
 - **1**: Minimal value, better alternatives exist
 
 ### Report Quality
-- Start with brief overview
-- Use collapsible details for full report
+- Use h3 (###) or lower for all headers in the discussion report to maintain proper document hierarchy.
+- Start with brief overview (always visible)
+- Use collapsible `<details><summary>Section Name</summary>` blocks for the full report and any verbose sections
 - Include star ratings (⭐) for visual clarity
-- Provide actionable recommendations
+- Provide actionable recommendations (always visible)
+- Structure: Brief summary (always visible) → Key metrics (always visible) → Detailed analysis (in `<details>`) → Recommendations (always visible)
 
 ## Success Criteria
 
@@ -360,8 +369,4 @@ A successful analysis:
 - ✅ Provides recommendations for tool selection
 - ✅ Maintains 30-day rolling window of data
 
-**Important**: If no action is needed after completing your analysis, you **MUST** call the `noop` safe-output tool with a brief explanation. Failing to call any safe-output tool is the most common cause of safe-output workflow failures.
-
-```json
-{"noop": {"message": "No action needed: [brief explanation of what was analyzed and why]"}}
-```
+{{#runtime-import shared/noop-reminder.md}}

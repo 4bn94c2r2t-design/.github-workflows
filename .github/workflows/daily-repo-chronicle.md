@@ -1,4 +1,6 @@
 ---
+private: true
+emoji: "📅"
 description: Creates a narrative chronicle of daily repository activity including commits, PRs, issues, and discussions
 on:
   schedule:
@@ -9,8 +11,11 @@ permissions:
   issues: read
   pull-requests: read
   discussions: read
+  copilot-requests: write
 tracker-id: daily-repo-chronicle
-engine: copilot
+engine:
+  id: copilot
+  copilot-sdk: true
 
 timeout-minutes: 45
 
@@ -22,26 +27,33 @@ network:
 sandbox:
   agent: awf  # Firewall enabled (migrated from network.firewall)
 tools:
+  cli-proxy: true
   edit:
   bash:
     - "*"
   github:
+    mode: gh-proxy
     toolsets:
       - default
       - discussions
 safe-outputs:
   upload-asset:
+    max: 3
+    allowed-exts: [.png, .jpg, .jpeg, .svg]
   create-discussion:
     expires: 3d
     category: "announcements"
     title-prefix: "📰 "
     close-older-discussions: true
 imports:
-  - shared/reporting.md
+  - uses: shared/daily-audit-base.md
+    with:
+      title-prefix: "[repo-chronicle] "
+      expires: 3d
   - shared/trends.md
-  - shared/observability-otlp.md
+  - shared/otlp.md
 features:
-  copilot-requests: true
+  gh-aw-detection: true
 ---
 
 {{#runtime-import? .github/shared-instructions.md}}
@@ -116,8 +128,8 @@ Generate exactly **2 high-quality trend charts**:
 
 **Phase 4: Upload Charts**
 
-1. Upload both charts using the `upload asset` tool
-2. Collect the returned URLs for embedding in the discussion
+1. Upload both charts using the `upload_asset` tool
+2. Collect the returned asset URLs for embedding in the discussion
 
 **Phase 5: Embed Charts in Discussion**
 
@@ -231,8 +243,4 @@ Transform the last 24 hours of repository activity into a compelling narrative t
 
 Remember: You're a newspaper editor, not a bot. Make it engaging! 📰
 
-**Important**: If no action is needed after completing your analysis, you **MUST** call the `noop` safe-output tool with a brief explanation. Failing to call any safe-output tool is the most common cause of safe-output workflow failures.
-
-```json
-{"noop": {"message": "No action needed: [brief explanation of what was analyzed and why]"}}
-```
+{{#runtime-import shared/noop-reminder.md}}

@@ -4,6 +4,8 @@ package workflow
 
 import (
 	"testing"
+
+	"github.com/stretchr/testify/assert"
 )
 
 // TestSharedExtractSecretName tests the shared ExtractSecretName utility function
@@ -331,6 +333,71 @@ func TestSharedReplaceSecretsWithEnvVars(t *testing.T) {
 	}
 }
 
+// TestReplaceSecretsWithEnvVars_FallbackExpressionDeterminism verifies that when a single
+// GitHub Actions expression references two secrets (e.g. a fallback pattern like
+// "${{ secrets.DD_APPLICATION_KEY || secrets.DD_APP_KEY }}"), the replacement is
+// deterministic across repeated calls. Previously, Go map iteration produced either
+// "\${DD_APP_KEY}" or "\${DD_APPLICATION_KEY}" non-deterministically, causing
+// smoke-otel-backends.lock.yml to differ between compiler runs.
+func TestReplaceSecretsWithEnvVars_FallbackExpressionDeterminism(t *testing.T) {
+	// Both secrets map to the same expression — this is what ExtractSecretsFromMap
+	// produces for "${{ secrets.DD_APPLICATION_KEY || secrets.DD_APP_KEY }}".
+	sharedExpr := "${{ secrets.DD_APPLICATION_KEY || secrets.DD_APP_KEY }}"
+	secrets := map[string]string{
+		"DD_APPLICATION_KEY": sharedExpr,
+		"DD_APP_KEY":         sharedExpr,
+	}
+
+	// Run many times to surface any non-determinism from Go map iteration.
+	const runs = 50
+	var first string
+	for i := range runs {
+		got := ReplaceSecretsWithEnvVars(sharedExpr, secrets)
+		if i == 0 {
+			first = got
+			continue
+		}
+		if got != first {
+			t.Errorf("non-deterministic output: run 0 produced %q, run %d produced %q", first, i, got)
+		}
+	}
+
+	// The alphabetically first key ("DD_APPLICATION_KEY") should win because it is processed
+	// first in sorted order and performs the replacement; the second key finds nothing
+	// to replace. Note: '_' (ASCII 95) > 'L' (ASCII 76), so "DD_APPLICATION_KEY" sorts
+	// before "DD_APP_KEY" (comparison diverges at position 6: 'L' < '_').
+	want := "\\${DD_APPLICATION_KEY}"
+	if first != want {
+		t.Errorf("ReplaceSecretsWithEnvVars(%q, secrets) = %q, want %q", sharedExpr, first, want)
+	}
+}
+
+// TestReplaceSecretsWithBashVars_FallbackExpressionDeterminism verifies that
+// ReplaceSecretsWithBashVars produces deterministic output for fallback expressions
+// with two secret references. Mirrors TestReplaceSecretsWithEnvVars_FallbackExpressionDeterminism.
+func TestReplaceSecretsWithBashVars_FallbackExpressionDeterminism(t *testing.T) {
+	value := "${{ secrets.DD_APPLICATION_KEY || secrets.DD_APP_KEY }}"
+
+	const runs = 50
+	var first string
+	for i := range runs {
+		got := ReplaceSecretsWithBashVars(value)
+		if i == 0 {
+			first = got
+			continue
+		}
+		if got != first {
+			t.Errorf("non-deterministic output: run 0 produced %q, run %d produced %q", first, i, got)
+		}
+	}
+
+	// "DD_APPLICATION_KEY" sorts before "DD_APP_KEY" ('L' < '_'), so it wins.
+	want := "${DD_APPLICATION_KEY}"
+	if first != want {
+		t.Errorf("ReplaceSecretsWithBashVars(%q) = %q, want %q", value, first, want)
+	}
+}
+
 // TestSharedExtractSecretsFromValueEdgeCases tests edge cases for the shared ExtractSecretsFromValue utility function
 func TestSharedExtractSecretsFromValueEdgeCases(t *testing.T) {
 	tests := []struct {
@@ -375,6 +442,147 @@ func TestSharedExtractSecretsFromValueEdgeCases(t *testing.T) {
 					t.Errorf("Expected secret %q to have expression %q, got %q", varName, expr, result[varName])
 				}
 			}
+		})
+	}
+}
+
+func TestExtractGitHubContextExpressionsFromValue(t *testing.T) {
+	tests := []struct {
+		name     string
+		value    string
+		expected map[string]string
+	}{
+		{
+			name:     "simple github.workflow",
+			value:    `"branch":"assets/${{ github.workflow }}"`,
+			expected: map[string]string{"GITHUB_WORKFLOW": "${{ github.workflow }}"},
+		},
+		{
+			name:     "github.ref_name",
+			value:    `"base-branch":"${{ github.ref_name }}"`,
+			expected: map[string]string{"GITHUB_REF_NAME": "${{ github.ref_name }}"},
+		},
+		{
+			name:     "github.run_id",
+			value:    `"key":"cache-${{ github.run_id }}"`,
+			expected: map[string]string{"GITHUB_RUN_ID": "${{ github.run_id }}"},
+		},
+		{
+			name:     "multiple expressions",
+			value:    `"branch":"${{ github.workflow }}/run-${{ github.run_id }}"`,
+			expected: map[string]string{"GITHUB_WORKFLOW": "${{ github.workflow }}", "GITHUB_RUN_ID": "${{ github.run_id }}"},
+		},
+		{
+			name:     "no expressions",
+			value:    `"branch":"assets/my-workflow"`,
+			expected: map[string]string{},
+		},
+		{
+			name:     "secrets are not extracted",
+			value:    `"token":"${{ secrets.MY_TOKEN }}"`,
+			expected: map[string]string{},
+		},
+		{
+			name:     "complex event payload not extracted",
+			value:    `"title":"${{ github.event.issue.title }}"`,
+			expected: map[string]string{},
+		},
+		{
+			name:     "expression with spaces",
+			value:    `"branch":"assets/${{  github.workflow  }}"`,
+			expected: map[string]string{"GITHUB_WORKFLOW": "${{  github.workflow  }}"},
+		},
+		{
+			name:     "github.actor",
+			value:    `"actor":"${{ github.actor }}"`,
+			expected: map[string]string{"GITHUB_ACTOR": "${{ github.actor }}"},
+		},
+		{
+			name:     "github.repository",
+			value:    `"repo":"${{ github.repository }}"`,
+			expected: map[string]string{"GITHUB_REPOSITORY": "${{ github.repository }}"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			result := ExtractGitHubContextExpressionsFromValue(tt.value)
+
+			assert.Len(t, result, len(tt.expected), "Should extract expected number of GitHub context expressions")
+
+			for varName, expr := range tt.expected {
+				assert.Equal(t, expr, result[varName], "Env var %q should map to the correct expression", varName)
+			}
+		})
+	}
+}
+
+func TestExtractWorkflowInputExpressionsFromValue(t *testing.T) {
+	tests := []struct {
+		name     string
+		value    string
+		expected map[string]string
+	}{
+		{
+			name:  "single input expression",
+			value: `"repo":"${{ inputs.target_repo }}"`,
+			expected: map[string]string{
+				"GH_AW_INPUT_TARGET_REPO": "${{ inputs.target_repo }}",
+			},
+		},
+		{
+			name:  "multiple input expressions with bracket dash and underscore",
+			value: `"repo":"${{ inputs['target-repo'] }}","base":"${{ inputs.base_branch }}"`,
+			expected: map[string]string{
+				"GH_AW_INPUT_TARGET_REPO": "${{ inputs['target-repo'] }}",
+				"GH_AW_INPUT_BASE_BRANCH": "${{ inputs.base_branch }}",
+			},
+		},
+		{
+			name:  "dot notation with dash remains supported",
+			value: `"repo":"${{ inputs.target-repo }}"`,
+			expected: map[string]string{
+				"GH_AW_INPUT_TARGET_REPO": "${{ inputs.target-repo }}",
+			},
+		},
+		{
+			name:  "double-quote bracket notation",
+			value: `"base":"${{ inputs["base-branch"] }}"`,
+			expected: map[string]string{
+				"GH_AW_INPUT_BASE_BRANCH": `${{ inputs["base-branch"] }}`,
+			},
+		},
+		{
+			name:     "no input expressions",
+			value:    `"repo":"${{ github.repository }}"`,
+			expected: map[string]string{},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			result := ExtractWorkflowInputExpressionsFromValue(tt.value)
+			assert.Equal(t, tt.expected, result, "Should extract expected workflow input expressions")
+		})
+	}
+}
+
+func TestFormatInputNameAsEnvVar(t *testing.T) {
+	tests := []struct {
+		name      string
+		inputName string
+		expected  string
+	}{
+		{name: "underscore", inputName: "target_repo", expected: "GH_AW_INPUT_TARGET_REPO"},
+		{name: "dash", inputName: "base-branch", expected: "GH_AW_INPUT_BASE_BRANCH"},
+		{name: "consecutive separators", inputName: "my--input__name", expected: "GH_AW_INPUT_MY__INPUT__NAME"},
+		{name: "mixed case and numeric", inputName: "Repo2Name", expected: "GH_AW_INPUT_REPO2NAME"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			actual := formatInputNameAsEnvVar(tt.inputName)
+			assert.Equal(t, tt.expected, actual, "Input name should be converted to the expected env var")
 		})
 	}
 }

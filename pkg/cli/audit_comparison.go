@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/url"
@@ -101,18 +102,22 @@ func buildAuditComparisonSnapshot(processedRun ProcessedRun, createdItems []Crea
 }
 
 func loadAuditComparisonSnapshotFromArtifacts(run WorkflowRun, logsPath string, verbose bool) (auditComparisonSnapshot, error) {
+	auditComparisonLog.Printf("Loading baseline snapshot from artifacts: run_id=%d, logs_path=%s", run.DatabaseID, logsPath)
 	metrics, err := extractLogMetrics(logsPath, verbose, run.WorkflowPath)
 	if err != nil {
+		auditComparisonLog.Printf("Baseline metrics extraction failed for run %d: %v", run.DatabaseID, err)
 		return auditComparisonSnapshot{}, fmt.Errorf("failed to extract baseline metrics: %w", err)
 	}
 
 	firewallAnalysis, err := analyzeFirewallLogs(logsPath, verbose)
 	if err != nil {
+		auditComparisonLog.Printf("Baseline firewall analysis failed for run %d: %v", run.DatabaseID, err)
 		return auditComparisonSnapshot{}, fmt.Errorf("failed to analyze baseline firewall logs: %w", err)
 	}
 
 	mcpFailures, err := extractMCPFailuresFromRun(logsPath, run, verbose)
 	if err != nil {
+		auditComparisonLog.Printf("Baseline MCP failure extraction failed for run %d: %v", run.DatabaseID, err)
 		return auditComparisonSnapshot{}, fmt.Errorf("failed to extract baseline MCP failures: %w", err)
 	}
 
@@ -176,7 +181,6 @@ func loadAuditComparisonCandidate(run WorkflowRun, logsPath string, verbose bool
 	metrics, metricsErr := extractLogMetrics(logsPath, verbose, run.WorkflowPath)
 	if metricsErr == nil {
 		processedRun.Run.TokenUsage = metrics.TokenUsage
-		processedRun.Run.EstimatedCost = metrics.EstimatedCost
 		processedRun.Run.Turns = metrics.Turns
 	}
 	if firewallAnalysis, firewallErr := analyzeFirewallLogs(logsPath, verbose); firewallErr == nil {
@@ -245,11 +249,13 @@ func scoreAuditComparisonCandidate(current ProcessedRun, candidate *auditCompari
 	if slices.Contains(matchedOn, "task_domain") || slices.Contains(matchedOn, "execution_style") || slices.Contains(matchedOn, "resource_profile") || slices.Contains(matchedOn, "actuation_style") {
 		candidate.Selection = "cohort_match"
 		candidate.MatchedOn = matchedOn
+		auditComparisonLog.Printf("Candidate %d classified as cohort_match: score=%d, matched=%v", candidate.Run.DatabaseID, score, matchedOn)
 		return
 	}
 
 	candidate.Selection = "latest_success"
 	candidate.MatchedOn = nil
+	auditComparisonLog.Printf("Candidate %d classified as latest_success: score=%d", candidate.Run.DatabaseID, score)
 }
 
 func selectAuditComparisonBaseline(current ProcessedRun, candidates []auditComparisonCandidate) *auditComparisonCandidate {
@@ -262,11 +268,21 @@ func selectAuditComparisonBaseline(current ProcessedRun, candidates []auditCompa
 		scoreAuditComparisonCandidate(current, &candidates[index])
 	}
 
-	sort.SliceStable(candidates, func(left, right int) bool {
-		if candidates[left].Score != candidates[right].Score {
-			return candidates[left].Score > candidates[right].Score
+	slices.SortStableFunc(candidates, func(left, right auditComparisonCandidate) int {
+		if left.Score != right.Score {
+			if left.Score > right.Score {
+				return -1
+			}
+			return 1
 		}
-		return candidates[left].Run.CreatedAt.After(candidates[right].Run.CreatedAt)
+		switch {
+		case left.Run.CreatedAt.After(right.Run.CreatedAt):
+			return -1
+		case right.Run.CreatedAt.After(left.Run.CreatedAt):
+			return 1
+		default:
+			return 0
+		}
 	})
 
 	return &candidates[0]
@@ -457,12 +473,13 @@ func collectMCPFailureServers(failures []MCPFailureReport) []string {
 	return servers
 }
 
-func findPreviousSuccessfulWorkflowRuns(current WorkflowRun, owner, repo, hostname string, verbose bool) ([]WorkflowRun, error) {
-	_ = verbose
+func findPreviousSuccessfulWorkflowRuns(ctx context.Context, current WorkflowRun, owner, repo, hostname string) ([]WorkflowRun, error) {
 	workflowID := filepath.Base(current.WorkflowPath)
 	if workflowID == "." || workflowID == "" {
+		auditComparisonLog.Printf("Cannot find previous successful runs: workflow_path empty for run %d", current.DatabaseID)
 		return nil, fmt.Errorf("workflow path unavailable for run %d", current.DatabaseID)
 	}
+	auditComparisonLog.Printf("Searching previous successful runs: workflow=%s, owner=%q, repo=%q, hostname=%q", workflowID, owner, repo, hostname)
 
 	encodedWorkflowID := url.PathEscape(workflowID)
 	var endpoint string
@@ -480,7 +497,7 @@ func findPreviousSuccessfulWorkflowRuns(current WorkflowRun, owner, repo, hostna
 	}
 	args = append(args, endpoint, "--jq", jq)
 
-	output, err := workflow.RunGHCombined("Fetching previous successful workflow run...", args...)
+	output, err := workflow.RunGHCombinedContext(ctx, "Fetching previous successful workflow run...", args...)
 	if err != nil {
 		return nil, fmt.Errorf("failed to fetch previous successful workflow run: %w", err)
 	}
@@ -497,7 +514,7 @@ func findPreviousSuccessfulWorkflowRuns(current WorkflowRun, owner, repo, hostna
 
 	for index := range runs {
 		if strings.HasPrefix(runs[index].WorkflowName, ".github/") {
-			if displayName := resolveWorkflowDisplayName(runs[index].WorkflowPath, owner, repo, hostname); displayName != "" {
+			if displayName := resolveWorkflowDisplayName(ctx, runs[index].WorkflowPath, owner, repo, hostname); displayName != "" {
 				runs[index].WorkflowName = displayName
 			}
 		}
@@ -506,8 +523,8 @@ func findPreviousSuccessfulWorkflowRuns(current WorkflowRun, owner, repo, hostna
 	return runs, nil
 }
 
-func buildAuditComparisonForRun(currentRun ProcessedRun, currentSnapshot auditComparisonSnapshot, outputDir string, owner, repo, hostname string, verbose bool) *AuditComparisonData {
-	baselineRuns, err := findPreviousSuccessfulWorkflowRuns(currentRun.Run, owner, repo, hostname, verbose)
+func buildAuditComparisonForRun(ctx context.Context, currentRun ProcessedRun, currentSnapshot auditComparisonSnapshot, outputDir string, owner, repo, hostname string, verbose bool) *AuditComparisonData {
+	baselineRuns, err := findPreviousSuccessfulWorkflowRuns(ctx, currentRun.Run, owner, repo, hostname)
 	if err != nil {
 		auditLog.Printf("Skipping audit comparison: failed to find baseline: %v", err)
 		return &AuditComparisonData{BaselineFound: false}
@@ -520,7 +537,7 @@ func buildAuditComparisonForRun(currentRun ProcessedRun, currentSnapshot auditCo
 	for _, baselineRun := range baselineRuns {
 		baselineOutputDir := filepath.Join(outputDir, fmt.Sprintf("baseline-%d", baselineRun.DatabaseID))
 		if _, err := os.Stat(baselineOutputDir); err != nil {
-			if downloadErr := downloadRunArtifacts(baselineRun.DatabaseID, baselineOutputDir, verbose, owner, repo, hostname); downloadErr != nil {
+			if downloadErr := downloadRunArtifacts(ctx, baselineRun.DatabaseID, baselineOutputDir, verbose, owner, repo, hostname, nil); downloadErr != nil {
 				auditLog.Printf("Skipping candidate baseline for run %d: failed to download baseline artifacts: %v", baselineRun.DatabaseID, downloadErr)
 				continue
 			}

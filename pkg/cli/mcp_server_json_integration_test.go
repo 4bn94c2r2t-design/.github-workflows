@@ -8,6 +8,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"testing"
 	"time"
 
@@ -235,7 +237,7 @@ func TestMCPServer_AuditToolReturnsValidJSON(t *testing.T) {
 	defer session.Close()
 
 	// Call audit tool with an invalid run ID
-	// The tool should return an MCP error for invalid run IDs
+	// The tool should return a graceful JSON error (IsError=false), not a protocol-level MCP error.
 	params := &mcp.CallToolParams{
 		Name: "audit",
 		Arguments: map[string]any{
@@ -244,8 +246,8 @@ func TestMCPServer_AuditToolReturnsValidJSON(t *testing.T) {
 	}
 	result, err := session.CallTool(ctx, params)
 	if err != nil {
-		// Expected behavior: audit command fails with invalid run ID
-		t.Logf("Audit tool correctly returned error for invalid run ID: %v", err)
+		// A permission or network error is acceptable in environments without GitHub credentials.
+		t.Logf("Audit tool returned protocol error (acceptable in CI without credentials): %v", err)
 		return
 	}
 
@@ -264,14 +266,14 @@ func TestMCPServer_AuditToolReturnsValidJSON(t *testing.T) {
 		t.Fatal("Expected non-empty text content from audit tool")
 	}
 
-	// The audit tool may return an error message for invalid run IDs
-	// We check if the output contains "Error:" which indicates an error message
-	if len(textContent.Text) >= 6 && textContent.Text[0:6] == "Error:" {
-		t.Logf("Audit tool returned error message as expected for invalid run ID")
+	// The audit tool must return valid JSON (graceful error envelope or success)
+	// and must NOT set IsError=true.
+	if result.IsError {
+		t.Errorf("Audit tool set IsError=true; expected graceful JSON error (IsError=false). Content: %s", textContent.Text)
 		return
 	}
 
-	// If not an error, verify JSON is valid
+	// Verify JSON is valid
 	if !isValidJSON(textContent.Text) {
 		// Try extracting JSON from output
 		jsonOutput := extractJSONFromOutput(textContent.Text)
@@ -367,6 +369,104 @@ func TestMCPServer_LogsToolReturnsValidJSON(t *testing.T) {
 	}
 }
 
+// TestMCPServer_ChecksToolReturnsValidJSON tests that the checks tool returns valid JSON
+// (or a well-formed MCP error when GitHub credentials are unavailable in test environments).
+func TestMCPServer_ChecksToolReturnsValidJSON(t *testing.T) {
+	// Skip if the binary doesn't exist
+	binaryPath := "../../gh-aw"
+	if _, err := os.Stat(binaryPath); os.IsNotExist(err) {
+		t.Skip("Skipping test: gh-aw binary not found. Run 'make build' first.")
+	}
+
+	session, _, ctx, cancel := setupMCPServerTest(t, binaryPath)
+	defer cancel()
+	defer session.Close()
+
+	t.Run("missing pr_number returns MCP error", func(t *testing.T) {
+		params := &mcp.CallToolParams{
+			Name:      "checks",
+			Arguments: map[string]any{},
+		}
+		result, err := session.CallTool(ctx, params)
+		if err != nil {
+			errMsg := err.Error()
+			if !strings.Contains(errMsg, "pr_number") && !strings.Contains(errMsg, "required") && !strings.Contains(errMsg, "missing") {
+				t.Errorf("Expected error message to mention missing 'pr_number' parameter, got: %s", errMsg)
+			}
+			t.Logf("Checks tool correctly returned error for missing pr_number: %v", err)
+		} else if result != nil && result.IsError {
+			if len(result.Content) > 0 {
+				if tc, ok := result.Content[0].(*mcp.TextContent); ok {
+					t.Logf("Checks tool correctly returned tool error for missing pr_number: %s", tc.Text)
+				} else {
+					t.Logf("Checks tool returned tool error with non-text content")
+				}
+			} else {
+				t.Logf("Checks tool correctly returned tool error for missing pr_number")
+			}
+		} else {
+			t.Error("Expected MCP error when pr_number is missing")
+		}
+	})
+
+	t.Run("valid pr_number returns JSON or auth error", func(t *testing.T) {
+		params := &mcp.CallToolParams{
+			Name: "checks",
+			Arguments: map[string]any{
+				"pr_number": "1",
+			},
+		}
+		result, err := session.CallTool(ctx, params)
+		if err != nil {
+			// Expected: GitHub credentials are not available in the test environment
+			t.Logf("Checks tool correctly returned error (expected without GitHub credentials): %v", err)
+			return
+		}
+
+		if len(result.Content) == 0 {
+			t.Fatal("Expected non-empty result from checks tool")
+		}
+
+		textContent, ok := result.Content[0].(*mcp.TextContent)
+		if !ok {
+			t.Fatal("Expected text content from checks tool")
+		}
+
+		if textContent.Text == "" {
+			t.Fatal("Expected non-empty text content from checks tool")
+		}
+
+		// In test environments without GitHub credentials, an error message is returned
+		if strings.HasPrefix(textContent.Text, "Error:") {
+			t.Logf("Checks tool returned error message (expected in test environment without GitHub credentials)")
+			return
+		}
+
+		// If credentials are available, verify JSON structure
+		jsonOutput := extractJSONFromOutput(textContent.Text)
+		if !isValidJSON(jsonOutput) {
+			t.Errorf("Checks tool did not return valid JSON. Output: %s", textContent.Text)
+			return
+		}
+
+		var checksData map[string]any
+		if err := json.Unmarshal([]byte(jsonOutput), &checksData); err != nil {
+			t.Errorf("Failed to unmarshal checks JSON: %v", err)
+			return
+		}
+
+		// Fields mirror the ChecksResult struct JSON tags defined in checks_command.go.
+		expectedFields := []string{"state", "required_state", "pr_number", "head_sha", "check_runs", "statuses", "total_count"}
+		for _, field := range expectedFields {
+			if _, ok := checksData[field]; !ok {
+				t.Errorf("Expected field '%s' not found in checks output", field)
+			}
+		}
+
+		t.Logf("Checks tool returned valid JSON with state=%v", checksData["state"])
+	})
+}
+
 // TestMCPServer_AllToolsReturnContent tests that all tools return non-empty content
 func TestMCPServer_AllToolsReturnContent(t *testing.T) {
 	// Skip if the binary doesn't exist
@@ -416,6 +516,13 @@ func TestMCPServer_AllToolsReturnContent(t *testing.T) {
 			},
 			expectJSON:    false, // May return error message in test environment
 			mayFailInTest: true,  // Expected to fail without workflow runs
+		},
+		{
+			name:          "checks",
+			toolName:      "checks",
+			args:          map[string]any{"pr_number": "1"},
+			expectJSON:    false, // May return error in test environment without GitHub credentials
+			mayFailInTest: true,  // Expected to fail without GitHub credentials
 		},
 		{
 			name:       "mcp-inspect",
@@ -488,6 +595,74 @@ func TestMCPServer_AllToolsReturnContent(t *testing.T) {
 					outputPreview = outputPreview[:100] + "..."
 				}
 				t.Logf("%s tool returned content: %s", tc.toolName, outputPreview)
+			}
+		})
+	}
+}
+
+// TestMCPServer_WindowsSmokeCommands verifies a running MCP server on Windows
+// can handle multiple tool commands without protocol errors.
+func TestMCPServer_WindowsSmokeCommands(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("Windows-only integration test")
+	}
+
+	binaryPath := "../../gh-aw.exe"
+	if _, err := os.Stat(binaryPath); os.IsNotExist(err) {
+		t.Skip("Skipping test: gh-aw.exe binary not found")
+	}
+
+	session, _, ctx, cancel := setupMCPServerTest(t, binaryPath)
+	defer cancel()
+	defer session.Close()
+
+	testCases := []struct {
+		name        string
+		tool        string
+		args        map[string]any
+		allowErrMsg []string
+	}{
+		{name: "status", tool: "status", args: map[string]any{}},
+		{name: "compile", tool: "compile", args: map[string]any{}},
+		{name: "mcp-inspect", tool: "mcp-inspect", args: map[string]any{}},
+		{
+			name:        "checks missing parameter",
+			tool:        "checks",
+			args:        map[string]any{},
+			allowErrMsg: []string{"pr_number", "required", "missing"},
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			result, err := session.CallTool(ctx, &mcp.CallToolParams{
+				Name:      tc.tool,
+				Arguments: tc.args,
+			})
+			if err != nil {
+				if len(tc.allowErrMsg) == 0 {
+					t.Fatalf("Failed to call tool %q: %v", tc.tool, err)
+				}
+				errMsg := err.Error()
+				for _, allowed := range tc.allowErrMsg {
+					if strings.Contains(errMsg, allowed) {
+						t.Logf("Tool %q returned expected validation error: %v", tc.tool, err)
+						return
+					}
+				}
+				t.Fatalf("Tool %q returned unexpected error: %v", tc.tool, err)
+			}
+
+			if len(result.Content) == 0 {
+				t.Fatalf("Expected non-empty result from tool %q", tc.tool)
+			}
+
+			textContent, ok := result.Content[0].(*mcp.TextContent)
+			if !ok {
+				t.Fatalf("Expected text content from tool %q", tc.tool)
+			}
+			if strings.TrimSpace(textContent.Text) == "" {
+				t.Fatalf("Expected non-empty text output from tool %q", tc.tool)
 			}
 		})
 	}

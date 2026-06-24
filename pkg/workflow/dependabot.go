@@ -3,22 +3,32 @@
 package workflow
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
+	"slices"
 	"sort"
 	"strings"
 
-	"github.com/github/gh-aw/pkg/console"
 	"github.com/github/gh-aw/pkg/constants"
-	"github.com/github/gh-aw/pkg/logger"
+	"github.com/github/gh-aw/pkg/setutil"
+
 	"github.com/goccy/go-yaml"
+
+	"github.com/github/gh-aw/pkg/console"
+	"github.com/github/gh-aw/pkg/logger"
 )
 
 var dependabotLog = logger.New("workflow:dependabot")
+
+const managedDependabotIgnoreComment = "Managed by gh aw compile. Version-locked to the gh-aw compiler; do not bump."
+
+const dependabotConfigRelativePath = ".github/dependabot.yml"
 
 // PackageJSON represents the structure of a package.json file
 type PackageJSON struct {
@@ -67,12 +77,14 @@ func (c *Compiler) GenerateDependabotManifests(workflowDataList []*WorkflowData,
 	dependabotLog.Print("Starting Dependabot manifest generation")
 
 	// Track which ecosystems have dependencies
-	ecosystems := make(map[string]bool)
+	ecosystems := make(map[string]struct {
+	})
 
 	// Collect npm dependencies
 	npmDeps := c.collectNpmDependencies(workflowDataList)
 	if len(npmDeps) > 0 {
-		ecosystems["npm"] = true
+		ecosystems["npm"] = struct {
+		}{}
 		dependabotLog.Printf("Found %d unique npm dependencies", len(npmDeps))
 		if c.verbose {
 			fmt.Fprintln(os.Stderr, console.FormatInfoMessage(fmt.Sprintf("Found %d npm dependencies in workflows", len(npmDeps))))
@@ -101,7 +113,8 @@ func (c *Compiler) GenerateDependabotManifests(workflowDataList []*WorkflowData,
 	// Collect pip dependencies
 	pipDeps := c.collectPipDependencies(workflowDataList)
 	if len(pipDeps) > 0 {
-		ecosystems["pip"] = true
+		ecosystems["pip"] = struct {
+		}{}
 		dependabotLog.Printf("Found %d unique pip dependencies", len(pipDeps))
 		if c.verbose {
 			fmt.Fprintln(os.Stderr, console.FormatInfoMessage(fmt.Sprintf("Found %d pip dependencies in workflows", len(pipDeps))))
@@ -121,7 +134,8 @@ func (c *Compiler) GenerateDependabotManifests(workflowDataList []*WorkflowData,
 	// Collect go dependencies
 	goDeps := c.collectGoDependencies(workflowDataList)
 	if len(goDeps) > 0 {
-		ecosystems["gomod"] = true
+		ecosystems["gomod"] = struct {
+		}{}
 		dependabotLog.Printf("Found %d unique go dependencies", len(goDeps))
 		if c.verbose {
 			fmt.Fprintln(os.Stderr, console.FormatInfoMessage(fmt.Sprintf("Found %d go dependencies in workflows", len(goDeps))))
@@ -176,12 +190,6 @@ func (c *Compiler) collectNpmDependencies(workflowDataList []*WorkflowData) []Np
 			dep := parseNpmPackage(pkg)
 			depMap[dep.Name] = dep.Version
 		}
-
-		// Track qmd builtin package version when qmd tool is configured
-		if workflowData.QmdConfig != nil {
-			depMap["@tobilu/qmd"] = string(constants.DefaultQmdVersion)
-			dependabotLog.Print("Added @tobilu/qmd builtin package to npm dependencies")
-		}
 	}
 
 	// Convert map to sorted slice
@@ -194,8 +202,15 @@ func (c *Compiler) collectNpmDependencies(workflowDataList []*WorkflowData) []Np
 	}
 
 	// Sort by name for deterministic output
-	sort.Slice(deps, func(i, j int) bool {
-		return deps[i].Name < deps[j].Name
+	slices.SortFunc(deps, func(a, b NpmDependency) int {
+		switch {
+		case a.Name < b.Name:
+			return -1
+		case a.Name > b.Name:
+			return 1
+		default:
+			return 0
+		}
 	})
 
 	dependabotLog.Printf("Collected %d unique dependencies", len(deps))
@@ -291,7 +306,7 @@ func (c *Compiler) generatePackageJSON(path string, deps []NpmDependency, forceO
 	// Add newline at end for POSIX compliance
 	jsonData = append(jsonData, '\n')
 
-	if err := os.WriteFile(path, jsonData, 0644); err != nil {
+	if err := os.WriteFile(path, jsonData, constants.FilePermPublic); err != nil {
 		return fmt.Errorf("failed to write package.json: %w", err)
 	}
 
@@ -351,7 +366,8 @@ func (c *Compiler) generatePackageLock(workflowDir string) error {
 }
 
 // generateDependabotConfig creates or updates .github/dependabot.yml
-func (c *Compiler) generateDependabotConfig(path string, ecosystems map[string]bool, forceOverwrite bool) error {
+func (c *Compiler) generateDependabotConfig(path string, ecosystems map[string]struct {
+}, forceOverwrite bool) error {
 	dependabotLog.Printf("Generating dependabot.yml at %s", path)
 
 	var config DependabotConfig
@@ -402,7 +418,7 @@ func (c *Compiler) generateDependabotConfig(path string, ecosystems map[string]b
 		return fmt.Errorf("failed to marshal dependabot.yml: %w", err)
 	}
 
-	if err := os.WriteFile(path, yamlData, 0644); err != nil {
+	if err := os.WriteFile(path, yamlData, constants.FilePermPublic); err != nil {
 		return fmt.Errorf("failed to write dependabot.yml: %w", err)
 	}
 
@@ -417,6 +433,261 @@ func (c *Compiler) generateDependabotConfig(path string, ecosystems map[string]b
 	}
 
 	return nil
+}
+
+// ReconcileManagedDependabotIgnores updates existing github-actions entries in .github/dependabot.yml
+// with compiler-managed ignore rules for compiler-emitted action refs.
+// This function is a no-op when dependabot.yml does not exist or has no github-actions update entries.
+func (c *Compiler) ReconcileManagedDependabotIgnores(path string) error {
+	if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+
+	original, err := os.ReadFile(path)
+	if err != nil {
+		return fmt.Errorf("failed to read dependabot.yml: %w", err)
+	}
+
+	var root map[string]any
+	if err := yaml.Unmarshal(original, &root); err != nil {
+		return fmt.Errorf("failed to parse dependabot.yml: %w", err)
+	}
+
+	updatesAny, ok := root["updates"]
+	if !ok {
+		return nil
+	}
+	updates, ok := dependabotToAnySlice(updatesAny)
+	if !ok {
+		return nil
+	}
+
+	managedPatterns := []string{c.effectiveActionsRepo()}
+	changed := false
+	originalStr := string(original)
+	managedPatternsWithComment := managedPatternsWithInlineComment(originalStr, managedPatterns)
+
+	for i, updateAny := range updates {
+		updateMap, ok := dependabotToStringAnyMap(updateAny)
+		if !ok {
+			continue
+		}
+
+		ecosystem, _ := updateMap["package-ecosystem"].(string)
+		if ecosystem != "github-actions" {
+			continue
+		}
+
+		ignoreAny, hasIgnore := updateMap["ignore"]
+		if !hasIgnore || isYAMLNullOrEmptyScalar(ignoreAny) {
+			updateMap["ignore"] = []any{}
+			ignoreAny = updateMap["ignore"]
+			changed = true
+		}
+
+		ignoreEntries, ok := dependabotToAnySlice(ignoreAny)
+		if !ok {
+			continue
+		}
+
+		managedPresent := make(map[string]struct {
+		}, len(managedPatterns))
+		for _, ignoreEntryAny := range ignoreEntries {
+			ignoreEntryMap, ok := dependabotToStringAnyMap(ignoreEntryAny)
+			if !ok {
+				continue
+			}
+			dependencyName, _ := ignoreEntryMap["dependency-name"].(string)
+			if dependencyName == "" {
+				continue
+			}
+
+			for _, pattern := range managedPatterns {
+				if dependencyName == pattern {
+					managedPresent[pattern] = struct {
+					}{}
+					if !setutil.Contains(managedPatternsWithComment, pattern) {
+						changed = true
+					}
+				}
+			}
+		}
+
+		for _, pattern := range managedPatterns {
+			if setutil.Contains(managedPresent, pattern) {
+				continue
+			}
+			ignoreEntries = append(ignoreEntries, map[string]any{"dependency-name": pattern})
+			changed = true
+		}
+
+		updateMap["ignore"] = ignoreEntries
+		updates[i] = updateMap
+	}
+
+	if !changed {
+		return nil
+	}
+
+	root["updates"] = updates
+	updated, err := yaml.Marshal(root)
+	if err != nil {
+		return fmt.Errorf("failed to encode dependabot.yml: %w", err)
+	}
+	updated = normalizeDependabotIgnoreEntries(updated, managedPatterns)
+
+	if bytes.Equal(original, updated) {
+		return nil
+	}
+	if err := os.WriteFile(path, updated, constants.FilePermPublic); err != nil {
+		return fmt.Errorf("failed to write dependabot.yml: %w", err)
+	}
+	return nil
+}
+
+// DependabotConfigPath resolves the repository-local Dependabot config path.
+func DependabotConfigPath(gitRoot string) string {
+	return filepath.Join(gitRoot, dependabotConfigRelativePath)
+}
+
+// ReconcileManagedDependabotIgnoresInRepo reconciles managed ignores in the
+// Dependabot config located under a repository root.
+func (c *Compiler) ReconcileManagedDependabotIgnoresInRepo(gitRoot string) error {
+	return c.ReconcileManagedDependabotIgnores(DependabotConfigPath(gitRoot))
+}
+
+func dependabotToAnySlice(value any) ([]any, bool) {
+	if value == nil {
+		return nil, false
+	}
+	if direct, ok := value.([]any); ok {
+		return direct, true
+	}
+
+	// goccy/go-yaml can decode typed slices depending on source shape.
+	// Use reflection fallback to safely normalize those typed slices to []any.
+	rv := reflect.ValueOf(value)
+	if rv.Kind() != reflect.Slice {
+		return nil, false
+	}
+	dependabotLog.Printf(
+		"Normalizing typed slice %T to []any via reflection (goccy/go-yaml may return typed slices depending on YAML structure)",
+		value,
+	)
+
+	out := make([]any, rv.Len())
+	length := rv.Len()
+	for i := range length {
+		out[i] = rv.Index(i).Interface()
+	}
+	return out, true
+}
+
+func dependabotToStringAnyMap(value any) (map[string]any, bool) {
+	if value == nil {
+		return nil, false
+	}
+	if direct, ok := value.(map[string]any); ok {
+		return direct, true
+	}
+
+	// goccy/go-yaml can decode typed maps in dynamic sections.
+	// Use reflection fallback to safely normalize those maps to map[string]any.
+	rv := reflect.ValueOf(value)
+	if rv.Kind() != reflect.Map {
+		return nil, false
+	}
+	dependabotLog.Printf(
+		"Normalizing typed map %T to map[string]any via reflection (goccy/go-yaml may return typed maps in dynamic sections)",
+		value,
+	)
+
+	out := make(map[string]any, rv.Len())
+	iter := rv.MapRange()
+	for iter.Next() {
+		key, ok := iter.Key().Interface().(string)
+		if !ok {
+			return nil, false
+		}
+		out[key] = iter.Value().Interface()
+	}
+	return out, true
+}
+
+func isYAMLNullOrEmptyScalar(value any) bool {
+	if value == nil {
+		return true
+	}
+	rawValue, ok := value.(string)
+	if !ok {
+		return false
+	}
+	trimmed := strings.TrimSpace(rawValue)
+	return trimmed == "" || strings.EqualFold(trimmed, "null") || trimmed == "~"
+}
+
+func managedPatternsWithInlineComment(content string, managedPatterns []string) map[string]struct {
+} {
+	result := make(map[string]struct {
+	}, len(managedPatterns))
+	for line := range strings.SplitSeq(content, "\n") {
+		if !strings.Contains(line, "dependency-name:") || !strings.Contains(line, managedDependabotIgnoreComment) {
+			continue
+		}
+		for _, pattern := range managedPatterns {
+			if strings.Contains(line, pattern) {
+				result[pattern] = struct {
+				}{}
+			}
+		}
+	}
+	return result
+}
+
+func normalizeDependabotIgnoreEntries(content []byte, managedPatterns []string) []byte {
+	lines := strings.Split(string(content), "\n")
+	for i, line := range lines {
+		if !strings.Contains(line, "dependency-name:") {
+			continue
+		}
+
+		beforeComment, comment, hasComment := strings.Cut(line, "#")
+		parts := strings.SplitN(beforeComment, "dependency-name:", 2)
+		if len(parts) != 2 {
+			continue
+		}
+
+		prefix := parts[0] + "dependency-name: "
+		rawDependencyName := strings.TrimSpace(parts[1])
+		quote := `"`
+		// Assume quote characters are balanced when present. If the scalar starts
+		// with a quote but does not end with the same quote, skip normalization.
+		if strings.HasPrefix(rawDependencyName, "'") {
+			if !strings.HasSuffix(rawDependencyName, "'") {
+				continue
+			}
+			quote = `'`
+		} else if strings.HasPrefix(rawDependencyName, `"`) && !strings.HasSuffix(rawDependencyName, `"`) {
+			continue
+		}
+		dependencyName := strings.Trim(rawDependencyName, `"'`)
+		if dependencyName == "" {
+			continue
+		}
+
+		line = prefix + quote + dependencyName + quote
+
+		managed := slices.Contains(managedPatterns, dependencyName)
+
+		if managed {
+			line += " # " + managedDependabotIgnoreComment
+		} else if hasComment {
+			line += " #" + strings.TrimSpace(comment)
+		}
+
+		lines[i] = line
+	}
+	return []byte(strings.Join(lines, "\n"))
 }
 
 // collectPipDependencies collects all pip dependencies from workflow data
@@ -443,8 +714,15 @@ func (c *Compiler) collectPipDependencies(workflowDataList []*WorkflowData) []Pi
 	}
 
 	// Sort by name for deterministic output
-	sort.Slice(deps, func(i, j int) bool {
-		return deps[i].Name < deps[j].Name
+	slices.SortFunc(deps, func(a, b PipDependency) int {
+		switch {
+		case a.Name < b.Name:
+			return -1
+		case a.Name > b.Name:
+			return 1
+		default:
+			return 0
+		}
 	})
 
 	dependabotLog.Printf("Collected %d unique pip dependencies", len(deps))
@@ -539,7 +817,7 @@ func (c *Compiler) generateRequirementsTxt(path string, deps []PipDependency, fo
 
 	content := strings.Join(lines, "\n") + "\n"
 
-	if err := os.WriteFile(path, []byte(content), 0644); err != nil {
+	if err := os.WriteFile(path, []byte(content), constants.FilePermPublic); err != nil {
 		return fmt.Errorf("failed to write requirements.txt: %w", err)
 	}
 
@@ -580,8 +858,15 @@ func (c *Compiler) collectGoDependencies(workflowDataList []*WorkflowData) []GoD
 	}
 
 	// Sort by path for deterministic output
-	sort.Slice(deps, func(i, j int) bool {
-		return deps[i].Path < deps[j].Path
+	slices.SortFunc(deps, func(a, b GoDependency) int {
+		switch {
+		case a.Path < b.Path:
+			return -1
+		case a.Path > b.Path:
+			return 1
+		default:
+			return 0
+		}
 	})
 
 	dependabotLog.Printf("Collected %d unique Go dependencies", len(deps))
@@ -677,7 +962,7 @@ func (c *Compiler) generateGoMod(path string, deps []GoDependency, forceOverwrit
 
 	content := strings.Join(lines, "\n") + "\n"
 
-	if err := os.WriteFile(path, []byte(content), 0644); err != nil {
+	if err := os.WriteFile(path, []byte(content), constants.FilePermPublic); err != nil {
 		return fmt.Errorf("failed to write go.mod: %w", err)
 	}
 

@@ -174,6 +174,58 @@ This is a test workflow with multiple imports.
 	}
 }
 
+func TestCompileWorkflowWithConditionalImport(t *testing.T) {
+	tempDir := testutil.TempDir(t, "test-*")
+
+	sharedPath := filepath.Join(tempDir, "shared-conditional.md")
+	sharedContent := `---
+steps:
+  - name: Conditional Imported Step
+    run: echo "from import"
+---
+
+Imported conditional instructions.
+`
+	if err := os.WriteFile(sharedPath, []byte(sharedContent), 0644); err != nil {
+		t.Fatalf("Failed to write shared conditional file: %v", err)
+	}
+
+	workflowPath := filepath.Join(tempDir, "test-workflow.md")
+	workflowContent := `---
+on: issues
+permissions:
+  contents: read
+  issues: read
+  pull-requests: read
+engine: copilot
+experiments:
+  strategy: [eager, lazy]
+imports:
+  - path: shared-conditional.md
+    if: "experiments.strategy == 'eager'"
+---
+
+# Test Workflow
+
+Main workflow body.
+`
+	if err := os.WriteFile(workflowPath, []byte(workflowContent), 0644); err != nil {
+		t.Fatalf("Failed to write workflow file: %v", err)
+	}
+
+	compiler := workflow.NewCompiler()
+	err := compiler.CompileWorkflow(workflowPath)
+	if err == nil {
+		t.Fatal("Expected CompileWorkflow to fail for imports.if, but it succeeded")
+	}
+	// imports.if is rejected — either by schema validation ("Unknown property: if")
+	// or by the migration guard ("import 'if' is no longer supported").
+	errMsg := err.Error()
+	if !strings.Contains(errMsg, "Unknown property: if") && !strings.Contains(errMsg, "import 'if' is no longer supported") {
+		t.Errorf("Expected rejection of imports.if, got unrelated error: %v", err)
+	}
+}
+
 func TestCompileWorkflowWithMCPServersImport(t *testing.T) {
 	// Create a temporary directory for test files
 	tempDir := testutil.TempDir(t, "test-*")
@@ -244,5 +296,82 @@ This is a test workflow with imported MCP server.
 	// Verify it's configured as an HTTP MCP server
 	if !strings.Contains(workflowData, `"type": "http"`) {
 		t.Error("Expected tavily to be configured as HTTP MCP server")
+	}
+}
+
+// TestCompileWorkflowWithModelOnlyEngine verifies that a workflow declaring
+// engine.model without engine.id compiles successfully. This allows workflow
+// authors to express a model-size preference (e.g. "small") without committing
+// to a specific engine, letting the runtime select the appropriate engine.
+func TestCompileWorkflowWithModelOnlyEngine(t *testing.T) {
+	tempDir := testutil.TempDir(t, "test-*")
+
+	workflowPath := filepath.Join(tempDir, "test-workflow.md")
+	workflowContent := `---
+on: issues
+permissions:
+  contents: read
+  issues: read
+  pull-requests: read
+engine:
+  model: small
+---
+
+# Test Workflow
+
+This workflow expresses a model-size preference without specifying an engine id.
+`
+	if err := os.WriteFile(workflowPath, []byte(workflowContent), 0644); err != nil {
+		t.Fatalf("Failed to write workflow file: %v", err)
+	}
+
+	compiler := workflow.NewCompiler()
+	if err := compiler.CompileWorkflow(workflowPath); err != nil {
+		t.Fatalf("CompileWorkflow failed for engine.model without engine.id: %v", err)
+	}
+}
+
+// TestCompileWorkflowWithImportedModelOnlyEngine verifies that a workflow importing
+// a shared file that declares engine.model (without engine.id) compiles successfully.
+// This is the primary use case: gh aw add / gh aw add-wizard add shared workflows that
+// only express a model preference, not a specific engine selection.
+func TestCompileWorkflowWithImportedModelOnlyEngine(t *testing.T) {
+	tempDir := testutil.TempDir(t, "test-*")
+
+	// Shared workflow that only declares a model preference (no engine.id)
+	sharedPath := filepath.Join(tempDir, "shared-workflow.md")
+	sharedContent := `---
+on: push
+engine:
+  model: small
+---
+`
+	if err := os.WriteFile(sharedPath, []byte(sharedContent), 0644); err != nil {
+		t.Fatalf("Failed to write shared workflow file: %v", err)
+	}
+
+	workflowPath := filepath.Join(tempDir, "test-workflow.md")
+	workflowContent := `---
+on: issues
+permissions:
+  contents: read
+  issues: read
+  pull-requests: read
+engine: copilot
+imports:
+  - shared-workflow.md
+---
+
+# Test Workflow
+
+This workflow imports a shared file that declares a model preference.
+`
+	if err := os.WriteFile(workflowPath, []byte(workflowContent), 0644); err != nil {
+		t.Fatalf("Failed to write workflow file: %v", err)
+	}
+
+	compiler := workflow.NewCompiler()
+	if err := compiler.CompileWorkflow(workflowPath); err != nil {
+		t.Fatalf("CompileWorkflow failed when imported shared workflow has engine.model without engine.id: %v", err)
 	}
 }

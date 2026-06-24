@@ -9,6 +9,7 @@
 const { getErrorMessage } = require("./error_helpers.cjs");
 const { matchesSimpleGlob } = require("./glob_pattern_helpers.cjs");
 const { logStagedPreviewInfo } = require("./staged_preview.cjs");
+const { resolveInvocationContext } = require("./invocation_context_helpers.cjs");
 
 /**
  * Parse a comma-separated list of allowed items from environment variable
@@ -64,16 +65,30 @@ function parseMaxCount(envValue, defaultValue = 3) {
  * @param {string} params.itemType - Type of item being processed (for error messages)
  * @param {boolean} params.supportsPR - When true, handler supports BOTH issues and PRs (e.g., add_labels)
  *                                       When false, handler supports PRs ONLY (e.g., add_reviewers)
- * @param {boolean} params.supportsIssue - When true, handler supports issues ONLY (e.g., update_issue)
- *                                          Mutually exclusive with supportsPR=false
+ * @param {boolean} [params.supportsIssue] - When true, handler supports issues ONLY (e.g., update_issue)
+ *                                           Optional; defaults to false.
  * @returns {{success: true, number: number, contextType: string} | {success: false, error: string, shouldFail: boolean}} Resolution result
  */
 function resolveTarget(params) {
   const { targetConfig, item, context, itemType, supportsPR = false, supportsIssue = false } = params;
+  let invocationContext;
+  try {
+    invocationContext = resolveInvocationContext(context);
+  } catch (err) {
+    return {
+      success: false,
+      error: `Failed to resolve invocation context for ${itemType}: ${getErrorMessage(err)}`,
+      shouldFail: true,
+    };
+  }
+  const effectiveEventName = invocationContext?.eventName || context.eventName;
+  const effectivePayload = invocationContext?.eventPayload || context.payload;
 
   // Check context type
-  const isIssueContext = context.eventName === "issues" || context.eventName === "issue_comment";
-  const isPRContext = context.eventName === "pull_request" || context.eventName === "pull_request_target" || context.eventName === "pull_request_review" || context.eventName === "pull_request_review_comment";
+  const prEventNames = new Set(["pull_request", "pull_request_target", "pull_request_review", "pull_request_review_comment"]);
+  const isIssueCommentOnPR = effectiveEventName === "issue_comment" && Boolean(effectivePayload?.issue?.pull_request);
+  const isIssueContext = effectiveEventName === "issues" || (effectiveEventName === "issue_comment" && !isIssueCommentOnPR);
+  const isPRContext = prEventNames.has(effectiveEventName) || isIssueCommentOnPR;
 
   // Default target is "triggering"
   const target = targetConfig || "triggering";
@@ -115,23 +130,32 @@ function resolveTarget(params) {
   let contextType;
 
   if (target === "*") {
-    // Use item_number, issue_number, or pull_request_number from item
+    // Use item_number, issue_number, or pull_request_number (aliases: pr_number, pr, pull_number) from item
     let numberField;
+    const pullRequestNumberField = item.pull_request_number || item.pr_number || item.pr || item.pull_number;
     if (supportsPR) {
       // Supports both issues and PRs: check all fields
-      numberField = item.item_number || item.issue_number || item.pull_request_number;
+      numberField = item.item_number || item.issue_number || pullRequestNumberField;
     } else if (supportsIssue) {
       // Supports issues only: check issue-related fields
       numberField = item.item_number || item.issue_number;
     } else {
       // Supports PRs only: check PR field
-      numberField = item.pull_request_number;
+      numberField = pullRequestNumberField;
+    }
+
+    let fieldNames;
+    if (supportsPR) {
+      fieldNames = "item_number/issue_number/pull_request_number/pr_number/pr/pull_number";
+    } else if (supportsIssue) {
+      fieldNames = "item_number/issue_number";
+    } else {
+      fieldNames = "pull_request_number/pr_number/pr/pull_number";
     }
 
     if (numberField) {
       itemNumber = typeof numberField === "number" ? numberField : parseInt(String(numberField), 10);
       if (isNaN(itemNumber) || itemNumber <= 0) {
-        const fieldNames = supportsPR ? "item_number/issue_number/pull_request_number" : supportsIssue ? "item_number/issue_number" : "pull_request_number";
         return {
           success: false,
           error: `Invalid ${fieldNames} specified: ${numberField}`,
@@ -144,7 +168,6 @@ function resolveTarget(params) {
         contextType = "pull request";
       }
     } else {
-      const fieldNames = supportsPR ? "item_number/issue_number" : supportsIssue ? "item_number/issue_number" : "pull_request_number";
       return {
         success: false,
         error: `Target is "*" but no ${fieldNames} specified in ${itemType} item`,
@@ -192,8 +215,8 @@ function resolveTarget(params) {
   } else {
     // Use triggering context
     if (isIssueContext) {
-      if (context.payload.issue) {
-        itemNumber = context.payload.issue.number;
+      if (effectivePayload.issue) {
+        itemNumber = effectivePayload.issue.number;
         contextType = "issue";
       } else {
         return {
@@ -203,8 +226,11 @@ function resolveTarget(params) {
         };
       }
     } else if (isPRContext) {
-      if (context.payload.pull_request) {
-        itemNumber = context.payload.pull_request.number;
+      if (effectivePayload.pull_request) {
+        itemNumber = effectivePayload.pull_request.number;
+        contextType = "pull request";
+      } else if (isIssueCommentOnPR) {
+        itemNumber = effectivePayload.issue.number;
         contextType = "pull request";
       } else {
         return {
@@ -406,6 +432,44 @@ function isStagedMode(config) {
   return process.env.GH_AW_SAFE_OUTPUTS_STAGED === "true" || (config != null && config.staged === true);
 }
 
+/**
+ * Checks required-labels and required-title-prefix precondition filters.
+ * Returns a skip result if the item does not pass, or null if it passes.
+ * Fetches the issue/PR from GitHub to check its labels and title.
+ *
+ * @param {Object} githubClient - Authenticated GitHub client (Octokit)
+ * @param {{owner: string, repo: string}} repoParts - Repository owner and name
+ * @param {number} itemNumber - Issue or PR number to check
+ * @param {string[]} requiredLabels - Labels that must ALL be present on the item
+ * @param {string} requiredTitlePrefix - Title prefix the item must start with
+ * @param {string} handlerType - Handler type name used in log messages
+ * @returns {Promise<{success: false, skipped: true, error: string}|null>}
+ */
+async function checkRequiredFilter(githubClient, repoParts, itemNumber, requiredLabels, requiredTitlePrefix, handlerType) {
+  if (!requiredLabels.length && !requiredTitlePrefix) return null;
+
+  const { data: item } = await githubClient.rest.issues.get({
+    owner: repoParts.owner,
+    repo: repoParts.repo,
+    issue_number: itemNumber,
+  });
+
+  if (requiredLabels.length > 0) {
+    const itemLabels = (item.labels || []).map(/** @param {any} l */ l => (typeof l === "string" ? l : l.name || ""));
+    if (!requiredLabels.every(r => itemLabels.includes(r))) {
+      core.info(`Skipping ${handlerType} for #${itemNumber}: does not match required-labels filter (${requiredLabels.join(", ")})`);
+      return { success: false, skipped: true, error: `Item does not match required-labels filter` };
+    }
+  }
+
+  if (requiredTitlePrefix && !item.title?.startsWith(requiredTitlePrefix)) {
+    core.info(`Skipping ${handlerType} for #${itemNumber}: title does not start with required prefix "${requiredTitlePrefix}"`);
+    return { success: false, skipped: true, error: `Item title does not start with required prefix` };
+  }
+
+  return null;
+}
+
 module.exports = {
   parseAllowedItems,
   parseMaxCount,
@@ -419,4 +483,5 @@ module.exports = {
   isUsernameBlocked,
   isStagedMode,
   logStagedPreviewInfo,
+  checkRequiredFilter,
 };

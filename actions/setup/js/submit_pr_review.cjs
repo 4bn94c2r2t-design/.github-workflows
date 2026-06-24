@@ -5,10 +5,11 @@
  * @typedef {import('./types/handler-factory').HandlerFactoryFunction} HandlerFactoryFunction
  */
 
-const { resolveTarget, isStagedMode, logStagedPreviewInfo } = require("./safe_output_helpers.cjs");
+const { resolveTarget, isStagedMode, logStagedPreviewInfo, checkRequiredFilter } = require("./safe_output_helpers.cjs");
 const { resolveTargetRepoConfig, resolveAndValidateRepo } = require("./repo_helpers.cjs");
 const { createAuthenticatedGitHubClient } = require("./handler_auth.cjs");
 const { getErrorMessage } = require("./error_helpers.cjs");
+const { parseBoolTemplatable } = require("./templatable.cjs");
 
 /** @type {string} Safe output type handled by this module */
 const HANDLER_TYPE = "submit_pull_request_review";
@@ -30,8 +31,17 @@ async function main(config = {}) {
   const maxCount = config.max || 1;
   const targetConfig = config.target || "triggering";
   const buffer = config._prReviewBuffer;
+  const supersedeOlderReviews = parseBoolTemplatable(config.supersede_older_reviews, false);
   const { defaultTargetRepo, allowedRepos } = resolveTargetRepoConfig(config);
   const githubClient = await createAuthenticatedGitHubClient(config);
+
+  const requiredLabels = Array.isArray(config.required_labels) ? config.required_labels : [];
+  const requiredTitlePrefix = config.required_title_prefix || "";
+  if (requiredLabels.length > 0) core.info(`Required labels (all): ${requiredLabels.join(", ")}`);
+  if (requiredTitlePrefix) core.info(`Required title prefix: ${requiredTitlePrefix}`);
+
+  // Build the allowed events set from config (empty set means all events are allowed)
+  const allowedEvents = new Set(Array.isArray(config.allowed_events) && config.allowed_events.length > 0 ? config.allowed_events.map(e => String(e).toUpperCase()) : []);
 
   if (!buffer) {
     core.warning("submit_pull_request_review: No PR review buffer provided in config");
@@ -45,6 +55,9 @@ async function main(config = {}) {
   if (allowedRepos.size > 0) {
     core.info(`Allowed repos: ${Array.from(allowedRepos).join(", ")}`);
   }
+  if (allowedEvents.size > 0) {
+    core.info(`Allowed review events: ${Array.from(allowedEvents).join(", ")}`);
+  }
 
   // Propagate per-handler staged flag to the shared PR review buffer
   if (config.staged === true) {
@@ -52,6 +65,12 @@ async function main(config = {}) {
   }
   if (isStagedMode(config)) {
     logStagedPreviewInfo("PR review will be previewed without being submitted");
+  }
+  if (supersedeOlderReviews) {
+    core.warning("submit_pull_request_review: supersede-older-reviews is best-effort. Prefer allowed-events: [COMMENT] by default and use REQUEST_CHANGES only when merge-blocking is required.");
+    if (typeof buffer.setSupersedeOlderReviews === "function") {
+      buffer.setSupersedeOlderReviews(true);
+    }
   }
 
   let processedCount = 0;
@@ -81,6 +100,16 @@ async function main(config = {}) {
       };
     }
 
+    // Enforce allowed-events filter (infrastructure-level enforcement)
+    if (allowedEvents.size > 0 && !allowedEvents.has(event)) {
+      const allowedList = Array.from(allowedEvents).join(", ");
+      core.warning(`Review event '${event}' is not allowed. Allowed events: ${allowedList}`);
+      return {
+        success: false,
+        error: `Review event '${event}' is not allowed by safe-outputs configuration. Allowed events: ${allowedList}`,
+      };
+    }
+
     // Body is required for REQUEST_CHANGES per GitHub API docs;
     // optional for APPROVE and COMMENT
     const body = message.body || "";
@@ -96,6 +125,13 @@ async function main(config = {}) {
     processedCount++;
 
     core.info(`Setting review metadata: event=${event}, bodyLength=${body.length}`);
+
+    // Apply required-labels/required-title-prefix filter if review context is already available
+    const existingReviewCtx = buffer.getReviewContext();
+    if (existingReviewCtx) {
+      const filterResult = await checkRequiredFilter(githubClient, existingReviewCtx.repoParts, existingReviewCtx.pullRequestNumber, requiredLabels, requiredTitlePrefix, "submit_pr_review");
+      if (filterResult) return filterResult;
+    }
 
     // Store the review metadata in the shared buffer
     buffer.setReviewMetadata(body, event);
@@ -169,6 +205,7 @@ async function main(config = {}) {
       success: true,
       event: event,
       body_length: body.length,
+      deferred_manifest: true,
     };
   };
 }

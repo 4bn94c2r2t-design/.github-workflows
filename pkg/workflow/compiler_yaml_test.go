@@ -3,6 +3,7 @@
 package workflow
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -10,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/github/gh-aw/pkg/testutil"
+	"github.com/goccy/go-yaml"
 )
 
 func TestCompileWorkflowWithInvalidYAML(t *testing.T) {
@@ -217,7 +219,7 @@ strict: false
 Invalid YAML with invalid number format.`,
 			expectedErrorLine:   3, // The timeout-minutes field is on line 3
 			expectedErrorColumn: 17,
-			expectedMessagePart: "got number, want integer", // Schema validation catches this
+			expectedMessagePart: "expected integer or string, got number", // Synthesized from oneOf type conflicts
 			description:         "invalid number format should trigger schema validation error",
 		},
 		{
@@ -790,6 +792,52 @@ Test content.`
 	}
 }
 
+func TestGenerateYAMLWithEnvironmentValueContainingColonSpace(t *testing.T) {
+	tmpDir := testutil.TempDir(t, "yaml-env-colon-space-test")
+
+	frontmatter := `---
+name: Test Workflow
+on: push
+permissions:
+  contents: read
+engine:
+  id: copilot
+  env:
+    ANTHROPIC_CUSTOM_HEADERS: "x-aw-gw-github-repo: ${{ github.repository }}"
+strict: false
+---
+
+# Test Workflow
+
+Test content.`
+
+	testFile := filepath.Join(tmpDir, "test.md")
+	if err := os.WriteFile(testFile, []byte(frontmatter), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	compiler := NewCompiler()
+	if err := compiler.CompileWorkflow(testFile); err != nil {
+		t.Fatalf("CompileWorkflow() error: %v", err)
+	}
+
+	lockFile := filepath.Join(tmpDir, "test.lock.yml")
+	content, err := os.ReadFile(lockFile)
+	if err != nil {
+		t.Fatalf("Failed to read lock file: %v", err)
+	}
+	yamlStr := string(content)
+
+	if !strings.Contains(yamlStr, `ANTHROPIC_CUSTOM_HEADERS: "x-aw-gw-github-repo: ${{ github.repository }}"`) {
+		t.Fatalf("Expected quoted env value in generated YAML, got:\n%s", yamlStr)
+	}
+
+	var parsed map[string]any
+	if err := yaml.Unmarshal(content, &parsed); err != nil {
+		t.Fatalf("Generated lock file should be valid YAML: %v\nYAML:\n%s", err, yamlStr)
+	}
+}
+
 // TestGenerateYAMLWithConcurrency tests that concurrency is properly set
 func TestGenerateYAMLWithConcurrency(t *testing.T) {
 	tmpDir := testutil.TempDir(t, "yaml-concurrency-test")
@@ -1351,18 +1399,28 @@ func TestLockMetadataVersionInReleaseBuilds(t *testing.T) {
 		name          string
 		isRelease     bool
 		version       string
+		actionTag     string
 		expectVersion bool
 	}{
 		{
 			name:          "dev build should not include version",
 			isRelease:     false,
 			version:       "dev",
+			actionTag:     "",
 			expectVersion: false,
 		},
 		{
 			name:          "release build should include version",
 			isRelease:     true,
 			version:       "v0.1.2",
+			actionTag:     "",
+			expectVersion: true,
+		},
+		{
+			name:          "action-tag compile should include current ref",
+			isRelease:     false,
+			version:       "401bd13",
+			actionTag:     "v9.9.9",
 			expectVersion: true,
 		},
 	}
@@ -1389,6 +1447,7 @@ Test prompt.
 
 			// Compile the workflow
 			compiler := NewCompiler()
+			compiler.SetActionTag(tt.actionTag)
 			err := compiler.CompileWorkflow(workflowPath)
 			if err != nil {
 				t.Fatalf("Failed to compile workflow: %v", err)
@@ -1436,5 +1495,87 @@ Test prompt.
 				}
 			}
 		})
+	}
+}
+
+func TestCompileWorkflowMetadataIncludesEngineVersionsAndRunnerIdentifier(t *testing.T) {
+	tmpDir := testutil.TempDir(t, "lock-metadata-engine-versions")
+
+	workflowContent := `---
+engine:
+  id: copilot
+  copilot-sdk: true
+runs-on:
+  - self-hosted
+  - linux
+on: issues
+---
+# Test Workflow
+
+Test prompt.
+`
+	workflowPath := filepath.Join(tmpDir, "metadata-engine-versions.md")
+	if err := os.WriteFile(workflowPath, []byte(workflowContent), 0o644); err != nil {
+		t.Fatalf("Failed to write workflow file: %v", err)
+	}
+
+	compiler := NewCompiler()
+	if err := compiler.CompileWorkflow(workflowPath); err != nil {
+		t.Fatalf("Failed to compile workflow: %v", err)
+	}
+
+	lockFile := strings.TrimSuffix(workflowPath, ".md") + ".lock.yml"
+	lockContent, err := os.ReadFile(lockFile)
+	if err != nil {
+		t.Fatalf("Failed to read lock file: %v", err)
+	}
+
+	var metadataLine string
+	var manifestLine string
+	for line := range strings.SplitSeq(string(lockContent), "\n") {
+		if trimmed, ok := strings.CutPrefix(line, "# gh-aw-metadata: "); ok {
+			metadataLine = trimmed
+		}
+		if trimmed, ok := strings.CutPrefix(line, "# gh-aw-manifest: "); ok {
+			manifestLine = trimmed
+		}
+	}
+	if metadataLine == "" {
+		t.Fatal("Could not find gh-aw-metadata in lock file")
+	}
+	if strings.Contains(metadataLine, "\n") {
+		t.Fatal("Expected gh-aw-metadata payload to remain a single-line JSON string")
+	}
+
+	var metadata LockMetadata
+	if err := json.Unmarshal([]byte(metadataLine), &metadata); err != nil {
+		t.Fatalf("Failed to parse lock metadata JSON: %v", err)
+	}
+
+	if got := metadata.EngineVersions["copilot"]; got == "" {
+		t.Fatal("Expected copilot version in metadata engine_versions")
+	}
+	if got := metadata.EngineVersions["copilot-sdk"]; got == "" {
+		t.Fatal("Expected copilot-sdk version in metadata engine_versions when copilot-sdk is enabled")
+	}
+	if metadata.AgentImageRunner != `["self-hosted","linux"]` {
+		t.Fatalf("Expected serialized array runner identifier, got: %q", metadata.AgentImageRunner)
+	}
+
+	if manifestLine == "" {
+		t.Fatal("Could not find gh-aw-manifest in lock file")
+	}
+	if strings.Contains(manifestLine, "\n") {
+		t.Fatal("Expected gh-aw-manifest payload to remain a single-line JSON string")
+	}
+	var manifest map[string]any
+	if err := json.Unmarshal([]byte(manifestLine), &manifest); err != nil {
+		t.Fatalf("Failed to parse gh-aw-manifest JSON: %v", err)
+	}
+	if _, exists := manifest["engine_versions"]; exists {
+		t.Fatal("gh-aw-manifest must not duplicate engine_versions metadata")
+	}
+	if _, exists := manifest["agent_image_runner"]; exists {
+		t.Fatal("gh-aw-manifest must not duplicate agent_image_runner metadata")
 	}
 }

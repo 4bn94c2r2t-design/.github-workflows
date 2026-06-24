@@ -1,11 +1,14 @@
 package parser
 
 import (
+	"errors"
 	"fmt"
 	"maps"
+	"strings"
 
 	"github.com/github/gh-aw/pkg/constants"
 	"github.com/github/gh-aw/pkg/logger"
+	"github.com/github/gh-aw/pkg/setutil"
 )
 
 var schemaValidationLog = logger.New("parser:schema_validation")
@@ -13,11 +16,32 @@ var schemaValidationLog = logger.New("parser:schema_validation")
 // sharedWorkflowForbiddenFields is a map for O(1) lookup of forbidden fields in shared workflows
 var sharedWorkflowForbiddenFields = buildForbiddenFieldsMap()
 
+var sharedWorkflowAllowedOnFieldList = []string{
+	"skip-if-match",
+	"skip-if-no-match",
+	"skip-roles",
+	"skip-bots",
+	"github-token",
+	"github-app",
+}
+
+var sharedWorkflowAllowedOnFields = map[string]struct{}{
+	"skip-if-match":    {},
+	"skip-if-no-match": {},
+	"skip-roles":       {},
+	"skip-bots":        {},
+	"github-token":     {},
+	"github-app":       {},
+}
+
 // buildForbiddenFieldsMap converts the SharedWorkflowForbiddenFields slice to a map for efficient lookup
-func buildForbiddenFieldsMap() map[string]bool {
-	forbiddenMap := make(map[string]bool)
+func buildForbiddenFieldsMap() map[string]struct {
+} {
+	forbiddenMap := make(map[string]struct {
+	})
 	for _, field := range constants.SharedWorkflowForbiddenFields {
-		forbiddenMap[field] = true
+		forbiddenMap[field] = struct {
+		}{}
 	}
 	return forbiddenMap
 }
@@ -28,7 +52,13 @@ func validateSharedWorkflowFields(frontmatter map[string]any) error {
 	var forbiddenFound []string
 
 	for key := range frontmatter {
-		if sharedWorkflowForbiddenFields[key] {
+		if key == "on" {
+			if err := validateSharedWorkflowOnField(frontmatter["on"]); err != nil {
+				return err
+			}
+			continue
+		}
+		if setutil.Contains(sharedWorkflowForbiddenFields, key) {
 			forbiddenFound = append(forbiddenFound, key)
 		}
 	}
@@ -39,6 +69,34 @@ func validateSharedWorkflowFields(frontmatter map[string]any) error {
 			return fmt.Errorf("field '%s' cannot be used in shared workflows (only allowed in main workflows with 'on' trigger)", forbiddenFound[0])
 		}
 		return fmt.Errorf("fields %v cannot be used in shared workflows (only allowed in main workflows with 'on' trigger)", forbiddenFound)
+	}
+
+	return nil
+}
+
+// validateSharedWorkflowOnField validates on: usage in shared workflows.
+// Shared workflows may use on: only for import-safe activation fields.
+func validateSharedWorkflowOnField(onValue any) error {
+	onMap, ok := onValue.(map[string]any)
+	if !ok {
+		return errors.New("field 'on' cannot be used in shared workflows (only import-safe on fields are allowed)")
+	}
+
+	var disallowed []string
+	for key := range onMap {
+		if _, ok := sharedWorkflowAllowedOnFields[key]; !ok {
+			disallowed = append(disallowed, key)
+		}
+	}
+
+	schemaValidationLog.Printf("Validating shared workflow 'on' field: %d key(s), %d disallowed", len(onMap), len(disallowed))
+
+	if len(disallowed) > 0 {
+		return fmt.Errorf(
+			"field 'on' in shared workflows can only include import-safe fields (%s); found unsupported keys: %s",
+			strings.Join(sharedWorkflowAllowedOnFieldList, ", "),
+			strings.Join(disallowed, ", "),
+		)
 	}
 
 	return nil
@@ -76,6 +134,14 @@ func ValidateMainWorkflowFrontmatterWithSchemaAndLocation(frontmatter map[string
 // ValidateIncludedFileFrontmatterWithSchemaAndLocation validates included file frontmatter with file location info
 func ValidateIncludedFileFrontmatterWithSchemaAndLocation(frontmatter map[string]any, filePath string) error {
 	schemaValidationLog.Printf("Validating included file frontmatter: file=%s, fields=%d", filePath, len(frontmatter))
+
+	// Custom agent files (.github/agents/*.md) follow the Copilot agent format,
+	// which differs from the gh-aw workflow schema. Skip schema validation for them.
+	if isCustomAgentFile(filePath) {
+		schemaValidationLog.Printf("Skipping schema validation for custom agent file: %s", filePath)
+		return nil
+	}
+
 	// Filter out ignored fields before validation
 	filtered := filterIgnoredFields(frontmatter)
 
@@ -99,4 +165,18 @@ func ValidateIncludedFileFrontmatterWithSchemaAndLocation(frontmatter map[string
 	return validateEngineSpecificRules(filtered)
 }
 
-// ValidateMCPConfigWithSchema validates MCP configuration using JSON schema
+// ValidateMCPConfigWithSchema validates MCP configuration using JSON schema.
+// The caller is responsible for passing only the fields defined in the MCP
+// config schema; additional tool-specific fields (e.g. auth, proxy-args)
+// must be stripped before calling this function because the schema uses
+// additionalProperties: false.
+func ValidateMCPConfigWithSchema(mcpConfig map[string]any) error {
+	schemaValidationLog.Printf("Validating MCP configuration against JSON schema: %d fields", len(mcpConfig))
+	return validateWithSchema(mcpConfig, mcpConfigSchema, "MCP configuration")
+}
+
+// ValidateRepositoryPackageManifestWithSchemaAndLocation validates an aw.yml repository package manifest.
+func ValidateRepositoryPackageManifestWithSchemaAndLocation(manifest map[string]any, filePath string) error {
+	schemaValidationLog.Printf("Validating repository package manifest: file=%s, fields=%d", filePath, len(manifest))
+	return validateWithSchemaAndLocation(manifest, awManifestSchema, "Agentic Workflow manifest", filePath)
+}

@@ -12,16 +12,25 @@ import (
 // execCmdFunc is the type for the command execution function passed to tool registrations.
 type execCmdFunc func(ctx context.Context, args ...string) *exec.Cmd
 
+// MCP tool handlers in this package return (*mcp.CallToolResult, any, error).
+// The second return value is a reserved SDK extension slot and must be nil for now.
+
 // createMCPServer creates and configures the MCP server with all tools
-func createMCPServer(cmdPath string, actor string, validateActor bool) *mcp.Server {
+func createMCPServer(cmdPath string, actor string, validateActor bool, manifestCacheFile string, env []string) *mcp.Server {
 	// Helper function to execute command with proper path
 	execCmd := func(ctx context.Context, args ...string) *exec.Cmd {
+		var cmd *exec.Cmd
 		if cmdPath != "" {
 			// Use custom command path
-			return exec.CommandContext(ctx, cmdPath, args...)
+			cmd = exec.CommandContext(ctx, cmdPath, args...)
+		} else {
+			// Use default gh aw command with proper token handling
+			cmd = workflow.ExecGHContext(ctx, append([]string{"aw"}, args...)...)
 		}
-		// Use default gh aw command with proper token handling
-		return workflow.ExecGHContext(ctx, append([]string{"aw"}, args...)...)
+		if env != nil {
+			cmd.Env = append([]string(nil), env...)
+		}
+		return cmd
 	}
 
 	// Log actor and validation settings
@@ -56,7 +65,7 @@ func createMCPServer(cmdPath string, actor string, validateActor bool) *mcp.Serv
 	// Register read-only tools
 	registerStatusTool(server)
 
-	if err := registerCompileTool(server, execCmd); err != nil {
+	if err := registerCompileTool(server, execCmd, manifestCacheFile); err != nil {
 		return server
 	}
 
@@ -69,13 +78,22 @@ func createMCPServer(cmdPath string, actor string, validateActor bool) *mcp.Serv
 		return server
 	}
 
+	if err := registerAuditDiffTool(server, execCmd, actor, validateActor); err != nil {
+		return server
+	}
+
 	// Register remaining read-only tools
+	registerChecksTool(server)
 	registerMCPInspectTool(server, execCmd)
 
 	// Register workflow management tools
 	registerAddTool(server, execCmd)
 	registerUpdateTool(server, execCmd)
 	registerFixTool(server, execCmd)
+
+	// Add receiving middleware to transform raw JSON-schema "additional properties"
+	// validation errors into helpful messages with "Did you mean?" suggestions.
+	server.AddReceivingMiddleware(argumentValidationMiddleware(mcpToolParams()))
 
 	return server
 }

@@ -10,7 +10,7 @@ import (
 )
 
 func TestSandboxAgentMandatory(t *testing.T) {
-	t.Run("sandbox.agent: false is accepted and disables agent sandbox", func(t *testing.T) {
+	t.Run("sandbox.agent: false with feature flag is accepted and disables agent sandbox", func(t *testing.T) {
 		// Create temp directory for test workflows
 		workflowsDir := t.TempDir()
 
@@ -20,13 +20,15 @@ network:
   allowed:
     - defaults
     - github.com
+features:
+  dangerously-disable-sandbox-agent: "controlled environment with no internet access"
 sandbox:
   agent: false
 strict: false
 on: workflow_dispatch
 ---
 
-Test workflow to verify sandbox.agent: false is accepted and disables agent sandbox.
+Test workflow to verify sandbox.agent: false is accepted when the feature flag is set.
 `
 
 		workflowPath := filepath.Join(workflowsDir, "test-agent-false.md")
@@ -35,13 +37,13 @@ Test workflow to verify sandbox.agent: false is accepted and disables agent sand
 			t.Fatalf("Failed to write workflow file: %v", err)
 		}
 
-		// Compile the workflow
+		// Compile the workflow (validation runs unconditionally; validateSandboxConfig
+		// is not gated by skipValidation, so this exercises the feature-flag check)
 		compiler := NewCompiler()
-		compiler.SetSkipValidation(true)
 
-		// Should succeed in non-strict mode
+		// Should succeed when the feature flag is set
 		if err := compiler.CompileWorkflow(workflowPath); err != nil {
-			t.Fatalf("Expected compilation to succeed with sandbox.agent: false in non-strict mode, but got error: %v", err)
+			t.Fatalf("Expected compilation to succeed with sandbox.agent: false and feature flag, but got error: %v", err)
 		}
 
 		// Read the compiled workflow
@@ -157,8 +159,117 @@ Test workflow to verify default sandbox.agent behavior (awf).
 	})
 }
 
-func TestNetworkFirewallDeprecationWarning(t *testing.T) {
-	t.Run("network.firewall compiles successfully (deprecated)", func(t *testing.T) {
+func TestSandboxAgentFalseRequiresFeatureFlag(t *testing.T) {
+	t.Run("sandbox.agent: false without feature flag is rejected", func(t *testing.T) {
+		workflowsDir := t.TempDir()
+
+		markdown := `---
+engine: copilot
+network:
+  allowed:
+    - defaults
+    - github.com
+sandbox:
+  agent: false
+strict: false
+on: workflow_dispatch
+---
+
+Test workflow to verify sandbox.agent: false is rejected without the feature flag.
+`
+
+		workflowPath := filepath.Join(workflowsDir, "test-agent-false-no-flag.md")
+		err := os.WriteFile(workflowPath, []byte(markdown), 0644)
+		if err != nil {
+			t.Fatalf("Failed to write workflow file: %v", err)
+		}
+
+		compiler := NewCompiler()
+
+		err = compiler.CompileWorkflow(workflowPath)
+		if err == nil {
+			t.Fatal("Expected compilation to fail when sandbox.agent: false without feature flag, but got nil error")
+		}
+		if !strings.Contains(err.Error(), "dangerously-disable-sandbox-agent") {
+			t.Fatalf("Expected error to reference 'dangerously-disable-sandbox-agent', got: %v", err)
+		}
+	})
+
+	t.Run("sandbox.agent: false with short justification is rejected", func(t *testing.T) {
+		workflowsDir := t.TempDir()
+
+		markdown := `---
+engine: copilot
+network:
+  allowed:
+    - defaults
+    - github.com
+features:
+  dangerously-disable-sandbox-agent: "too short"
+sandbox:
+  agent: false
+strict: false
+on: workflow_dispatch
+---
+
+Test workflow to verify sandbox.agent: false is rejected when feature justification is too short.
+`
+
+		workflowPath := filepath.Join(workflowsDir, "test-agent-false-short-flag.md")
+		err := os.WriteFile(workflowPath, []byte(markdown), 0644)
+		if err != nil {
+			t.Fatalf("Failed to write workflow file: %v", err)
+		}
+
+		compiler := NewCompiler()
+		err = compiler.CompileWorkflow(workflowPath)
+		if err == nil {
+			t.Fatal("Expected compilation to fail when justification is too short, but got nil error")
+		}
+		if !strings.Contains(err.Error(), "at least 20 characters") {
+			t.Fatalf("Expected error to mention minimum length, got: %v", err)
+		}
+	})
+
+	t.Run("sandbox.agent: false with expression justification is rejected", func(t *testing.T) {
+		workflowsDir := t.TempDir()
+
+		markdown := `---
+engine: copilot
+network:
+  allowed:
+    - defaults
+    - github.com
+features:
+  dangerously-disable-sandbox-agent: "${{ inputs.reason }}"
+sandbox:
+  agent: false
+strict: false
+on: workflow_dispatch
+---
+
+Test workflow to verify sandbox.agent: false is rejected when feature uses an expression.
+`
+
+		workflowPath := filepath.Join(workflowsDir, "test-agent-false-expression-flag.md")
+		err := os.WriteFile(workflowPath, []byte(markdown), 0644)
+		if err != nil {
+			t.Fatalf("Failed to write workflow file: %v", err)
+		}
+
+		compiler := NewCompiler()
+		err = compiler.CompileWorkflow(workflowPath)
+		if err == nil {
+			t.Fatal("Expected compilation to fail when justification uses an expression, but got nil error")
+		}
+		if !strings.Contains(err.Error(), "expressions") {
+			t.Fatalf("Expected error to mention expressions are not allowed, got: %v", err)
+		}
+	})
+}
+
+func TestNetworkFirewallFrontmatterRejected(t *testing.T) {
+	t.Run("network.firewall is rejected by schema", func(t *testing.T) {
 		// Create temp directory for test workflows
 		workflowsDir := t.TempDir()
 
@@ -172,7 +283,7 @@ strict: false
 on: workflow_dispatch
 ---
 
-Test workflow to verify network.firewall still works (deprecated).
+		Test workflow to verify network.firewall is rejected.
 `
 
 		workflowPath := filepath.Join(workflowsDir, "test-firewall-deprecated.md")
@@ -181,13 +292,14 @@ Test workflow to verify network.firewall still works (deprecated).
 			t.Fatalf("Failed to write workflow file: %v", err)
 		}
 
-		// Compile the workflow
 		compiler := NewCompiler()
-		compiler.SetSkipValidation(true)
 
-		// The compilation should succeed (deprecated fields should still work)
-		if err := compiler.CompileWorkflow(workflowPath); err != nil {
-			t.Fatalf("Compilation failed: %v", err)
+		err = compiler.CompileWorkflow(workflowPath)
+		if err == nil {
+			t.Fatal("Expected compilation to fail for deprecated network.firewall frontmatter, but got nil error")
+		}
+		if !strings.Contains(err.Error(), "firewall") {
+			t.Fatalf("Expected error to reference firewall field, got: %v", err)
 		}
 	})
 }

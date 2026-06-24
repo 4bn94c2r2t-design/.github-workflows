@@ -5,9 +5,11 @@ package parser
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // TestComputeImportRelPath verifies that computeImportRelPath produces the correct
@@ -199,4 +201,501 @@ imports:
 	assert.NotEmpty(t, importsResult.MergedJobs, "MergedJobs should be populated from shared .md import")
 	assert.Contains(t, importsResult.MergedJobs, "apm", "MergedJobs should contain the 'apm' job")
 	assert.Contains(t, importsResult.MergedJobs, "ubuntu-slim", "MergedJobs should contain the job runner")
+}
+
+// TestEnvFieldExtractedFromMdImport verifies that env: in a shared .md workflow's
+// frontmatter is captured into ImportsResult.MergedEnv and merged correctly.
+func TestEnvFieldExtractedFromMdImport(t *testing.T) {
+	tmpDir := t.TempDir()
+
+	// Create a shared .md workflow with an env: section
+	sharedContent := `---
+env:
+  TARGET_REPOSITORY: owner/repo
+  SHARED_VAR: shared-value
+---
+
+# Shared workflow with env vars
+`
+	sharedDir := filepath.Join(tmpDir, "shared")
+	require.NoError(t, os.MkdirAll(sharedDir, 0755), "Failed to create shared dir")
+	require.NoError(t, os.WriteFile(filepath.Join(sharedDir, "target.md"), []byte(sharedContent), 0644), "Failed to write shared file")
+
+	// Create a main .md workflow that imports the shared workflow
+	mainContent := `---
+name: Main Workflow
+on: issue_comment
+imports:
+  - shared/target.md
+---
+
+# Main Workflow
+`
+	result, err := ExtractFrontmatterFromContent(mainContent)
+	require.NoError(t, err, "ExtractFrontmatterFromContent should succeed")
+
+	importsResult, err := ProcessImportsFromFrontmatterWithSource(result.Frontmatter, tmpDir, nil, "", "")
+	require.NoError(t, err, "ProcessImportsFromFrontmatterWithSource should succeed")
+
+	assert.NotEmpty(t, importsResult.MergedEnv, "MergedEnv should be populated from shared .md import")
+	assert.Contains(t, importsResult.MergedEnv, "TARGET_REPOSITORY", "MergedEnv should contain TARGET_REPOSITORY")
+	assert.Contains(t, importsResult.MergedEnv, "owner/repo", "MergedEnv should contain the repository value")
+	assert.Contains(t, importsResult.MergedEnv, "SHARED_VAR", "MergedEnv should contain SHARED_VAR")
+	assert.Equal(t, "shared/target.md", importsResult.MergedEnvSources["TARGET_REPOSITORY"], "MergedEnvSources should track the import path for TARGET_REPOSITORY")
+	assert.Equal(t, "shared/target.md", importsResult.MergedEnvSources["SHARED_VAR"], "MergedEnvSources should track the import path for SHARED_VAR")
+}
+
+// TestEnvFieldConflictBetweenImports verifies that defining the same env var in two different
+// imports produces a compilation error.
+func TestEnvFieldConflictBetweenImports(t *testing.T) {
+	tmpDir := t.TempDir()
+
+	sharedDir := filepath.Join(tmpDir, "shared")
+	require.NoError(t, os.MkdirAll(sharedDir, 0755), "Failed to create shared dir")
+
+	// First import defines SHARED_KEY
+	require.NoError(t, os.WriteFile(filepath.Join(sharedDir, "first.md"), []byte(`---
+env:
+  SHARED_KEY: value-from-first
+---
+
+# First shared workflow
+`), 0644))
+
+	// Second import also defines SHARED_KEY (conflict)
+	require.NoError(t, os.WriteFile(filepath.Join(sharedDir, "second.md"), []byte(`---
+env:
+  SHARED_KEY: value-from-second
+---
+
+# Second shared workflow
+`), 0644))
+
+	mainContent := `---
+name: Main Workflow
+on: issue_comment
+imports:
+  - shared/first.md
+  - shared/second.md
+---
+
+# Main Workflow
+`
+	result, err := ExtractFrontmatterFromContent(mainContent)
+	require.NoError(t, err, "ExtractFrontmatterFromContent should succeed")
+
+	_, err = ProcessImportsFromFrontmatterWithSource(result.Frontmatter, tmpDir, nil, "", "")
+	require.Error(t, err, "Should error when two imports define the same env var")
+	assert.Contains(t, err.Error(), "SHARED_KEY", "Error should mention the conflicting variable name")
+}
+
+// TestExtractAllImportFields_BuiltinCacheHit verifies that extractAllImportFields uses the
+// process-level builtin frontmatter cache for builtin files without inputs.
+func TestExtractAllImportFields_BuiltinCacheHit(t *testing.T) {
+	builtinPath := BuiltinPathPrefix + "test/cache-hit.md"
+	content := []byte(`---
+tools:
+  bash: ["echo"]
+engine: claude
+---
+
+# Cache Hit Test
+`)
+
+	// Register the builtin virtual file
+	RegisterBuiltinVirtualFile(builtinPath, content)
+
+	// Warm the cache by parsing once
+	cachedResult, err := ExtractFrontmatterFromBuiltinFile(builtinPath, content)
+	require.NoError(t, err, "should parse builtin file without error")
+	assert.NotNil(t, cachedResult, "cached result should not be nil")
+
+	// Verify the cache is populated
+	cached, ok := GetBuiltinFrontmatterCache(builtinPath)
+	assert.True(t, ok, "builtin cache should have an entry for the path")
+	assert.Equal(t, cachedResult, cached, "cached result should match")
+
+	// Call extractAllImportFields with no inputs — should hit the cache
+	acc := newImportAccumulator()
+	item := importQueueItem{
+		fullPath:    builtinPath,
+		importPath:  "test/cache-hit.md",
+		sectionName: "",
+		inputs:      nil,
+	}
+	visited := map[string]struct{}{builtinPath: {}}
+
+	err = acc.extractAllImportFields(content, item, visited)
+	require.NoError(t, err, "extractAllImportFields should succeed for builtin file without inputs")
+
+	// Verify engine was extracted from the cached frontmatter
+	assert.NotEmpty(t, acc.engines, "engines should be populated from cached builtin file")
+	assert.Contains(t, acc.engines[0], "claude", "engine should be 'claude' from the builtin file")
+}
+
+// TestExtractAllImportFields_BuiltinWithInputsBypassesCache verifies that builtin files
+// with inputs bypass the cache and use the substituted content.
+func TestExtractAllImportFields_BuiltinWithInputsBypassesCache(t *testing.T) {
+	builtinPath := BuiltinPathPrefix + "test/cache-bypass.md"
+	content := []byte(`---
+tools:
+  bash: ["echo"]
+engine: copilot
+---
+
+# Cache Bypass Test
+`)
+
+	// Register the builtin virtual file
+	RegisterBuiltinVirtualFile(builtinPath, content)
+
+	// Warm the cache
+	_, err := ExtractFrontmatterFromBuiltinFile(builtinPath, content)
+	require.NoError(t, err, "should parse builtin file without error")
+
+	// Call extractAllImportFields WITH inputs — should bypass the cache
+	acc := newImportAccumulator()
+	item := importQueueItem{
+		fullPath:    builtinPath,
+		importPath:  "test/cache-bypass.md",
+		sectionName: "",
+		inputs:      map[string]any{"key": "value"},
+	}
+	visited := map[string]struct{}{builtinPath: {}}
+
+	err = acc.extractAllImportFields(content, item, visited)
+	require.NoError(t, err, "extractAllImportFields should succeed for builtin file with inputs")
+
+	// Verify engine was still extracted (from direct parse, not cache)
+	assert.NotEmpty(t, acc.engines, "engines should be populated even when bypassing cache")
+	assert.Contains(t, acc.engines[0], "copilot", "engine should be 'copilot' from the builtin file")
+}
+
+func TestValidateImportInputType_Number(t *testing.T) {
+	t.Parallel()
+
+	paramDef := map[string]any{"type": "number"}
+	importPath := "shared/sample.md"
+
+	t.Run("accepts numeric values", func(t *testing.T) {
+		t.Parallel()
+
+		testCases := []any{
+			0,
+			1,
+			int64(2),
+			uint(3),
+			float64(4.5),
+		}
+
+		for _, testValue := range testCases {
+			err := validateImportInputType("retries", testValue, "number", paramDef, importPath)
+			require.NoError(t, err, "expected %T to be accepted as number", testValue)
+		}
+	})
+
+	t.Run("rejects non-numeric values", func(t *testing.T) {
+		t.Parallel()
+
+		err := validateImportInputType("retries", "3", "number", paramDef, importPath)
+		require.Error(t, err, "string value should be rejected for number type")
+		assert.Contains(t, err.Error(), "must be a number", "error should explain expected type")
+	})
+}
+
+// TestExtractOTLPEndpointsFromObsMap verifies that all three endpoint forms
+// (string, object, array) are correctly extracted from a raw observability map.
+func TestExtractOTLPEndpointsFromObsMap(t *testing.T) {
+	tests := []struct {
+		name string
+		obs  map[string]any
+		want []observabilityImportEndpoint
+	}{
+		{
+			name: "nil map returns nil",
+			obs:  nil,
+			want: nil,
+		},
+		{
+			name: "empty map returns nil",
+			obs:  map[string]any{},
+			want: nil,
+		},
+		{
+			name: "missing otlp key returns nil",
+			obs:  map[string]any{"other": "value"},
+			want: nil,
+		},
+		{
+			name: "string form without headers",
+			obs: map[string]any{
+				"otlp": map[string]any{
+					"endpoint": "https://traces.example.com:4317",
+				},
+			},
+			want: []observabilityImportEndpoint{
+				{URL: "https://traces.example.com:4317"},
+			},
+		},
+		{
+			name: "string form with string headers (backward-compat)",
+			obs: map[string]any{
+				"otlp": map[string]any{
+					"endpoint": "https://traces.example.com:4317",
+					"headers":  "Authorization=Bearer tok",
+				},
+			},
+			want: []observabilityImportEndpoint{
+				{URL: "https://traces.example.com:4317", Headers: "Authorization=Bearer tok"},
+			},
+		},
+		{
+			name: "string form with map headers",
+			obs: map[string]any{
+				"otlp": map[string]any{
+					"endpoint": "https://traces.example.com:4317",
+					"headers":  map[string]any{"Authorization": "Bearer tok"},
+				},
+			},
+			want: []observabilityImportEndpoint{
+				{URL: "https://traces.example.com:4317", Headers: map[string]any{"Authorization": "Bearer tok"}},
+			},
+		},
+		{
+			name: "object form",
+			obs: map[string]any{
+				"otlp": map[string]any{
+					"endpoint": map[string]any{
+						"url":     "https://traces.example.com:4317",
+						"headers": map[string]any{"X-API-Key": "key1"},
+					},
+				},
+			},
+			want: []observabilityImportEndpoint{
+				{URL: "https://traces.example.com:4317", Headers: map[string]any{"X-API-Key": "key1"}},
+			},
+		},
+		{
+			name: "object form without headers",
+			obs: map[string]any{
+				"otlp": map[string]any{
+					"endpoint": map[string]any{"url": "https://traces.example.com:4317"},
+				},
+			},
+			want: []observabilityImportEndpoint{
+				{URL: "https://traces.example.com:4317"},
+			},
+		},
+		{
+			name: "array form with multiple endpoints",
+			obs: map[string]any{
+				"otlp": map[string]any{
+					"endpoint": []any{
+						map[string]any{"url": "https://primary.example.com:4317"},
+						map[string]any{"url": "https://secondary.example.com:4317", "headers": map[string]any{"X-Key": "v"}},
+					},
+				},
+			},
+			want: []observabilityImportEndpoint{
+				{URL: "https://primary.example.com:4317"},
+				{URL: "https://secondary.example.com:4317", Headers: map[string]any{"X-Key": "v"}},
+			},
+		},
+		{
+			name: "array form skips entries with empty URL",
+			obs: map[string]any{
+				"otlp": map[string]any{
+					"endpoint": []any{
+						map[string]any{"url": ""},
+						map[string]any{"url": "https://valid.example.com:4317"},
+					},
+				},
+			},
+			want: []observabilityImportEndpoint{
+				{URL: "https://valid.example.com:4317"},
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := extractOTLPEndpointsFromObsMap(tt.obs)
+			assert.Equal(t, tt.want, got, "extractOTLPEndpointsFromObsMap")
+		})
+	}
+}
+
+// TestMergeObservabilityConfigs verifies that multiple observability JSON blobs are
+// merged into a single config with all OTLP endpoints in array form, with deduplication.
+func TestMergeObservabilityConfigs(t *testing.T) {
+	t.Run("empty slice returns empty string", func(t *testing.T) {
+		got := mergeObservabilityConfigs(nil)
+		assert.Empty(t, got, "nil configs should return empty string")
+
+		got = mergeObservabilityConfigs([]string{})
+		assert.Empty(t, got, "empty configs should return empty string")
+	})
+
+	t.Run("single import with string endpoint", func(t *testing.T) {
+		configs := []string{`{"otlp":{"endpoint":"https://traces.example.com:4317"}}`}
+		got := mergeObservabilityConfigs(configs)
+		require.NotEmpty(t, got, "should produce non-empty result")
+		assert.Contains(t, got, `"https://traces.example.com:4317"`, "should include the endpoint URL")
+	})
+
+	t.Run("two imports with distinct string endpoints", func(t *testing.T) {
+		configs := []string{
+			`{"otlp":{"endpoint":"https://primary.example.com:4317"}}`,
+			`{"otlp":{"endpoint":"https://secondary.example.com:4317"}}`,
+		}
+		got := mergeObservabilityConfigs(configs)
+		require.NotEmpty(t, got, "should produce merged result")
+		assert.Contains(t, got, "primary.example.com", "should include first endpoint")
+		assert.Contains(t, got, "secondary.example.com", "should include second endpoint")
+	})
+
+	t.Run("two imports with same URL deduplicates", func(t *testing.T) {
+		configs := []string{
+			`{"otlp":{"endpoint":"https://traces.example.com:4317"}}`,
+			`{"otlp":{"endpoint":"https://traces.example.com:4317"}}`,
+		}
+		got := mergeObservabilityConfigs(configs)
+		require.NotEmpty(t, got, "should produce merged result")
+		// The URL should appear only once in the output
+		count := strings.Count(got, "traces.example.com")
+		assert.Equal(t, 1, count, "duplicate URL should appear only once")
+	})
+
+	t.Run("mix of string and object notation", func(t *testing.T) {
+		configs := []string{
+			`{"otlp":{"endpoint":"https://primary.example.com:4317"}}`,
+			`{"otlp":{"endpoint":{"url":"https://secondary.example.com:4317","headers":{"X-Key":"val"}}}}`,
+		}
+		got := mergeObservabilityConfigs(configs)
+		require.NotEmpty(t, got, "should produce merged result")
+		assert.Contains(t, got, "primary.example.com", "should include first endpoint (string form)")
+		assert.Contains(t, got, "secondary.example.com", "should include second endpoint (object form)")
+		assert.Contains(t, got, "X-Key", "should preserve headers from object form")
+	})
+
+	t.Run("import with array notation contributes all endpoints", func(t *testing.T) {
+		configs := []string{
+			`{"otlp":{"endpoint":[{"url":"https://a.example.com:4317"},{"url":"https://b.example.com:4317"}]}}`,
+		}
+		got := mergeObservabilityConfigs(configs)
+		require.NotEmpty(t, got, "should produce merged result")
+		assert.Contains(t, got, "a.example.com", "should include first array endpoint")
+		assert.Contains(t, got, "b.example.com", "should include second array endpoint")
+	})
+
+	t.Run("three imports with mixed notation and overlap deduplicates correctly", func(t *testing.T) {
+		configs := []string{
+			// import 1: string form
+			`{"otlp":{"endpoint":"https://a.example.com:4317"}}`,
+			// import 2: array with one duplicate and one new
+			`{"otlp":{"endpoint":[{"url":"https://a.example.com:4317"},{"url":"https://b.example.com:4317"}]}}`,
+			// import 3: object form with new endpoint
+			`{"otlp":{"endpoint":{"url":"https://c.example.com:4317"}}}`,
+		}
+		got := mergeObservabilityConfigs(configs)
+		require.NotEmpty(t, got, "should produce merged result")
+
+		countA := strings.Count(got, "a.example.com")
+		assert.Equal(t, 1, countA, "a.example.com should appear exactly once (dedup)")
+		assert.Contains(t, got, "b.example.com", "should include b.example.com")
+		assert.Contains(t, got, "c.example.com", "should include c.example.com")
+	})
+
+	t.Run("headers preserved in original format (map not string)", func(t *testing.T) {
+		configs := []string{
+			`{"otlp":{"endpoint":{"url":"https://traces.example.com","headers":{"Authorization":"Bearer tok"}}}}`,
+		}
+		got := mergeObservabilityConfigs(configs)
+		require.NotEmpty(t, got, "should produce merged result")
+		assert.Contains(t, got, "Authorization", "should preserve header key")
+		assert.Contains(t, got, "Bearer tok", "should preserve header value")
+	})
+
+	t.Run("invalid JSON blob is skipped", func(t *testing.T) {
+		configs := []string{
+			`not-valid-json`,
+			`{"otlp":{"endpoint":"https://valid.example.com:4317"}}`,
+		}
+		got := mergeObservabilityConfigs(configs)
+		require.NotEmpty(t, got, "valid config should still produce output")
+		assert.Contains(t, got, "valid.example.com", "should include valid endpoint")
+	})
+
+	t.Run("config with no endpoints returns empty string", func(t *testing.T) {
+		configs := []string{`{"otlp":{}}`}
+		got := mergeObservabilityConfigs(configs)
+		assert.Empty(t, got, "config without endpoints should return empty string")
+	})
+
+	t.Run("github-app config is preserved even when no endpoints are set", func(t *testing.T) {
+		configs := []string{`{"otlp":{"github-app":{"app-id":"${{ vars.APP_ID }}","private-key":"${{ secrets.APP_PRIVATE_KEY }}"}}}`}
+		got := mergeObservabilityConfigs(configs)
+		require.NotEmpty(t, got, "github-app-only config should still produce merged observability")
+		assert.Contains(t, got, `"github-app"`, "should include github-app block")
+		assert.Contains(t, got, `"app-id":"${{ vars.APP_ID }}"`, "should preserve app-id")
+		assert.Contains(t, got, `"private-key":"${{ secrets.APP_PRIVATE_KEY }}"`, "should preserve private-key")
+	})
+}
+
+func TestExtractConfigFields_FirstWinsAndAccumulates(t *testing.T) {
+	acc := newImportAccumulator()
+
+	first := map[string]any{
+		"max-turns":             10,
+		"max-tool-denials":      5,
+		"max-runs":              3,
+		"max-turn-cache-misses": 4,
+		"max-ai-credits":        1234,
+		"max-daily-ai-credits":  4096,
+		"mcp-servers":           map[string]any{"server-a": map[string]any{"url": "https://a.example.com"}},
+		"safe-outputs":          map[string]any{"enabled": true},
+		"mcp-scripts":           map[string]any{"setup": "echo first"},
+		"runtimes":              map[string]any{"node": map[string]any{"version": "20"}},
+		"network":               map[string]any{"allow": []any{"github.com"}},
+		"permissions":           map[string]any{"contents": "read"},
+		"secret-masking":        map[string]any{"enabled": true},
+	}
+	second := map[string]any{
+		"max-turns":             99,
+		"max-tool-denials":      11,
+		"max-runs":              88,
+		"max-turn-cache-misses": 99,
+		"max-ai-credits":        55,
+		"max-daily-ai-credits":  66,
+		"mcp-servers":           map[string]any{"server-b": map[string]any{"url": "https://b.example.com"}},
+		"safe-outputs":          map[string]any{"mode": "strict"},
+		"mcp-scripts":           map[string]any{"teardown": "echo second"},
+		"runtimes":              map[string]any{"python": map[string]any{"version": "3.12"}},
+		"network":               map[string]any{"allow": []any{"api.github.com"}},
+		"permissions":           map[string]any{"issues": "write"},
+		"secret-masking":        map[string]any{"log-mask": true},
+	}
+
+	acc.extractConfigFields(first, "first.md")
+	acc.extractConfigFields(second, "second.md")
+
+	assert.Equal(t, "10", acc.mergedMaxTurns, "max-turns should be first-wins")
+	assert.Equal(t, "5", acc.mergedMaxToolDenials, "max-tool-denials should be first-wins")
+	assert.Equal(t, "3", acc.mergedMaxRuns, "max-runs should be first-wins")
+	assert.Equal(t, "4", acc.mergedMaxTurnCacheMisses, "max-turn-cache-misses should be first-wins")
+	assert.Equal(t, "1234", acc.mergedMaxAICredits, "max-ai-credits should be first-wins")
+	assert.Equal(t, "4096", acc.mergedMaxDailyAICredits, "max-daily-ai-credits should be first-wins")
+
+	assert.Len(t, acc.safeOutputs, 2, "safe-outputs should accumulate across imports")
+	assert.Len(t, acc.mcpScripts, 2, "mcp-scripts should accumulate across imports")
+	assert.Contains(t, acc.mcpServersBuilder.String(), "server-a")
+	assert.Contains(t, acc.mcpServersBuilder.String(), "server-b")
+	assert.Contains(t, acc.runtimesBuilder.String(), "node")
+	assert.Contains(t, acc.runtimesBuilder.String(), "python")
+	assert.Contains(t, acc.networkBuilder.String(), "github.com")
+	assert.Contains(t, acc.networkBuilder.String(), "api.github.com")
+	assert.Contains(t, acc.permissionsBuilder.String(), "contents")
+	assert.Contains(t, acc.permissionsBuilder.String(), "issues")
+	assert.Contains(t, acc.secretMaskingBuilder.String(), "enabled")
+	assert.Contains(t, acc.secretMaskingBuilder.String(), "log-mask")
 }

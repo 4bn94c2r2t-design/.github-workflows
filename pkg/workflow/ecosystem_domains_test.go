@@ -198,9 +198,9 @@ func TestEcosystemDomainExpansion(t *testing.T) {
 		}
 	})
 
-	t.Run("python ecosystem includes Rust FFI domains for native packages", func(t *testing.T) {
+	t.Run("python-native ecosystem includes Rust FFI domains for native packages", func(t *testing.T) {
 		permissions := &NetworkPermissions{
-			Allowed: []string{"python"},
+			Allowed: []string{"python-native"},
 		}
 		domains := GetAllowedDomains(permissions)
 
@@ -215,7 +215,27 @@ func TestEcosystemDomainExpansion(t *testing.T) {
 		for _, expectedDomain := range expectedDomains {
 			found := slices.Contains(domains, expectedDomain)
 			if !found {
-				t.Errorf("Expected domain '%s' to be included in python ecosystem, but it was not found", expectedDomain)
+				t.Errorf("Expected domain '%s' to be included in python-native ecosystem, but it was not found", expectedDomain)
+			}
+		}
+	})
+
+	t.Run("python ecosystem does not include crates domains", func(t *testing.T) {
+		permissions := &NetworkPermissions{
+			Allowed: []string{"python"},
+		}
+		domains := GetAllowedDomains(permissions)
+
+		cratesDomains := []string{
+			"crates.io",
+			"index.crates.io",
+			"static.crates.io",
+		}
+
+		for _, domain := range cratesDomains {
+			found := slices.Contains(domains, domain)
+			if found {
+				t.Errorf("Expected domain '%s' to NOT be included in python ecosystem, but it was found", domain)
 			}
 		}
 	})
@@ -230,6 +250,7 @@ func TestEcosystemDomainExpansion(t *testing.T) {
 			"*.githubusercontent.com",
 			"raw.githubusercontent.com",
 			"objects.githubusercontent.com",
+			"patch-diff.githubusercontent.com",
 			"lfs.github.com",
 			"github.githubassets.com",
 		}
@@ -296,6 +317,33 @@ func TestEcosystemDomainExpansion(t *testing.T) {
 			found := slices.Contains(domains, expectedDomain)
 			if !found {
 				t.Errorf("Expected domain '%s' to be included in lua ecosystem, but it was not found", expectedDomain)
+			}
+		}
+	})
+
+	t.Run("latex ecosystem includes CTAN and TeX Live domains", func(t *testing.T) {
+		permissions := &NetworkPermissions{
+			Allowed: []string{"latex"},
+		}
+		domains := GetAllowedDomains(permissions)
+
+		expectedDomains := []string{
+			"ctan.org",
+			"mirror.ctan.org",
+			"mirrors.ctan.org",
+			"tug.org",
+			"www.tug.org",
+			"ftp.tug.org",
+			"latex-project.org",
+			"www.latex-project.org",
+			"miktex.org",
+			"packages.miktex.org",
+		}
+
+		for _, expectedDomain := range expectedDomains {
+			found := slices.Contains(domains, expectedDomain)
+			if !found {
+				t.Errorf("Expected domain '%s' to be included in latex ecosystem, but it was not found", expectedDomain)
 			}
 		}
 	})
@@ -412,8 +460,8 @@ func TestAllEcosystemDomainFunctions(t *testing.T) {
 	// Test that all ecosystem categories return non-empty slices
 	ecosystemCategories := []string{
 		"defaults", "containers", "bazel", "dotnet", "dart", "github", "go",
-		"terraform", "haskell", "java", "julia", "kotlin", "linux-distros", "lua", "node",
-		"ocaml", "perl", "php", "playwright", "python", "r", "ruby", "rust", "swift",
+		"terraform", "haskell", "java", "julia", "kotlin", "latex", "linux-distros", "lua", "node",
+		"ocaml", "perl", "php", "playwright", "python", "python-native", "r", "ruby", "rust", "swift",
 	}
 
 	for _, category := range ecosystemCategories {
@@ -437,20 +485,20 @@ func TestEcosystemDomainsUniqueness(t *testing.T) {
 	// Test that each ecosystem category returns unique domains (no duplicates)
 	ecosystemCategories := []string{
 		"defaults", "containers", "bazel", "dotnet", "dart", "github", "go",
-		"terraform", "haskell", "java", "julia", "kotlin", "linux-distros", "lua", "node",
-		"ocaml", "perl", "php", "playwright", "python", "r", "ruby", "rust", "swift",
+		"terraform", "haskell", "java", "julia", "kotlin", "latex", "linux-distros", "lua", "node",
+		"ocaml", "perl", "php", "playwright", "python", "python-native", "r", "ruby", "rust", "swift",
 	}
 
 	for _, category := range ecosystemCategories {
 		t.Run("getEcosystemDomains_"+category+"_uniqueness", func(t *testing.T) {
 			domains := getEcosystemDomains(category)
-			seen := make(map[string]bool)
+			seen := make(map[string]struct{})
 
 			for _, domain := range domains {
-				if seen[domain] {
+				if _, ok := seen[domain]; ok {
 					t.Errorf("getEcosystemDomains(%q) returned duplicate domain: %s", category, domain)
 				}
-				seen[domain] = true
+				seen[domain] = struct{}{}
 			}
 		})
 	}

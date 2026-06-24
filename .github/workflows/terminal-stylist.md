@@ -1,4 +1,6 @@
 ---
+private: true
+emoji: "💄"
 name: Terminal Stylist
 description: Analyzes and improves console output styling and formatting in the codebase
 on:
@@ -15,19 +17,22 @@ timeout-minutes: 10
 strict: true
 
 imports:
-  - uses: shared/daily-audit-discussion.md
+  - uses: shared/daily-audit-base.md
     with:
       title-prefix: "[terminal-stylist] "
       expires: 1d
   - shared/mcp/serena-go.md
-  - shared/reporting.md
 
+  - shared/otlp.md
 tools:
+  cli-proxy: true
   github:
+    mode: gh-proxy
     toolsets: [repos]
   edit:
   bash:
     - "*"
+
 
 ---
 # Terminal Stylist - Console Output Analysis
@@ -137,6 +142,28 @@ Create a discussion with:
   - Validation and accessibility improvements
   - User experience enhancements through better field types
 
+### Report Formatting Requirements
+
+- **Header Levels**: Use h3 (`###`) or lower for all headers in your report to maintain proper document hierarchy. Never use h1 (`#`) or h2 (`##`) headers — these are reserved for issue/discussion titles.
+- **Progressive Disclosure**: Wrap long sections in `<details><summary>Section Name</summary>` tags to improve readability and reduce scrolling.
+
+Example:
+
+```markdown
+<details>
+<summary><b>Full Analysis Details</b></summary>
+
+[Long detailed content here...]
+
+</details>
+```
+
+- **Recommended Structure**:
+  1. Brief summary (always visible)
+  2. Key metrics or highlights (always visible)
+  3. Detailed analysis (in `<details>` tags)
+  4. Recommendations (always visible)
+
 ## Success Criteria
 
 1. ✅ All Go source files are scanned
@@ -148,8 +175,4 @@ Create a discussion with:
 
 **Objective**: Ensure consistent, well-formatted, and accessible console output throughout the codebase using modern Charmbracelet ecosystem best practices.
 
-**Important**: If no action is needed after completing your analysis, you **MUST** call the `noop` safe-output tool with a brief explanation. Failing to call any safe-output tool is the most common cause of safe-output workflow failures.
-
-```json
-{"noop": {"message": "No action needed: [brief explanation of what was analyzed and why]"}}
-```
+{{#runtime-import shared/noop-reminder.md}}

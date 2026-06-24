@@ -1,10 +1,15 @@
 ---
+private: true
+emoji: "✏️"
 name: ACE Editor Session
 description: Generates an ACE editor session link when invoked with /ace command on pull request comments
 on:
   slash_command:
+    strategy: centralized
     name: ace
     events: [pull_request_comment]
+max-daily-ai-credits: 10000
+timeout-minutes: 10
 strict: false
 permissions:
   pull-requests: read
@@ -19,7 +24,7 @@ jobs:
       issues: write
     steps:
       - name: Post ACE editor session link
-        uses: actions/github-script@v8
+        uses: actions/github-script@v9.0.0
         with:
           script: |
             const prNumber = context.payload.issue.number;
@@ -35,6 +40,11 @@ jobs:
               issue_number: prNumber,
               body: `👋 Hey @${actor}! Here's your ACE editor session link for this pull request:\n\n🔗 **${aceUrl}**\n\nCopy and paste this link into Slack to invite your teammates into the session! 🚀`,
             });
+imports:
+  - shared/otlp.md
+tools:
+  cli-proxy: true
+
 ---
 
 Classic action that generates an ACE editor session link on pull request comment slash command.

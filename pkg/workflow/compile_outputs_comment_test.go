@@ -268,16 +268,16 @@ This workflow tests the safe_outputs job generation.
 	}
 
 	// Verify job properties
-	if !strings.Contains(lockContent, "timeout-minutes: 15") {
-		t.Error("Expected 10-minute timeout in safe_outputs job")
+	if !strings.Contains(lockContent, "timeout-minutes: 45") {
+		t.Error("Expected 45-minute timeout in safe_outputs job")
 	}
 
-	if !strings.Contains(lockContent, "permissions:\n      contents: read\n      discussions: write\n      issues: write\n      pull-requests: write") {
-		t.Error("Expected correct permissions in safe_outputs job (discussions: write is always included for add-comment)")
+	if !strings.Contains(lockContent, "permissions:\n      contents: read\n      issues: write\n      pull-requests: write") {
+		t.Error("Expected correct permissions in safe_outputs job (add-comment defaults to no discussions permission)")
 	}
 
 	// Verify the job uses github-script
-	if !strings.Contains(lockContent, "uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd") {
+	if !strings.Contains(lockContent, "uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3") {
 		t.Error("Expected github-script action to be used in safe_outputs job")
 	}
 

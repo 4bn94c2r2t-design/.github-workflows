@@ -9,6 +9,8 @@ The [`safe-outputs:`](/gh-aw/reference/glossary/#safe-outputs) (validated GitHub
 
 Safe outputs enforce security through separation: agents run read-only and request actions via structured output, while separate permission-controlled jobs execute those requests. This provides least privilege, defense against prompt injection, auditability, and controlled limits per operation.
 
+When no `safe-outputs:` section is present (or when only [system types](#system-types-auto-enabled) are configured), `create-issue` is automatically enabled with conservative defaults (`max: 1`, labels and title-prefix set to the workflow ID). To opt out, add an explicit `safe-outputs:` section with the outputs you want.
+
 Example:
 
 ```yaml wrap
@@ -22,58 +24,76 @@ The agent requests issue creation; a separate job with `issues: write` creates i
 
 ### Issues & Discussions
 
-- [**Create Issue**](#issue-creation-create-issue) (`create-issue`) - Create GitHub issues (max: 1)
-- [**Update Issue**](#issue-updates-update-issue) (`update-issue`) - Update issue status, title, or body (max: 1)
-- [**Close Issue**](#close-issue-close-issue) (`close-issue`) - Close issues with comment (max: 1)
-- [**Link Sub-Issue**](#link-sub-issue-link-sub-issue) (`link-sub-issue`) - Link issues as sub-issues (max: 1)
-- [**Create Discussion**](#discussion-creation-create-discussion) (`create-discussion`) - Create GitHub discussions (max: 1)
-- [**Update Discussion**](#discussion-updates-update-discussion) (`update-discussion`) - Update discussion title, body, or labels (max: 1)
-- [**Close Discussion**](#close-discussion-close-discussion) (`close-discussion`) - Close discussions with comment and resolution (max: 1)
+| Output | Key | Description |
+|--------|-----|-------------|
+| [Create Issue](#issue-creation-create-issue) | `create-issue` | Create GitHub issues (max: 1) |
+| [Update Issue](#issue-updates-update-issue) | `update-issue` | Update issue status, title, or body (max: 1) |
+| [Close Issue](#close-issue-close-issue) | `close-issue` | Close issues with comment (max: 1) |
+| [Link Sub-Issue](#link-sub-issue-link-sub-issue) | `link-sub-issue` | Link issues as sub-issues (max: 1) |
+| [Create Discussion](#discussion-creation-create-discussion) | `create-discussion` | Create GitHub discussions (max: 1) |
+| [Update Discussion](#discussion-updates-update-discussion) | `update-discussion` | Update discussion title, body, or labels (max: 1) |
+| [Close Discussion](#close-discussion-close-discussion) | `close-discussion` | Close discussions with comment and resolution (max: 1) |
 
 ### Pull Requests
 
-- [**Create PR**](/gh-aw/reference/safe-outputs-pull-requests/#pull-request-creation-create-pull-request) (`create-pull-request`) - Create pull requests with code changes (default max: 1, configurable)
-- [**Update PR**](#pull-request-updates-update-pull-request) (`update-pull-request`) - Update PR title or body (max: 1)
-- [**Close PR**](#close-pull-request-close-pull-request) (`close-pull-request`) - Close pull requests without merging (max: 10)
-- [**PR Review Comments**](#pr-review-comments-create-pull-request-review-comment) (`create-pull-request-review-comment`) - Create review comments on code lines (max: 10)
-- [**Reply to PR Review Comment**](#reply-to-pr-review-comment-reply-to-pull-request-review-comment) (`reply-to-pull-request-review-comment`) - Reply to existing review comments (max: 10)
-- [**Resolve PR Review Thread**](#resolve-pr-review-thread-resolve-pull-request-review-thread) (`resolve-pull-request-review-thread`) - Resolve review threads after addressing feedback (max: 10)
-- [**Push to PR Branch**](/gh-aw/reference/safe-outputs-pull-requests/#push-to-pr-branch-push-to-pull-request-branch) (`push-to-pull-request-branch`) - Push changes to PR branch (default max: 1, configurable, same-repo only)
+| Output | Key | Description |
+|--------|-----|-------------|
+| [Create PR](/gh-aw/reference/safe-outputs-pull-requests/#pull-request-creation-create-pull-request) | `create-pull-request` | Create pull requests with code changes (default max: 1, configurable) |
+| [Update PR](/gh-aw/reference/safe-outputs-pull-requests/#pull-request-updates-update-pull-request) | `update-pull-request` | Update PR title or body (max: 1) |
+| [Close PR](/gh-aw/reference/safe-outputs-pull-requests/#close-pull-request-close-pull-request) | `close-pull-request` | Close pull requests without merging (max: 10) |
+| [Merge PR](/gh-aw/reference/safe-outputs-pull-requests/#merge-pull-request-merge-pull-request) | `merge-pull-request` | Merge pull requests after policy gates pass (max: 1, experimental) |
+| [PR Review Comments](/gh-aw/reference/safe-outputs-pull-requests/#pr-review-comments-create-pull-request-review-comment) | `create-pull-request-review-comment` | Create review comments on code lines (max: 10) |
+| [Reply to PR Review Comment](/gh-aw/reference/safe-outputs-pull-requests/#reply-to-pr-review-comment-reply-to-pull-request-review-comment) | `reply-to-pull-request-review-comment` | Reply to existing review comments (max: 10) |
+| [Resolve PR Review Thread](/gh-aw/reference/safe-outputs-pull-requests/#resolve-pr-review-thread-resolve-pull-request-review-thread) | `resolve-pull-request-review-thread` | Resolve review threads after addressing feedback (max: 10) |
+| [Add Reviewer](/gh-aw/reference/safe-outputs-pull-requests/#add-reviewer-add-reviewer) | `add-reviewer` | Add reviewers to pull requests (max: 3) |
+| [Push to PR Branch](/gh-aw/reference/safe-outputs-pull-requests/#push-to-pr-branch-push-to-pull-request-branch) | `push-to-pull-request-branch` | Push changes to PR branch (default max: 1, configurable; cross-repo supported via `target-repo` when the target repository is checked out) |
 
 ### Labels, Assignments & Reviews
 
-- [**Add Comment**](#comment-creation-add-comment) (`add-comment`) - Post comments on issues, PRs, or discussions (max: 1)
-- [**Hide Comment**](#hide-comment-hide-comment) (`hide-comment`) - Hide comments on issues, PRs, or discussions (max: 5)
-- [**Add Labels**](#add-labels-add-labels) (`add-labels`) - Add labels to issues or PRs (max: 3)
-- [**Remove Labels**](#remove-labels-remove-labels) (`remove-labels`) - Remove labels from issues or PRs (max: 3)
-- [**Add Reviewer**](#add-reviewer-add-reviewer) (`add-reviewer`) - Add reviewers to pull requests (max: 3)
-- [**Assign Milestone**](#assign-milestone-assign-milestone) (`assign-milestone`) - Assign issues to milestones (max: 1)
-- [**Assign to Agent**](#assign-to-agent-assign-to-agent) (`assign-to-agent`) - Assign Copilot coding agent to issues or PRs (max: 1)
-- [**Assign to User**](#assign-to-user-assign-to-user) (`assign-to-user`) - Assign users to issues (max: 1)
-- [**Unassign from User**](#unassign-from-user-unassign-from-user) (`unassign-from-user`) - Remove user assignments from issues or PRs (max: 1)
+| Output | Key | Description |
+|--------|-----|-------------|
+| [Add Comment](#comment-creation-add-comment) | `add-comment` | Post comments on issues, PRs, or discussions (max: 1) |
+| [Hide Comment](#hide-comment-hide-comment) | `hide-comment` | Hide comments on issues, PRs, or discussions (max: 5) |
+| [Add Labels](#add-labels-add-labels) | `add-labels` | Add labels to issues or PRs (max: 3) |
+| [Remove Labels](#remove-labels-remove-labels) | `remove-labels` | Remove labels from issues or PRs (max: 3) |
+| [Assign Milestone](#assign-milestone-assign-milestone) | `assign-milestone` | Assign issues to milestones (max: 1) |
+| [Assign to Agent](#assign-to-agent-assign-to-agent) | `assign-to-agent` | Assign Copilot coding agent to issues or PRs (max: 1) |
+| [Assign to User](#assign-to-user-assign-to-user) | `assign-to-user` | Assign users to issues (max: 1) |
+| [Unassign from User](#unassign-from-user-unassign-from-user) | `unassign-from-user` | Remove user assignments from issues or PRs (max: 1) |
+| [Set Issue Type](#set-issue-type-set-issue-type) | `set-issue-type` | Set or clear the type of GitHub issues (max: 5) |
+| [Set Issue Field](#set-issue-field-set-issue-field) | `set-issue-field` | Set one issue field value by name/value (max: 5) |
 
 ### Projects, Releases & Assets
 
-- [**Create Project**](#project-creation-create-project) (`create-project`) - Create new GitHub Projects boards (max: 1, cross-repo)
-- [**Update Project**](#project-board-updates-update-project) (`update-project`) - Manage GitHub Projects boards (max: 10, same-repo only)
-- [**Create Project Status Update**](#project-status-updates-create-project-status-update) (`create-project-status-update`) - Create project status updates
-- [**Update Release**](#release-updates-update-release) (`update-release`) - Update GitHub release descriptions (max: 1)
-- [**Upload Assets**](#asset-uploads-upload-asset) (`upload-asset`) - Upload files to orphaned git branch (max: 10, same-repo only)
+| Output | Key | Description |
+|--------|-----|-------------|
+| [Create Project](#project-creation-create-project) | `create-project` | Create new GitHub Projects boards (max: 1, cross-repo) |
+| [Update Project](#project-board-updates-update-project) | `update-project` | Manage GitHub Projects boards (max: 10, same-repo only) |
+| [Create Project Status Update](#project-status-updates-create-project-status-update) | `create-project-status-update` | Create project status updates |
+| [Update Release](#release-updates-update-release) | `update-release` | Update GitHub release descriptions (max: 1) |
+| [Upload Artifact](#artifact-uploads-upload-artifact) | `upload-artifact` | Upload files as run-scoped GitHub Actions artifacts (max: 1 by default) |
+| [Upload Assets](#asset-uploads-upload-asset) | `upload-asset` | Upload files to orphaned git branch (max: 10, same-repo only). **Prefer `upload-artifact` with `skip-archive` instead.** |
 
 ### Security & Agent Tasks
 
-- [**Dispatch Workflow**](#workflow-dispatch-dispatch-workflow) (`dispatch-workflow`) - Trigger other workflows with inputs (max: 3, same-repo only)
-- [**Call Workflow**](#workflow-call-call-workflow) (`call-workflow`) - Call reusable workflows via compile-time fan-out (max: 1, same-repo only)
-- [**Dispatch Repository Event**](#repository-dispatch-dispatch_repository) (`dispatch_repository`) - Trigger `repository_dispatch` events in external repositories, experimental (cross-repo)
-- [**Code Scanning Alerts**](#code-scanning-alerts-create-code-scanning-alert) (`create-code-scanning-alert`) - Generate SARIF security advisories (max: unlimited, same-repo only)
-- [**Autofix Code Scanning Alerts**](#autofix-code-scanning-alerts-autofix-code-scanning-alert) (`autofix-code-scanning-alert`) - Create automated fixes for code scanning alerts (max: 10, same-repo only)
-- [**Create Agent Session**](#agent-session-creation-create-agent-session) (`create-agent-session`) - Create Copilot coding agent sessions (max: 1)
+| Output | Key | Description |
+|--------|-----|-------------|
+| [Dispatch Workflow](#workflow-dispatch-dispatch-workflow) | `dispatch-workflow` | Trigger other workflows with inputs (max: 3, same-repo only) |
+| [Call Workflow](#workflow-call-call-workflow) | `call-workflow` | Call reusable workflows via compile-time fan-out (max: 1, same-repo only) |
+| [Dispatch Repository Event](#repository-dispatch-dispatch_repository) | `dispatch_repository` | Trigger `repository_dispatch` events in external repositories, experimental (cross-repo) |
+| [Code Scanning Alerts](#code-scanning-alerts-create-code-scanning-alert) | `create-code-scanning-alert` | Generate SARIF security advisories (max: unlimited, same-repo only) |
+| [Autofix Code Scanning Alerts](#autofix-code-scanning-alerts-autofix-code-scanning-alert) | `autofix-code-scanning-alert` | Create automated fixes for code scanning alerts (max: 10, same-repo only) |
+| [Create Check Run](#check-run-creation-create-check-run) | `create-check-run` | Create GitHub Check Runs to surface analysis results in the PR checks UI (default max: 1, same-repo only) |
+| [Create Agent Session](/gh-aw/reference/copilot-cloud-agent/#create-agent-session) | `create-agent-session` | Create Copilot coding agent sessions (max: 1) |
 
 ### System Types (Auto-Enabled)
 
-- [**No-Op**](#no-op-logging-noop) (`noop`) - Log completion message for transparency (max: 1, same-repo only)
-- [**Missing Tool**](#missing-tool-reporting-missing-tool) (`missing-tool`) - Report missing tools (max: unlimited, same-repo only)
-- [**Missing Data**](#missing-data-reporting-missing-data) (`missing-data`) - Report missing data required to achieve goals (max: unlimited, same-repo only)
+| Output | Key | Description |
+|--------|-----|-------------|
+| [No-Op](#no-op-logging-noop) | `noop` | Log completion message for transparency (max: 1, same-repo only) |
+| [Missing Tool](#missing-tool-reporting-missing-tool) | `missing-tool` | Report missing tools (max: unlimited, same-repo only) |
+| [Missing Data](#missing-data-reporting-missing-data) | `missing-data` | Report missing data required to achieve goals (max: unlimited, same-repo only) |
+| [Create Issue](#issue-creation-create-issue) | `create-issue` | Auto-injected when no `safe-outputs:` section is present or when only system types (`noop`, `missing-tool`, `missing-data`) are configured (max: 1, labels and title-prefix set to workflow ID). |
 
 ### Custom Safe Output Jobs (`jobs:`)
 
@@ -92,11 +112,14 @@ safe-outputs:
   create-issue:
     title-prefix: "[ai] "            # prefix for titles
     labels: [automation, agentic]    # labels to attach
+    allowed-fields: [Priority, Iteration] # restrict issue fields this workflow may set
     assignees: [user1, copilot]      # assignees (use 'copilot' for bot)
     max: 5                           # max issues (default: 1)
     expires: 7                       # auto-close after 7 days (or false to disable)
     group: true                      # group as sub-issues under parent
     close-older-issues: true         # close previous issues from same workflow
+    deduplicate-by-title: 1          # drop duplicate titles (true=exact, integer=edit distance)
+    normalize-closing-keywords: true # strip backticks around recognized issue-closing keywords in body text
     target-repo: "owner/repo"        # cross-repository
     allowed-repos: ["org/repo1", "org/repo2"]  # additional allowed repositories
     github-token: ${{ secrets.SOME_CUSTOM_TOKEN }} # optional custom token for permissions
@@ -106,6 +129,29 @@ See [Cross-Repository Operations](/gh-aw/reference/cross-repository/) for compre
 
 > [!TIP]
 > Use `footer: false` to omit the AI-generated footer while preserving workflow-id markers for searchability. See [Footer Control](/gh-aw/reference/footers/) for details.
+
+#### `create_issue` tool field schema (`fields`)
+
+`create_issue.body` must be between **20** and **65000** characters.
+
+| Parameter | Type | Required | Description | Example |
+|-----------|------|----------|-------------|---------|
+| `fields` | `array<object>` | No | Optional issue field updates to apply immediately after issue creation. | `[{"name":"Priority","value":"P1"}]` |
+| `fields[].name` | `string` | Yes (when item exists) | Issue field display name. Match the repository field label (case-insensitive matching is supported). | `"Priority"` |
+| `fields[].value` | `string \| number` | Yes (when item exists) | Field value. Use a number for numeric fields; otherwise use a string (single select, iteration title, date `YYYY-MM-DD`, text). | `"Sprint 42"` |
+
+```json
+{
+  "type": "create_issue",
+  "title": "Triage: flaky parser test",
+  "body": "Intermittent failure detected in CI.",
+  "fields": [
+    { "name": "Priority", "value": "High" },
+    { "name": "Iteration", "value": "Sprint 42" },
+    { "name": "Story Points", "value": 3 }
+  ]
+}
+```
 
 #### Auto-Expiration
 
@@ -174,12 +220,24 @@ safe-outputs:
     group-by-day: true
 ```
 
-This is useful for scheduled workflows (e.g. every 4 hours) that produce recurring daily reports: all runs on the same day contribute to one issue, eliminating duplicate open/closed issues.
+This is useful for scheduled workflows (e.g. every 4 hours) that produce recurring daily reports: all runs on the same day contribute to one issue, eliminating duplicate open/closed issues. The max-count slot is not consumed when posting as a comment; on failure of the pre-check, normal issue creation proceeds as a fallback.
 
-- Performs a pre-creation search for open issues matching the workflow-id or `close-older-key`
-- If a matching issue was created today (UTC), new content is posted as a comment on it
-- The max-count slot is not consumed when posting as a comment
-- On failure of the pre-check, normal issue creation proceeds as a fallback
+#### Title-Based Deduplication
+
+The `deduplicate-by-title` field drops duplicate issues by comparing titles before creation. Accepts:
+
+- `true` — match titles exactly (after normalization)
+- integer `0`–`100` — match titles within the given Levenshtein edit distance (e.g., `1` allows one-character differences)
+
+Deduplication runs at both the MCP tool-call boundary (within-run drops with immediate `duplicate_dropped` feedback to the agent) and at apply time (within-run plus open and recently-closed repository issues). Dropped items are recorded in the safe-output summary with the matched title, edit distance, and source (`mcp-precheck`, `within-run`, or `repo-level`).
+
+```yaml wrap
+safe-outputs:
+  create-issue:
+    title-prefix: "[triage] "
+    labels: [bug]
+    deduplicate-by-title: 1   # tolerate one-character title differences
+```
 
 #### Searching for Workflow-Created Items
 
@@ -212,43 +270,69 @@ Closes GitHub issues with an optional comment and state reason. Filters by label
 safe-outputs:
   close-issue:
     target: "triggering"              # "triggering" (default), "*", or number
-    required-labels: [automated]      # only close with any of these labels
+    required-labels: [automated]      # only close if ALL these labels are present
     required-title-prefix: "[bot]"    # only close matching prefix
     max: 20                           # max closures (default: 1)
     target-repo: "owner/repo"         # cross-repository
     allowed-repos: ["org/repo1", "org/repo2"]  # additional allowed repositories
     state-reason: "duplicate"         # completed (default), not_planned, duplicate
+    allow-body: false               # prevent closing comment (drop body if provided)
 ```
 
 **Target**: `"triggering"` (requires issue event), `"*"` (any issue), or number (specific issue).
 
 **State Reasons**: `completed`, `not_planned`, `duplicate` (default: `completed`). Can also be set per-item in agent output.
 
+**`allow-body: false`**: When set, any `body` field the agent provides is dropped (a warning is logged) and the issue is closed without posting a comment. Use this when you want to guarantee a clean close with no duplicate comment — for example, when a prior `add-comment` step already posted the summary.
+
 ### Comment Creation (`add-comment:`)
 
 Posts comments on issues, PRs, or discussions. Defaults to triggering item; use `target: "*"` for any, or number for specific items. When combined with `create-issue`, `create-discussion`, or `create-pull-request`, includes "Related Items" section.
+
+Use `required-labels` to only comment on issues/PRs that have **all** of the specified labels. Use `required-title-prefix` to only comment on issues/PRs whose title starts with the given prefix. These filters apply to issues and PRs only (not discussions).
 
 ```yaml wrap
 safe-outputs:
   add-comment:
     max: 3                       # max comments (default: 1)
     target: "*"                  # "triggering" (default), "*", or number
-    discussion: true             # target discussions
+    discussions: true            # request discussions:write permission (default: false)
     target-repo: "owner/repo"    # cross-repository
     allowed-repos: ["org/repo1", "org/repo2"]  # additional allowed repositories
     hide-older-comments: true    # hide previous comments from same workflow
     allowed-reasons: [outdated]  # restrict hiding reasons (optional)
     footer: false                # omit AI-generated footer (default: true)
+    normalize-closing-keywords: true # strip backticks around recognized issue-closing keywords in body text
+    required-labels: [bot, automated]  # only comment if item has ALL of these labels
+    required-title-prefix: "[bot] "    # only comment if item title starts with this prefix
 ```
 
 > [!TIP]
 > Use `footer: false` to suppress the "Generated by..." attribution line in posted comments. See [Footer Control](/gh-aw/reference/footers/) for global and per-handler options.
 
+#### Normalize closing keywords
+
+Set `normalize-closing-keywords: true` to strip wrapping backticks from recognized issue-closing keywords in body text (for example, `` `Closes #123` `` becomes `Closes #123` so GitHub can process it as a closing keyword). This field is supported by `create-issue` and `add-comment` on this page, and by `create-pull-request` in [Safe Outputs (Pull Requests)](/gh-aw/reference/safe-outputs-pull-requests/#pull-request-creation-create-pull-request).
+
 The author of the parent issue, PR, or discussion receiving the comment is automatically preserved as an allowed mention. This means `@username` references to the issue/PR/discussion author are not neutralized when the workflow posts a reply.
 
 #### Hide Older Comments
 
-Set `hide-older-comments: true` to minimize previous comments from the same workflow (identified by `GITHUB_WORKFLOW`) before posting new ones. Useful for status updates. Allowed reasons: `spam`, `abuse`, `off_topic`, `outdated` (default), `resolved`.
+Set `hide-older-comments: true` to minimize previous comments from the same workflow (identified by `GITHUB_WORKFLOW`) before posting new ones. Useful for status updates. Allowed reasons: `spam`, `abuse`, `off_topic`, `outdated` (default), `resolved`, `low_quality`.
+
+To also minimize comments from one or more other workflows in the same pass, use the object form with `match`:
+
+```yaml wrap
+safe-outputs:
+  add-comment:
+    hide-older-comments:
+      enabled: true
+      match:
+        - other_workflow
+        - yet-another
+```
+
+`match` is an exact-match list of workflow IDs (the `GITHUB_WORKFLOW` value, not the file name). The current workflow is always included; entries in `match` are added to the set. Set `enabled: false` to disable hiding while keeping the object form. The boolean form (`hide-older-comments: true`) is still supported for the single-workflow case.
 
 #### Append-Only Status Comments
 
@@ -266,7 +350,7 @@ When enabled, the workflow completion notifier creates a new comment instead of 
 
 ### Hide Comment (`hide-comment:`)
 
-Collapses comments in GitHub UI with reason. Requires GraphQL node IDs (e.g., `IC_kwDOABCD123456`), not REST numeric IDs. Reasons: `spam`, `abuse`, `off_topic`, `outdated`, `resolved`.
+Collapses comments in GitHub UI with reason. Requires GraphQL node IDs (e.g., `IC_kwDOABCD123456`), not REST numeric IDs. Reasons: `spam`, `abuse`, `off_topic`, `outdated`, `resolved`, `low_quality`.
 
 ```yaml wrap
 safe-outputs:
@@ -277,22 +361,30 @@ safe-outputs:
 
 ### Add Labels (`add-labels:`)
 
-Adds labels to issues or PRs. Specify `allowed` to restrict to specific labels, or `blocked` to deny specific label patterns regardless of the allow list.
+Adds labels to issues or PRs. Specify `allowed` to restrict to specific labels or glob patterns, or `blocked` to deny specific label patterns regardless of the allow list.
+
+Use `required-labels` to only add labels to issues/PRs that already have **all** of the specified labels. Use `required-title-prefix` to only add labels to issues/PRs whose title starts with the given prefix.
 
 ```yaml wrap
 safe-outputs:
   add-labels:
-    allowed: [bug, enhancement]  # restrict to specific labels
+    allowed: [bug, team-*, area/*] # restrict to specific labels or glob patterns
     blocked: ["~*", "*[bot]"]   # deny labels matching these glob patterns
     max: 3                       # max labels (default: 3)
     target: "*"                  # "triggering" (default), "*", or number
     target-repo: "owner/repo"    # cross-repository
     allowed-repos: ["org/repo1", "org/repo2"]  # additional allowed repositories
+    required-labels: [automated, bot]  # only operate if item has ALL of these labels
+    required-title-prefix: "[bot] "    # only operate if item title starts with this prefix
 ```
 
 #### Blocked Label Patterns
 
-The `blocked` field accepts glob patterns that are evaluated before the `allowed` list. Any label matching a blocked pattern is rejected, even if it also appears in the allowed list. This provides infrastructure-level protection against prompt injection attacks in repositories with many labels where maintaining an exhaustive allowlist is impractical.
+Both `allowed` and `blocked` accept glob patterns and are evaluated in this order:
+1. `blocked` patterns first (security boundary)
+2. `allowed` patterns second (if provided)
+
+Any label matching a blocked pattern is rejected, even if it also matches an allowed pattern. This provides infrastructure-level protection against prompt injection attacks in repositories with many labels where maintaining an exhaustive allowlist is impractical.
 
 Common patterns:
 
@@ -305,29 +397,33 @@ Common patterns:
 ```yaml wrap
 safe-outputs:
   add-labels:
-    blocked: ["~*", "*[bot]"]    # Blocked patterns evaluated first
-    allowed: [bug, enhancement]  # Allowed list applied after blocked check
+    blocked: ["~*", "*[bot]"]         # Blocked patterns evaluated first
+    allowed: [bug, team-*, area/*]    # Allowed patterns applied after blocked check
     max: 5
 ```
 
 ### Remove Labels (`remove-labels:`)
 
-Removes labels from issues or PRs. Specify `allowed` to restrict which labels can be removed, or `blocked` to prevent removal of specific label patterns. If a label is not present on the item, it will be silently skipped.
+Removes labels from issues or PRs. Specify `allowed` to restrict which labels can be removed (specific labels or glob patterns), or `blocked` to prevent removal of specific label patterns. If a label is not present on the item, it will be silently skipped.
+
+Use `required-labels` to only remove labels from issues/PRs that already have **all** of the specified labels. Use `required-title-prefix` to only remove labels from issues/PRs whose title starts with the given prefix.
 
 ```yaml wrap
 safe-outputs:
   remove-labels:
-    allowed: [automated, stale]  # restrict to specific labels (optional)
+    allowed: [automated, team-*] # restrict to specific labels or glob patterns (optional)
     blocked: ["~*"]              # deny removal of labels matching these glob patterns
     max: 3                       # max operations (default: 3)
     target: "*"                  # "triggering" (default), "*", or number
     target-repo: "owner/repo"    # cross-repository
     allowed-repos: ["org/repo1", "org/repo2"]  # additional allowed repositories
+    required-labels: [automated]  # only operate if item has ALL of these labels
+    required-title-prefix: "[bot] "  # only operate if item title starts with this prefix
 ```
 
 **Target**: `"triggering"` (requires issue/PR event), `"*"` (any issue/PR), or number (specific issue/PR).
 
-When `allowed` is omitted or set to `null`, any labels can be removed. Use `allowed` to restrict removal to specific labels only, providing control over which labels agents can manipulate. The `blocked` field takes precedence over `allowed`.
+When `allowed` is omitted or set to `null`, any labels can be removed. Use `allowed` to restrict removal to specific labels or glob patterns, providing control over which labels agents can manipulate. The `blocked` field takes precedence over `allowed`.
 
 **Example use case**: Label lifecycle management where agents add temporary labels during triage and remove them once processed.
 
@@ -341,21 +437,9 @@ safe-outputs:
 
 ### Add Reviewer (`add-reviewer:`)
 
-Adds reviewers to pull requests. Specify `reviewers` to restrict to specific GitHub usernames.
+Adds reviewers to pull requests.
 
-```yaml wrap
-safe-outputs:
-  add-reviewer:
-    reviewers: [user1, copilot]  # restrict to specific reviewers
-    max: 3                       # max reviewers (default: 3)
-    target: "*"                  # "triggering" (default), "*", or number
-    target-repo: "owner/repo"    # cross-repository
-    github-token: ${{ secrets.SOME_CUSTOM_TOKEN }} # optional custom token for permissions
-```
-
-**Target**: `"triggering"` (requires PR event), `"*"` (any PR), or number (specific PR).
-
-Use `reviewers: [copilot]` to assign the Copilot PR reviewer bot. See [Assign to Agent](/gh-aw/reference/assign-to-copilot/).
+See the full reference: [Safe Outputs (Pull Requests) — add-reviewer](/gh-aw/reference/safe-outputs-pull-requests/#add-reviewer-add-reviewer)
 
 ### Assign Milestone (`assign-milestone:`)
 
@@ -368,6 +452,8 @@ safe-outputs:
     auto_create: true         # auto-create milestones in the allowed list if they don't exist
     max: 1                   # max assignments (default: 1)
     target-repo: "owner/repo" # cross-repository
+    required-labels: [automated]     # only assign if item has ALL these labels
+    required-title-prefix: "[bot] "  # only assign if item title starts with this prefix
     github-token: ${{ secrets.SOME_CUSTOM_TOKEN }} # optional custom token for permissions
 ```
 
@@ -375,7 +461,7 @@ When `auto_create: true` is set, any milestone from the `allowed` list that does
 
 ### Issue Updates (`update-issue:`)
 
-Updates issue status, title, or body. Only explicitly enabled fields can be updated. Status must be "open" or "closed". The `operation` field controls how body updates are applied: `append` (default), `prepend`, `replace`, or `replace-island`. Use `title-prefix` to restrict updates to issues whose titles start with a specific prefix.
+Updates issue status, title, or body. Only explicitly enabled fields can be updated. Status must be "open" or "closed". The `operation` field controls how body updates are applied: `append` (default), `prepend`, `replace`, or `replace-island`. Use `required-title-prefix` to restrict updates to issues whose titles start with a specific prefix, and `required-labels` to restrict to issues that have all the specified labels.
 
 ```yaml wrap
 safe-outputs:
@@ -383,7 +469,8 @@ safe-outputs:
     status:                   # enable status updates
     title:                    # enable title updates
     body:                     # enable body updates
-    title-prefix: "[bot] "    # only update issues with this title prefix
+    required-title-prefix: "[bot] "  # only update issues with this title prefix
+    required-labels: [automated]     # only update if ALL these labels are present
     max: 3                    # max updates (default: 1)
     target: "*"               # "triggering" (default), "*", or number
     target-repo: "owner/repo" # cross-repository
@@ -394,7 +481,7 @@ safe-outputs:
 
 When using `target: "*"`, the agent must provide `issue_number` or `item_number` in the output to identify which issue to update.
 
-**Title Prefix**: When `title-prefix` is set, the update is rejected if the target issue's current title does not start with the specified prefix. This ensures agents can only modify issues that have been explicitly tagged for automated updates.
+**Required Filters**: When `required-title-prefix` is set, the update is rejected if the target issue's current title does not start with the specified prefix. When `required-labels` is set, the update is rejected unless the issue has **all** of the specified labels. These filters ensure agents can only modify issues that have been explicitly tagged for automated updates.
 
 **Operation Types** (for body updates):
 
@@ -404,28 +491,13 @@ When using `target: "*"`, the agent must provide `issue_number` or `item_number`
 - `replace-island`: Updates a specific section marked with HTML comments
 
 Agent output format: `{"type": "update_issue", "issue_number": 123, "operation": "append", "body": "..."}`. The `operation` field is optional (defaults to `append`).
+For issue field updates, use [`set_issue_field`](#set-issue-field-set-issue-field).
 
 ### Pull Request Updates (`update-pull-request:`)
 
-Updates PR title or body. Both fields are enabled by default. The `operation` field controls how body updates are applied: `append` (default), `prepend`, or `replace`.
+Updates PR title or body.
 
-```yaml wrap
-safe-outputs:
-  update-pull-request:
-    title: true               # enable title updates (default: true)
-    body: true                # enable body updates (default: true)
-    footer: false             # omit AI-generated footer from body updates (default: true)
-    max: 1                    # max updates (default: 1)
-    target: "*"               # "triggering" (default), "*", or number
-    target-repo: "owner/repo" # cross-repository
-    github-token: ${{ secrets.SOME_CUSTOM_TOKEN }} # optional custom token for permissions
-```
-
-**Target**: `"triggering"` (requires PR event), `"*"` (any PR), or number (specific PR).
-
-When using `target: "*"`, the agent must provide `pull_request_number` in the output to identify which pull request to update.
-
-**Operation Types**: Same as `update-issue` above (`append`, `prepend`, `replace`). Title updates always replace the existing title. Disable fields by setting to `false`.
+See the full reference: [Safe Outputs (Pull Requests) — update-pull-request](/gh-aw/reference/safe-outputs-pull-requests/#pull-request-updates-update-pull-request)
 
 ### Link Sub-Issue (`link-sub-issue:`)
 
@@ -444,6 +516,145 @@ safe-outputs:
 ```
 
 Agent output includes `parent_issue_number` and `sub_issue_number`. Validation ensures both issues exist and meet label/prefix requirements before linking.
+
+### Set Issue Type (`set-issue-type:`)
+
+Sets or clears the type of a GitHub issue. Issue types must be configured in repository or organization settings. Pass an empty string `""` to clear the current issue type.
+
+```yaml wrap
+safe-outputs:
+  set-issue-type:                          # null enables with defaults
+    allowed: ["Bug", "Feature", "Task"]   # restrict allowed types (omit for any type)
+    max: 5                                 # max operations (default: 5)
+    target: "triggering"                   # "triggering" (default), "*", or issue number
+    target-repo: "owner/repo"              # cross-repository
+    allowed-repos: ["owner/repo1"]         # additional allowed repositories
+    required-labels: [automated]           # only operate if item has ALL these labels
+    required-title-prefix: "[bot] "        # only operate if item title starts with this prefix
+    github-token: ${{ secrets.SOME_CUSTOM_TOKEN }}
+```
+
+Agent calls `set_issue_type` with `issue_type` (the type name) and optionally `issue_number`. Omitting `issue_number` targets the triggering issue.
+
+### Set Issue Field (`set-issue-field:`)
+
+Sets one issue field value by field name and value, without needing the broader `update-issue` tool path.
+
+```yaml wrap
+safe-outputs:
+  set-issue-field:                        # null enables with defaults
+    max: 5                                # max operations (default: 5)
+    target: "triggering"                  # "triggering" (default), "*", or issue number
+    allowed-fields: [Priority, Iteration] # restrict issue fields this workflow may set
+    target-repo: "owner/repo"             # cross-repository
+    allowed-repos: ["owner/repo1"]        # additional allowed repositories
+    required-labels: [automated]          # only operate if item has ALL these labels
+    required-title-prefix: "[bot] "       # only operate if item title starts with this prefix
+    github-token: ${{ secrets.SOME_CUSTOM_TOKEN }}
+```
+
+Agent calls `set_issue_field` with `value`, and either `field_name` (preferred) or `field_node_id`. It can also pass `issue_number`; if omitted, the triggering issue is targeted.
+
+#### `set_issue_field` tool schema
+
+| Parameter | Type | Required | Description | Example |
+|-----------|------|----------|-------------|---------|
+| `value` | `string` | Yes | Field value to set. For date fields use `YYYY-MM-DD`; for single-select use an existing option label. | `"High"` |
+| `field_name` | `string` | Conditional* | Field display name used for automatic discovery. | `"Priority"` |
+| `field_node_id` | `string` | Conditional* | GraphQL node ID of the field, used to skip name discovery. | `"PVTF_lADO..."` |
+| `issue_number` | `number \| string` | No | Issue number to update. If omitted, uses the triggering issue. | `123` |
+| `repo` | `string` | No | Optional `owner/repo` override when cross-repository updates are enabled. | `"owner/repo"` |
+
+\* Provide **at least one** of `field_name` or `field_node_id`.
+
+```json
+{
+  "type": "set_issue_field",
+  "issue_number": 123,
+  "field_name": "Priority",
+  "value": "High"
+}
+```
+
+#### Issue field discovery mechanism
+
+When `field_name` is provided, the handler discovers available issue fields for the target repository and resolves the matching field automatically.
+
+1. Agent calls `set_issue_field` with `field_name`.
+2. Handler fetches available issue fields and resolves the field by label.
+3. If the field is unknown, the error includes available field names and guidance to use `field_node_id`.
+
+```json
+{
+  "type": "set_issue_field",
+  "field_name": "Urgency",
+  "value": "P0"
+}
+```
+
+Example actionable error:
+
+```text
+Issue field "Urgency" not found. Available fields: Priority, Iteration, Story Points.
+Use a listed field_name or provide field_node_id to bypass discovery.
+```
+
+Retrying with explicit ID:
+
+```json
+{
+  "type": "set_issue_field",
+  "field_node_id": "PVTF_lADOExampleFieldId",
+  "value": "P0"
+}
+```
+
+#### End-to-end triage workflow example (discovery + field updates)
+
+```yaml wrap
+---
+on:
+  issues:
+    types: [opened, reopened]
+
+permissions:
+  contents: read
+  issues: write
+
+safe-outputs:
+  create-issue:
+    title-prefix: "[triage] "
+    labels: [triage]
+    allowed-fields: [Priority, Iteration, Story Points]
+  update-issue:
+    target: triggering
+    status:
+    body:
+  set-issue-field:
+    target: triggering
+    allowed-fields: [Priority, Iteration]
+---
+```
+
+```json
+[
+  {
+    "type": "update_issue",
+    "body": "Initial triage complete. Escalating for review.",
+    "operation": "append"
+  },
+  {
+    "type": "set_issue_field",
+    "field_name": "Priority",
+    "value": "High"
+  },
+  {
+    "type": "set_issue_field",
+    "field_name": "Iteration",
+    "value": "Sprint 42"
+  }
+]
+```
 
 ### Project Creation (`create-project:`)
 
@@ -503,11 +714,13 @@ Optionally include `item_url` (GitHub issue URL) to add the issue as the first p
 > - **Fine-grained PAT**: Organization permissions → Projects: Read & Write
 
 > [!NOTE]
-> You can configure views directly during project creation using the `views` field (see above), or later using `update-project` to add custom fields and additional views. For pattern guidance, see [Projects & Monitoring](/gh-aw/patterns/monitoring/).
+> You can configure views directly during project creation using the `views` field (see above), or later using `update-project` to add custom fields and additional views. For pattern guidance, see [Monitoring with Projects](/gh-aw/experimental/monitoring-with-projects/).
 
 ### Project Board Updates (`update-project:`)
 
 Manages GitHub Projects boards. Requires a write-capable PAT or GitHub App token ([project token authentication](/gh-aw/patterns/project-ops/#project-token-authentication)); default `GITHUB_TOKEN` lacks Projects v2 access. Update-only by default; set `create_if_missing: true` to create boards (requires appropriate token permissions).
+
+When using `github-app`, issue-backed project item resolution also requires `issues: read` on the minted token (in addition to `organization-projects: write`). This applies to `update-project`, and also to `create-project` when `item_url` is used to resolve an issue into a project item.
 
 ```yaml wrap
 safe-outputs:
@@ -642,37 +855,6 @@ Agent output messages **must** explicitly include the `project` field. Often use
 | `start_date` | Date | Today | Run start date (format: `YYYY-MM-DD`) |
 | `target_date` | Date | Today | Projected completion or milestone date (format: `YYYY-MM-DD`) |
 
-#### Example Usage
-
-```yaml
-create-project-status-update:
-  project: "https://github.com/orgs/myorg/projects/73"
-  status: "ON_TRACK"
-  start_date: "2026-01-06"
-  target_date: "2026-01-31"
-  body: |
-  ## Run Summary
-
-    **Discovered:** 25 items (15 issues, 10 PRs)
-    **Processed:** 10 items added to project, 5 updated
-    **Completion:** 60% (30/50 total tasks)
-
-    ### Key Findings
-    - Documentation coverage improved to 88%
-    - 3 critical accessibility issues identified
-    - Worker velocity: 1.2 items/day
-
-    ### Trends
-    - Velocity stable at 8-10 items/week
-    - Blocked items decreased from 5 to 2
-    - On track for end-of-month completion
-
-    ### Next Steps
-    - Continue processing remaining 15 items
-    - Address 2 blocked items in next run
-    - Target 95% documentation coverage by end of month
-```
-
 **Status values:** `ON_TRACK` (on schedule), `AT_RISK` (potential issues), `OFF_TRACK` (behind schedule), `COMPLETE` (finished), `INACTIVE` (paused).
 
 Exposes outputs: `status-update-id`, `project-id`, `status`.
@@ -689,64 +871,28 @@ safe-outputs:
     title-prefix: "[ai] "
     labels: [automation]
     reviewers: [user1, copilot]
+    assignees: [user1]            # assignees for fallback issues created when PR creation cannot proceed (including protected-files fallback)
+    normalize-closing-keywords: true   # strip backticks around recognized issue-closing keywords in PR body text
     protected-files: fallback-to-issue  # create review issue if protected files modified, git commands (`checkout`, `branch`, `switch`, `add`, `rm`, `commit`, `merge`) are automatically enabled.
 ```
 
 ### Close Pull Request (`close-pull-request:`)
 
-Closes PRs without merging with optional comment. Filter by labels and title prefix. Target: `"triggering"` (PR event), `"*"` (any), or number.
+Closes PRs without merging.
 
-```yaml wrap
-safe-outputs:
-  close-pull-request:
-    target: "triggering"              # "triggering" (default), "*", or number
-    required-labels: [automated, stale] # only close with these labels
-    required-title-prefix: "[bot]"    # only close matching prefix
-    max: 10                           # max closures (default: 1)
-    target-repo: "owner/repo"         # cross-repository
-    github-token: ${{ secrets.SOME_CUSTOM_TOKEN }} # optional custom token for permissions
-```
+See the full reference: [Safe Outputs (Pull Requests) — close-pull-request](/gh-aw/reference/safe-outputs-pull-requests/#close-pull-request-close-pull-request)
 
 ### PR Review Comments (`create-pull-request-review-comment:`)
 
-Creates review comments on specific code lines in PRs. Supports single-line and multi-line comments. Comments are buffered and submitted as a single PR review (see `submit-pull-request-review` below).
+Creates review comments on specific code lines in PRs.
 
-```yaml wrap
-safe-outputs:
-  create-pull-request-review-comment:
-    max: 3                    # max comments (default: 10)
-    side: "RIGHT"             # "LEFT" or "RIGHT" (default: "RIGHT")
-    target: "*"               # "triggering" (default), "*", or number
-    target-repo: "owner/repo" # cross-repository
-    allowed-repos: ["org/repo1", "org/repo2"]  # additional allowed repositories
-    footer: "if-body"         # footer control: "always", "none", or "if-body"
-    github-token: ${{ secrets.SOME_CUSTOM_TOKEN }} # optional custom token for permissions
-```
-
-When `target: "*"` is configured, the agent must supply `pull_request_number` in each `create_pull_request_review_comment` tool call to identify which PR to comment on — omitting it will cause the comment to fail. For cross-repository scenarios, the agent can also supply `repo` (in `owner/repo` format) to route the comment to a PR in a different repository; the value must match `target-repo` or appear in `allowed-repos`.
+See the full reference: [Safe Outputs (Pull Requests) — create-pull-request-review-comment](/gh-aw/reference/safe-outputs-pull-requests/#pr-review-comments-create-pull-request-review-comment)
 
 ### Reply to PR Review Comment (`reply-to-pull-request-review-comment:`)
 
-Replies to existing review comments on pull requests. Use this to respond to reviewer feedback, answer questions, or acknowledge comments. The `comment_id` must be the numeric ID of an existing review comment.
+Replies to existing review comments on pull requests.
 
-```yaml wrap
-safe-outputs:
-  reply-to-pull-request-review-comment:
-    max: 10                              # max replies (default: 10)
-    target: "triggering"                 # "triggering" (default), "*", or number
-    target-repo: "owner/repo"            # cross-repository
-    allowed-repos: ["org/other-repo"]    # additional allowed repositories
-    footer: true                         # add AI-generated footer (default: true)
-    github-token: ${{ secrets.SOME_CUSTOM_TOKEN }} # optional custom token for permissions
-```
-
-The `footer` field controls whether AI-generated footers are added to PR review comments:
-
-- `"always"` (default) - Always include footer on review comments
-- `"none"` - Never include footer on review comments
-- `"if-body"` - Only include footer when the review has a body text
-
-With `footer: "if-body"`, approval reviews without body text appear clean without the AI-generated footer, while reviews with explanatory text still include the footer for attribution.
+See the full reference: [Safe Outputs (Pull Requests) — reply-to-pull-request-review-comment](/gh-aw/reference/safe-outputs-pull-requests/#reply-to-pr-review-comment-reply-to-pull-request-review-comment)
 
 ### Submit PR Review (`submit-pull-request-review:`)
 
@@ -769,32 +915,22 @@ safe-outputs:
     target: "triggering"  # or "*", or e.g. ${{ github.event.inputs.pr_number }} when not in pull_request trigger
     target-repo: "owner/repo"  # cross-repository: submit review on PR in another repo
     allowed-repos: ["org/repo1", "org/repo2"]  # additional allowed repositories
+    allowed-events: [COMMENT, REQUEST_CHANGES]  # include REQUEST_CHANGES when using supersede mode for blocking reviews
+    supersede-older-reviews: true  # dismiss older same-workflow REQUEST_CHANGES reviews after posting a replacement review
     footer: false     # omit AI-generated footer from review body (default: true)
 ```
 
+Use `allowed-events` to restrict which review event types the agent can submit. This provides infrastructure-level enforcement — for example, `allowed-events: [COMMENT, REQUEST_CHANGES]` prevents the agent from submitting APPROVE reviews regardless of what the agent attempts to output. If omitted, all event types (APPROVE, COMMENT, REQUEST_CHANGES) are allowed.
+
+**Recommendation:** prefer `allowed-events: [COMMENT]` as the default for automated review workflows. This keeps AI feedback visible without creating a persistent merge-blocking state.
+
+Set `supersede-older-reviews: true` only when your workflow intentionally uses `REQUEST_CHANGES` and you want newer runs to dismiss older blocking reviews from the same workflow. Superseding is best-effort and happens after the replacement review is posted.
+
 ### Resolve PR Review Thread (`resolve-pull-request-review-thread:`)
 
-Resolves review threads on pull requests. Allows AI agents to mark review conversations as resolved after addressing the feedback. Uses the GitHub GraphQL API with the `resolveReviewThread` mutation.
+Resolves review threads on pull requests.
 
-By default, resolution is scoped to the triggering PR. Use `target`, `target-repo`, and `allowed-repos` for cross-repository thread resolution.
-
-```yaml wrap
-safe-outputs:
-  resolve-pull-request-review-thread:
-    max: 10                              # max threads to resolve (default: 10)
-    target: "triggering"                 # "triggering" (default), "*", or number
-    target-repo: "owner/repo"            # cross-repository
-    allowed-repos: ["org/repo1", "org/repo2"]  # additional allowed repositories
-    github-token: ${{ secrets.SOME_CUSTOM_TOKEN }} # optional custom token for permissions
-```
-
-See [Cross-Repository Operations](/gh-aw/reference/cross-repository/) for documentation on `target-repo`, `allowed-repos`, and cross-repository authentication.
-
-**Agent output format:**
-
-```json
-{"type": "resolve_pull_request_review_thread", "thread_id": "PRRT_kwDOABCD..."}
-```
+See the full reference: [Safe Outputs (Pull Requests) — resolve-pull-request-review-thread](/gh-aw/reference/safe-outputs-pull-requests/#resolve-pr-review-thread-resolve-pull-request-review-thread)
 
 ### Code Scanning Alerts (`create-code-scanning-alert:`)
 
@@ -818,6 +954,57 @@ safe-outputs:
     github-token: ${{ secrets.SOME_CUSTOM_TOKEN }} # optional custom token for permissions
 ```
 
+### Check Run Creation (`create-check-run:`)
+
+Creates a GitHub Check Run that surfaces agent analysis results as a first-class status check on a commit or pull request. Check Runs appear in the PR checks UI and on commits with a pass/fail status.
+
+```yaml wrap
+safe-outputs:
+  create-check-run:
+    name: "Security Analysis"     # check run name in the Checks UI (default: workflow name)
+    target: "*"                   # "triggering" (default), "*", or explicit PR number expression
+    max: 1                        # max check runs per workflow run (default: 1)
+    output:                       # optional static fallbacks used when the agent omits them
+      title: "Analysis complete"
+      summary: "No findings to report."
+    staged: true                  # optional preview mode — emits step summary instead of calling the API
+```
+
+The check run `name` is configured in frontmatter, **not** accepted as an agent parameter. When `name` equals the workflow name it is auto-suffixed with `(Result)` to avoid being collapsed into the workflow's own check suite entry in compact UI views.
+
+The agent calls `create_check_run` with the required fields:
+
+```json
+{
+  "type": "create_check_run",
+  "conclusion": "failure",
+  "title": "3 issues found",
+  "summary": "### Findings\n- Issue A\n- Issue B\n- Issue C"
+}
+```
+
+`conclusion` must be one of: `success`, `failure`, `neutral`, `cancelled`, `skipped`, `timed_out`, `action_required`. `title` (max 256 characters) and `summary` (max 65535 characters) are required; an optional `text` field provides additional detail content.
+
+#### Pull Request Targeting
+
+The `target` field controls which pull request the check run is attached to:
+
+- **omitted** — the handler resolves the head SHA from the triggering event payload (`pull_request.head.sha`, falling back to `GITHUB_SHA` / `context.sha`). No Pulls API call is made.
+- **`triggering`** — resolves the PR number from the event context, then fetches the current PR head SHA via `GET /repos/{owner}/{repo}/pulls/{pull_number}`. The API call is intentional so the check run always references the most recent head even if the PR was force-pushed between the triggering event and handler execution.
+- **`"*"`** — the agent must include `pull_request_number` (or any of the aliases `pr_number`, `pr`, `pull_number`) in each `create_check_run` call. The handler resolves the head SHA via the Pulls API.
+- **explicit PR number expression** (e.g. `"${{ github.event.inputs.pr }}"`) — resolves to the specified PR and fetches the head SHA via the Pulls API.
+
+When `target` is configured, the compiled workflow automatically adds the `pull-requests: read` permission required for PR head SHA resolution.
+
+#### Required Permissions
+
+| Configuration | Permissions |
+|---------------|-------------|
+| `target` omitted | `contents: read`, `checks: write` |
+| `target` configured | `contents: read`, `checks: write`, `pull-requests: read` |
+
+A GitHub App credential block (`github-app:`) can be supplied to mint a short-lived installation token scoped to `checks:write` for this handler only.
+
 ### Push to PR Branch (`push-to-pull-request-branch:`)
 
 Pushes changes to a PR's branch. Includes configurable [Protected Files](/gh-aw/reference/safe-outputs-pull-requests/#protected-files) against supply chain attacks.
@@ -828,12 +1015,15 @@ See the full reference: [Safe Outputs (Pull Requests) — push-to-pull-request-b
 safe-outputs:
   push-to-pull-request-branch:
     target: "*"                 # "triggering" (default), "*", or number
-    title-prefix: "[bot] "      # require title prefix
-    labels: [automated]         # require all labels
+    required-title-prefix: "[bot] "      # require title prefix
+    required-labels: [automated]         # require all labels
+    signed-commits: false  # optional: use git push directly when signed commits are not required
     protected-files: fallback-to-issue  # create review issue if protected files modified
 ```
 
 When `push-to-pull-request-branch` is configured, git commands (`checkout`, `branch`, `switch`, `add`, `rm`, `commit`, `merge`) are automatically enabled.
+
+For multi-checkout workflows, if one checkout is marked `current: true` and the PR tool targets that repository, patch generation for both `create-pull-request` and `push-to-pull-request-branch` uses that checkout directory.
 
 ### Release Updates (`update-release:`)
 
@@ -849,7 +1039,29 @@ safe-outputs:
 
 Agent output format: `{"type": "update_release", "tag": "v1.0.0", "operation": "replace", "body": "..."}`. The `tag` field is optional for release events (inferred from context). Workflow needs read access; only the generated job receives write permissions.
 
+### Artifact Uploads (`upload-artifact:`)
+
+Uploads files as run-scoped GitHub Actions artifacts. Artifacts expire automatically after the configured retention period and put less pressure on git storage than `upload-asset`. Recommended for images, reports, and temporary output files.
+
+```yaml wrap
+safe-outputs:
+  upload-artifact:                         # null enables with defaults
+    max-uploads: 1                         # max upload operations per run (default: 1)
+    retention-days: 7                      # artifact retention in days
+    skip-archive: false                    # upload without zip archiving (single-file only)
+    max-size-bytes: 104857600             # max upload size in bytes (default: 100 MB)
+    allowed-paths:                         # restrict paths agent may upload
+      - "output/**"
+    github-token: ${{ secrets.SOME_CUSTOM_TOKEN }}
+```
+
+Agent calls `upload_artifact` with a `path` (file or directory) or `filters` (glob-based file selection). Artifacts are available via `gh run download` during the workflow run retention period.
+
 ### Asset Uploads (`upload-asset:`)
+
+:::caution[Prefer `upload-artifact` with `skip-archive`]
+For uploading images, charts, and screenshots, prefer using `upload-artifact` with `skip-archive: true` instead (see the [shared upload-artifact configuration](https://github.com/github/gh-aw/blob/main/.github/workflows/shared/safe-output-upload-artifact.md)). It puts less pressure on the git storage system and automatically destroys the image once the artifact expires. Use `upload-asset` only when you need persistent, publicly addressable URLs that survive artifact expiration.
+:::
 
 Uploads files (screenshots, charts, reports) to orphaned git branch with predictable URLs: `https://github.com/{owner}/{repo}/blob/{branch}/{filename}?raw=true`. Agent registers files via `upload_asset` tool; separate job with `contents: write` commits them.
 
@@ -889,8 +1101,6 @@ safe-outputs:
 
 **When to call `noop`**: Any time no GitHub action (issue, comment, PR, label, etc.) is needed — e.g., no issues found, no changes detected, or repository already in desired state. Do NOT call `noop` if any other safe-output action was taken.
 
-**Failure mode**: If an agent completes its analysis without calling any safe-output tool, the workflow will fail with an error like `agent did not produce any safe outputs`. This is the most common cause of safe-output workflow failures.
-
 Agent output: `{"noop": {"message": "No action needed: analysis complete - no issues found"}}`. Messages appear in the workflow conclusion comment or step summary.
 
 **Always include explicit `noop` instructions in your workflow prompts:**
@@ -924,14 +1134,7 @@ safe-outputs:
     github-token: ${{ secrets.SOME_CUSTOM_TOKEN }} # optional custom token for permissions
 ```
 
-When `create-issue: true`, the agent creates or updates GitHub issues documenting missing data with:
-
-- Detailed explanation of what data is needed and why
-- Context about how the data would be used
-- Possible alternatives if the data cannot be provided
-- Encouragement message praising the agent's truthfulness
-
-This rewards honest AI behavior and helps teams improve data accessibility for future agent runs.
+When `create-issue: true`, the agent creates or updates GitHub issues documenting what data is needed and why, possible alternatives, and context for how the data would be used. This rewards honest AI behavior and helps teams improve data accessibility for future agent runs.
 
 ### Discussion Creation (`create-discussion:`)
 
@@ -944,6 +1147,7 @@ safe-outputs:
   create-discussion:
     title-prefix: "[ai] "        # prefix for titles
     category: "announcements"    # category slug, name, or ID (use lowercase)
+    min-body-length: 200         # optional minimum body length guard (fails safe-outputs job if shorter)
     expires: 3                   # auto-close after 3 days (or false to disable)
     max: 3                       # max discussions (default: 1)
     target-repo: "owner/repo"    # cross-repository
@@ -951,6 +1155,8 @@ safe-outputs:
     fallback-to-issue: true      # fallback to issue creation on permission errors (default: true)
     github-token: ${{ secrets.SOME_CUSTOM_TOKEN }} # optional custom token for permissions
 ```
+
+Use `min-body-length` when you want a hard floor for report quality (for example, to prevent accidental placeholder bodies like `test` from being posted).
 
 #### Fallback to Issue Creation
 
@@ -965,16 +1171,19 @@ safe-outputs:
   close-discussion:
     target: "triggering"         # "triggering" (default), "*", or number
     required-category: "Ideas"   # only close in category
-    required-labels: [resolved]  # only close with labels
+    required-labels: [resolved]  # only close if ALL these labels are present
     required-title-prefix: "[ai]" # only close matching prefix
     max: 1                       # max closures (default: 1)
     target-repo: "owner/repo"    # cross-repository
     github-token: ${{ secrets.SOME_CUSTOM_TOKEN }} # optional custom token for permissions
+    allow-body: false          # prevent closing comment (drop body if provided)
 ```
 
 **Target**: `"triggering"` (requires discussion event), `"*"` (any discussion), or number (specific discussion).
 
 **Resolution Reasons**: `RESOLVED`, `DUPLICATE`, `OUTDATED`, `ANSWERED`.
+
+**`allow-body: false`**: When set, any `body` field the agent provides is dropped (a warning is logged) and the discussion is closed without posting a comment. Use this when you want to guarantee a clean close with no duplicate comment — for example, when a prior `add-comment` step already posted the summary.
 
 ### Discussion Updates (`update-discussion:`)
 
@@ -1015,18 +1224,19 @@ safe-outputs:
 
 #### Configuration
 
-- **`workflows`** (required) - List of workflow names (without `.md` extension) that the agent is allowed to dispatch. Each workflow must exist in the same repository and support the `workflow_dispatch` trigger.
+- **`workflows`** (required) - List of workflow names (without `.md` extension) that the agent is allowed to dispatch. For same-repo dispatch, each workflow must exist locally and support the `workflow_dispatch` trigger.
 - **`max`** (optional) - Maximum number of workflow dispatches allowed (default: 1, maximum: 50). This prevents excessive workflow triggering.
+- **`target-repo`** (optional) - Target repository in `owner/repo` format for cross-repository dispatch.
+- **`allowed-repos`** (optional) - Allowlist of cross-repository dispatch targets. Required when `target-repo` points to a different repository. Supports repository slugs and wildcards such as `org/*`, or a GitHub Actions expression string (e.g. `"${{ inputs['allowed-repos'] }}"`) for dynamic allowlists.
+- **`target-ref`** (optional) - Git ref to dispatch on. In `workflow_call` relay scenarios, the compiler injects this automatically so the dispatch uses the target repository's branch or tag instead of the caller's `GITHUB_REF`.
 
 #### Validation Rules
 
-At compile time, the compiler validates that each workflow exists (`.md`, `.lock.yml`, or `.yml`), declares `workflow_dispatch` in its `on:` section, does not self-reference, and resolves the correct file extension.
+At compile time, for same-repo dispatch (`target-repo` unset or `${{ github.repository }}`), the compiler validates that each workflow exists (`.md`, `.lock.yml`, or `.yml`), declares `workflow_dispatch` in its `on:` section, does not self-reference, and resolves the correct file extension. For cross-repo dispatch (`target-repo` set to another repository), local workflow file validation is skipped and GitHub enforces existence at dispatch time.
 
 #### Defining Workflow Inputs
 
-To enable the agent to provide inputs when dispatching workflows, define `workflow_dispatch` inputs in the target workflow:
-
-**Target Workflow Example (`deploy-app.md`):**
+Define `workflow_dispatch` inputs in the target workflow so the agent can provide values when dispatching:
 
 ```yaml wrap
 ---
@@ -1038,20 +1248,10 @@ on:
         required: true
         type: choice
         options: [staging, production]
-      version:
-        description: "Version to deploy"
-        required: true
-        type: string
       dry_run:
-        description: "Perform dry run without actual deployment"
-        required: false
         type: boolean
         default: false
 ---
-
-# Deploy Application Workflow
-
-Deploys the application to the specified environment...
 ```
 
 #### Rate Limiting
@@ -1094,20 +1294,7 @@ safe-outputs:
 
 #### Worker Inputs
 
-Worker inputs are forwarded via two complementary mechanisms.
-
-**Canonical transport — `payload`:** The runtime serializes all agent-provided arguments into a single JSON string and writes it to the `call_workflow_payload` step output. The compiler always includes this in the generated `with:` block:
-
-```yaml title="spring-boot-bugfix.md (worker)"
-on:
-  workflow_call:
-    inputs:
-      payload:
-        type: string
-        required: false
-```
-
-**Typed inputs — compiler-derived forwarding:** When a worker declares additional `workflow_call.inputs` beyond `payload`, the compiler reads those declarations and emits one extra `with:` entry per input in the fan-out job using `fromJSON(needs.safe_outputs.outputs.call_workflow_payload).<inputName>`. This means worker steps can reference `inputs.<name>` directly, without manually parsing the JSON envelope:
+All agent arguments are serialized into a `payload` JSON string passed via `call_workflow_payload`. Workers always receive this `payload` input. To use typed inputs directly (without parsing JSON), declare additional `workflow_call.inputs` beyond `payload` — the compiler auto-derives `fromJSON(...).<inputName>` forwarding for each, so workers can reference `${{ inputs.<name> }}` directly:
 
 ```yaml title="deploy.md (worker)"
 on:
@@ -1127,29 +1314,6 @@ on:
 ```
 
 Supported input types: `string`, `number`, `boolean`, `choice` (rendered as an enum).
-
-#### Compiled Output
-
-For each worker the compiler emits a conditional `uses:` job in the lock file. The `with:` block always includes the canonical `payload` entry; for each declared worker input other than `payload`, the compiler also emits a `fromJSON`-derived entry so worker steps can use `${{ inputs.<name> }}` directly:
-
-```yaml title="gateway.lock.yml (simplified)"
-safe_outputs:
-  outputs:
-    call_workflow_name: ${{ steps.process_safe_outputs.outputs.call_workflow_name }}
-    call_workflow_payload: ${{ steps.process_safe_outputs.outputs.call_workflow_payload }}
-
-call-spring-boot-bugfix:
-  needs: [safe_outputs]
-  if: needs.safe_outputs.outputs.call_workflow_name == 'spring-boot-bugfix'
-  uses: ./.github/workflows/spring-boot-bugfix.lock.yml
-  secrets: inherit
-  with:
-    payload: ${{ needs.safe_outputs.outputs.call_workflow_payload }}
-    environment: ${{ fromJSON(needs.safe_outputs.outputs.call_workflow_payload).environment }}
-    dry_run: ${{ fromJSON(needs.safe_outputs.outputs.call_workflow_payload).dry_run }}
-```
-
-`payload` remains the canonical transport; the additional entries are compiler-derived projections of the same data so that worker steps can reference `inputs.<name>` without parsing JSON.
 
 #### Validation Rules
 
@@ -1238,6 +1402,8 @@ safe-outputs:
     github-token: ${{ secrets.SOME_CUSTOM_TOKEN }} # optional custom token for permissions
 ```
 
+See **[Copilot Cloud Agent](/gh-aw/reference/copilot-cloud-agent/#create-agent-session)** for full details and authentication setup.
+
 ### Assign to Agent (`assign-to-agent:`)
 
 Programmatically assigns GitHub Copilot coding agent to **existing** issues or pull requests through workflow automation. This safe output automates the [standard GitHub workflow for assigning issues to Copilot](https://docs.github.com/en/copilot/how-tos/use-copilot-agents/coding-agent/create-a-pr#assigning-an-issue-to-copilot).
@@ -1259,7 +1425,7 @@ safe-outputs:
     github-token: ${{ secrets.SOME_CUSTOM_TOKEN }} # optional custom token for permissions
 ```
 
-See **[Assign to Copilot](/gh-aw/reference/assign-to-copilot/)** for complete configuration options and authorization setup.
+See **[Copilot Cloud Agent](/gh-aw/reference/copilot-cloud-agent/#assign-to-agent)** for complete configuration options and authorization setup.
 
 If you're creating new issues and want to assign an agent immediately, use `assignees: copilot` in your [`create-issue`](#issue-creation-create-issue) configuration instead.
 
@@ -1276,6 +1442,8 @@ safe-outputs:
     target-repo: "owner/repo"  # cross-repository
     allowed-repos: ["org/repo1", "org/repo2"]  # additional allowed repositories
     unassign-first: true       # unassign all current assignees before assigning (default: false)
+    required-labels: [automated]     # only assign if item has ALL these labels
+    required-title-prefix: "[bot] "  # only assign if item title starts with this prefix
     github-token: ${{ secrets.SOME_CUSTOM_TOKEN }} # optional custom token for permissions
 ```
 
@@ -1291,6 +1459,8 @@ safe-outputs:
     target: "*"                # "triggering" (default), "*", or number
     target-repo: "owner/repo"  # cross-repository
     allowed-repos: ["org/repo1", "org/repo2"]  # additional allowed repositories
+    required-labels: [automated]     # only unassign if item has ALL these labels
+    required-title-prefix: "[bot] "  # only unassign if item title starts with this prefix
     github-token: ${{ secrets.SOME_CUSTOM_TOKEN }} # optional custom token for permissions
 ```
 
@@ -1336,7 +1506,11 @@ jobs:
 
 ### Failure Issue Reporting (`report-failure-as-issue:`)
 
-Controls whether workflow failures are reported as GitHub issues (default: `true`). Set to `false` to suppress automatic failure issue creation for a specific workflow.
+Controls whether workflow failures are reported as GitHub issues (default: `true`).
+
+#### Simple Boolean (Opt-Out All Failures)
+
+Set to `false` to suppress automatic failure issue creation for a specific workflow:
 
 ```yaml wrap
 safe-outputs:
@@ -1345,6 +1519,93 @@ safe-outputs:
 ```
 
 This mirrors the `noop.report-as-issue` pattern. Use this to silence noisy failure reports for workflows where failures are expected or handled externally.
+
+#### Category Filtering (Selective Reporting)
+
+Filter which failure types trigger issue creation by specifying a list of categories. Categories can be included (default) or excluded (using `!` prefix).
+
+##### Include Only Specific Categories
+
+Only failures matching the specified categories will create issues:
+
+```yaml wrap
+safe-outputs:
+  report-failure-as-issue:
+    - agent_failure           # Report only genuine agent-side failures
+    - missing_safe_outputs    # Report missing outputs
+  create-issue:
+```
+
+##### Exclude Specific Categories
+
+Report all failures except the specified categories (use `!` prefix):
+
+```yaml wrap
+safe-outputs:
+  report-failure-as-issue:
+    - "!inference_access_error"        # Exclude AI server transient errors
+    - "!ai_credits_rate_limit_error"   # Exclude AI rate limits
+    - "!report_incomplete"             # Exclude infrastructure failures
+  create-issue:
+```
+
+##### Mixed Include and Exclude
+
+Combine both syntaxes - categories must match included AND not match excluded:
+
+```yaml wrap
+safe-outputs:
+  report-failure-as-issue:
+    - agent_failure                    # Include agent failures
+    - missing_safe_outputs             # Include missing outputs
+    - "!unknown_model_ai_credits"      # But exclude unknown model AI credits
+  create-issue:
+```
+
+**Common failure categories:**
+
+| Category | Description |
+|---|---|
+| `agent_failure` | Agent crashed or returned a non-zero exit code (excluding timeouts) |
+| `timed_out` | Agent execution exceeded the timeout limit |
+| `missing_safe_outputs` | Agent succeeded but produced no safe outputs |
+| `report_incomplete` | Agent reported that the task could not be completed (infrastructure or tool failures) |
+| `missing_tool` | Required functionality is not available |
+| `missing_data` | Required data is not accessible |
+| `inference_access_error` | AI inference endpoint authentication or access failures |
+| `mcp_policy_error` | MCP server policy violations |
+| `ai_credits_rate_limit_error` | AI credits rate limit exceeded |
+| `max_ai_credits_exceeded` | Maximum AI credits budget exceeded |
+| `cache_miss_misconfiguration` | Cache configuration errors |
+| `code_push_failures` | Failures pushing code to branches |
+| `assignment_errors` | Failures assigning issues or reviewers |
+
+**Use case: Suppress transient infrastructure failures**
+
+For scheduled workflows that frequently encounter transient infrastructure failures (Docker registry timeouts, AI server 5xx errors, firewall issues), you can either:
+
+Include only actionable categories:
+```yaml wrap
+safe-outputs:
+  report-failure-as-issue:
+    - agent_failure
+    - missing_safe_outputs
+    - missing_tool
+    - missing_data
+  create-issue:
+```
+
+Or exclude transient categories:
+```yaml wrap
+safe-outputs:
+  report-failure-as-issue:
+    - "!report_incomplete"           # Exclude infrastructure errors
+    - "!inference_access_error"      # Exclude AI server flake
+    - "!ai_credits_rate_limit_error" # Exclude rate limits
+  create-issue:
+```
+
+Both approaches prevent noise while preserving actionable signals, but exclusion syntax is more concise when most categories should be reported.
 
 ### Failure Issue Repository (`failure-issue-repo:`)
 
@@ -1398,11 +1659,43 @@ The top-level `environment:` field is automatically propagated to all safe-outpu
 safe-outputs:
   environment: dev   # overrides top-level environment for safe-output jobs only
   github-app:
-    app-id: ${{ secrets.WORKFLOW_APP_ID }}
+    client-id: ${{ secrets.WORKFLOW_APP_ID }}
     private-key: ${{ secrets.WORKFLOW_APP_PRIVATE_KEY }}
 ```
 
 Accepts a plain string or an object with `name` and optional `url`, consistent with the top-level `environment:` syntax.
+
+### Safe Outputs Dependencies (`needs:`)
+
+Extend the consolidated `safe_outputs` job dependencies with custom workflow jobs (for example, credential fetchers). `safe-outputs.needs` is merged with built-in dependencies (`agent`, `activation`, optional `detection`, optional `unlock`) and deduplicated.
+
+```yaml wrap
+jobs:
+  secrets_fetcher:
+    runs-on: ubuntu-latest
+    outputs:
+      app_id: ${{ steps.fetch.outputs.app_id }}
+      app_private_key: ${{ steps.fetch.outputs.app_private_key }}
+    steps:
+      - id: fetch
+        run: |
+          echo "app_id=123" >> "$GITHUB_OUTPUT"
+          echo "app_private_key=***" >> "$GITHUB_OUTPUT"
+
+safe-outputs:
+  needs: [secrets_fetcher]
+  github-app:
+    app-id: ${{ needs.secrets_fetcher.outputs.app_id }}
+    private-key: ${{ needs.secrets_fetcher.outputs.app_private_key }}
+```
+
+Use the single `safe-outputs.needs` field for all explicit custom dependencies.
+
+Validation rules:
+
+- Values must reference workflow custom jobs from top-level `jobs:`
+- Built-in jobs are rejected (`agent`, `activation`, `pre_activation`/`pre-activation`, `conclusion`, `safe_outputs`, `detection`, `unlock`, `push_repo_memory`, `update_cache_memory`)
+- Unknown jobs fail compilation with an actionable error
 
 ### Text Sanitization (`allowed-domains:`, `allowed-github-references:`)
 
@@ -1432,7 +1725,7 @@ safe-outputs:
 
 The `default-safe-outputs` compound ecosystem is the recommended baseline — it covers infrastructure certificates (`defaults`), GitHub domains (`github`), popular developer tooling (`dev-tools`), and loopback addresses (`local`).
 
-**Reference Escaping** (`allowed-github-references`): Controls which GitHub repository references (`#123`, `owner/repo#456`) are allowed in workflow output. When configured, references to unlisted repositories are escaped with backticks to prevent GitHub from creating timeline items. This is particularly useful for [SideRepoOps](/gh-aw/patterns/side-repo-ops/) workflows to prevent automation from cluttering your main repository's timeline.
+**Reference Escaping** (`allowed-github-references`): Controls which GitHub repository references (`#123`, `owner/repo#456`) are allowed in workflow output. When configured, references to unlisted repositories are escaped with backticks to prevent GitHub from creating timeline items. This is particularly useful for [side repository](/gh-aw/patterns/multi-repo-ops/#using-a-side-repository) workflows to prevent automation from cluttering your main repository's timeline.
 
 - `[]` - Escape all references (prevents all timeline items)
 - `["repo"]` - Allow only the target repository's references
@@ -1453,6 +1746,40 @@ safe-outputs:
 
 Accepts a literal integer or a GitHub Actions expression string (e.g., `${{ inputs.max-mentions }}`). Set to `0` to escape all bot trigger phrases. Default: 10.
 
+### Mention Filtering (`mentions:`)
+
+By default, `@mentions` in AI-generated content are escaped with backticks unless the mentioned user is a verified collaborator or inferred from the event context (issue/PR author, assignees, etc.). Use `mentions:` to control this behavior:
+
+```yaml wrap
+safe-outputs:
+  mentions: false          # Escape all mentions
+  add-comment: {}
+```
+
+```yaml wrap
+safe-outputs:
+  mentions:
+    allow-team-members: true    # Allow repo collaborators (default: true)
+    allow-context: true         # Allow event context participants (default: true)
+    allowed:                    # Individual users/bots always allowed
+      - trusted-bot
+    allowed-teams:              # Team members always allowed
+      - myorg/eng               # org/team-slug format
+      - reviewers               # team-slug only (uses current org)
+    max: 50                     # Max mentions per message (default: 50)
+  add-comment: {}
+```
+
+**`allowed-teams`** lets organizations allow all members of specific GitHub teams to be mentioned without listing individual usernames. Team members are fetched from the GitHub API at runtime using `GET /orgs/{org}/teams/{team_slug}/members`. Bot accounts within the team are excluded. Use `org/team-slug` for cross-org teams or just `team-slug` to resolve against the current repository's organization.
+
+> [!IMPORTANT]
+> `allowed-teams` requires the workflow token to have `read:org` scope. The default `GITHUB_TOKEN` does **not** include this scope. Use one of the following:
+> - A **classic PAT** with the `read:org` scope stored as a repository secret
+> - A **fine-grained PAT** with the "Members" repository permission (read)
+> - A **GitHub App** installation token with the "Members" permission (read)
+>
+> If the token lacks `read:org`, team membership lookup will fail with HTTP 403/404 and a warning will be logged. The workflow continues without those team members in the allowlist.
+
 ### Templatable Fields
 
 `max`, `expires`, and `max-bot-mentions` accept GitHub Actions expression strings in addition to literal integers, allowing workflow inputs or repository variables to control limits at runtime:
@@ -1468,11 +1795,11 @@ safe-outputs:
     draft: ${{ inputs.create-draft }}
 ```
 
-Most boolean configuration fields also accept expression strings. Fields that influence permission computation (such as `add-comment.discussion` and `create-pull-request.fallback-as-issue`) remain literal booleans.
+Most boolean configuration fields also accept expression strings. Fields that influence permission computation (such as `create-pull-request.fallback-as-issue`) remain literal booleans.
 
 ### Maximum Patch Size (`max-patch-size:`)
 
-Limits git patch size for PR operations (1-10,240 KB, default: 1024 KB):
+Limits git patch size for PR operations (1-10,240 KB, default: 4096 KB):
 
 ```yaml wrap
 safe-outputs:
@@ -1487,12 +1814,12 @@ Specify a custom runner for safe output jobs (default: `ubuntu-slim`):
 ```aw
 ---
 safe-outputs:
-  runs-on: ubuntu-22.04
+  runs-on: [self-hosted, linux, x64]
   create-issue: {}
 ---
 ```
 
-`safe-outputs.runs-on` overrides `runs-on-slim:` for safe-output jobs specifically. To override the runner for all framework jobs at once, use the top-level [`runs-on-slim:`](/gh-aw/guides/self-hosted-runners/#configuring-the-framework-job-runner) field instead.
+`safe-outputs.runs-on` overrides `runs-on-slim:` for safe-output jobs specifically. To override the runner for all framework jobs at once, use the top-level [`runs-on-slim:`](/gh-aw/reference/self-hosted-runners/#configuring-the-framework-job-runner) field instead.
 
 ### Safe Outputs Job Concurrency (`concurrency-group:`)
 
@@ -1525,9 +1852,11 @@ safe-outputs:
 
 **Options**: `append-only-comments` (default: `false`)
 
-**Variables**: `{workflow_name}`, `{run_url}`, `{agentic_workflow_url}`, `{triggering_number}`, `{workflow_source}`, `{workflow_source_url}`, `{event_type}`, `{status}`, `{operation}`, `{effective_tokens}`, `{effective_tokens_formatted}`, `{effective_tokens_suffix}`
+The `footer-install` template renders the install instructions that follow the footer attribution line. When a workflow source is available and no custom template is set, the default renders as a collapsed `<details>` disclosure with the summary `Add this agentic workflows to your repo`; the expanded block contains the `gh aw add {workflow_source}` command. Custom `footer-install` overrides bypass the disclosure wrapper, so include `<details>` markup explicitly if you want the same collapsed UX. Supported placeholders: `{workflow_source}`, `{workflow_source_url}`.
 
-`{effective_tokens}` contains the raw total effective token count for the run (e.g. `1200`), and `{effective_tokens_formatted}` is the compact human-readable form (e.g. `1.2K`, `3M`). Both are only present when the effective token count is greater than zero. `{effective_tokens_suffix}` is a pre-formatted, always-safe suffix string (e.g. `" · ● 1.2K"` or `""`) that can be inserted directly into footer templates alongside `{history_link}`. The default footer automatically includes the formatted value — use these variables in custom footer templates to include token usage in your own format. See [Effective Tokens Specification](/gh-aw/reference/effective-tokens-specification/) for details on how effective tokens are computed.
+**Variables**: `{workflow_name}`, `{run_url}`, `{agentic_workflow_url}`, `{triggering_number}`, `{workflow_source}`, `{workflow_source_url}`, `{event_type}`, `{status}`, `{operation}`, `{effective_tokens}`, `{effective_tokens_formatted}`, `{ai_credits_suffix}`, `{effective_tokens_suffix}`
+
+`{ai_credits_suffix}` is the preferred pre-formatted, always-safe suffix for run cost (for example, `" · sonnet46 12.4 AIC"` or `""`) and can be inserted directly into footer templates alongside `{history_link}`. `{effective_tokens}` and `{effective_tokens_formatted}` remain available as legacy ET compatibility fields. `{effective_tokens_suffix}` is also preserved as a legacy alias for older templates. When the run's engine model is known, the suffix is prefixed with a deterministic compact model identifier — `sonnetNN` for Sonnet, `gptNN` for GPT, `opusNN` for Opus, `haikuNN` for Haiku, `gemNN` for Gemini, with a stable fallback for other models. Direct short aliases like `opus`, `sonnet`, and `haiku` are preserved. The default footer uses AI Credits formatting; use these variables to customize output as needed. See [AI Credits Specification](/gh-aw/specs/ai-credits-specification/) for AIC details and [Effective Tokens Specification](/gh-aw/specs/effective-tokens-specification/) for legacy ET computation.
 
 ## Staged Mode
 

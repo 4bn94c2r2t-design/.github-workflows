@@ -15,11 +15,14 @@ import (
 )
 
 func TestDockerImagePredownload(t *testing.T) {
+	pinnedGhAwNodeImage := resolveContainerImage(constants.DefaultGhAwNodeImage, nil)
+
 	// Representative sample - tests key docker image predownload scenarios
 	tests := []struct {
 		name           string
 		frontmatter    string
 		expectedImages []string
+		manifestImages []string
 		expectStep     bool
 	}{
 		{
@@ -77,7 +80,7 @@ Test workflow with custom MCP container.`,
 			expectStep: true,
 		},
 		{
-			name: "Safe outputs includes node:lts-alpine",
+			name: "Safe outputs predownloads gh-aw-node",
 			frontmatter: `---
 on: issues
 engine: claude
@@ -91,8 +94,11 @@ network:
 # Test
 Test workflow - safe outputs MCP server without GitHub tool.`,
 			expectedImages: []string{
+				pinnedGhAwNodeImage,
 				"ghcr.io/github/gh-aw-mcpg:" + string(constants.DefaultMCPGatewayVersion),
-				"node:lts-alpine",
+			},
+			manifestImages: []string{
+				constants.DefaultGhAwNodeImage,
 			},
 			expectStep: true,
 		},
@@ -130,13 +136,36 @@ Test workflow - safe outputs MCP server without GitHub tool.`,
 			// If we expect a step, verify the images are present
 			if tt.expectStep {
 				// Verify the script call is present
-				if !strings.Contains(string(yaml), "bash ${RUNNER_TEMP}/gh-aw/actions/download_docker_images.sh") {
-					t.Error("Expected to find 'bash ${RUNNER_TEMP}/gh-aw/actions/download_docker_images.sh' script call in generated YAML")
+				if !strings.Contains(string(yaml), "bash \"${RUNNER_TEMP}/gh-aw/actions/download_docker_images.sh\"") {
+					t.Error("Expected to find 'bash \"${RUNNER_TEMP}/gh-aw/actions/download_docker_images.sh\"' script call in generated YAML")
 				}
 				for _, expectedImage := range tt.expectedImages {
 					// Check that the image is being passed as an argument to the script
 					if !strings.Contains(string(yaml), expectedImage) {
 						t.Errorf("Expected to find image '%s' in generated YAML", expectedImage)
+					}
+				}
+
+				if len(tt.manifestImages) > 0 {
+					manifest, err := ExtractGHAWManifestFromLockFile(string(yaml))
+					if err != nil {
+						t.Fatalf("Failed to parse gh-aw-manifest: %v", err)
+					}
+					if manifest == nil {
+						t.Fatal("Expected gh-aw-manifest to be present")
+					}
+
+					for _, expectedImage := range tt.manifestImages {
+						foundImage := false
+						for _, container := range manifest.Containers {
+							if container.Image == expectedImage {
+								foundImage = true
+								break
+							}
+						}
+						if !foundImage {
+							t.Fatalf("Expected gh-aw-manifest containers to include %q, got %#v", expectedImage, manifest.Containers)
+						}
 					}
 				}
 			}

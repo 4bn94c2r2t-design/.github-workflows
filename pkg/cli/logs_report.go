@@ -1,19 +1,18 @@
 package cli
 
 import (
-	"cmp"
 	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"time"
+
+	"github.com/github/gh-aw/pkg/constants"
 
 	"github.com/github/gh-aw/pkg/console"
 	"github.com/github/gh-aw/pkg/logger"
 	"github.com/github/gh-aw/pkg/timeutil"
-	"github.com/github/gh-aw/pkg/workflow"
 )
 
 var reportLog = logger.New("cli:logs_report")
@@ -55,108 +54,101 @@ type ContinuationData struct {
 
 // LogsSummary contains aggregate metrics across all runs
 type LogsSummary struct {
-	TotalRuns              int     `json:"total_runs" console:"header:Total Runs"`
-	TotalDuration          string  `json:"total_duration" console:"header:Total Duration"`
-	TotalTokens            int     `json:"total_tokens" console:"header:Total Tokens,format:number"`
-	TotalEffectiveTokens   int     `json:"total_effective_tokens" console:"header:Total Effective Tokens,format:number"`
-	TotalCost              float64 `json:"total_cost" console:"header:Total Cost,format:cost"`
-	TotalActionMinutes     float64 `json:"total_action_minutes" console:"header:Total Action Minutes"`
-	TotalTurns             int     `json:"total_turns" console:"header:Total Turns"`
-	TotalErrors            int     `json:"total_errors" console:"header:Total Errors"`
-	TotalWarnings          int     `json:"total_warnings" console:"header:Total Warnings"`
-	TotalMissingTools      int     `json:"total_missing_tools" console:"header:Total Missing Tools"`
-	TotalMissingData       int     `json:"total_missing_data" console:"header:Total Missing Data"`
-	TotalSafeItems         int     `json:"total_safe_items" console:"header:Total Safe Items"`
-	TotalEpisodes          int     `json:"total_episodes" console:"header:Total Episodes"`
-	HighConfidenceEpisodes int     `json:"high_confidence_episodes" console:"header:High Confidence Episodes"`
+	TotalRuns                     int     `json:"total_runs" console:"header:Total Runs"`
+	TotalDuration                 string  `json:"total_duration" console:"header:Total Duration"`
+	TotalTokens                   int     `json:"total_tokens" console:"header:Total Tokens,format:number"`
+	TotalAIC                      float64 `json:"total_aic,omitempty"`
+	TotalActionMinutes            float64 `json:"total_action_minutes" console:"header:Total Action Minutes"`
+	TotalTurns                    int     `json:"total_turns" console:"header:Total Turns"`
+	TotalSteeringEvents           int     `json:"total_steering_events,omitempty" console:"header:Total Steering Events,format:number,omitempty"`
+	TotalErrors                   int     `json:"total_errors" console:"header:Total Errors"`
+	TotalWarnings                 int     `json:"total_warnings" console:"header:Total Warnings"`
+	TotalMissingTools             int     `json:"total_missing_tools" console:"header:Total Missing Tools"`
+	TotalMissingData              int     `json:"total_missing_data" console:"header:Total Missing Data"`
+	TotalSafeItems                int     `json:"total_safe_items" console:"header:Total Safe Items"`
+	RunsWithTemporaryIDChains     int     `json:"runs_with_temporary_id_chains,omitempty" console:"-"`
+	RunsWithDelegatedTempTargets  int     `json:"runs_with_delegated_temp_targets,omitempty" console:"-"`
+	RunsWithMissingTemporaryIDMap int     `json:"runs_with_missing_temporary_id_map,omitempty" console:"-"`
+	RunsWithInvalidTemporaryIDMap int     `json:"runs_with_invalid_temporary_id_map,omitempty" console:"-"`
+	TotalTemporaryIDMappings      int     `json:"total_temporary_id_mappings,omitempty" console:"-"`
+	TotalChainedTargets           int     `json:"total_chained_targets,omitempty" console:"-"`
+	TotalChainedFollowupActions   int     `json:"total_chained_followup_actions,omitempty" console:"-"`
+	TotalClosedTempTargets        int     `json:"total_closed_temp_targets,omitempty" console:"-"`
+	TotalEpisodes                 int     `json:"total_episodes" console:"header:Total Episodes"`
+	HighConfidenceEpisodes        int     `json:"high_confidence_episodes" console:"header:High Confidence Episodes"`
+	TotalGitHubAPICalls           int     `json:"total_github_api_calls,omitempty" console:"header:Total GitHub API Calls,format:number,omitempty"`
+	// EngineCounts maps engine_id (from aw_info.json) to the number of runs using that engine.
+	// Use this field to accurately classify engine types — do NOT infer engines by scanning
+	// lock files, which contain the word "copilot" in allowed-domains and workflow-source paths
+	// regardless of which engine the workflow actually uses.
+	EngineCounts map[string]int `json:"engine_counts,omitempty" console:"-"`
+
+	// Outcome metrics (populated when outcome evaluation is enabled)
+	OutcomeAccepted       int     `json:"outcome_accepted,omitempty" console:"-"`
+	OutcomeRejected       int     `json:"outcome_rejected,omitempty" console:"-"`
+	OutcomeIgnored        int     `json:"outcome_ignored,omitempty" console:"-"`
+	OutcomePending        int     `json:"outcome_pending,omitempty" console:"-"`
+	OutcomeAcceptanceRate float64 `json:"outcome_acceptance_rate,omitempty" console:"-"`
+	OutcomeWasteRate      float64 `json:"outcome_waste_rate,omitempty" console:"-"`
+	OutcomeZeroTouchRate  float64 `json:"outcome_zero_touch_rate,omitempty" console:"-"`
 }
 
 // RunData contains information about a single workflow run
 type RunData struct {
-	DatabaseID          int64                `json:"database_id" console:"header:Run ID"`
-	Number              int                  `json:"number" console:"-"`
-	WorkflowName        string               `json:"workflow_name" console:"header:Workflow"`
-	WorkflowPath        string               `json:"workflow_path" console:"-"`
-	Agent               string               `json:"agent,omitempty" console:"header:Agent,omitempty"`
-	Status              string               `json:"status" console:"header:Status"`
-	Conclusion          string               `json:"conclusion,omitempty" console:"-"`
-	Classification      string               `json:"classification" console:"-"`
-	Duration            string               `json:"duration,omitempty" console:"header:Duration,omitempty"`
-	ActionMinutes       float64              `json:"action_minutes,omitempty" console:"header:Action Minutes,omitempty"`
-	TokenUsage          int                  `json:"token_usage,omitempty" console:"header:Tokens,format:number,omitempty"`
-	EffectiveTokens     int                  `json:"effective_tokens,omitempty" console:"header:Effective Tokens,format:number,omitempty"`
-	EstimatedCost       float64              `json:"estimated_cost,omitempty" console:"header:Cost ($),format:cost,omitempty"`
-	Turns               int                  `json:"turns,omitempty" console:"header:Turns,omitempty"`
-	ErrorCount          int                  `json:"error_count" console:"header:Errors"`
-	WarningCount        int                  `json:"warning_count" console:"header:Warnings"`
-	MissingToolCount    int                  `json:"missing_tool_count" console:"header:Missing Tools"`
-	MissingDataCount    int                  `json:"missing_data_count" console:"header:Missing Data"`
-	SafeItemsCount      int                  `json:"safe_items_count,omitempty" console:"header:Safe Items,omitempty"`
-	CreatedAt           time.Time            `json:"created_at" console:"header:Created"`
-	StartedAt           time.Time            `json:"started_at,omitzero" console:"-"`
-	UpdatedAt           time.Time            `json:"updated_at,omitzero" console:"-"`
-	URL                 string               `json:"url" console:"-"`
-	LogsPath            string               `json:"logs_path" console:"header:Logs Path"`
-	Event               string               `json:"event" console:"-"`
-	Branch              string               `json:"branch" console:"-"`
-	HeadSHA             string               `json:"head_sha,omitempty" console:"-"`
-	DisplayTitle        string               `json:"display_title,omitempty" console:"-"`
-	Repository          string               `json:"repository,omitempty" console:"-"`
-	Organization        string               `json:"organization,omitempty" console:"-"`
-	Ref                 string               `json:"ref,omitempty" console:"-"`
-	SHA                 string               `json:"sha,omitempty" console:"-"`
-	Actor               string               `json:"actor,omitempty" console:"-"`
-	RunAttempt          string               `json:"run_attempt,omitempty" console:"-"`
-	TargetRepo          string               `json:"target_repo,omitempty" console:"-"`
-	EventName           string               `json:"event_name,omitempty" console:"-"`
-	Comparison          *AuditComparisonData `json:"comparison,omitempty" console:"-"`
-	TaskDomain          *TaskDomainInfo      `json:"task_domain,omitempty" console:"-"`
-	BehaviorFingerprint *BehaviorFingerprint `json:"behavior_fingerprint,omitempty" console:"-"`
-	AgenticAssessments  []AgenticAssessment  `json:"agentic_assessments,omitempty" console:"-"`
-	AwContext           *AwContext           `json:"context,omitempty" console:"-"`             // aw_context data from aw_info.json
-	TokenUsageSummary   *TokenUsageSummary   `json:"token_usage_summary,omitempty" console:"-"` // Token usage from firewall proxy
-}
-
-// ToolUsageSummary contains aggregated tool usage statistics
-type ToolUsageSummary struct {
-	Name          string `json:"name" console:"header:Tool"`
-	TotalCalls    int    `json:"total_calls" console:"header:Total Calls,format:number"`
-	Runs          int    `json:"runs" console:"header:Runs"` // Number of runs that used this tool
-	MaxOutputSize int    `json:"max_output_size,omitempty" console:"header:Max Output,format:filesize,default:N/A,omitempty"`
-	MaxDuration   string `json:"max_duration,omitempty" console:"header:Max Duration,default:N/A,omitempty"`
-}
-
-// ErrorSummary contains aggregated error/warning statistics
-type ErrorSummary struct {
-	Type         string `json:"type" console:"header:Type"`
-	Message      string `json:"message" console:"header:Message,maxlen:80"`
-	Count        int    `json:"count" console:"header:Occurrences"`
-	Engine       string `json:"engine,omitempty" console:"header:Engine,omitempty"`
-	RunID        int64  `json:"run_id" console:"header:Sample Run"`
-	RunURL       string `json:"run_url" console:"-"`
-	WorkflowName string `json:"workflow_name,omitempty" console:"-"`
-	PatternID    string `json:"pattern_id,omitempty" console:"-"`
-}
-
-// AccessLogSummary contains aggregated access log analysis
-type AccessLogSummary struct {
-	TotalRequests  int                        `json:"total_requests" console:"header:Total Requests"`
-	AllowedCount   int                        `json:"allowed_count" console:"header:Allowed"`
-	BlockedCount   int                        `json:"blocked_count" console:"header:Blocked"`
-	AllowedDomains []string                   `json:"allowed_domains" console:"-"`
-	BlockedDomains []string                   `json:"blocked_domains" console:"-"`
-	ByWorkflow     map[string]*DomainAnalysis `json:"by_workflow,omitempty" console:"-"`
-}
-
-// FirewallLogSummary contains aggregated firewall log data
-type FirewallLogSummary struct {
-	TotalRequests    int                           `json:"total_requests" console:"header:Total Requests"`
-	AllowedRequests  int                           `json:"allowed_requests" console:"header:Allowed"`
-	BlockedRequests  int                           `json:"blocked_requests" console:"header:Blocked"`
-	AllowedDomains   []string                      `json:"allowed_domains" console:"-"`
-	BlockedDomains   []string                      `json:"blocked_domains" console:"-"`
-	RequestsByDomain map[string]DomainRequestStats `json:"requests_by_domain,omitempty" console:"-"`
-	ByWorkflow       map[string]*FirewallAnalysis  `json:"by_workflow,omitempty" console:"-"`
+	RunID                      int64                  `json:"run_id" console:"header:Run ID"`
+	Number                     int                    `json:"number" console:"-"`
+	WorkflowName               string                 `json:"workflow_name" console:"header:Workflow"`
+	WorkflowPath               string                 `json:"workflow_path" console:"-"`
+	Agent                      string                 `json:"agent,omitempty" console:"header:Agent,omitempty"`
+	Engine                     string                 `json:"engine,omitempty" console:"-"`
+	EngineID                   string                 `json:"engine_id,omitempty" console:"-"`
+	Status                     string                 `json:"status" console:"header:Status"`
+	Conclusion                 string                 `json:"conclusion,omitempty" console:"-"`
+	Classification             string                 `json:"classification" console:"-"`
+	Duration                   string                 `json:"duration,omitempty" console:"header:Duration,omitempty"`
+	ActionMinutes              float64                `json:"action_minutes,omitempty" console:"header:Action Minutes,omitempty"`
+	TokenUsage                 int                    `json:"token_usage,omitempty" console:"header:Tokens,format:number,omitempty"`
+	AIC                        float64                `json:"aic,omitempty"`
+	AmbientContext             *AmbientContextMetrics `json:"ambient_context,omitempty" console:"-"`
+	Turns                      int                    `json:"turns,omitempty" console:"header:Turns,omitempty"`
+	ErrorCount                 int                    `json:"error_count,omitempty" console:"header:Errors"`
+	WarningCount               int                    `json:"warning_count,omitempty" console:"header:Warnings"`
+	MissingToolCount           int                    `json:"missing_tool_count,omitempty" console:"header:Missing Tools"`
+	MissingDataCount           int                    `json:"missing_data_count,omitempty" console:"header:Missing Data"`
+	SafeItemsCount             int                    `json:"safe_items_count,omitempty" console:"header:Safe Items,omitempty"`
+	ManifestEntryCount         int                    `json:"manifest_entry_count,omitempty" console:"-"`
+	TemporaryIDMapStatus       string                 `json:"temporary_id_map_status,omitempty" console:"-"`
+	TemporaryIDMappings        int                    `json:"temporary_id_mappings,omitempty" console:"-"`
+	ChainedTargetCount         int                    `json:"chained_target_count,omitempty" console:"-"`
+	ChainedFollowupActionCount int                    `json:"chained_followup_action_count,omitempty" console:"-"`
+	DelegatedTempTargetCount   int                    `json:"delegated_temp_target_count,omitempty" console:"-"`
+	ClosedTempTargetCount      int                    `json:"closed_temp_target_count,omitempty" console:"-"`
+	CreatedAt                  time.Time              `json:"created_at" console:"header:Created"`
+	StartedAt                  time.Time              `json:"started_at,omitzero" console:"-"`
+	UpdatedAt                  time.Time              `json:"updated_at,omitzero" console:"-"`
+	URL                        string                 `json:"url" console:"-"`
+	LogsPath                   string                 `json:"logs_path" console:"header:Logs Path"`
+	Event                      string                 `json:"event" console:"-"`
+	Branch                     string                 `json:"branch" console:"-"`
+	HeadSHA                    string                 `json:"head_sha,omitempty" console:"-"`
+	DisplayTitle               string                 `json:"display_title,omitempty" console:"-"`
+	Repository                 string                 `json:"repository,omitempty" console:"-"`
+	Organization               string                 `json:"organization,omitempty" console:"-"`
+	Ref                        string                 `json:"ref,omitempty" console:"-"`
+	SHA                        string                 `json:"sha,omitempty" console:"-"`
+	Actor                      string                 `json:"actor,omitempty" console:"-"`
+	RunAttempt                 string                 `json:"run_attempt,omitempty" console:"-"`
+	TargetRepo                 string                 `json:"target_repo,omitempty" console:"-"`
+	EventName                  string                 `json:"event_name,omitempty" console:"-"`
+	Comparison                 *AuditComparisonData   `json:"comparison,omitempty" console:"-"`
+	TaskDomain                 *TaskDomainInfo        `json:"task_domain,omitempty" console:"-"`
+	BehaviorFingerprint        *BehaviorFingerprint   `json:"behavior_fingerprint,omitempty" console:"-"`
+	AgenticAssessments         []AgenticAssessment    `json:"agentic_assessments,omitempty" console:"-"`
+	AwContext                  *AwContext             `json:"context,omitempty" console:"-"`                                                        // aw_context data from aw_info.json
+	TokenUsageSummary          *TokenUsageSummary     `json:"token_usage_summary,omitempty" console:"-"`                                            // Token usage from firewall proxy
+	GitHubAPICalls             int                    `json:"github_api_calls,omitempty" console:"header:GitHub API Calls,format:number,omitempty"` // GitHub API calls made during the run
+	AvgTimeBetweenTurns        string                 `json:"avg_time_between_turns,omitempty" console:"-"`                                         // Average time between consecutive LLM API calls (TBT)
+	Experiments                *ExperimentData        `json:"experiments,omitempty" console:"-"`                                                    // A/B experiment assignments for this run
 }
 
 // buildLogsData creates structured logs data from processed runs
@@ -166,15 +158,29 @@ func buildLogsData(processedRuns []ProcessedRun, outputDir string, continuation 
 	// Build summary
 	var totalDuration time.Duration
 	var totalTokens int
-	var totalEffectiveTokens int
-	var totalCost float64
+	var totalAIC float64
 	var totalActionMinutes float64
 	var totalTurns int
+	var totalSteeringEvents int
 	var totalErrors int
 	var totalWarnings int
 	var totalMissingTools int
 	var totalMissingData int
 	var totalSafeItems int
+	var runsWithTemporaryIDChains int
+	var runsWithDelegatedTempTargets int
+	var runsWithMissingTemporaryIDMap int
+	var runsWithInvalidTemporaryIDMap int
+	var totalTemporaryIDMappings int
+	var totalChainedTargets int
+	var totalChainedFollowupActions int
+	var totalClosedTempTargets int
+	var totalGitHubAPICalls int
+	// engineCounts tracks the number of runs per engine_id, sourced from aw_info.json.
+	// This is the authoritative engine classification — do not infer engine type from
+	// lock file contents, which contain "copilot" in allowed-domains and source paths
+	// regardless of which engine the workflow uses.
+	engineCounts := make(map[string]int)
 
 	// Build runs data
 	// Initialize as empty slice to ensure JSON marshals to [] instead of null
@@ -186,66 +192,120 @@ func buildLogsData(processedRuns []ProcessedRun, outputDir string, continuation 
 			totalDuration += run.Duration
 		}
 		totalTokens += run.TokenUsage
-		totalEffectiveTokens += run.EffectiveTokens
-		totalCost += run.EstimatedCost
+		if pr.TokenUsage != nil {
+			totalAIC += pr.TokenUsage.TotalAIC
+		}
 		totalActionMinutes += run.ActionMinutes
 		totalTurns += run.Turns
+		if pr.TokenUsage != nil {
+			totalSteeringEvents += pr.TokenUsage.TotalSteeringEvents
+		}
 		totalErrors += run.ErrorCount
 		totalWarnings += run.WarningCount
 		totalMissingTools += run.MissingToolCount
 		totalMissingData += run.MissingDataCount
 		totalSafeItems += run.SafeItemsCount
 
-		// Extract agent/engine ID and aw_context from aw_info.json.
-		agentID := ""
+		// Accumulate GitHub API call counts
+		var gitHubAPICalls int
+		if pr.GitHubRateLimitUsage != nil {
+			gitHubAPICalls = pr.GitHubRateLimitUsage.TotalRequestsMade
+		}
+		totalGitHubAPICalls += gitHubAPICalls
+
+		chainMetrics := buildSafeOutputChainMetrics(run.LogsPath)
+		totalTemporaryIDMappings += chainMetrics.TemporaryIDMappings
+		totalChainedTargets += chainMetrics.ChainedTargetCount
+		totalChainedFollowupActions += chainMetrics.ChainedFollowupActionCount
+		totalClosedTempTargets += chainMetrics.ClosedTempTargetCount
+		if chainMetrics.ChainedTargetCount > 0 {
+			runsWithTemporaryIDChains++
+		}
+		if chainMetrics.DelegatedTempTargetCount > 0 {
+			runsWithDelegatedTempTargets++
+		}
+		switch chainMetrics.TemporaryIDMapStatus {
+		case temporaryIDMapStatusMissing:
+			runsWithMissingTemporaryIDMap++
+		case temporaryIDMapStatusInvalid:
+			runsWithInvalidTemporaryIDMap++
+		}
+
+		// Extract engine ID and aw_context from aw_info.json.
+		engineID := ""
+		engineName := ""
 		var awContext *AwContext
 		var awInfo *AwInfo
 		awInfoPath := filepath.Join(run.LogsPath, "aw_info.json")
 		if info, err := parseAwInfo(awInfoPath, false); err == nil && info != nil {
 			awInfo = info
-			agentID = info.EngineID
+			engineID = info.EngineID
+			engineName = info.EngineName
 			awContext = info.Context
+		}
+		if engineName == "" {
+			engineName = engineID
 		}
 		if awContext == nil {
 			awContext = pr.AwContext
 		}
+		// Accumulate engine counts from aw_info.json data (authoritative source).
+		if engineID != "" {
+			engineCounts[engineID]++
+		}
 
 		comparison := buildAuditComparisonForProcessedRuns(pr, processedRuns)
 
+		var ambientContext *AmbientContextMetrics
+		if pr.TokenUsage != nil {
+			ambientContext = pr.TokenUsage.AmbientContext
+		}
+
 		runData := RunData{
-			DatabaseID:          run.DatabaseID,
-			Number:              run.Number,
-			WorkflowName:        run.WorkflowName,
-			WorkflowPath:        run.WorkflowPath,
-			Agent:               agentID,
-			Status:              run.Status,
-			Conclusion:          run.Conclusion,
-			Classification:      deriveRunClassification(comparison),
-			TokenUsage:          run.TokenUsage,
-			EffectiveTokens:     run.EffectiveTokens,
-			EstimatedCost:       run.EstimatedCost,
-			ActionMinutes:       run.ActionMinutes,
-			Turns:               run.Turns,
-			ErrorCount:          run.ErrorCount,
-			WarningCount:        run.WarningCount,
-			MissingToolCount:    run.MissingToolCount,
-			MissingDataCount:    run.MissingDataCount,
-			SafeItemsCount:      run.SafeItemsCount,
-			CreatedAt:           run.CreatedAt,
-			StartedAt:           run.StartedAt,
-			UpdatedAt:           run.UpdatedAt,
-			URL:                 run.URL,
-			LogsPath:            run.LogsPath,
-			Event:               run.Event,
-			Branch:              run.HeadBranch,
-			HeadSHA:             run.HeadSha,
-			DisplayTitle:        run.DisplayTitle,
-			Comparison:          comparison,
-			TaskDomain:          pr.TaskDomain,
-			BehaviorFingerprint: pr.BehaviorFingerprint,
-			AgenticAssessments:  pr.AgenticAssessments,
-			AwContext:           awContext,
-			TokenUsageSummary:   pr.TokenUsage,
+			RunID:                      run.DatabaseID,
+			Number:                     run.Number,
+			WorkflowName:               run.WorkflowName,
+			WorkflowPath:               run.WorkflowPath,
+			Agent:                      engineID,
+			Engine:                     engineName,
+			EngineID:                   engineID,
+			Status:                     run.Status,
+			Conclusion:                 run.Conclusion,
+			Classification:             deriveRunClassification(comparison),
+			TokenUsage:                 run.TokenUsage,
+			AIC:                        0,
+			AmbientContext:             ambientContext,
+			ActionMinutes:              run.ActionMinutes,
+			Turns:                      run.Turns,
+			ErrorCount:                 run.ErrorCount,
+			WarningCount:               run.WarningCount,
+			MissingToolCount:           run.MissingToolCount,
+			MissingDataCount:           run.MissingDataCount,
+			SafeItemsCount:             run.SafeItemsCount,
+			ManifestEntryCount:         chainMetrics.ManifestEntryCount,
+			TemporaryIDMapStatus:       chainMetrics.TemporaryIDMapStatus,
+			TemporaryIDMappings:        chainMetrics.TemporaryIDMappings,
+			ChainedTargetCount:         chainMetrics.ChainedTargetCount,
+			ChainedFollowupActionCount: chainMetrics.ChainedFollowupActionCount,
+			DelegatedTempTargetCount:   chainMetrics.DelegatedTempTargetCount,
+			ClosedTempTargetCount:      chainMetrics.ClosedTempTargetCount,
+			CreatedAt:                  run.CreatedAt,
+			StartedAt:                  run.StartedAt,
+			UpdatedAt:                  run.UpdatedAt,
+			URL:                        run.URL,
+			LogsPath:                   run.LogsPath,
+			Event:                      run.Event,
+			Branch:                     run.HeadBranch,
+			HeadSHA:                    run.HeadSha,
+			DisplayTitle:               run.DisplayTitle,
+			Comparison:                 comparison,
+			TaskDomain:                 pr.TaskDomain,
+			BehaviorFingerprint:        pr.BehaviorFingerprint,
+			AgenticAssessments:         pr.AgenticAssessments,
+			AwContext:                  awContext,
+			TokenUsageSummary:          pr.TokenUsage,
+			GitHubAPICalls:             gitHubAPICalls,
+			Experiments:                extractExperimentData(run.LogsPath),
 		}
 		if awInfo != nil {
 			runData.Repository = awInfo.Repository
@@ -260,26 +320,55 @@ func buildLogsData(processedRuns []ProcessedRun, outputDir string, continuation 
 			runData.RunAttempt = awInfo.RunAttempt
 			runData.TargetRepo = awInfo.TargetRepo
 			runData.EventName = awInfo.EventName
+			// Fall back to inferring the workflow path from the display name when the
+			// GitHub API returned an empty path (e.g. for scheduled agentic runs).
+			// This handles both fresh runs and old cached RunSummary entries whose
+			// run.WorkflowPath was persisted as empty before the fix in
+			// logs_run_processor.go was applied.
+			if runData.WorkflowPath == "" && awInfo.WorkflowName != "" {
+				runData.WorkflowPath = inferWorkflowPathFromDisplayName(awInfo.WorkflowName)
+			}
 		}
 		if run.Duration > 0 {
 			runData.Duration = timeutil.FormatDuration(run.Duration)
+		}
+		if pr.TokenUsage != nil && pr.TokenUsage.TotalAIC > 0 {
+			runData.AIC = pr.TokenUsage.TotalAIC
+		}
+		// Compute average TBT from metrics when available; fall back to wall-time / (turns - 1).
+		if run.AvgTimeBetweenTurns > 0 {
+			runData.AvgTimeBetweenTurns = timeutil.FormatDuration(run.AvgTimeBetweenTurns)
+		} else if run.Turns > 1 && run.Duration > 0 {
+			runData.AvgTimeBetweenTurns = timeutil.FormatDuration(run.Duration/time.Duration(run.Turns-1)) + " (estimated)"
 		}
 		runs = append(runs, runData)
 	}
 
 	summary := LogsSummary{
-		TotalRuns:            len(processedRuns),
-		TotalDuration:        timeutil.FormatDuration(totalDuration),
-		TotalTokens:          totalTokens,
-		TotalEffectiveTokens: totalEffectiveTokens,
-		TotalCost:            totalCost,
-		TotalActionMinutes:   totalActionMinutes,
-		TotalTurns:           totalTurns,
-		TotalErrors:          totalErrors,
-		TotalWarnings:        totalWarnings,
-		TotalMissingTools:    totalMissingTools,
-		TotalMissingData:     totalMissingData,
-		TotalSafeItems:       totalSafeItems,
+		TotalRuns:                     len(processedRuns),
+		TotalDuration:                 timeutil.FormatDuration(totalDuration),
+		TotalTokens:                   totalTokens,
+		TotalAIC:                      totalAIC,
+		TotalActionMinutes:            totalActionMinutes,
+		TotalTurns:                    totalTurns,
+		TotalSteeringEvents:           totalSteeringEvents,
+		TotalErrors:                   totalErrors,
+		TotalWarnings:                 totalWarnings,
+		TotalMissingTools:             totalMissingTools,
+		TotalMissingData:              totalMissingData,
+		TotalSafeItems:                totalSafeItems,
+		RunsWithTemporaryIDChains:     runsWithTemporaryIDChains,
+		RunsWithDelegatedTempTargets:  runsWithDelegatedTempTargets,
+		RunsWithMissingTemporaryIDMap: runsWithMissingTemporaryIDMap,
+		RunsWithInvalidTemporaryIDMap: runsWithInvalidTemporaryIDMap,
+		TotalTemporaryIDMappings:      totalTemporaryIDMappings,
+		TotalChainedTargets:           totalChainedTargets,
+		TotalChainedFollowupActions:   totalChainedFollowupActions,
+		TotalClosedTempTargets:        totalClosedTempTargets,
+		TotalGitHubAPICalls:           totalGitHubAPICalls,
+	}
+	if len(engineCounts) > 0 {
+		summary.EngineCounts = engineCounts
 	}
 
 	episodes, edges := buildEpisodeData(runs, processedRuns)
@@ -366,615 +455,51 @@ func deriveRunClassification(comparison *AuditComparisonData) string {
 	return "normal"
 }
 
-// isValidToolName checks if a tool name appears to be valid
-// Filters out single words, common words, and other garbage that shouldn't be tools
-func isValidToolName(toolName string) bool {
-	name := strings.TrimSpace(toolName)
+// renderLogsJSON outputs the logs data as JSON.
+// When verbose is false, audit-heavy fields are stripped for compact agentic consumption.
+func renderLogsJSON(data LogsData, verbose bool) error {
+	reportLog.Printf("Rendering logs data as JSON: %d runs, verbose=%v", data.Summary.TotalRuns, verbose)
 
-	// Filter out empty names
-	if name == "" || name == "-" {
-		return false
+	if !verbose {
+		data = compactLogsData(data)
 	}
 
-	// Filter out single character names
-	if len(name) == 1 {
-		return false
-	}
-
-	// Filter out common English words that are likely from error messages
-	commonWords := map[string]bool{
-		"calls": true, "to": true, "for": true, "the": true, "a": true, "an": true,
-		"is": true, "are": true, "was": true, "were": true, "be": true, "been": true,
-		"have": true, "has": true, "had": true, "do": true, "does": true, "did": true,
-		"will": true, "would": true, "could": true, "should": true, "may": true, "might": true,
-		"Testing": true, "multiple": true, "launches": true, "command": true, "invocation": true,
-		"with": true, "from": true, "by": true, "at": true, "in": true, "on": true,
-	}
-
-	if commonWords[name] {
-		return false
-	}
-
-	// Tool names should typically contain underscores, hyphens, or be camelCase
-	// or be all lowercase. Single words without these patterns are suspect.
-	hasUnderscore := strings.Contains(name, "_")
-	hasHyphen := strings.Contains(name, "-")
-	hasCapital := strings.ToLower(name) != name
-
-	// If it's a single word with no underscores/hyphens and is lowercase and short,
-	// it's likely a fragment
-	words := strings.Fields(name)
-	if len(words) == 1 && !hasUnderscore && !hasHyphen && len(name) < 10 && !hasCapital {
-		// Could be a fragment - be conservative and reject if it's a common word
-		return false
-	}
-
-	return true
-}
-
-// buildToolUsageSummary aggregates tool usage across all runs
-// Filters out invalid tool names that appear to be fragments or garbage
-func buildToolUsageSummary(processedRuns []ProcessedRun) []ToolUsageSummary {
-	reportLog.Printf("Building tool usage summary from %d processed runs", len(processedRuns))
-	toolStats := make(map[string]*ToolUsageSummary)
-
-	for _, pr := range processedRuns {
-		// Extract metrics from run's logs
-		metrics := ExtractLogMetricsFromRun(pr)
-
-		// Track which runs use each tool
-		toolRunTracker := make(map[string]bool)
-
-		for _, toolCall := range metrics.ToolCalls {
-			displayKey := workflow.PrettifyToolName(toolCall.Name)
-
-			// Filter out invalid tool names
-			if !isValidToolName(displayKey) {
-				continue
-			}
-
-			toolRunTracker[displayKey] = true
-
-			if existing, exists := toolStats[displayKey]; exists {
-				existing.TotalCalls += toolCall.CallCount
-				if toolCall.MaxOutputSize > existing.MaxOutputSize {
-					existing.MaxOutputSize = toolCall.MaxOutputSize
-				}
-				if toolCall.MaxDuration > 0 {
-					maxDur := timeutil.FormatDuration(toolCall.MaxDuration)
-					if existing.MaxDuration == "" || toolCall.MaxDuration > parseDurationString(existing.MaxDuration) {
-						existing.MaxDuration = maxDur
-					}
-				}
-			} else {
-				info := &ToolUsageSummary{
-					Name:          displayKey,
-					TotalCalls:    toolCall.CallCount,
-					MaxOutputSize: toolCall.MaxOutputSize,
-					Runs:          0, // Will be incremented below
-				}
-				if toolCall.MaxDuration > 0 {
-					info.MaxDuration = timeutil.FormatDuration(toolCall.MaxDuration)
-				}
-				toolStats[displayKey] = info
-			}
-		}
-
-		// Increment run count for tools used in this run
-		for toolName := range toolRunTracker {
-			if stat, exists := toolStats[toolName]; exists {
-				stat.Runs++
-			}
-		}
-	}
-
-	var result []ToolUsageSummary
-	for _, info := range toolStats {
-		result = append(result, *info)
-	}
-
-	// Sort by total calls descending
-	slices.SortFunc(result, func(a, b ToolUsageSummary) int {
-		return cmp.Compare(b.TotalCalls, a.TotalCalls)
-	})
-
-	return result
-}
-
-// addUniqueWorkflow adds a workflow to the list if it's not already present
-func addUniqueWorkflow(workflows []string, workflow string) []string {
-	if slices.Contains(workflows, workflow) {
-		return workflows
-	}
-	return append(workflows, workflow)
-}
-
-// aggregateSummaryItems is a generic helper that aggregates items from processed runs into summaries
-// It handles the common pattern of grouping by key, counting occurrences, tracking unique workflows, and collecting run IDs
-func aggregateSummaryItems[TItem any, TSummary any](
-	processedRuns []ProcessedRun,
-	getItems func(ProcessedRun) []TItem,
-	getKey func(TItem) string,
-	createSummary func(TItem) *TSummary,
-	updateSummary func(*TSummary, TItem),
-	finalizeSummary func(*TSummary),
-) []TSummary {
-	summaryMap := make(map[string]*TSummary)
-
-	// Aggregate items from all runs
-	for _, pr := range processedRuns {
-		for _, item := range getItems(pr) {
-			key := getKey(item)
-			if summary, exists := summaryMap[key]; exists {
-				updateSummary(summary, item)
-			} else {
-				summaryMap[key] = createSummary(item)
-			}
-		}
-	}
-
-	// Convert map to slice and finalize each summary
-	var result []TSummary
-	for _, summary := range summaryMap {
-		finalizeSummary(summary)
-		result = append(result, *summary)
-	}
-
-	return result
-}
-
-// buildMissingToolsSummary aggregates missing tools across all runs
-func buildMissingToolsSummary(processedRuns []ProcessedRun) []MissingToolSummary {
-	reportLog.Printf("Building missing tools summary from %d processed runs", len(processedRuns))
-	result := aggregateSummaryItems(
-		processedRuns,
-		// getItems: extract missing tools from each run
-		func(pr ProcessedRun) []MissingToolReport {
-			return pr.MissingTools
-		},
-		// getKey: use tool name as the aggregation key
-		func(tool MissingToolReport) string {
-			return tool.Tool
-		},
-		// createSummary: create new summary for first occurrence
-		func(tool MissingToolReport) *MissingToolSummary {
-			return &MissingToolSummary{
-				Tool:        tool.Tool,
-				Count:       1,
-				Workflows:   []string{tool.WorkflowName},
-				FirstReason: tool.Reason,
-				RunIDs:      []int64{tool.RunID},
-			}
-		},
-		// updateSummary: update existing summary with new occurrence
-		func(summary *MissingToolSummary, tool MissingToolReport) {
-			summary.Count++
-			summary.Workflows = addUniqueWorkflow(summary.Workflows, tool.WorkflowName)
-			summary.RunIDs = append(summary.RunIDs, tool.RunID)
-		},
-		// finalizeSummary: populate display fields for console rendering
-		func(summary *MissingToolSummary) {
-			summary.WorkflowsDisplay = strings.Join(summary.Workflows, ", ")
-			summary.FirstReasonDisplay = summary.FirstReason
-		},
-	)
-
-	// Sort by count descending
-	slices.SortFunc(result, func(a, b MissingToolSummary) int {
-		return cmp.Compare(b.Count, a.Count)
-	})
-
-	return result
-}
-
-// buildMissingDataSummary aggregates missing data across all runs
-func buildMissingDataSummary(processedRuns []ProcessedRun) []MissingDataSummary {
-	reportLog.Printf("Building missing data summary from %d processed runs", len(processedRuns))
-	result := aggregateSummaryItems(
-		processedRuns,
-		// getItems: extract missing data from each run
-		func(pr ProcessedRun) []MissingDataReport {
-			return pr.MissingData
-		},
-		// getKey: use data type as the aggregation key
-		func(data MissingDataReport) string {
-			return data.DataType
-		},
-		// createSummary: create new summary for first occurrence
-		func(data MissingDataReport) *MissingDataSummary {
-			return &MissingDataSummary{
-				DataType:    data.DataType,
-				Count:       1,
-				Workflows:   []string{data.WorkflowName},
-				FirstReason: data.Reason,
-				RunIDs:      []int64{data.RunID},
-			}
-		},
-		// updateSummary: update existing summary with new occurrence
-		func(summary *MissingDataSummary, data MissingDataReport) {
-			summary.Count++
-			summary.Workflows = addUniqueWorkflow(summary.Workflows, data.WorkflowName)
-			summary.RunIDs = append(summary.RunIDs, data.RunID)
-		},
-		// finalizeSummary: populate display fields for console rendering
-		func(summary *MissingDataSummary) {
-			summary.WorkflowsDisplay = strings.Join(summary.Workflows, ", ")
-			summary.FirstReasonDisplay = summary.FirstReason
-		},
-	)
-
-	// Sort by count descending
-	slices.SortFunc(result, func(a, b MissingDataSummary) int {
-		return cmp.Compare(b.Count, a.Count)
-	})
-
-	return result
-}
-
-// buildMCPFailuresSummary aggregates MCP failures across all runs
-func buildMCPFailuresSummary(processedRuns []ProcessedRun) []MCPFailureSummary {
-	reportLog.Printf("Building MCP failures summary from %d processed runs", len(processedRuns))
-	result := aggregateSummaryItems(
-		processedRuns,
-		// getItems: extract MCP failures from each run
-		func(pr ProcessedRun) []MCPFailureReport {
-			return pr.MCPFailures
-		},
-		// getKey: use server name as the aggregation key
-		func(failure MCPFailureReport) string {
-			return failure.ServerName
-		},
-		// createSummary: create new summary for first occurrence
-		func(failure MCPFailureReport) *MCPFailureSummary {
-			return &MCPFailureSummary{
-				ServerName: failure.ServerName,
-				Count:      1,
-				Workflows:  []string{failure.WorkflowName},
-				RunIDs:     []int64{failure.RunID},
-			}
-		},
-		// updateSummary: update existing summary with new occurrence
-		func(summary *MCPFailureSummary, failure MCPFailureReport) {
-			summary.Count++
-			summary.Workflows = addUniqueWorkflow(summary.Workflows, failure.WorkflowName)
-			summary.RunIDs = append(summary.RunIDs, failure.RunID)
-		},
-		// finalizeSummary: populate display fields for console rendering
-		func(summary *MCPFailureSummary) {
-			summary.WorkflowsDisplay = strings.Join(summary.Workflows, ", ")
-		},
-	)
-
-	// Sort by count descending
-	slices.SortFunc(result, func(a, b MCPFailureSummary) int {
-		return cmp.Compare(b.Count, a.Count)
-	})
-
-	return result
-}
-
-// domainAggregation holds the result of aggregating domain statistics
-type domainAggregation struct {
-	allAllowedDomains map[string]bool
-	allBlockedDomains map[string]bool
-	totalRequests     int
-	allowedCount      int
-	blockedCount      int
-}
-
-// aggregateDomainStats aggregates domain statistics across runs
-// This is a shared helper for both access log and firewall log summaries
-func aggregateDomainStats(processedRuns []ProcessedRun, getAnalysis func(*ProcessedRun) (allowedDomains, blockedDomains []string, totalRequests, allowedCount, blockedCount int, exists bool)) *domainAggregation {
-	agg := &domainAggregation{
-		allAllowedDomains: make(map[string]bool),
-		allBlockedDomains: make(map[string]bool),
-	}
-
-	for _, pr := range processedRuns {
-		allowedDomains, blockedDomains, totalRequests, allowedCount, blockedCount, exists := getAnalysis(&pr)
-		if !exists {
-			continue
-		}
-
-		agg.totalRequests += totalRequests
-		agg.allowedCount += allowedCount
-		agg.blockedCount += blockedCount
-
-		for _, domain := range allowedDomains {
-			agg.allAllowedDomains[domain] = true
-		}
-		for _, domain := range blockedDomains {
-			agg.allBlockedDomains[domain] = true
-		}
-	}
-
-	return agg
-}
-
-// convertDomainsToSortedSlices converts domain maps to sorted slices
-func convertDomainsToSortedSlices(allowedMap, blockedMap map[string]bool) (allowed, blocked []string) {
-	for domain := range allowedMap {
-		allowed = append(allowed, domain)
-	}
-	slices.Sort(allowed)
-
-	for domain := range blockedMap {
-		blocked = append(blocked, domain)
-	}
-	slices.Sort(blocked)
-
-	return allowed, blocked
-}
-
-// buildAccessLogSummary aggregates access log data across all runs
-func buildAccessLogSummary(processedRuns []ProcessedRun) *AccessLogSummary {
-	byWorkflow := make(map[string]*DomainAnalysis)
-
-	// Use shared aggregation helper
-	agg := aggregateDomainStats(processedRuns, func(pr *ProcessedRun) ([]string, []string, int, int, int, bool) {
-		if pr.AccessAnalysis == nil {
-			return nil, nil, 0, 0, 0, false
-		}
-		byWorkflow[pr.Run.WorkflowName] = pr.AccessAnalysis
-		return pr.AccessAnalysis.AllowedDomains,
-			pr.AccessAnalysis.BlockedDomains,
-			pr.AccessAnalysis.TotalRequests,
-			pr.AccessAnalysis.AllowedCount,
-			pr.AccessAnalysis.BlockedCount,
-			true
-	})
-
-	if agg.totalRequests == 0 {
-		return nil
-	}
-
-	allowedDomains, blockedDomains := convertDomainsToSortedSlices(agg.allAllowedDomains, agg.allBlockedDomains)
-
-	return &AccessLogSummary{
-		TotalRequests:  agg.totalRequests,
-		AllowedCount:   agg.allowedCount,
-		BlockedCount:   agg.blockedCount,
-		AllowedDomains: allowedDomains,
-		BlockedDomains: blockedDomains,
-		ByWorkflow:     byWorkflow,
-	}
-}
-
-// buildFirewallLogSummary aggregates firewall log data across all runs
-func buildFirewallLogSummary(processedRuns []ProcessedRun) *FirewallLogSummary {
-	allRequestsByDomain := make(map[string]DomainRequestStats)
-	byWorkflow := make(map[string]*FirewallAnalysis)
-
-	// Use shared aggregation helper
-	agg := aggregateDomainStats(processedRuns, func(pr *ProcessedRun) ([]string, []string, int, int, int, bool) {
-		if pr.FirewallAnalysis == nil {
-			return nil, nil, 0, 0, 0, false
-		}
-		byWorkflow[pr.Run.WorkflowName] = pr.FirewallAnalysis
-
-		// Aggregate request stats by domain (firewall-specific)
-		for domain, stats := range pr.FirewallAnalysis.RequestsByDomain {
-			existing := allRequestsByDomain[domain]
-			existing.Allowed += stats.Allowed
-			existing.Blocked += stats.Blocked
-			allRequestsByDomain[domain] = existing
-		}
-
-		return pr.FirewallAnalysis.AllowedDomains,
-			pr.FirewallAnalysis.BlockedDomains,
-			pr.FirewallAnalysis.TotalRequests,
-			pr.FirewallAnalysis.AllowedRequests,
-			pr.FirewallAnalysis.BlockedRequests,
-			true
-	})
-
-	if agg.totalRequests == 0 {
-		return nil
-	}
-
-	allowedDomains, blockedDomains := convertDomainsToSortedSlices(agg.allAllowedDomains, agg.allBlockedDomains)
-
-	return &FirewallLogSummary{
-		TotalRequests:    agg.totalRequests,
-		AllowedRequests:  agg.allowedCount,
-		BlockedRequests:  agg.blockedCount,
-		AllowedDomains:   allowedDomains,
-		BlockedDomains:   blockedDomains,
-		RequestsByDomain: allRequestsByDomain,
-		ByWorkflow:       byWorkflow,
-	}
-}
-
-// buildRedactedDomainsSummary aggregates redacted domains data across all runs
-func buildRedactedDomainsSummary(processedRuns []ProcessedRun) *RedactedDomainsLogSummary {
-	allDomainsSet := make(map[string]bool)
-	byWorkflow := make(map[string]*RedactedDomainsAnalysis)
-	hasData := false
-
-	for _, pr := range processedRuns {
-		if pr.RedactedDomainsAnalysis == nil {
-			continue
-		}
-		hasData = true
-		byWorkflow[pr.Run.WorkflowName] = pr.RedactedDomainsAnalysis
-
-		// Collect all unique domains
-		for _, domain := range pr.RedactedDomainsAnalysis.Domains {
-			allDomainsSet[domain] = true
-		}
-	}
-
-	if !hasData {
-		return nil
-	}
-
-	// Convert set to sorted slice
-	var allDomains []string
-	for domain := range allDomainsSet {
-		allDomains = append(allDomains, domain)
-	}
-	slices.Sort(allDomains)
-
-	return &RedactedDomainsLogSummary{
-		TotalDomains: len(allDomains),
-		Domains:      allDomains,
-		ByWorkflow:   byWorkflow,
-	}
-}
-
-// buildMCPToolUsageSummary aggregates MCP tool usage data across all runs
-func buildMCPToolUsageSummary(processedRuns []ProcessedRun) *MCPToolUsageSummary {
-	reportLog.Printf("Building MCP tool usage summary from %d processed runs", len(processedRuns))
-
-	// Maps for aggregating data
-	toolSummaryMap := make(map[string]*MCPToolSummary) // Key: serverName:toolName
-	serverStatsMap := make(map[string]*MCPServerStats) // Key: serverName
-	var allToolCalls []MCPToolCall
-	var allFilteredEvents []DifcFilteredEvent
-
-	// Aggregate data from all runs
-	for _, pr := range processedRuns {
-		if pr.MCPToolUsage == nil {
-			continue
-		}
-
-		// Aggregate tool calls
-		allToolCalls = append(allToolCalls, pr.MCPToolUsage.ToolCalls...)
-
-		// Aggregate DIFC filtered events
-		allFilteredEvents = append(allFilteredEvents, pr.MCPToolUsage.FilteredEvents...)
-
-		// Aggregate tool summaries
-		for _, summary := range pr.MCPToolUsage.Summary {
-			key := summary.ServerName + ":" + summary.ToolName
-
-			if existing, exists := toolSummaryMap[key]; exists {
-				// Store previous count before updating
-				prevCallCount := existing.CallCount
-
-				// Merge with existing summary
-				existing.CallCount += summary.CallCount
-				existing.TotalInputSize += summary.TotalInputSize
-				existing.TotalOutputSize += summary.TotalOutputSize
-
-				// Update max sizes
-				if summary.MaxInputSize > existing.MaxInputSize {
-					existing.MaxInputSize = summary.MaxInputSize
-				}
-				if summary.MaxOutputSize > existing.MaxOutputSize {
-					existing.MaxOutputSize = summary.MaxOutputSize
-				}
-
-				// Update error count
-				existing.ErrorCount += summary.ErrorCount
-
-				// Recalculate average duration (weighted)
-				if summary.AvgDuration != "" && existing.CallCount > 0 {
-					existingDur := parseDurationString(existing.AvgDuration)
-					newDur := parseDurationString(summary.AvgDuration)
-					// Weight by call counts using previous count
-					weightedDur := (existingDur*time.Duration(prevCallCount) + newDur*time.Duration(summary.CallCount)) / time.Duration(existing.CallCount)
-					existing.AvgDuration = timeutil.FormatDuration(weightedDur)
-				}
-
-				// Update max duration
-				if summary.MaxDuration != "" {
-					maxDur := parseDurationString(summary.MaxDuration)
-					existingMaxDur := parseDurationString(existing.MaxDuration)
-					if maxDur > existingMaxDur {
-						existing.MaxDuration = summary.MaxDuration
-					}
-				}
-			} else {
-				// Create new summary entry (copy to avoid mutation)
-				newSummary := summary
-				toolSummaryMap[key] = &newSummary
-			}
-		}
-
-		// Aggregate server stats
-		for _, serverStats := range pr.MCPToolUsage.Servers {
-			if existing, exists := serverStatsMap[serverStats.ServerName]; exists {
-				// Store previous count before updating
-				prevRequestCount := existing.RequestCount
-
-				// Merge with existing stats
-				existing.RequestCount += serverStats.RequestCount
-				existing.ToolCallCount += serverStats.ToolCallCount
-				existing.TotalInputSize += serverStats.TotalInputSize
-				existing.TotalOutputSize += serverStats.TotalOutputSize
-				existing.ErrorCount += serverStats.ErrorCount
-
-				// Recalculate average duration (weighted)
-				if serverStats.AvgDuration != "" && existing.RequestCount > 0 {
-					existingDur := parseDurationString(existing.AvgDuration)
-					newDur := parseDurationString(serverStats.AvgDuration)
-					// Weight by request counts using previous count
-					weightedDur := (existingDur*time.Duration(prevRequestCount) + newDur*time.Duration(serverStats.RequestCount)) / time.Duration(existing.RequestCount)
-					existing.AvgDuration = timeutil.FormatDuration(weightedDur)
-				}
-			} else {
-				// Create new server stats entry (copy to avoid mutation)
-				newStats := serverStats
-				serverStatsMap[serverStats.ServerName] = &newStats
-			}
-		}
-	}
-
-	// Return nil if no MCP tool usage data was found
-	if len(toolSummaryMap) == 0 && len(serverStatsMap) == 0 && len(allFilteredEvents) == 0 {
-		return nil
-	}
-
-	// Convert maps to slices
-	var summaries []MCPToolSummary
-	for _, summary := range toolSummaryMap {
-		summaries = append(summaries, *summary)
-	}
-
-	var servers []MCPServerStats
-	for _, stats := range serverStatsMap {
-		servers = append(servers, *stats)
-	}
-
-	// Sort summaries by server name, then tool name
-	slices.SortFunc(summaries, func(a, b MCPToolSummary) int {
-		if a.ServerName != b.ServerName {
-			return cmp.Compare(a.ServerName, b.ServerName)
-		}
-		return cmp.Compare(a.ToolName, b.ToolName)
-	})
-
-	// Sort servers by name
-	slices.SortFunc(servers, func(a, b MCPServerStats) int {
-		return cmp.Compare(a.ServerName, b.ServerName)
-	})
-
-	reportLog.Printf("Built MCP tool usage summary: %d tool summaries, %d servers, %d total tool calls, %d DIFC filtered events",
-		len(summaries), len(servers), len(allToolCalls), len(allFilteredEvents))
-
-	return &MCPToolUsageSummary{
-		Summary:        summaries,
-		Servers:        servers,
-		ToolCalls:      allToolCalls,
-		FilteredEvents: allFilteredEvents,
-	}
-}
-
-// logErrorAggregator and related functions have been removed since error patterns are no longer supported
-
-// buildCombinedErrorsSummary has been removed since error patterns are no longer supported
-func buildCombinedErrorsSummary(processedRuns []ProcessedRun) []ErrorSummary {
-	// Return empty slice since error patterns have been removed
-	return []ErrorSummary{}
-}
-
-// renderLogsJSON outputs the logs data as JSON
-func renderLogsJSON(data LogsData) error {
-	reportLog.Printf("Rendering logs data as JSON: %d runs", data.Summary.TotalRuns)
 	encoder := json.NewEncoder(os.Stdout)
 	encoder.SetIndent("", "  ")
 	return encoder.Encode(data)
+}
+
+// compactLogsData strips audit-heavy fields from LogsData for token-efficient agentic output.
+// Removes: comparison, behavior_fingerprint, task_domain, agentic_assessments,
+// token_usage_summary, experiments, ambient_context from each run.
+// Omits episodes when all are standalone (single-run episodes add no information).
+func compactLogsData(data LogsData) LogsData {
+	// Strip audit-heavy fields from runs
+	for i := range data.Runs {
+		data.Runs[i].Comparison = nil
+		data.Runs[i].BehaviorFingerprint = nil
+		data.Runs[i].TaskDomain = nil
+		data.Runs[i].AgenticAssessments = nil
+		data.Runs[i].TokenUsageSummary = nil
+		data.Runs[i].Experiments = nil
+		data.Runs[i].AmbientContext = nil
+		data.Runs[i].AwContext = nil
+	}
+
+	// Omit episodes when all are standalone (no multi-run episodes)
+	allStandalone := true
+	for _, ep := range data.Episodes {
+		if ep.TotalRuns > 1 {
+			allStandalone = false
+			break
+		}
+	}
+	if allStandalone {
+		data.Episodes = nil
+		data.Edges = nil
+	}
+
+	return data
 }
 
 // writeSummaryFile writes the logs data to a JSON file
@@ -994,7 +519,7 @@ func writeSummaryFile(path string, data LogsData, verbose bool) error {
 
 	// Create parent directory if it doesn't exist
 	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0755); err != nil {
+	if err := os.MkdirAll(dir, constants.DirPermPublic); err != nil {
 		return fmt.Errorf("failed to create directory for summary file: %w", err)
 	}
 
@@ -1005,7 +530,7 @@ func writeSummaryFile(path string, data LogsData, verbose bool) error {
 	}
 
 	// Write to file
-	if err := os.WriteFile(path, jsonData, 0644); err != nil {
+	if err := os.WriteFile(path, jsonData, constants.FilePermPublic); err != nil {
 		return fmt.Errorf("failed to write summary file: %w", err)
 	}
 

@@ -1,8 +1,37 @@
 // @ts-check
 /// <reference types="@actions/github-script" />
+// @safe-outputs-exempt SEC-004 — PR/issue body values in this handler are static internal templates (plus allowlisted changed-file paths), not untrusted user content.
 
 const { getErrorMessage } = require("./error_helpers.cjs");
 const { ERR_CONFIG, ERR_SYSTEM } = require("./error_codes.cjs");
+
+/**
+ * Files that the 'update' command can modify outside of .github/workflows/.
+ * Only these files will be staged and included in the update PR.
+ */
+const KNOWN_FILES_UPDATE = [".github/aw/actions-lock.json"];
+
+/**
+ * Files that the 'upgrade' command can modify outside of .github/workflows/.
+ * Only these files will be staged and included in the upgrade PR.
+ */
+const KNOWN_FILES_UPGRADE = [
+  ".github/aw/actions-lock.json",
+  ".github/skills/agentic-workflows/SKILL.md",
+  ".github/agents/agentic-workflows.agent.md",
+  // Old agent files that may be deleted by deleteOldAgentFiles:
+  ".github/agents/create-agentic-workflow.agent.md",
+  ".github/agents/debug-agentic-workflow.agent.md",
+  ".github/agents/create-shared-agentic-workflow.agent.md",
+  ".github/agents/create-shared-agentic-workflow.md",
+  ".github/agents/create-agentic-workflow.md",
+  ".github/agents/setup-agentic-workflows.md",
+  ".github/agents/update-agentic-workflows.md",
+  ".github/agents/upgrade-agentic-workflows.md",
+  ".github/aw/upgrade-agentic-workflow.md",
+  // Deprecated schema file that may be deleted by fix command:
+  ".github/aw/schemas/agentic-workflow.json",
+];
 
 /**
  * Format a UTC Date as YYYY-MM-DD-HH-MM-SS for use in branch names.
@@ -18,7 +47,8 @@ function formatTimestamp(date) {
 }
 
 /**
- * Run 'gh aw update', 'gh aw upgrade', 'gh aw disable', or 'gh aw enable',
+ * Run maintenance operations handled by run_operation:
+ * - 'gh aw update', 'gh aw upgrade', 'gh aw disable', 'gh aw enable'
  * creating a pull request when needed for update/upgrade operations.
  *
  * For update/upgrade: runs with --no-compile so lock files are not modified.
@@ -76,43 +106,32 @@ async function main() {
     throw new Error(`${ERR_SYSTEM}: Command '${fullCmd}' failed with exit code ${exitCode}`);
   }
 
-  // Check for changed files
-  const { stdout: statusOutput } = await exec.getExecOutput("git", ["status", "--porcelain"]);
+  // Stage only files known to be modified by the update/upgrade command.
+  // Using an allowlist (rather than git-status discovery) prevents temporary
+  // files created during the operation from being accidentally committed.
+  const knownFiles = isUpgrade ? KNOWN_FILES_UPGRADE : KNOWN_FILES_UPDATE;
+  for (const file of knownFiles) {
+    try {
+      await exec.exec("git", ["add", "--", file]);
+    } catch (error) {
+      core.warning(`Failed to stage '${file}': ${getErrorMessage(error)}`);
+    }
+  }
 
-  // Parse changed files from git status --porcelain format: "XY path"
-  // X and Y are 1-char each at positions 0-1, position 2 is a space,
-  // filename starts at position 3. Do NOT trim the full line before slicing.
-  const changedFiles = statusOutput
-    .split("\n")
-    .filter(line => line.length > 2)
-    .map(line => {
-      // "XY path" or "XY old -> new" for renames
-      const path = line.slice(3).trim();
-      const parts = path.split(" -> ");
-      return path.includes(" -> ") ? (parts[parts.length - 1] ?? path) : path;
-    })
-    .filter(file => file.length > 0);
-
-  if (changedFiles.length === 0) {
+  // Check what was actually staged
+  const { stdout: stagedOutput } = await exec.getExecOutput("git", ["diff", "--cached", "--name-only"]);
+  if (!stagedOutput.trim()) {
     core.info("✓ No changes detected - nothing to create a PR for");
     return;
   }
 
-  // Exclude ALL .github/workflows/ files: the GitHub Actions actor is not
-  // permitted to commit any changes to workflow files (neither compiled .yml
-  // files nor source .md files).  Including them would cause PR checks to fail.
-  const filesToStage = changedFiles.filter(file => {
-    const lower = file.toLowerCase();
-    return !lower.startsWith(".github/workflows/");
-  });
+  const stagedFiles = stagedOutput
+    .split("\n")
+    .map(f => f.trim())
+    .filter(Boolean);
 
-  if (filesToStage.length === 0) {
-    core.info("✓ No non-workflow files changed - nothing to create a PR for");
-    return;
-  }
-
-  core.info(`Found ${filesToStage.length} file(s) to include in PR:`);
-  for (const f of filesToStage) {
+  core.info(`Found ${stagedFiles.length} file(s) to include in PR:`);
+  for (const f of stagedFiles) {
     core.info(`  ${f}`);
   }
 
@@ -124,27 +143,6 @@ async function main() {
   const branchName = `aw/${operation}-${formatTimestamp(new Date())}`;
   core.info(`Creating branch: ${branchName}`);
   await exec.exec("git", ["checkout", "-b", branchName]);
-
-  // Stage non-workflow-yml files only
-  for (const file of filesToStage) {
-    try {
-      await exec.exec("git", ["add", "--", file]);
-    } catch (error) {
-      core.warning(`Failed to stage '${file}': ${getErrorMessage(error)}`);
-    }
-  }
-
-  // Verify staged content
-  const { stdout: stagedOutput } = await exec.getExecOutput("git", ["diff", "--cached", "--name-only"]);
-  if (!stagedOutput.trim()) {
-    core.info("✓ No staged changes - nothing to commit");
-    return;
-  }
-
-  const stagedFiles = stagedOutput
-    .split("\n")
-    .map(f => f.trim())
-    .filter(Boolean);
 
   // Commit the changes
   const commitMessage = isUpgrade ? "chore: upgrade agentic workflows" : "chore: update agentic workflows";
@@ -220,4 +218,161 @@ After merging this PR, **recompile the lock files** using one of these methods:
     .write();
 }
 
-module.exports = { main, formatTimestamp };
+/**
+ * XML marker embedded in issue bodies to identify issues created by the
+ * agentic-auto-upgrade workflow. Used for deduplication: old matching issues
+ * are closed before a new one is opened.
+ */
+const AUTO_UPGRADE_WORKFLOW_ID = "agentic-auto-upgrade";
+const AUTO_UPGRADE_ISSUE_MARKER = `<!-- gh-aw-workflow-id: ${AUTO_UPGRADE_WORKFLOW_ID} -->`;
+
+/**
+ * Run the upgrade operation in notification mode: executes `gh aw upgrade`,
+ * detects any changed files, then creates a GitHub issue to announce that an
+ * upgrade is available.  Before opening the new issue, any previously opened
+ * issues carrying the same XML marker are closed so there is never more than
+ * one open notification at a time.
+ *
+ * Permissions required: issues: write only (no contents/pull-requests write).
+ *
+ * Required environment variables:
+ *   GH_TOKEN           - GitHub token for gh CLI auth and GitHub API
+ *   GH_AW_CMD_PREFIX   - Command prefix: './gh-aw' (dev) or 'gh aw' (release)
+ *
+ * @returns {Promise<void>}
+ */
+async function mainNotifyIssue() {
+  const cmdPrefixStr = process.env.GH_AW_CMD_PREFIX || "gh aw";
+  const [bin, ...prefixArgs] = cmdPrefixStr.split(" ").filter(Boolean);
+
+  const owner = context.repo.owner;
+  const repo = context.repo.repo;
+
+  // Run gh aw upgrade to apply changes locally
+  const fullCmd = [bin, ...prefixArgs, "upgrade"].join(" ");
+  core.info(`Running: ${fullCmd}`);
+  const exitCode = await exec.exec(bin, [...prefixArgs, "upgrade"]);
+  if (exitCode !== 0) {
+    throw new Error(`${ERR_SYSTEM}: Command '${fullCmd}' failed with exit code ${exitCode}`);
+  }
+
+  // Detect which known upgrade files were modified
+  const changedFiles = [];
+  for (const file of KNOWN_FILES_UPGRADE) {
+    try {
+      const { stdout } = await exec.getExecOutput("git", ["diff", "--name-only", "--", file], { silent: true });
+      if (stdout.trim()) {
+        changedFiles.push(file);
+      }
+    } catch {
+      // file not in repo - skip
+    }
+  }
+
+  if (changedFiles.length === 0) {
+    core.info("✓ No upgrade available - agentic workflows are already up to date");
+    return;
+  }
+
+  core.info(`Upgrade available. Changed files (${changedFiles.length}):`);
+  for (const f of changedFiles) {
+    core.info(`  ${f}`);
+  }
+
+  // Discard local changes — we only notify via issue, not push
+  try {
+    await exec.exec("git", ["checkout", "--", "."]);
+  } catch (error) {
+    core.warning(`Failed to discard local changes: ${getErrorMessage(error)}`);
+  }
+
+  // Close any existing open issues with the auto-upgrade XML marker.
+  // Strip the comment delimiters to get the plain text used in search.
+  const markerContent = AUTO_UPGRADE_ISSUE_MARKER.replace(/^<!--\s*/, "").replace(/\s*-->$/, "");
+  const searchQuery = `repo:${owner}/${repo} is:issue is:open "${markerContent}" in:body`;
+  core.info(`Searching for existing auto-upgrade issues: ${searchQuery}`);
+
+  let existingIssues = [];
+  try {
+    const searchResult = await github.rest.search.issuesAndPullRequests({
+      q: searchQuery,
+      per_page: 20,
+    });
+    existingIssues = (searchResult.data.items || []).filter(item => !item.pull_request && item.body && item.body.includes(AUTO_UPGRADE_ISSUE_MARKER));
+  } catch (error) {
+    core.warning(`Failed to search for existing issues: ${getErrorMessage(error)}`);
+  }
+
+  core.info(`Found ${existingIssues.length} existing auto-upgrade issue(s) to close`);
+  for (const issue of existingIssues) {
+    try {
+      await github.rest.issues.update({
+        owner,
+        repo,
+        issue_number: issue.number,
+        state: "closed",
+        state_reason: "not_planned",
+      });
+      core.info(`  Closed #${issue.number}: ${issue.title}`);
+    } catch (error) {
+      core.warning(`  Failed to close #${issue.number}: ${getErrorMessage(error)}`);
+    }
+  }
+
+  // Build and create the new upgrade notification issue
+  const issueTitle = "[aw] Upgrade available";
+  const fileList = changedFiles.map(f => `- \`${f}\``).join("\n");
+  const issueBody = `## Agentic Workflow Upgrade Available
+
+A new version of the agentic workflow tooling is available. Run \`gh aw upgrade\` to apply it.
+
+**Files that will be updated:**
+
+${fileList}
+
+### How to apply
+
+- **Via @copilot**: Add a comment \`@copilot upgrade agentic workflows\` on this issue
+- **Via CLI**: Run \`gh aw upgrade\` in your local checkout
+
+${AUTO_UPGRADE_ISSUE_MARKER}
+`;
+
+  core.info(`Creating upgrade notification issue: "${issueTitle}"`);
+  let createdIssue;
+  try {
+    createdIssue = await github.rest.issues.create({
+      owner,
+      repo,
+      title: issueTitle,
+      body: issueBody,
+      labels: ["agentic-workflows"],
+    });
+  } catch (error) {
+    // Label may not exist when auto-upgrade is used without maintenance label creation.
+    if (error?.status === 422) {
+      core.warning("Failed to create issue with label 'agentic-workflows'; retrying without labels");
+      createdIssue = await github.rest.issues.create({
+        owner,
+        repo,
+        title: issueTitle,
+        body: issueBody,
+      });
+    } else {
+      throw error;
+    }
+  }
+
+  const issueUrl = createdIssue.data.html_url;
+  core.info(`✓ Created issue: ${issueUrl}`);
+  core.notice(`Created upgrade notification issue: ${issueUrl}`);
+
+  await core.summary
+    .addHeading(issueTitle, 2)
+    .addRaw(`Issue created: [${issueUrl}](${issueUrl})\n\n`)
+    .addRaw(`**Files that will be updated:**\n\n${fileList}\n\n`)
+    .addRaw(`> **To apply:** run \`gh aw upgrade\` locally or comment \`@copilot upgrade agentic workflows\`.`)
+    .write();
+}
+
+module.exports = { main, mainNotifyIssue, formatTimestamp };

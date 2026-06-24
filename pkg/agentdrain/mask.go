@@ -7,6 +7,8 @@ import (
 	"strings"
 
 	"github.com/github/gh-aw/pkg/logger"
+	"github.com/github/gh-aw/pkg/setutil"
+	"github.com/github/gh-aw/pkg/sliceutil"
 )
 
 var maskLog = logger.New("agentdrain:mask")
@@ -58,17 +60,16 @@ func (m *Masker) Mask(line string) string {
 //	stage=tool_call key1=val1 key2=val2
 func FlattenEvent(evt AgentEvent, excludeFields []string) string {
 	maskLog.Printf("Flattening event: stage=%s, fields=%d, exclude=%d", evt.Stage, len(evt.Fields), len(excludeFields))
-	excluded := make(map[string]bool, len(excludeFields))
+	excluded := make(map[string]struct {
+	}, len(excludeFields))
 	for _, f := range excludeFields {
-		excluded[f] = true
+		excluded[f] = struct {
+		}{}
 	}
 
-	keys := make([]string, 0, len(evt.Fields))
-	for k := range evt.Fields {
-		if !excluded[k] {
-			keys = append(keys, k)
-		}
-	}
+	keys := sliceutil.FilterMapKeys(evt.Fields, func(k string, _ string) bool {
+		return !setutil.Contains(excluded, k)
+	})
 	sort.Strings(keys)
 
 	parts := make([]string, 0, len(keys)+1)

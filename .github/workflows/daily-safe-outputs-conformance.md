@@ -1,4 +1,6 @@
 ---
+private: true
+emoji: "✅"
 description: Daily automated conformance check for Safe Outputs specification implementation, analyzing critical/high/medium/low issues and creating agentic tasks for Copilot
 on:
   schedule: daily
@@ -10,7 +12,9 @@ tracker-id: safe-outputs-conformance
 engine: claude
 strict: true
 tools:
+  cli-proxy: true
   github:
+    mode: gh-proxy
     toolsets: [repos, issues]
   bash: true
 safe-outputs:
@@ -22,8 +26,13 @@ safe-outputs:
     max: 10
 timeout-minutes: 20
 imports:
-  - shared/reporting.md
-  - shared/observability-otlp.md
+  - uses: shared/daily-audit-base.md
+    with:
+      title-prefix: "[safe-outputs-conformance] "
+      expires: 1d
+
+
+  - shared/otlp.md
 ---
 
 # Daily Safe Outputs Conformance Checker
@@ -56,7 +65,7 @@ Execute the conformance checker script and capture its output:
 
 ```bash
 cd /home/runner/work/gh-aw/gh-aw
-bash scripts/check-safe-outputs-conformance.sh 2>&1 | tee /tmp/conformance-results.txt
+bash scripts/check-safe-outputs-conformance.sh 2>&1 | tee /tmp/gh-aw/agent/conformance-results.txt
 exit_code=${PIPESTATUS[0]}
 echo "Exit code: $exit_code"
 ```
@@ -68,13 +77,13 @@ echo "Exit code: $exit_code"
 
 ## Phase 2: Parse and Analyze Results
 
-Analyze the output from `/tmp/conformance-results.txt`:
+Analyze the output from `/tmp/gh-aw/agent/conformance-results.txt`:
 
 1. **Extract failure counts** from the summary section:
-   - Critical Failures: `grep "Critical Failures:" /tmp/conformance-results.txt`
-   - High Failures: `grep "High Failures:" /tmp/conformance-results.txt`
-   - Medium Failures: `grep "Medium Failures:" /tmp/conformance-results.txt`
-   - Low Failures: `grep "Low Failures:" /tmp/conformance-results.txt`
+   - Critical Failures: `grep "Critical Failures:" /tmp/gh-aw/agent/conformance-results.txt`
+   - High Failures: `grep "High Failures:" /tmp/gh-aw/agent/conformance-results.txt`
+   - Medium Failures: `grep "Medium Failures:" /tmp/gh-aw/agent/conformance-results.txt`
+   - Low Failures: `grep "Low Failures:" /tmp/gh-aw/agent/conformance-results.txt`
 
 2. **Extract specific check failures** by parsing lines that start with:
    - `[CRITICAL]` - Security violations requiring immediate attention
@@ -118,7 +127,7 @@ Example: `SEC-001: Agent job in workflow X has write permissions`
 - **Handlers**: [List handler files if applicable]
 
 <details>
-<summary>🔍 Current vs Expected Behavior</summary>
+<summary><b>🔍 Current vs Expected Behavior</b></summary>
 
 ### Current Behavior
 
@@ -150,7 +159,7 @@ The check [CHECK_ID] should pass without errors.
 
 ### References
 
-- Safe Outputs Specification: docs/src/content/docs/reference/safe-outputs-specification.md
+- Safe Outputs Specification: docs/src/content/docs/specs/safe-outputs-specification.md
 - Conformance Checker: scripts/check-safe-outputs-conformance.sh
 - Run ID: ${{ github.run_id }}
 - Date: $(date +%Y-%m-%d)
@@ -176,6 +185,8 @@ If multiple similar issues are found (e.g., 3 handlers missing the same validati
 ```
 
 ## Phase 4: Summary Report
+
+- **Report Formatting**: Use h3 (`###`) or lower for all headers in your report. Never use h1 (`#`) or h2 (`##`) — these are reserved for the issue title. Wrap long sections in `<details><summary><b>Section Name</b></summary>` tags to improve readability.
 
 After processing all issues, provide a summary in the workflow output:
 

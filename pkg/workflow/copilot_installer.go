@@ -9,8 +9,7 @@ var copilotInstallerLog = logger.New("workflow:copilot_installer")
 
 // GenerateCopilotInstallerSteps creates GitHub Actions steps to install the Copilot CLI using the official installer.
 func GenerateCopilotInstallerSteps(version, stepName string) []GitHubActionStep {
-	// If no version is specified, use the default version from constants.
-	// "latest" means the installer will use the latest available release.
+	// If no version is specified, use the pinned default version from constants.
 	if version == "" {
 		version = string(constants.DefaultCopilotVersion)
 		copilotInstallerLog.Printf("No version specified, using default: %s", version)
@@ -31,7 +30,7 @@ func GenerateCopilotInstallerSteps(version, stepName string) []GitHubActionStep 
 		copilotInstallerLog.Printf("Version contains GitHub Actions expression, using env var for injection safety: %s", version)
 		stepLines := []string{
 			"      - name: " + stepName,
-			`        run: ${RUNNER_TEMP}/gh-aw/actions/install_copilot_cli.sh "${ENGINE_VERSION}"`,
+			`        run: bash "${RUNNER_TEMP}/gh-aw/actions/install_copilot_cli.sh" "${ENGINE_VERSION}"`,
 			"        env:",
 			"          GH_HOST: github.com",
 			"          ENGINE_VERSION: " + version,
@@ -41,7 +40,7 @@ func GenerateCopilotInstallerSteps(version, stepName string) []GitHubActionStep 
 
 	stepLines := []string{
 		"      - name: " + stepName,
-		"        run: ${RUNNER_TEMP}/gh-aw/actions/install_copilot_cli.sh " + version,
+		"        run: bash \"${RUNNER_TEMP}/gh-aw/actions/install_copilot_cli.sh\" " + version,
 		"        env:",
 		"          GH_HOST: github.com",
 	}

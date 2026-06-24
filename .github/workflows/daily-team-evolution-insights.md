@@ -1,4 +1,6 @@
 ---
+private: true
+emoji: "📊"
 description: Daily analysis of repository changes to extract insights about team evolution and working patterns
 on:
   schedule: daily
@@ -19,17 +21,19 @@ network:
     - "anthropic.com"
     - "api.anthropic.com"
 tools:
+  cli-proxy: true
   github:
     mode: local
     toolsets: [repos, issues, pull_requests, discussions]
 timeout-minutes: 90
+max-ai-credits: 1500
 imports:
-  - uses: shared/daily-audit-discussion.md
+  - uses: shared/daily-audit-base.md
     with:
       title-prefix: "[daily-team-evolution] "
       expires: 1d
-  - shared/reporting.md
-  - shared/observability-otlp.md
+
+  - shared/otlp.md
 ---
 # Daily Team Evolution Insights
 
@@ -296,8 +300,4 @@ Always create a GitHub Discussion with your findings using this structure:
 
 Begin your analysis now. Gather the data, identify the patterns, and create an insightful discussion about the team's evolution.
 
-**Important**: If no action is needed after completing your analysis, you **MUST** call the `noop` safe-output tool with a brief explanation. Failing to call any safe-output tool is the most common cause of safe-output workflow failures.
-
-```json
-{"noop": {"message": "No action needed: [brief explanation of what was analyzed and why]"}}
-```
+{{#runtime-import shared/noop-reminder.md}}

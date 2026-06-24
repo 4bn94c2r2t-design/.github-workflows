@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path"
 	"strings"
 
 	"github.com/github/gh-aw/pkg/console"
@@ -100,13 +101,13 @@ func generateSquidLogsUploadStep(workflowName string) GitHubActionStep {
 	sanitizedName := strings.ToLower(SanitizeWorkflowName(workflowName))
 	artifactName := "firewall-logs-" + sanitizedName
 	// Firewall logs are now at a known location in the sandbox folder structure
-	firewallLogsDir := "/tmp/gh-aw/sandbox/firewall/logs/"
+	firewallLogsDir := constants.AWFProxyLogsDir + "/"
 
 	stepLines := []string{
 		"      - name: Upload Firewall Logs",
 		"        if: always()",
 		"        continue-on-error: true",
-		"        uses: " + GetActionPin("actions/upload-artifact"),
+		"        uses: " + getActionPin("actions/upload-artifact"),
 		"        with:",
 		"          name: " + artifactName,
 		"          path: " + firewallLogsDir,
@@ -116,33 +117,11 @@ func generateSquidLogsUploadStep(workflowName string) GitHubActionStep {
 	return GitHubActionStep(stepLines)
 }
 
-// generateFirewallAuditLogsUploadStep creates a dedicated GitHub Actions step to upload AWF structured
-// audit/observability logs as a named artifact. It is unconditionally added to every firewall-enabled
-// agentic workflow so users can inspect network activity, policy decisions, and blocked domains.
-// The prefix is prepended to the artifact name to avoid clashes in workflow_call context.
-func (c *Compiler) generateFirewallAuditLogsUploadStep(yaml *strings.Builder, prefix string) {
-	firewallLogsDir := constants.AWFProxyLogsDir + "/"
-	firewallAuditDir := constants.AWFAuditDir + "/"
-	artifactName := prefix + string(constants.FirewallAuditArtifactName)
-
-	compilerYamlArtifactsLog.Printf("Generating firewall audit logs upload step with artifact name: %s", artifactName)
-
-	yaml.WriteString("      - name: Upload firewall audit logs\n")
-	yaml.WriteString("        if: always()\n")
-	yaml.WriteString("        continue-on-error: true\n")
-	fmt.Fprintf(yaml, "        uses: %s\n", GetActionPin("actions/upload-artifact"))
-	yaml.WriteString("        with:\n")
-	fmt.Fprintf(yaml, "          name: %s\n", artifactName)
-	yaml.WriteString("          path: |\n")
-	fmt.Fprintf(yaml, "            %s\n", firewallLogsDir)
-	fmt.Fprintf(yaml, "            %s\n", firewallAuditDir)
-	yaml.WriteString("          if-no-files-found: ignore\n")
-}
-
 // generateFirewallLogParsingStep creates a GitHub Actions step to parse firewall logs and create step summary.
 func generateFirewallLogParsingStep(workflowName string) GitHubActionStep {
 	// Firewall logs are at a known location in the sandbox folder structure
-	firewallLogsDir := "/tmp/gh-aw/sandbox/firewall/logs"
+	firewallLogsDir := constants.AWFProxyLogsDir
+	firewallDir := path.Dir(firewallLogsDir)
 
 	stepLines := []string{
 		"      - name: Print firewall logs",
@@ -151,9 +130,9 @@ func generateFirewallLogParsingStep(workflowName string) GitHubActionStep {
 		"        env:",
 		"          AWF_LOGS_DIR: " + firewallLogsDir,
 		"        run: |",
-		"          # Fix permissions on firewall logs so they can be uploaded as artifacts",
+		"          # Fix permissions on firewall logs/audit dirs so they can be uploaded as artifacts",
 		"          # AWF runs with sudo, creating files owned by root",
-		fmt.Sprintf("          sudo chmod -R a+r %s 2>/dev/null || true", firewallLogsDir),
+		fmt.Sprintf("          sudo chmod -R a+rX %s 2>/dev/null || true", firewallDir),
 		"          # Only run awf logs summary if awf command exists (it may not be installed if workflow failed before install step)",
 		"          if command -v awf &> /dev/null; then",
 		"            awf logs summary | tee -a \"$GITHUB_STEP_SUMMARY\"",
@@ -168,12 +147,12 @@ func generateFirewallLogParsingStep(workflowName string) GitHubActionStep {
 // defaultGetSquidLogsSteps returns the steps for uploading and parsing Squid logs after
 // secret redaction. It is shared across engines (Claude, Codex, Copilot) whose
 // GetSquidLogsSteps implementations are otherwise identical save for the logger used.
-func defaultGetSquidLogsSteps(workflowData *WorkflowData, log *logger.Logger) []GitHubActionStep {
+func defaultGetSquidLogsSteps(workflowData *WorkflowData, debugLog *logger.Logger) []GitHubActionStep {
 	var steps []GitHubActionStep
 
 	// Only add upload and parsing steps if firewall is enabled
 	if isFirewallEnabled(workflowData) {
-		log.Printf("Adding Squid logs upload and parsing steps for workflow: %s", workflowData.Name)
+		debugLog.Printf("Adding Squid logs upload and parsing steps for workflow: %s", workflowData.Name)
 
 		squidLogsUpload := generateSquidLogsUploadStep(workflowData.Name)
 		steps = append(steps, squidLogsUpload)
@@ -182,7 +161,7 @@ func defaultGetSquidLogsSteps(workflowData *WorkflowData, log *logger.Logger) []
 		firewallLogParsing := generateFirewallLogParsingStep(workflowData.Name)
 		steps = append(steps, firewallLogParsing)
 	} else {
-		log.Print("Firewall disabled, skipping Squid logs upload")
+		debugLog.Print("Firewall disabled, skipping Squid logs upload")
 	}
 
 	return steps

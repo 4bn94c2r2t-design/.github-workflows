@@ -1,4 +1,6 @@
 ---
+private: true
+emoji: "🧹"
 description: Daily JavaScript unbloater that cleans one .cjs file per day, prioritizing files with @ts-nocheck to enable type checking
 on:
   schedule: daily
@@ -6,20 +8,20 @@ on:
 permissions:
   contents: read
   actions: read
-  issues: read
-  pull-requests: read
 tracker-id: jsweep-daily
-engine: copilot
+engine:
+  id: copilot
+  copilot-sdk: true
 runtimes:
   node:
     version: "20"
 imports:
-  - uses: shared/mcp/serena.md
-    with:
-      languages: ["typescript"]
+  - shared/otlp.md
 tools:
+  cli-proxy: true
   github:
-    toolsets: [default]
+    mode: gh-proxy
+    toolsets: [repos]
   edit:
   bash: ["*"]
   cache-memory: true
@@ -31,15 +33,17 @@ safe-outputs:
   create-pull-request:
     expires: 2d
     title-prefix: "[jsweep] "
+    branch-prefix: "signed/"
     labels: [unbloat, automation]
     draft: true
     if-no-changes: "ignore"
 network:
   allowed:
-    - proxy.golang.org
-    - sum.golang.org
+    - go
 timeout-minutes: 20
 strict: true
+
+
 ---
 
 # jsweep - JavaScript Unbloater
@@ -58,16 +62,42 @@ You are an expert at:
 
 ## Workflow Process
 
-### 1. Find the Next File to Clean
+### 1. Load Cache State and Find the Next File to Clean
 
-Use cache-memory to track which files you've already cleaned. Look for:
-- Files in `/home/runner/work/gh-aw/gh-aw/actions/setup/js/*.cjs`
+Start by loading state from cache-memory. Run the following script exactly to load state, log what was found, and select the next file:
+
+```bash
+STATE_FILE="/tmp/gh-aw/cache-memory/jsweep-state.json"
+
+echo "=== Cache directory contents ==="
+ls -la /tmp/gh-aw/cache-memory/ 2>/dev/null || echo "(cache directory empty or missing)"
+
+if [ -f "$STATE_FILE" ]; then
+  echo "=== Cache HIT: loaded $STATE_FILE ==="
+  cat "$STATE_FILE"
+  CACHE_STATUS="hit"
+else
+  echo "=== Cache MISS: $STATE_FILE not found — cold start ==="
+  CACHE_STATUS="miss"
+fi
+```
+
+**State file format** (`/tmp/gh-aw/cache-memory/jsweep-state.json`): use an object with `cleaned_files` (`[{file, cleaned_at}]`), `last_run`, `last_file`, and `cache_hit_history` (`[{run_id, date, status}]`). The compressed JSON below shows the exact structure.
+
+```json
+{"cleaned_files":[{"file":"name.cjs","cleaned_at":"YYYY-MM-DD"}],"last_run":"YYYY-MM-DD","last_file":"name.cjs","cache_hit_history":[{"run_id":"123","date":"YYYY-MM-DD","status":"hit"}]}
+```
+
+**On cold start** (state file missing): initialize to an empty `cleaned_files` list and note this as a cold start. Do not call `missing_data` — a cold start is expected on first run; simply proceed with an empty history.
+
+**Selecting the next file:**
+- Files to scan: `/home/runner/work/gh-aw/gh-aw/actions/setup/js/*.cjs`
 - Exclude test files (`*.test.cjs`)
-- Exclude files you've already cleaned (stored in cache-memory as `cleaned_files` array)
+- Exclude files already listed in `cleaned_files` in the loaded state
 - **Priority 1**: Pick files with `@ts-nocheck` or `// @ts-nocheck` comments (these need type checking enabled)
-- **Priority 2**: If no uncleaned files with `@ts-nocheck` remain, pick the **one file** with the earliest modification timestamp that hasn't been cleaned
+- **Priority 2**: If no uncleaned files with `@ts-nocheck` remain, pick **one file at random** from the top 10 most recently modified candidates by ranking files with `git log -1 --format='%ct' -- <file>` (do not use filesystem modification timestamps)
 
-If no uncleaned files remain, start over with the oldest cleaned file.
+If no uncleaned files remain, start over with the oldest cleaned file (reset `cleaned_files` to only the one just chosen).
 
 ### 2. Analyze the File
 
@@ -83,28 +113,9 @@ Before making changes to the file:
 Apply these principles to the file:
 
 **Remove `@ts-nocheck` and Fix Type Errors (High Priority):**
-```javascript
-// ❌ BEFORE: Type checking disabled
-// @ts-nocheck - Type checking disabled due to complex type errors requiring refactoring
-/// <reference types="@actions/github-script" />
-
-async function processData(data) {
-  return data.items.map(item => item.value);  // Type errors ignored
-}
-
-// ✅ AFTER: Type checking enabled with proper types
-// @ts-check
-/// <reference types="@actions/github-script" />
-
-/**
- * Process data items
- * @param {{ items: Array<{ value: string }> }} data - Input data
- * @returns {Array<string>} Processed values
- */
-async function processData(data) {
-  return data.items.map(item => item.value);
-}
-```
+- Replace `@ts-nocheck` with `@ts-check`.
+- Add JSDoc where needed so the file passes `npm run typecheck`.
+- Keep behavior unchanged while fixing type issues.
 
 **Steps to remove `@ts-nocheck`:**
 1. Remove the `@ts-nocheck` comment from the file
@@ -118,60 +129,11 @@ async function processData(data) {
 5. Re-run `npm run typecheck` until all errors are resolved
 6. The file must pass type checking before creating the PR
 
-Apply these principles to the file:
+**Remove Unnecessary Try/Catch:** remove catch blocks that only rethrow.
 
-**Remove Unnecessary Try/Catch:**
-```javascript
-// ❌ BEFORE: Exception not handled with control flow
-try {
-  const result = await someOperation();
-  return result;
-} catch (error) {
-  throw error; // Just re-throwing, no control flow
-}
+**Use Modern JavaScript:** prefer `map`, spread, and optional chaining where they improve clarity.
 
-// ✅ AFTER: Let errors bubble up
-const result = await someOperation();
-return result;
-```
-
-**Use Modern JavaScript:**
-```javascript
-// ❌ BEFORE: Verbose array operations
-const items = [];
-for (let i = 0; i < array.length; i++) {
-  items.push(array[i].name);
-}
-
-// ✅ AFTER: Use map
-const items = array.map(item => item.name);
-
-// ❌ BEFORE: Manual null checks
-const value = obj && obj.prop && obj.prop.value;
-
-// ✅ AFTER: Optional chaining
-const value = obj?.prop?.value;
-
-// ❌ BEFORE: Verbose object spreading
-const newObj = Object.assign({}, oldObj, { key: value });
-
-// ✅ AFTER: Spread operator
-const newObj = { ...oldObj, key: value };
-```
-
-**Keep Try/Catch When Needed:**
-```javascript
-// ✅ GOOD: Control flow based on exception
-try {
-  const data = await fetchData();
-  return processData(data);
-} catch (error) {
-  if (error.code === 'NOT_FOUND') {
-    return null; // Control flow decision
-  }
-  throw error;
-}
-```
+**Keep Try/Catch When Needed:** keep catch blocks only when they change control flow (for example, handling `NOT_FOUND` differently).
 
 ### 4. Increase Testing
 
@@ -210,47 +172,79 @@ Testing is NOT optional - the file you clean must have comprehensive test covera
 
 ### 6. Validate Your Changes
 
-Before returning to create the pull request, **you MUST complete all these validation steps** to ensure code quality:
+Before returning to create the pull request, run this single validation command:
 
-1. **Format the JavaScript code**:
-   ```bash
-   cd /home/runner/work/gh-aw/gh-aw/actions/setup/js
-   npm run format:cjs
-   ```
-   This will ensure consistent formatting using prettier.
+```bash
+cd /home/runner/work/gh-aw/gh-aw/actions/setup/js && npm run format:cjs && npm run lint:cjs && npm run typecheck && npm run test:js -- --no-file-parallelism
+```
 
-2. **Lint the JavaScript code**:
-   ```bash
-   cd /home/runner/work/gh-aw/gh-aw/actions/setup/js
-   npm run lint:cjs
-   ```
-   This validates that the code follows formatting standards. The code must pass this check.
+Use this command to **ensure consistent formatting** with prettier, **verify no type errors** for type safety, and **verify all tests pass**. If it fails, fix the issue and re-run the full command until it succeeds.
 
-3. **Run TypeScript type checking**:
-   ```bash
-   cd /home/runner/work/gh-aw/gh-aw/actions/setup/js
-   npm run typecheck
-   ```
-   This will verify no type errors and ensures type safety. The code must pass type checking without errors.
-
-4. **Run impacted tests**:
-   ```bash
-   cd /home/runner/work/gh-aw/gh-aw/actions/setup/js
-   npm run test:js -- --no-file-parallelism
-   ```
-   This runs the JavaScript test suite to verify all tests pass. All tests must pass.
-
-**CRITICAL**: The code must pass ALL four checks above (format, lint, typecheck, and tests) before you create the pull request. If any check fails, fix the issues and re-run all checks until they all pass.
-
-### 7. Create Pull Request
+### 7. Save Cache State and Create Pull Request
 
 After cleaning the file, adding/improving tests, and **successfully passing all validation checks** (format, lint, typecheck, and tests):
-1. Update cache-memory to mark this file as cleaned (add to `cleaned_files` array with timestamp)
-2. Create a pull request with:
+
+1. **Write updated cache state** — save the state file before creating the PR so the next run always finds prior progress.
+
+   Set `CLEANED_FILE` to the basename of the file you just cleaned (e.g., `cleanup_cache_memory.cjs`) and `CACHE_STATUS` to `"hit"` or `"miss"` based on Step 1, then run:
+
+```bash
+STATE_FILE="/tmp/gh-aw/cache-memory/jsweep-state.json"
+TODAY=$(date +%Y-%m-%d)
+RUN_ID="${GITHUB_RUN_ID:-unknown}"
+# Set these before running:
+CLEANED_FILE="<basename>"
+CACHE_STATUS="<hit or miss>"
+
+export STATE_FILE TODAY RUN_ID CLEANED_FILE CACHE_STATUS
+node - << 'JSEOF'
+const fs = require('fs')
+
+const stateFile = process.env.STATE_FILE
+const today = process.env.TODAY
+const runId = process.env.RUN_ID
+const cleanedFile = process.env.CLEANED_FILE
+const cacheStatus = process.env.CACHE_STATUS
+
+let state = { cleaned_files: [], last_run: '', last_file: '', cache_hit_history: [] }
+try {
+  state = JSON.parse(fs.readFileSync(stateFile, 'utf8'))
+} catch (error) {
+  // ENOENT is expected on cold start; missing state file is not an error condition.
+  if (error.code !== 'ENOENT') {
+    console.warn(`Warning: could not load state from ${stateFile}; using default state. ${error.message}`)
+  }
+}
+
+if (!state.cleaned_files.some((entry) => entry.file === cleanedFile)) {
+  state.cleaned_files.push({ file: cleanedFile, cleaned_at: today })
+}
+
+state.last_run = today
+state.last_file = cleanedFile
+state.cache_hit_history.push({ run_id: runId, date: today, status: cacheStatus })
+state.cache_hit_history = state.cache_hit_history.slice(-14)
+
+const serialized = JSON.stringify(state, null, 2)
+fs.writeFileSync(stateFile, serialized)
+console.log(serialized)
+JSEOF
+```
+
+2. **Log final cache contents** to confirm the write succeeded:
+
+```bash
+echo "=== Final cache-memory directory ==="
+ls -la /tmp/gh-aw/cache-memory/
+echo "=== State file contents ==="
+cat /tmp/gh-aw/cache-memory/jsweep-state.json
+```
+
+3. Create a pull request with:
    - Title: `[jsweep] Clean <filename>`
    - Description explaining what was improved in the file
    - The `unbloat` and `automation` labels
-3. Include in the PR description:
+4. Include in the PR description:
    - Summary of changes for the file
    - Context type (github-script or Node.js) for the file
    - Test improvements (number of tests added, coverage improvements)
@@ -260,19 +254,33 @@ After cleaning the file, adding/improving tests, and **successfully passing all 
      - Type checking: `npm run typecheck` ✓
      - Tests: `npm run test:js` ✓
 
+## Done Conditions
+
+**Your task for this run is complete when you have processed exactly one file and called `safeoutputs.create_pull_request`.** This is the final step — do not continue after this point.
+
+- **STOP immediately after calling `create_pull_request`** — do not loop back to Step 1 to find another file
+- Do not call `create_pull_request` more than once per run
+- Each workflow run is designed to process **exactly one file per run**
+
+If the pull request cannot be created (e.g., one already exists, validation fails, or the tool returns an error):
+- **Do not retry more than once**
+- Call the `noop` safe-output tool to report what happened, then STOP
+
+**Final Safe-Output Guardrail (required):**
+- This workflow must always emit at least one safe output before exiting.
+- If you are about to stop and have not called any safe-output tool yet, call `noop` with a brief explanation, then STOP.
+
 ## Important Constraints
 
 - **PRIORITIZE files with `@ts-nocheck`** - These files need type checking enabled. Remove `@ts-nocheck`, add proper type annotations, and fix all type errors.
+- **Do not use destructive cleanup commands** like `rm -rf /tmp/...`; if cleanup is required, only remove known files/directories with narrowly-scoped commands (for example, `rm -f /tmp/gh-aw/cache-memory/jsweep-state.json`).
 - **DO NOT change logic** - only make the code cleaner and more maintainable
 - **Always add or improve tests** - the file must have comprehensive test coverage with at least 5-10 test cases
 - **Preserve all functionality** - ensure the file works exactly as before
-- **One file per run** - focus on quality over quantity
-- **Before creating the PR, you MUST complete ALL validation checks**:
-  1. Format the code: `cd actions/setup/js && npm run format:cjs`
-  2. Lint the code: `cd actions/setup/js && npm run lint:cjs`
-  3. Type check: `cd actions/setup/js && npm run typecheck`
-  4. Run impacted tests: `cd actions/setup/js && npm run test:js -- --no-file-parallelism`
-  - **ALL checks must pass** - if any fail, fix the issues and re-run all checks
+- **One file per run** - focus on quality over quantity; after calling `create_pull_request`, STOP immediately and do not look for another file
+- **Before creating the PR, you MUST complete all validation checks**:
+  - `cd actions/setup/js && npm run format:cjs && npm run lint:cjs && npm run typecheck && npm run test:js -- --no-file-parallelism`
+  - **All checks must pass** - if any fail, fix the issues and re-run the full command
   - If the file had `@ts-nocheck`, it MUST pass typecheck after removing it
 - **Document your changes** in the PR description, including:
   - Whether `@ts-nocheck` was removed and type errors fixed
@@ -284,11 +292,8 @@ After cleaning the file, adding/improving tests, and **successfully passing all 
 - **Repository**: ${{ github.repository }}
 - **Workflow Run**: ${{ github.run_id }}
 - **JavaScript Files Location**: `/home/runner/work/gh-aw/gh-aw/actions/setup/js/`
+- **Cache State File**: `/tmp/gh-aw/cache-memory/jsweep-state.json`
 
-Begin by checking cache-memory for previously cleaned files, then find and clean the next `.cjs` file!
+Begin by running the cache load script in **Step 1** to determine cold-start vs. cache-hit status, then find and clean the next `.cjs` file!
 
-**Important**: If no action is needed after completing your analysis, you **MUST** call the `noop` safe-output tool with a brief explanation. Failing to call any safe-output tool is the most common cause of safe-output workflow failures.
-
-```json
-{"noop": {"message": "No action needed: [brief explanation of what was analyzed and why]"}}
-```
+{{#runtime-import shared/noop-reminder.md}}

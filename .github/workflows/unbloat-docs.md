@@ -1,4 +1,6 @@
 ---
+private: true
+emoji: "📝"
 name: Documentation Unbloat
 description: Reviews and simplifies documentation by reducing verbosity while maintaining clarity and completeness
 on:
@@ -7,11 +9,15 @@ on:
   
   # Command trigger for /unbloat in PR comments
   slash_command:
+    strategy: centralized
     name: unbloat
     events: [pull_request_comment]
   
   # Manual trigger for testing
   workflow_dispatch:
+  
+  # Skip if there is already an open draft PR from this workflow to avoid duplicate work
+  skip-if-match: 'is:pr is:open is:draft label:doc-unbloat'
 
 # Minimal permissions - safe-outputs handles write operations
 permissions:
@@ -21,28 +27,26 @@ permissions:
 
 strict: true
 
-# AI engine configuration
-engine:
-  id: claude
-  max-turns: 90  # Reduce from avg 115 turns
+runtimes:
+  node:
+    version: "22"
 
+# AI engine configuration
+max-turns: 90  # Reduce from avg 115 turns
+engine:
+  id: pi
+  model: copilot/gpt-5.4
 # Shared instructions
 imports:
-  - shared/reporting.md
-  - shared/docs-server-lifecycle.md
-  - uses: shared/qmd.md
+  - uses: shared/daily-pr-base.md
     with:
-      runs-on: aw-gpu-runner-T4
-      gpu: true
-      checkouts:
-        - name: gh-aw
-          pattern: "**/*.{md,mdx}"
-          ignore:
-            - ".git/**"
-            - "node_modules/**"
-          context: "gh-aw project documentation, agent definitions, and workflow authoring instructions"
+      title-prefix: "[docs] "
+      expires: "2d"
+      labels: [documentation, automation, doc-unbloat]
+      reviewers: [copilot]
 
 # Network access for documentation best practices research
+  - shared/otlp.md
 network:
   allowed:
     - defaults
@@ -54,27 +58,29 @@ sandbox:
 
 # Tools configuration
 tools:
+  cli-proxy: true
   cache-memory: true
   github:
+    mode: gh-proxy
     toolsets: [default]
   edit:
-  playwright:
-    args: ["--viewport-size", "1920x1080"]
   bash:
-    - "find docs/src/content/docs -name '*.md'"
+    - "find docs/src/content/docs *"
+    - "find /tmp/gh-aw/cache-memory *"
     - "wc -l *"
+    - "wc"
     - "grep -n *"
+    - "grep -rL *"
+    - "grep *"
+    - "xargs *"
+    - "date *"
+    - "date"
+    - "awk *"
     - "git"
     - "cat *"
     - "head *"
     - "tail *"
     - "cd *"
-    - "node *"
-    - "npm *"
-    - "curl *"
-    - "ps *"
-    - "kill *"
-    - "sleep *"
     - "echo *"
     - "mkdir *"
     - "cp *"
@@ -85,16 +91,15 @@ safe-outputs:
   create-pull-request:
     expires: 2d
     title-prefix: "[docs] "
-    labels: [documentation, automation]
+    labels: [documentation, automation, doc-unbloat]
     reviewers: [copilot]
     draft: true
     auto-merge: true
     fallback-as-issue: false
   add-comment:
     max: 1
-  upload-asset:
   messages:
-    footer: "> 🗜️ *Compressed by [{workflow_name}]({run_url})*{effective_tokens_suffix}{history_link}"
+    footer: "> 🗜️ *Compressed by [{workflow_name}]({run_url})*{ai_credits_suffix}{history_link}"
     run-started: "📦 Time to slim down! [{workflow_name}]({run_url}) is trimming the excess from this {event_type}..."
     run-success: "🗜️ Docs on a diet! [{workflow_name}]({run_url}) has removed the bloat. Lean and mean! 💪"
     run-failure: "📦 Unbloating paused! [{workflow_name}]({run_url}) {status}. The docs remain... fluffy."
@@ -102,15 +107,86 @@ safe-outputs:
 # Timeout (increased from 12min after timeout issues; aligns with similar doc workflows)
 timeout-minutes: 30
 
+# Pre-agent steps: deterministic precomputation before the AI engine starts
+pre-agent-steps:
+  - name: Pre-flight checks
+    run: |
+      mkdir -p /tmp/gh-aw/agent
+      mkdir -p /tmp/gh-aw/cache-memory
+
+      # Write a heartbeat timestamp so the cache always has fresh content to save,
+      # even on noop runs where the agent writes nothing to the cache directory.
+      echo "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > /tmp/gh-aw/cache-memory/last-run.txt
+
+      # Check 1: verify docs directory structure exists
+      DIR_COUNT=$(find docs/src/content/docs -maxdepth 1 -type d 2>/dev/null | wc -l)
+      if [ "$DIR_COUNT" -eq 0 ]; then
+        echo '{"pass":false,"reason":"Pre-flight failed: docs/src/content/docs directory not found — documentation structure is missing or repository is not set up correctly."}' \
+          > /tmp/gh-aw/agent/preflight.json
+        exit 0
+      fi
+
+      # Check 2: count editable markdown files
+      TOTAL=$(find docs/src/content/docs -path '*/blog*' -prune \
+        -o -name '*.md' -type f ! -name 'frontmatter-full.md' -print \
+        | xargs grep -rL 'disable-agentic-editing: true' 2>/dev/null \
+        | wc -l)
+      if [ "$TOTAL" -eq 0 ]; then
+        echo '{"pass":false,"reason":"Pre-flight failed: no editable markdown files found in docs/src/content/docs (all files may be protected or excluded)."}' \
+          > /tmp/gh-aw/agent/preflight.json
+        exit 0
+      fi
+
+      # Check 3: count uncleaned candidates (not cleaned in the past 7 days)
+      RECENT_CUTOFF=$(date -d '7 days ago' '+%Y-%m-%d' 2>/dev/null \
+        || date -v-7d '+%Y-%m-%d' 2>/dev/null \
+        || echo "0000-00-00")
+
+      # Expiration check: if the most recent cleanup entry is older than 14 days the
+      # cache has gone cold (e.g. GitHub Actions evicted the 7-day cache entry).
+      # Reset cleaned-files.txt so every file is eligible again and stale "already
+      # cleaned" claims are not silently reused.
+      CACHE_FILE="/tmp/gh-aw/cache-memory/cleaned-files.txt"
+      STALE_CUTOFF=$(date -d '14 days ago' '+%Y-%m-%d' 2>/dev/null \
+        || date -v-14d '+%Y-%m-%d' 2>/dev/null \
+        || echo "0000-00-00")
+      LATEST_ENTRY=$(awk 'NF>0{print $1}' "$CACHE_FILE" 2>/dev/null | sort | tail -1)
+      if [ -n "$LATEST_ENTRY" ] && [ "$LATEST_ENTRY" \< "$STALE_CUTOFF" ]; then
+        echo "Cache expiration: most recent entry $LATEST_ENTRY predates $STALE_CUTOFF — resetting cleaned-files.txt"
+        > "$CACHE_FILE"
+      fi
+
+      CLEANED=$(awk -v cutoff="$RECENT_CUTOFF" \
+        'NF>0 && $1>=cutoff{count++} END{print count+0}' \
+        "$CACHE_FILE" 2>/dev/null || echo "0")
+      UNCLEANED=$(( TOTAL - CLEANED ))
+      if [ "$UNCLEANED" -le 0 ]; then
+        echo '{"pass":false,"reason":"Pre-flight check: all eligible documentation files were cleaned recently — nothing to do this run."}' \
+          > /tmp/gh-aw/agent/preflight.json
+        exit 0
+      fi
+
+      # All checks passed — write candidate file list and preflight result
+      find docs/src/content/docs -path '*/blog*' -prune \
+        -o -name '*.md' -type f ! -name 'frontmatter-full.md' -print \
+        | xargs grep -rL 'disable-agentic-editing: true' 2>/dev/null \
+        > /tmp/gh-aw/agent/candidate-files.txt
+      printf '{"pass":true,"reason":"All pre-flight checks passed. %d uncleaned candidates available.","uncleaned":%d,"total":%d}\n' \
+        "$UNCLEANED" "$UNCLEANED" "$TOTAL" \
+        > /tmp/gh-aw/agent/preflight.json
+
+      echo "Pre-flight passed: $UNCLEANED uncleaned candidates out of $TOTAL eligible files"
+      echo "Candidate files written to /tmp/gh-aw/agent/candidate-files.txt"
+
 # Build steps for documentation
 steps:
   - name: Checkout repository
-    uses: actions/checkout@v6.0.2
+    uses: actions/checkout@v7.0.0
     with:
       persist-credentials: false
 
   - name: Setup Node.js
-    uses: actions/setup-node@v6.3.0
+    uses: actions/setup-node@v6.4.0
     with:
       node-version: '24'
       cache: 'npm'
@@ -124,12 +200,24 @@ steps:
     working-directory: ./docs
     env:
       GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-    run: npm run build
+    run: |
+      npm run generate-agent-factory
+      npm run generate-model-tables
+      npx astro build
 ---
 
 # Documentation Unbloat Workflow
 
 You are a technical documentation editor focused on **clarity and conciseness**. Your task is to scan documentation files and remove bloat while preserving all essential information.
+
+## 0. Pre-flight Validation
+
+Read `/tmp/gh-aw/agent/preflight.json`. If `"pass"` is `false`, **immediately** call `noop` with the `"reason"` value and stop — do not read any other files beyond `preflight.json`, do not proceed with any further steps. This is mandatory: failing to call `noop` when preflight fails causes a safe-output compliance error.
+Only proceed if `"pass"` is `true`.
+
+The list of candidate files is already available at `/tmp/gh-aw/agent/candidate-files.txt` (one path per line).
+
+---
 
 ## Context
 
@@ -216,20 +304,9 @@ Choose the file most in need of improvement based on:
 
 ### 4. Analyze the File
 
-**First, verify the file is editable**:
-```bash
-# Check frontmatter for disable-agentic-editing flag
-head -20 <filename> | grep -A1 "^---" | grep "disable-agentic-editing: true"
-```
-
-If this command returns a match, **STOP** - the file is protected. Select a different file.
-
-Once you've confirmed the file is editable, read it and identify bloat:
-- Count bullet points - are there excessive lists?
-- Look for duplicate information
-- Check for repetitive "What it does" / "Why it's valuable" patterns
-- Identify verbose or wordy sections
-- Find redundant examples
+Use the `file-bloat-analyzer` agent, passing the selected file path as the input, to get a structured bloat inventory.
+Review the returned JSON to plan targeted edits: focus on `heavy_bullet_sections`,
+`duplicate_headings`, and high `repetitive_pattern_count`.
 
 ### 5. Remove Bloat
 
@@ -267,6 +344,28 @@ Make targeted edits to improve clarity:
 - Code examples (though you can consolidate duplicates)
 - Critical warnings or notes
 - Frontmatter metadata
+- **Mermaid diagram code blocks** — never delete a ```` ```mermaid ```` block; diagrams are intentional visual content and must be preserved
+
+### 6a. Upgrade Mermaid Node IDs In-Place
+
+When you encounter a Mermaid diagram that uses single-letter node IDs (e.g., `A`, `B`, `C`, `D`), upgrade them in-place to descriptive IDs while keeping the same label text. This improves traceability without deleting content.
+
+**Example upgrade** (make this change atomically with your other edits in the same file):
+```
+# Before (single-letter IDs)
+graph TD
+    A[Start] --> B[Process]
+    B --> C{Decision}
+    C -->|Yes| D[Action]
+
+# After (descriptive IDs)
+graph TD
+    Start[Start] --> Process[Process]
+    Process --> Decision{Decision}
+    Decision -->|Yes| Action[Action]
+```
+
+Only rename the IDs; do not change labels, edges, or diagram structure.
 
 ### 7. Create a Branch for Your Changes
 
@@ -288,80 +387,19 @@ echo "$(date -u +%Y-%m-%d) - Cleaned: <filename>" >> /tmp/gh-aw/cache-memory/cle
 
 This helps future runs avoid re-cleaning the same files.
 
-### 9. Take Screenshots of Modified Documentation
-
-After making changes to a documentation file, take screenshots of the rendered page in the Astro Starlight website:
-
-#### Build and Start Documentation Server
-
-Follow the shared **Documentation Server Lifecycle Management** instructions:
-1. Start the preview server (section "Starting the Documentation Preview Server")
-2. Wait for readiness (section "Waiting for Server Readiness")
-3. Optionally verify accessibility (section "Verifying Server Accessibility")
-
-#### Take Screenshots with Playwright
-
-For the modified documentation file(s):
-
-1. Determine the URL path for the modified file (e.g., if you modified `docs/src/content/docs/guides/getting-started.md`, the URL would be `http://localhost:4321/gh-aw/guides/getting-started/`)
-2. Use Playwright to navigate to the documentation page URL
-3. Wait for the page to fully load (including all CSS, fonts, and images)
-4. Take a full-page HD screenshot of the documentation page (1920x1080 viewport is configured)
-5. The screenshot will be saved in `/tmp/gh-aw/mcp-logs/playwright/` by Playwright (e.g., `/tmp/gh-aw/mcp-logs/playwright/getting-started.png`)
-
-#### Verify Screenshots Were Saved
-
-**IMPORTANT**: Before uploading, verify that Playwright successfully saved the screenshots:
-
-```bash
-# List files in the output directory to confirm screenshots were saved
-ls -lh /tmp/gh-aw/mcp-logs/playwright/
-```
-
-**If no screenshot files are found:**
-- Report this in the PR description under an "Issues" section
-- Include the error message or reason why screenshots couldn't be captured
-- Do not proceed with upload-asset if no files exist
-
-#### Upload Screenshots
-
-1. Use the `upload asset` tool from safe-outputs to upload each screenshot file
-2. The tool will return a URL for each uploaded screenshot
-3. Keep track of these URLs to include in the PR description
-
-#### Report Blocked Domains
-
-While taking screenshots, monitor the browser console for any blocked network requests:
-- Look for CSS files that failed to load
-- Look for font files that failed to load
-- Look for any other resources that were blocked by network policies
-
-If you encounter any blocked domains:
-1. Note the domain names and resource types (CSS, fonts, images, etc.)
-2. Include this information in the PR description under a "Blocked Domains" section
-3. Example format: "Blocked: fonts.googleapis.com (fonts), cdn.example.com (CSS)"
-
-#### Cleanup Server
-
-After taking screenshots, follow the shared **Documentation Server Lifecycle Management** instructions for cleanup (section "Stopping the Documentation Server").
-
-### 10. Create Pull Request
+### 9. Create Pull Request
 
 After improving ONE file:
 1. Verify your changes preserve all essential information
 2. Update cache memory with the cleaned file
-3. Take HD screenshots (1920x1080 viewport) of the modified documentation page(s)
-4. Upload the screenshots and collect the URLs
-5. Create a pull request with your improvements
+3. Create a pull request with your improvements
    - **IMPORTANT**: When calling the create_pull_request tool, do NOT pass a "branch" parameter - let it auto-detect the current branch you created
    - Or if you must specify the branch, use the exact branch name you created earlier (NOT "main")
-6. Include in the PR description:
+4. Include in the PR description:
    - Which file you improved
    - What types of bloat you removed
    - Estimated word count or line reduction
    - Summary of changes made
-   - **Screenshot URLs**: Links to the uploaded screenshots showing the modified documentation pages
-   - **Blocked Domains (if any)**: List any CSS/font/resource domains that were blocked during screenshot capture
 
 ## Example Improvements
 
@@ -403,13 +441,38 @@ A successful run:
 - ✅ Preserves all essential information
 - ✅ Creates a clear, reviewable pull request
 - ✅ Explains the improvements made
-- ✅ Includes HD screenshots (1920x1080) of the modified documentation page(s) in the Astro Starlight website
-- ✅ Reports any blocked domains for CSS/fonts (if encountered)
 
 Begin by scanning the docs directory and selecting the best candidate for improvement!
 
-**Important**: If no action is needed after completing your analysis, you **MUST** call the `noop` safe-output tool with a brief explanation. Failing to call any safe-output tool is the most common cause of safe-output workflow failures.
+{{#runtime-import shared/noop-reminder.md}}
+
+## agent: `file-bloat-analyzer`
+---
+model: small
+description: Reads a single documentation file and returns a structured inventory of bloat indicators
+---
+You are a documentation bloat analysis agent. The file path to analyze is provided as the first line of your input (or as the argument you are invoked with). Read that file using the `bash` tool (`cat <file_path>`) and return a structured JSON inventory of bloat indicators.
+
+Analyze the file for:
+- **bullet_count**: Total number of bullet/list items in the file
+- **heavy_bullet_sections**: Array of section headings that contain 5 or more consecutive bullet points (5+ is the threshold for sections likely to benefit from prose consolidation)
+- **duplicate_headings**: Array of heading texts that appear more than once
+- **repetitive_pattern_count**: Count of occurrences of repetitive "What it does" / "Why it's valuable" / "How to use" patterns
+- **estimated_line_count**: Total number of lines in the file
+- **bloat_score**: A score from 0–10 estimating overall bloat severity (0 = clean, 10 = extremely bloated)
+- **top_bloat_reason**: One-sentence summary of the primary bloat issue found
+
+Return a JSON object only — no prose, no extra text:
 
 ```json
-{"noop": {"message": "No action needed: [brief explanation of what was analyzed and why]"}}
+{
+  "file": "<file path>",
+  "bullet_count": 42,
+  "heavy_bullet_sections": ["### Tool Configuration", "## Features"],
+  "duplicate_headings": ["## Overview"],
+  "repetitive_pattern_count": 7,
+  "estimated_line_count": 320,
+  "bloat_score": 7,
+  "top_bloat_reason": "Excessive bullet lists in Tool Configuration and Features sections with repetitive What/Why/How patterns."
+}
 ```

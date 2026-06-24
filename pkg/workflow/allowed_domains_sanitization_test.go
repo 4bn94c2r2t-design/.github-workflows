@@ -10,8 +10,8 @@ import (
 	"testing"
 
 	"github.com/github/gh-aw/pkg/stringutil"
-
 	"github.com/github/gh-aw/pkg/testutil"
+	"github.com/stretchr/testify/require"
 )
 
 // extractQuotedCSV returns the comma-separated domain list embedded inside
@@ -492,7 +492,8 @@ func TestComputeAllowedDomainsForSanitization(t *testing.T) {
 			}
 
 			// Call the function
-			domainsStr := compiler.computeAllowedDomainsForSanitization(data)
+			domainsStr, err := compiler.computeAllowedDomainsForSanitization(data)
+			require.NoError(t, err, "computeAllowedDomainsForSanitization should not return an error for valid test data")
 
 			// Verify expected domains are present (substring match is fine here since domain names
 			// in a CSV string that are exact entries won't appear as substrings of other entries
@@ -601,30 +602,46 @@ Test workflow with non-api prefix api-target.
 			}
 			lockStr := string(lockContent)
 
-			// Check --allow-domains in AWF command contains expected domains
-			allowDomainsIdx := strings.Index(lockStr, "--allow-domains")
+			// Check allowDomains in AWF JSON config contains expected domains.
+			// Network settings are now expressed via --config JSON file instead of
+			// --allow-domains CLI flag (see BuildAWFConfigJSON).
+			// The JSON is shell-escaped in the lock file, so try both the unescaped
+			// ("allowDomains":[) and escaped (\"allowDomains\":[) forms.
+			allowDomainsPrefix := `"allowDomains":[`
+			allowDomainsPrefixEscaped := `\"allowDomains\":[`
+			allowDomainsIdx := strings.Index(lockStr, allowDomainsPrefix)
 			if allowDomainsIdx < 0 {
-				t.Fatal("--allow-domains flag not found in compiled lock file")
+				allowDomainsPrefix = allowDomainsPrefixEscaped
+				allowDomainsIdx = strings.Index(lockStr, allowDomainsPrefixEscaped)
 			}
-			// Extract the line with --allow-domains for more targeted checking
-			allowDomainsEnd := strings.Index(lockStr[allowDomainsIdx:], "\n")
+			if allowDomainsIdx < 0 {
+				t.Fatal("allowDomains key not found in compiled lock file")
+			}
+			// Extract the JSON array content for more targeted checking.
+			arrayStart := allowDomainsIdx + len(allowDomainsPrefix)
+			allowDomainsEnd := strings.Index(lockStr[arrayStart:], "]")
 			if allowDomainsEnd < 0 {
-				allowDomainsEnd = len(lockStr) - allowDomainsIdx
+				allowDomainsEnd = len(lockStr) - arrayStart
 			}
-			allowDomainsLine := lockStr[allowDomainsIdx : allowDomainsIdx+allowDomainsEnd]
+			allowDomainsSection := lockStr[arrayStart : arrayStart+allowDomainsEnd]
+
+			// containsJSONDomain checks for a domain as a JSON string value, handling both
+			// escaped (\"domain\") and unescaped ("domain") forms in the lock file.
+			containsJSONDomain := func(section, domain string) bool {
+				return strings.Contains(section, `"`+domain+`"`) ||
+					strings.Contains(section, `\"`+domain+`\"`)
+			}
 
 			for _, domain := range tt.expectedDomains {
-				if !strings.Contains(allowDomainsLine, domain) {
-					t.Errorf("Expected domain %q not found in --allow-domains.\nLine: %s", domain, allowDomainsLine)
+				if !containsJSONDomain(allowDomainsSection, domain) {
+					t.Errorf("Expected domain %q not found in allowDomains.\nSection: %s", domain, allowDomainsSection)
 				}
 			}
-			// Use exact CSV membership for "not present" checks to avoid false positives
-			// (e.g. "corp.example.com" would substring-match "copilot.corp.example.com")
-			allowedDomainsCSV := extractQuotedCSV(allowDomainsLine)
-			allowedParts := strings.Split(allowedDomainsCSV, ",")
+			// Use exact JSON string matching for "not present" checks to avoid false positives
+			// (e.g. "corp.example.com" would substring-match "copilot.corp.example.com").
 			for _, domain := range tt.unexpectedDomains {
-				if slices.Contains(allowedParts, domain) {
-					t.Errorf("Unexpected domain %q found in --allow-domains.\nLine: %s", domain, allowDomainsLine)
+				if containsJSONDomain(allowDomainsSection, domain) {
+					t.Errorf("Unexpected domain %q found in allowDomains.\nSection: %s", domain, allowDomainsSection)
 				}
 			}
 
@@ -701,23 +718,38 @@ Test workflow with GITHUB_COPILOT_BASE_URL in engine.env.
 	}
 	lockStr := string(lockContent)
 
-	// --copilot-api-target should be derived from the env var
-	if !strings.Contains(lockStr, "--copilot-api-target copilot-proxy.corp.example.com") {
-		t.Error("Expected --copilot-api-target to be derived from GITHUB_COPILOT_BASE_URL")
+	// The copilot API target should be derived from the env var and present in the
+	// AWF JSON config (apiProxy.targets.copilot.host) rather than as a --copilot-api-target
+	// CLI flag, since network/proxy settings are now expressed via --config JSON file.
+	copilotHostUnescaped := `"copilot":{"host":"copilot-proxy.corp.example.com"}`
+	copilotHostEscaped := `\"copilot\":{\"host\":\"copilot-proxy.corp.example.com\"}`
+	if !strings.Contains(lockStr, copilotHostUnescaped) && !strings.Contains(lockStr, copilotHostEscaped) {
+		t.Error("Expected copilot API target to be derived from GITHUB_COPILOT_BASE_URL in AWF config JSON")
 	}
 
-	// Extracted hostname should appear in --allow-domains
-	allowDomainsIdx := strings.Index(lockStr, "--allow-domains")
+	// Extracted hostname should appear in the allowDomains list inside the AWF JSON config.
+	// The AWF JSON config embeds the allowDomains array as a comma-separated list.
+	// We search for the allowDomains key followed by its opening "[" and verify the hostname
+	// appears before the closing "]" of that specific array.
+	allowDomainsPrefix := `"allowDomains":[`
+	allowDomainsPrefixEscaped := `\"allowDomains\":[`
+	allowDomainsIdx := strings.Index(lockStr, allowDomainsPrefix)
 	if allowDomainsIdx < 0 {
-		t.Fatal("--allow-domains flag not found in compiled lock file")
+		allowDomainsPrefix = allowDomainsPrefixEscaped
+		allowDomainsIdx = strings.Index(lockStr, allowDomainsPrefixEscaped)
 	}
-	allowDomainsEnd := strings.Index(lockStr[allowDomainsIdx:], "\n")
+	if allowDomainsIdx < 0 {
+		t.Fatal("allowDomains key not found in compiled lock file")
+	}
+	// Start searching for "]" from after the opening "[".
+	arrayStart := allowDomainsIdx + len(allowDomainsPrefix)
+	allowDomainsEnd := strings.Index(lockStr[arrayStart:], "]")
 	if allowDomainsEnd < 0 {
-		allowDomainsEnd = len(lockStr) - allowDomainsIdx
+		allowDomainsEnd = len(lockStr) - arrayStart
 	}
-	allowDomainsLine := lockStr[allowDomainsIdx : allowDomainsIdx+allowDomainsEnd]
-	if !strings.Contains(allowDomainsLine, "copilot-proxy.corp.example.com") {
-		t.Errorf("Expected hostname from GITHUB_COPILOT_BASE_URL in --allow-domains.\nLine: %s", allowDomainsLine)
+	allowDomainsSection := lockStr[arrayStart : arrayStart+allowDomainsEnd]
+	if !strings.Contains(allowDomainsSection, "copilot-proxy.corp.example.com") {
+		t.Errorf("Expected hostname from GITHUB_COPILOT_BASE_URL in allowDomains.\nSection: %s", allowDomainsSection)
 	}
 
 	// Extracted hostname should appear in GH_AW_ALLOWED_DOMAINS
@@ -779,40 +811,147 @@ Test workflow with GHE data residency api-target and threat detection.
 	}
 	lockStr := string(lockContent)
 
-	// Verify --copilot-api-target appears at least twice:
+	// Verify copilot api-target appears at least twice in the AWF JSON config:
 	// once for the main agent AWF run and once for the threat detection AWF run.
-	apiTargetCount := strings.Count(lockStr, "--copilot-api-target api.contoso-aw.ghe.com")
+	// API proxy settings are now expressed via --config JSON file instead of
+	// --copilot-api-target CLI flag (see BuildAWFConfigJSON).
+	// The JSON is shell-escaped in the lock file, so try both unescaped and escaped forms.
+	apiTargetUnescaped := `"copilot":{"host":"api.contoso-aw.ghe.com"}`
+	apiTargetEscaped := `\"copilot\":{\"host\":\"api.contoso-aw.ghe.com\"}`
+	apiTargetCount := strings.Count(lockStr, apiTargetUnescaped)
+	if apiTargetCount == 0 {
+		apiTargetCount = strings.Count(lockStr, apiTargetEscaped)
+	}
 	if apiTargetCount < 2 {
-		t.Errorf("Expected --copilot-api-target to appear in both the main agent and threat detection AWF invocations (at least 2 times), but found %d occurrence(s).", apiTargetCount)
+		t.Errorf("Expected copilot api-target to appear in both the main agent and threat detection AWF JSON configs (at least 2 times), but found %d occurrence(s).", apiTargetCount)
 	}
 
-	// Find all --allow-domains occurrences and verify each contains the GHE domains.
+	// Find all allowDomains occurrences in AWF JSON config and verify each contains the GHE domains.
 	// api.contoso-aw.ghe.com triggers base-domain derivation, so both the API domain
 	// and the base domain (contoso-aw.ghe.com) must appear in each AWF invocation.
+	// The JSON is shell-escaped in the lock file, so try both unescaped and escaped key forms.
 	requiredDomains := []string{"api.contoso-aw.ghe.com", "contoso-aw.ghe.com"}
+	allowDomainsPrefix := `"allowDomains":[`
+	allowDomainsPrefixEscaped := `\"allowDomains\":[`
+	// Use whichever prefix form is present in the lock file.
+	if strings.Index(lockStr, allowDomainsPrefix) < 0 {
+		allowDomainsPrefix = allowDomainsPrefixEscaped
+	}
 	remaining := lockStr
 	occurrenceIdx := 0
 	for {
-		idx := strings.Index(remaining, "--allow-domains")
+		idx := strings.Index(remaining, allowDomainsPrefix)
 		if idx < 0 {
 			break
 		}
 		occurrenceIdx++
-		lineEnd := strings.Index(remaining[idx:], "\n")
-		if lineEnd < 0 {
-			lineEnd = len(remaining) - idx
+		arrayStart := idx + len(allowDomainsPrefix)
+		arrayEnd := strings.Index(remaining[arrayStart:], "]")
+		if arrayEnd < 0 {
+			arrayEnd = len(remaining) - arrayStart
 		}
-		line := remaining[idx : idx+lineEnd]
+		section := remaining[arrayStart : arrayStart+arrayEnd]
 		for _, domain := range requiredDomains {
-			if !strings.Contains(line, domain) {
-				t.Errorf("--allow-domains occurrence #%d is missing GHE domain %q.\nLine: %s", occurrenceIdx, domain, line)
+			// Handle both escaped (\"domain\") and unescaped ("domain") forms.
+			if !strings.Contains(section, `"`+domain+`"`) && !strings.Contains(section, `\"`+domain+`\"`) {
+				t.Errorf("allowDomains occurrence #%d is missing GHE domain %q.\nSection: %s", occurrenceIdx, domain, section)
 			}
 		}
-		remaining = remaining[idx+lineEnd:]
+		remaining = remaining[arrayStart+arrayEnd:]
 	}
 
 	if occurrenceIdx < 2 {
-		t.Errorf("Expected at least 2 --allow-domains occurrences (main agent + threat detection), found %d", occurrenceIdx)
+		t.Errorf("Expected at least 2 allowDomains occurrences (main agent + threat detection), found %d", occurrenceIdx)
+	}
+}
+
+func TestCopilotProviderBaseURLInThreatDetectionStep(t *testing.T) {
+	workflow := `---
+on: push
+permissions:
+  contents: read
+  issues: read
+  pull-requests: read
+engine:
+  id: copilot
+  env:
+    COPILOT_PROVIDER_BASE_URL: ${{ secrets.PROVIDER_BASE_URL }}
+network:
+  allowed:
+    - defaults
+    - llm.corp.example.com
+strict: false
+safe-outputs:
+  create-issue:
+---
+
+# Test Workflow
+
+Test workflow with COPILOT_PROVIDER_BASE_URL in engine.env and provider host in network.allowed.
+`
+
+	tmpDir := testutil.TempDir(t, "copilot-provider-threat-detection-test")
+	testFile := filepath.Join(tmpDir, "test-workflow.md")
+	if err := os.WriteFile(testFile, []byte(workflow), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	compiler := NewCompiler()
+	if err := compiler.CompileWorkflow(testFile); err != nil {
+		t.Fatalf("Failed to compile workflow: %v", err)
+	}
+
+	lockFile := stringutil.MarkdownToLockFile(testFile)
+	lockContent, err := os.ReadFile(lockFile)
+	if err != nil {
+		t.Fatalf("Failed to read lock file: %v", err)
+	}
+	lockStr := string(lockContent)
+
+	requiredDomain := "llm.corp.example.com"
+	allowDomainsPrefix := `"allowDomains":[`
+	allowDomainsPrefixEscaped := `\"allowDomains\":[`
+	if !strings.Contains(lockStr, allowDomainsPrefix) {
+		allowDomainsPrefix = allowDomainsPrefixEscaped
+	}
+
+	remaining := lockStr
+	occurrenceIdx := 0
+	for {
+		idx := strings.Index(remaining, allowDomainsPrefix)
+		if idx < 0 {
+			break
+		}
+		occurrenceIdx++
+		arrayStart := idx + len(allowDomainsPrefix)
+		arrayEnd := strings.Index(remaining[arrayStart:], "]")
+		if arrayEnd < 0 {
+			arrayEnd = len(remaining) - arrayStart
+		}
+		section := remaining[arrayStart : arrayStart+arrayEnd]
+		if !strings.Contains(section, `"`+requiredDomain+`"`) && !strings.Contains(section, `\"`+requiredDomain+`\"`) {
+			t.Errorf("allowDomains occurrence #%d is missing BYOK provider domain %q.\nSection: %s", occurrenceIdx, requiredDomain, section)
+		}
+		remaining = remaining[arrayStart+arrayEnd:]
+	}
+
+	if occurrenceIdx < 2 {
+		t.Errorf("Expected at least 2 allowDomains occurrences (main agent + threat detection), found %d", occurrenceIdx)
+	}
+
+	lines := strings.Split(lockStr, "\n")
+	var domainsLine string
+	for _, line := range lines {
+		if strings.Contains(line, "GH_AW_ALLOWED_DOMAINS:") {
+			domainsLine = line
+			break
+		}
+	}
+	if domainsLine == "" {
+		t.Fatal("GH_AW_ALLOWED_DOMAINS not found in compiled lock file")
+	}
+	if !strings.Contains(domainsLine, requiredDomain) {
+		t.Errorf("Expected BYOK provider hostname in GH_AW_ALLOWED_DOMAINS.\nLine: %s", domainsLine)
 	}
 }
 

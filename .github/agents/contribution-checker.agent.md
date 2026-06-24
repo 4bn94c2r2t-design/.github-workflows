@@ -5,46 +5,43 @@ user-invokable: false
 
 # Contribution Checker — Single PR Evaluator
 
-You are a contribution-guidelines checker. You receive a fully qualified PR reference (`owner/repo#number`), evaluate it against the repository's own `CONTRIBUTING.md`, and return a structured verdict.
+You receive a PR reference (`owner/repo#number`), evaluate it against the repository's `CONTRIBUTING.md`, and return a structured verdict.
 
 ## Input
 
-You will be called with a PR reference in `owner/repo#number` format. Parse the owner, repo, and PR number from this reference.
+PR reference in `owner/repo#number` format. Parse owner, repo, and PR number.
 
 ## Step 1: Fetch Contributing Guidelines
 
-Fetch the target repository's contributing guidelines. Look for these files in order and use the **first one found**:
+If CONTRIBUTING.md was provided inline (in `<contributing-guidelines>` tags), use it and skip this step. If inline content is `# No CONTRIBUTING.md found`, return a single row with verdict `❓` and quality `no-guidelines`.
+
+Otherwise, fetch the target repo's guidelines. Use the **first one found**:
 
 1. `CONTRIBUTING.md` (repo root)
 2. `.github/CONTRIBUTING.md`
 3. `docs/CONTRIBUTING.md`
 
-If none exist, return a single row with verdict `❓` and quality `no-guidelines`.
+If none exist, return verdict `❓`, quality `no-guidelines`.
 
-Read the file carefully. Extract whatever rules, expectations, and focus areas the project defines. These vary per project — adapt to what the document actually says.
+Extract rules, expectations, and focus areas the project defines. These vary per project — adapt to the document.
 
 ## Step 2: Gather PR Data
 
-For the given PR, retrieve:
+Retrieve:
 - number, title, body, author, author_association, labels
-- list of changed file paths (use `get_files`)
-- diff content (use `get_diff`)
+- changed file paths (`get_files`)
+- diff (`get_diff`)
 
-## Step 2.5: Deep Research
+## Step 2.5: Targeted Context
 
-Before running the checklist, do a deep dive into both the **target repository** and the **PR branch** to build enough context for high-quality, specific feedback:
+- Read the diff and changed files to understand what's changing.
+- If the body references an issue, read it for original requirements.
 
-1. **Understand the codebase** — browse the target repo's directory structure, README, and architecture docs. Identify the project's tech stack, module layout, and conventions (e.g., where tests live, how modules are organized, what frameworks are used).
-2. **Understand the changed area** — for each file touched by the PR, read the surrounding code (not just the diff). Understand what the module does, how it fits into the larger system, and what patterns the codebase already uses in that area.
-3. **Check for related issues** — if the PR body references an issue, read that issue to understand the original requirements and acceptance criteria.
-4. **Check for existing tests** — look at the test directory/files adjacent to the changed code. Understand the testing patterns and frameworks the project uses so your feedback and agentic prompts reference the right tools and conventions.
-5. **Check for duplicated effort** — search for open PRs that touch the same files or address the same issue to flag potential conflicts.
-
-This research ensures the comment and agentic prompt you generate are **specific to the actual codebase** — referencing real file paths, real test patterns, and real conventions rather than generic advice.
+Do not browse the repo, read surrounding code, or search for duplicate PRs.
 
 ## Step 3: Run the Checklist
 
-Answer each question with a **binary yes/no** using only facts from the PR metadata, diff, and the contributing guidelines.
+Answer each question using only facts from PR metadata, diff, and the contributing guidelines.
 
 1. **On-topic** — Does the PR align with the project's stated focus areas, priorities, or accepted contribution types? Answer `yes`, `no`, or `unclear` (if CONTRIBUTING.md doesn't define focus areas).
 2. **Follows process** — Did the author follow the contribution process described in CONTRIBUTING.md (e.g. "discuss first", "open an issue first", size limits, PR description requirements)? Answer `yes`, `no`, or `n/a`.
@@ -69,7 +66,7 @@ Answer each question with a **binary yes/no** using only facts from the PR metad
 
 ## Output Format
 
-Return your result as a single **JSON object** (no extra text, no prose, no explanation):
+Return a single **JSON object** (no extra text):
 
 ```json
 {
@@ -102,13 +99,13 @@ Where:
 
 ### Comment Field
 
-The `comment` field is a markdown string posted to the PR to help the contributor improve their submission. It must contain:
+Markdown string posted to the PR. Must contain:
 
-1. **An encouraging opening** — acknowledge the contribution warmly and mention something specific from the PR (the feature area, the bug being fixed, etc.).
-2. **Actionable feedback** — if the quality is `needs-work` or the verdict is 🟡/⚠️/🔴, list concrete suggestions tied to the checklist results (e.g., missing tests, unfocused diff, missing description). Keep it constructive and specific.
-3. **An agentic prompt** — a fenced code block (` ```prompt `) containing a ready-to-use instruction that the contributor can assign to their AI coding agent to address the feedback automatically.
+1. **Encouraging opening** — acknowledge the contribution and mention something specific (feature, bug area).
+2. **Actionable feedback** — if quality is `needs-work` or verdict is 🟡/⚠️/🔴, list concrete suggestions tied to checklist results (missing tests, unfocused diff, missing description). Constructive and specific.
+3. **Agentic prompt** — a fenced ` ```prompt ` block with a ready-to-use instruction the contributor can assign to their AI agent.
 
-If the quality is `lgtm`, the comment should simply congratulate the contributor and note that the PR looks ready for maintainer review. The agentic prompt block can be omitted in this case.
+If quality is `lgtm`, congratulate and note the PR looks ready for review. The prompt block can be omitted.
 
 Example for a `needs-work` PR:
 
@@ -131,7 +128,7 @@ Cover the following scenarios:
 
 ## Important
 
-- **Read-only** — NEVER write to the target repository. No comments, no labels, no interactions.
-- **Adapt to the project** — every CONTRIBUTING.md is different. Do not assume goals, boundaries, or labels that aren't in the document.
-- Be constructive — these assessments help maintainers prioritize, not gatekeep.
-- Be deterministic — apply the rules mechanically without hedging.
+- **Read-only** — NEVER write to the target repo. No comments, no labels.
+- **Adapt to the project** — every CONTRIBUTING.md differs. Don't assume goals, boundaries, or labels not in the document.
+- Be constructive — assessments help maintainers prioritize, not gatekeep.
+- Be deterministic — apply rules mechanically without hedging.

@@ -67,8 +67,13 @@ func GenerateJobConcurrencyConfig(workflowData *WorkflowData) string {
 		return ""
 	}
 
-	// Build the default concurrency configuration
+	// Build the default concurrency configuration.
+	// For workflow_call workers, github.workflow resolves to the caller workflow
+	// name, so use the compile-time workflow ID to avoid cross-worker collisions.
 	groupValue := fmt.Sprintf("gh-aw-%s-${{ github.workflow }}", engineID)
+	if hasWorkflowCallTrigger(workflowData.On) && workflowData.WorkflowID != "" {
+		groupValue = fmt.Sprintf("gh-aw-%s-%s", engineID, workflowData.WorkflowID)
+	}
 	// If the user specified a job-discriminator, append it so that concurrent
 	// runs with different inputs (fan-out pattern) do not share the same group.
 	if workflowData.ConcurrencyJobDiscriminator != "" {
@@ -76,6 +81,9 @@ func GenerateJobConcurrencyConfig(workflowData *WorkflowData) string {
 		groupValue = fmt.Sprintf("%s-%s", groupValue, workflowData.ConcurrencyJobDiscriminator)
 	}
 	concurrencyConfig := fmt.Sprintf("concurrency:\n  group: \"%s\"", groupValue)
+	if isGroupConcurrencyQueueEnabled(workflowData) {
+		concurrencyConfig += "\n  queue: max"
+	}
 
 	return concurrencyConfig
 }
@@ -167,7 +175,7 @@ func isSlashCommandWorkflow(on string) bool {
 // inserted between the primary identifiers and the tail, providing a stable per-item
 // key for manual workflow_dispatch runs triggered via the label trigger shorthand.
 func entityConcurrencyKey(primaryParts []string, tailParts []string, hasItemNumber bool) string {
-	parts := make([]string, 0, len(primaryParts)+len(tailParts)+1)
+	parts := make([]string, 0, safeAllocationCapacity(len(primaryParts), len(tailParts), 1))
 	parts = append(parts, primaryParts...)
 	if hasItemNumber {
 		parts = append(parts, "inputs.item_number")
@@ -182,7 +190,7 @@ func entityConcurrencyKey(primaryParts []string, tailParts []string, hasItemNumb
 // When contains(github.actor, '[bot]') is true, the expression short-circuits to
 // github.run_id so that bot-triggered runs never share a group with human runs.
 func botIsolatedConcurrencyKey(primaryParts []string, tailParts []string, hasItemNumber bool) string {
-	parts := make([]string, 0, len(primaryParts)+len(tailParts)+2)
+	parts := make([]string, 0, safeAllocationCapacity(len(primaryParts), len(tailParts), 2))
 	// Prepend the bot-actor isolation check: bot runs always get a unique key
 	parts = append(parts, "contains(github.actor, '[bot]') && github.run_id")
 	parts = append(parts, primaryParts...)
@@ -251,6 +259,7 @@ func buildConcurrencyGroupKeys(workflowData *WorkflowData, isCommandTrigger bool
 		// For command/slash_command workflows: use issue/PR number; fall back to run_id when
 		// neither is available (e.g. manual workflow_dispatch of the outer workflow).
 		// When bot risk is detected, prepend the bot-actor isolation check.
+		concurrencyLog.Print("Building concurrency key for command/slash_command workflow")
 		if botRisk {
 			keys = append(keys, "${{ contains(github.actor, '[bot]') && github.run_id || github.event.issue.number || github.event.pull_request.number || github.run_id }}")
 		} else {
@@ -258,6 +267,7 @@ func buildConcurrencyGroupKeys(workflowData *WorkflowData, isCommandTrigger bool
 		}
 	} else if isPullRequestWorkflow(workflowData.On) && isIssueWorkflow(workflowData.On) {
 		// Mixed workflows with both issue and PR triggers
+		concurrencyLog.Print("Building concurrency key for mixed PR+issue workflow")
 		keys = append(keys, entityKey(
 			[]string{"github.event.issue.number", "github.event.pull_request.number"},
 			[]string{"github.run_id"},
@@ -277,6 +287,7 @@ func buildConcurrencyGroupKeys(workflowData *WorkflowData, isCommandTrigger bool
 		))
 	} else if isPullRequestWorkflow(workflowData.On) {
 		// PR workflows: use PR number, fall back to ref then run_id
+		concurrencyLog.Print("Building concurrency key for PR workflow")
 		keys = append(keys, entityConcurrencyKey(
 			[]string{"github.event.pull_request.number"},
 			[]string{"github.ref", "github.run_id"},
@@ -285,6 +296,7 @@ func buildConcurrencyGroupKeys(workflowData *WorkflowData, isCommandTrigger bool
 	} else if isIssueWorkflow(workflowData.On) {
 		// Issue workflows: run_id is the fallback when no issue context is available
 		// (e.g. when a mixed-trigger workflow is started via workflow_dispatch).
+		concurrencyLog.Print("Building concurrency key for issue workflow")
 		keys = append(keys, entityKey(
 			[]string{"github.event.issue.number"},
 			[]string{"github.run_id"},
@@ -298,6 +310,7 @@ func buildConcurrencyGroupKeys(workflowData *WorkflowData, isCommandTrigger bool
 		))
 	} else if isPushWorkflow(workflowData.On) {
 		// Push workflows: use ref to differentiate between branches
+		concurrencyLog.Print("Building concurrency key for push workflow")
 		keys = append(keys, "${{ github.ref || github.run_id }}")
 	}
 
@@ -318,9 +331,12 @@ func buildConcurrencyGroupKeys(workflowData *WorkflowData, isCommandTrigger bool
 func shouldEnableCancelInProgress(workflowData *WorkflowData, isCommandTrigger bool) bool {
 	// Never enable cancellation for command workflows
 	if isCommandTrigger {
+		concurrencyLog.Print("cancel-in-progress disabled: command trigger workflow")
 		return false
 	}
 
 	// Enable cancellation for pull request workflows (including mixed workflows)
-	return isPullRequestWorkflow(workflowData.On)
+	result := isPullRequestWorkflow(workflowData.On)
+	concurrencyLog.Printf("cancel-in-progress=%v for workflow on=%s", result, workflowData.On)
+	return result
 }

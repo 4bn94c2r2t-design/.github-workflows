@@ -7,13 +7,14 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/goccy/go-yaml"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
 // TestSafeOutputsImport tests that safe-output types can be imported from shared workflows
 func TestSafeOutputsImport(t *testing.T) {
-	compiler := NewCompilerWithVersion("1.0.0")
+	compiler := NewCompiler(WithVersion("1.0.0"))
 
 	// Create a temporary directory for test files
 	tmpDir := t.TempDir()
@@ -78,7 +79,7 @@ This workflow uses the imported create-issue configuration.
 
 // TestSafeOutputsImportMultipleTypes tests importing multiple safe-output types from a shared workflow
 func TestSafeOutputsImportMultipleTypes(t *testing.T) {
-	compiler := NewCompilerWithVersion("1.0.0")
+	compiler := NewCompiler(WithVersion("1.0.0"))
 
 	// Create a temporary directory for test files
 	tmpDir := t.TempDir()
@@ -145,7 +146,7 @@ imports:
 
 // TestSafeOutputsImportOverride tests that when the same safe-output type is defined in both main and imported workflow, the main workflow's definition takes precedence
 func TestSafeOutputsImportOverride(t *testing.T) {
-	compiler := NewCompilerWithVersion("1.0.0")
+	compiler := NewCompiler(WithVersion("1.0.0"))
 
 	// Create a temporary directory for test files
 	tmpDir := t.TempDir()
@@ -205,7 +206,7 @@ safe-outputs:
 
 // TestSafeOutputsImportConflictBetweenImports tests that a conflict error is returned when the same safe-output type is defined in multiple imported workflows
 func TestSafeOutputsImportConflictBetweenImports(t *testing.T) {
-	compiler := NewCompilerWithVersion("1.0.0")
+	compiler := NewCompiler(WithVersion("1.0.0"))
 
 	// Create a temporary directory for test files
 	tmpDir := t.TempDir()
@@ -274,7 +275,7 @@ imports:
 
 // TestSafeOutputsImportNoConflictDifferentTypes tests that importing different safe-output types does not cause a conflict
 func TestSafeOutputsImportNoConflictDifferentTypes(t *testing.T) {
-	compiler := NewCompilerWithVersion("1.0.0")
+	compiler := NewCompiler(WithVersion("1.0.0"))
 
 	// Create a temporary directory for test files
 	tmpDir := t.TempDir()
@@ -339,7 +340,7 @@ safe-outputs:
 
 // TestSafeOutputsImportFromMultipleWorkflows tests importing different safe-output types from multiple workflows
 func TestSafeOutputsImportFromMultipleWorkflows(t *testing.T) {
-	compiler := NewCompilerWithVersion("1.0.0")
+	compiler := NewCompiler(WithVersion("1.0.0"))
 
 	// Create a temporary directory for test files
 	tmpDir := t.TempDir()
@@ -412,9 +413,60 @@ imports:
 	assert.Equal(t, strPtr("5"), workflowData.SafeOutputs.AddComments.Max)
 }
 
+// TestSafeOutputsImportMergePullRequestType tests importing merge-pull-request from a shared workflow.
+func TestSafeOutputsImportMergePullRequestType(t *testing.T) {
+	compiler := NewCompiler(WithVersion("1.0.0"))
+
+	tmpDir := t.TempDir()
+	workflowsDir := filepath.Join(tmpDir, ".github", "workflows")
+	err := os.MkdirAll(workflowsDir, 0755)
+	require.NoError(t, err, "Failed to create workflows directory")
+
+	sharedWorkflow := `---
+safe-outputs:
+  merge-pull-request:
+    required-labels:
+      - ready-to-merge
+---
+
+# Shared Merge Pull Request Configuration
+`
+
+	sharedFile := filepath.Join(workflowsDir, "shared-merge-pr.md")
+	err = os.WriteFile(sharedFile, []byte(sharedWorkflow), 0644)
+	require.NoError(t, err, "Failed to write shared file")
+
+	mainWorkflow := `---
+on: pull_request
+permissions:
+  contents: read
+imports:
+  - ./shared-merge-pr.md
+---
+
+# Main Workflow
+`
+
+	mainFile := filepath.Join(workflowsDir, "main.md")
+	err = os.WriteFile(mainFile, []byte(mainWorkflow), 0644)
+	require.NoError(t, err, "Failed to write main file")
+
+	oldDir, err := os.Getwd()
+	require.NoError(t, err, "Failed to get current directory")
+	err = os.Chdir(workflowsDir)
+	require.NoError(t, err, "Failed to change directory")
+	defer func() { _ = os.Chdir(oldDir) }()
+
+	workflowData, err := compiler.ParseWorkflowFile("main.md")
+	require.NoError(t, err, "Failed to parse workflow")
+	require.NotNil(t, workflowData.SafeOutputs, "SafeOutputs should not be nil")
+	require.NotNil(t, workflowData.SafeOutputs.MergePullRequest, "MergePullRequest should be imported")
+	assert.Equal(t, []string{"ready-to-merge"}, workflowData.SafeOutputs.MergePullRequest.RequiredLabels)
+}
+
 // TestMergeSafeOutputsUnit tests the MergeSafeOutputs function directly
 func TestMergeSafeOutputsUnit(t *testing.T) {
-	compiler := NewCompilerWithVersion("1.0.0")
+	compiler := NewCompiler(WithVersion("1.0.0"))
 
 	tests := []struct {
 		name          string
@@ -481,11 +533,20 @@ func TestMergeSafeOutputsUnit(t *testing.T) {
 			expectError:   false,
 			expectedTypes: []string{"create-issue", "add-comment"},
 		},
+		{
+			name:      "import merge-pull-request to empty config",
+			topConfig: nil,
+			importedJSON: []string{
+				`{"merge-pull-request":{"required-labels":["ready-to-merge"]}}`,
+			},
+			expectError:   false,
+			expectedTypes: []string{"merge-pull-request"},
+		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			result, err := compiler.MergeSafeOutputs(tt.topConfig, tt.importedJSON)
+			result, err := compiler.MergeSafeOutputs(tt.topConfig, tt.importedJSON, nil)
 
 			if tt.expectError {
 				require.Error(t, err)
@@ -503,9 +564,39 @@ func TestMergeSafeOutputsUnit(t *testing.T) {
 	}
 }
 
+func TestMergeSafeOutputsDescriptorMergedFieldsUnit(t *testing.T) {
+	compiler := NewCompiler(WithVersion("1.0.0"))
+
+	t.Run("imports unassign-from-user", func(t *testing.T) {
+		result, err := compiler.MergeSafeOutputs(nil, []string{
+			`{"unassign-from-user":{"max":1}}`,
+		}, nil)
+		require.NoError(t, err)
+		require.NotNil(t, result)
+		require.NotNil(t, result.UnassignFromUser)
+		assert.Equal(t, strPtr("1"), result.UnassignFromUser.Max)
+	})
+
+	t.Run("imports dispatch_repository", func(t *testing.T) {
+		result, err := compiler.MergeSafeOutputs(nil, []string{
+			`{"dispatch_repository":{"trigger_ci":{"workflow":"ci.yml","event_type":"ci_trigger","repository":"org/target-repo","max":1}}}`,
+		}, nil)
+		require.NoError(t, err)
+		require.NotNil(t, result)
+		require.NotNil(t, result.DispatchRepository)
+		require.Len(t, result.DispatchRepository.Tools, 1)
+		tool := result.DispatchRepository.Tools["trigger_ci"]
+		require.NotNil(t, tool)
+		assert.Equal(t, "ci.yml", tool.Workflow)
+		assert.Equal(t, "ci_trigger", tool.EventType)
+		assert.Equal(t, "org/target-repo", tool.Repository)
+		assert.Equal(t, strPtr("1"), tool.Max)
+	})
+}
+
 // TestMergeSafeOutputsMessagesUnit tests the MergeSafeOutputs function for messages field
 func TestMergeSafeOutputsMessagesUnit(t *testing.T) {
-	compiler := NewCompilerWithVersion("1.0.0")
+	compiler := NewCompiler(WithVersion("1.0.0"))
 
 	tests := []struct {
 		name             string
@@ -596,7 +687,7 @@ func TestMergeSafeOutputsMessagesUnit(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			result, err := compiler.MergeSafeOutputs(tt.topConfig, tt.importedJSON)
+			result, err := compiler.MergeSafeOutputs(tt.topConfig, tt.importedJSON, nil)
 
 			if tt.expectError {
 				require.Error(t, err)
@@ -621,7 +712,7 @@ func TestMergeSafeOutputsMessagesUnit(t *testing.T) {
 
 // TestSafeOutputsImportMetaFields tests that safe-output meta fields can be imported from shared workflows
 func TestSafeOutputsImportMetaFields(t *testing.T) {
-	compiler := NewCompilerWithVersion("1.0.0")
+	compiler := NewCompiler(WithVersion("1.0.0"))
 
 	// Create a temporary directory for test files
 	tmpDir := t.TempDir()
@@ -694,15 +785,15 @@ This workflow uses the imported meta configuration.
 	assert.True(t, workflowData.SafeOutputs.Staged, "Staged should be imported and set to true")
 	assert.Equal(t, map[string]string{"TEST_VAR": "test_value"}, workflowData.SafeOutputs.Env, "Env should be imported")
 	assert.Equal(t, "${{ secrets.CUSTOM_TOKEN }}", workflowData.SafeOutputs.GitHubToken, "GitHubToken should be imported")
-	// Note: When main workflow has safe-outputs section, extractSafeOutputsConfig sets MaximumPatchSize default (1024)
+	// Note: When main workflow has safe-outputs section, extractSafeOutputsConfig sets MaximumPatchSize default (4096)
 	// before merge happens, so imported value is not used. User should specify max-patch-size in main workflow.
-	assert.Equal(t, 1024, workflowData.SafeOutputs.MaximumPatchSize, "MaximumPatchSize defaults to 1024 when main has safe-outputs")
-	assert.Equal(t, "ubuntu-latest", workflowData.SafeOutputs.RunsOn, "RunsOn should be imported")
+	assert.Equal(t, 4096, workflowData.SafeOutputs.MaximumPatchSize, "MaximumPatchSize defaults to 4096 when main has safe-outputs")
+	assert.Equal(t, "runs-on: ubuntu-latest", workflowData.SafeOutputs.RunsOn, "RunsOn should be imported")
 }
 
 // TestSafeOutputsImportMetaFieldsMainTakesPrecedence tests that main workflow meta fields take precedence over imports
 func TestSafeOutputsImportMetaFieldsMainTakesPrecedence(t *testing.T) {
-	compiler := NewCompilerWithVersion("1.0.0")
+	compiler := NewCompiler(WithVersion("1.0.0"))
 
 	// Create a temporary directory for test files
 	tmpDir := t.TempDir()
@@ -771,7 +862,7 @@ This workflow has its own meta configuration that should take precedence.
 
 // TestSafeOutputsImportMetaFieldsFromOnlyImport tests that meta fields are correctly imported when main has no safe-outputs section
 func TestSafeOutputsImportMetaFieldsFromOnlyImport(t *testing.T) {
-	compiler := NewCompilerWithVersion("1.0.0")
+	compiler := NewCompiler(WithVersion("1.0.0"))
 
 	// Create a temporary directory for test files
 	tmpDir := t.TempDir()
@@ -838,12 +929,12 @@ This workflow uses only imported safe-outputs configuration.
 	assert.Equal(t, "${{ secrets.IMPORT_TOKEN }}", workflowData.SafeOutputs.GitHubToken, "GitHubToken should be imported")
 	assert.Equal(t, 4096, workflowData.SafeOutputs.MaximumPatchSize, "MaximumPatchSize should be imported")
 	assert.True(t, workflowData.SafeOutputs.Staged, "Staged should be imported and set to true")
-	assert.Equal(t, "ubuntu-22.04", workflowData.SafeOutputs.RunsOn, "RunsOn should be imported")
+	assert.Equal(t, "runs-on: ubuntu-22.04", workflowData.SafeOutputs.RunsOn, "RunsOn should be imported")
 }
 
 // TestSafeOutputsImportJobsFromSharedWorkflow tests that safe-outputs.jobs can be imported from shared workflows
 func TestSafeOutputsImportJobsFromSharedWorkflow(t *testing.T) {
-	compiler := NewCompilerWithVersion("1.0.0")
+	compiler := NewCompiler(WithVersion("1.0.0"))
 
 	// Create a temporary directory for test files
 	tmpDir := t.TempDir()
@@ -920,7 +1011,7 @@ This workflow imports safe-jobs from a shared workflow.
 
 // TestSafeOutputsImportJobsWithMainWorkflowJobs tests importing jobs when main workflow also has jobs
 func TestSafeOutputsImportJobsWithMainWorkflowJobs(t *testing.T) {
-	compiler := NewCompilerWithVersion("1.0.0")
+	compiler := NewCompiler(WithVersion("1.0.0"))
 
 	// Create a temporary directory for test files
 	tmpDir := t.TempDir()
@@ -1000,7 +1091,7 @@ This workflow has its own jobs and imports more jobs.
 
 // TestSafeOutputsImportJobsConflict tests that a conflict error is returned when the same job name is defined in both main and imported workflow
 func TestSafeOutputsImportJobsConflict(t *testing.T) {
-	compiler := NewCompilerWithVersion("1.0.0")
+	compiler := NewCompiler(WithVersion("1.0.0"))
 
 	// Create a temporary directory for test files
 	tmpDir := t.TempDir()
@@ -1067,7 +1158,7 @@ safe-outputs:
 
 // TestSafeOutputsImportMessagesFromSharedWorkflow tests that safe-outputs.messages can be imported from shared workflows
 func TestSafeOutputsImportMessagesFromSharedWorkflow(t *testing.T) {
-	compiler := NewCompilerWithVersion("1.0.0")
+	compiler := NewCompiler(WithVersion("1.0.0"))
 
 	// Create a temporary directory for test files
 	tmpDir := t.TempDir()
@@ -1143,7 +1234,7 @@ This workflow imports messages from a shared workflow.
 
 // TestSafeOutputsImportMessagesMainOverrides tests that main workflow messages take precedence over imports
 func TestSafeOutputsImportMessagesMainOverrides(t *testing.T) {
-	compiler := NewCompilerWithVersion("1.0.0")
+	compiler := NewCompiler(WithVersion("1.0.0"))
 
 	// Create a temporary directory for test files
 	tmpDir := t.TempDir()
@@ -1224,7 +1315,7 @@ Main workflow defines some messages that should take precedence.
 
 // TestSafeOutputsImportMessagesWithNoMainSafeOutputs tests messages import when main has no safe-outputs section
 func TestSafeOutputsImportMessagesWithNoMainSafeOutputs(t *testing.T) {
-	compiler := NewCompilerWithVersion("1.0.0")
+	compiler := NewCompiler(WithVersion("1.0.0"))
 
 	// Create a temporary directory for test files
 	tmpDir := t.TempDir()
@@ -1292,7 +1383,7 @@ Uses only imported safe-outputs including messages.
 // TestMergeSafeOutputsJobsNotMerged tests that Jobs are NOT merged in MergeSafeOutputs
 // because they are handled separately in the orchestrator via mergeSafeJobsFromIncludedConfigs
 func TestMergeSafeOutputsJobsNotMerged(t *testing.T) {
-	compiler := NewCompilerWithVersion("1.0.0")
+	compiler := NewCompiler(WithVersion("1.0.0"))
 
 	// Create a top-level config with a job
 	topConfig := &SafeOutputsConfig{
@@ -1309,7 +1400,7 @@ func TestMergeSafeOutputsJobsNotMerged(t *testing.T) {
 		`{"jobs":{"imported-job":{"name":"Imported Job","runs-on":"ubuntu-latest"}},"create-issue":{"title-prefix":"[test] "}}`,
 	}
 
-	result, err := compiler.MergeSafeOutputs(topConfig, importedJSON)
+	result, err := compiler.MergeSafeOutputs(topConfig, importedJSON, nil)
 	require.NoError(t, err, "MergeSafeOutputs should not error")
 
 	// Verify that the existing job is preserved (Jobs field untouched)
@@ -1324,7 +1415,7 @@ func TestMergeSafeOutputsJobsNotMerged(t *testing.T) {
 
 // TestMergeSafeOutputsJobsSkippedWhenEmpty tests that Jobs field is not created if not present
 func TestMergeSafeOutputsJobsSkippedWhenEmpty(t *testing.T) {
-	compiler := NewCompilerWithVersion("1.0.0")
+	compiler := NewCompiler(WithVersion("1.0.0"))
 
 	// Create a top-level config without jobs
 	topConfig := &SafeOutputsConfig{
@@ -1336,7 +1427,7 @@ func TestMergeSafeOutputsJobsSkippedWhenEmpty(t *testing.T) {
 		`{"jobs":{"imported-job":{"name":"Imported Job"}},"add-comment":{"max":5}}`,
 	}
 
-	result, err := compiler.MergeSafeOutputs(topConfig, importedJSON)
+	result, err := compiler.MergeSafeOutputs(topConfig, importedJSON, nil)
 	require.NoError(t, err, "MergeSafeOutputs should not error")
 
 	// Jobs should still be nil since we don't merge them in MergeSafeOutputs
@@ -1351,7 +1442,7 @@ func TestMergeSafeOutputsJobsSkippedWhenEmpty(t *testing.T) {
 // TestMergeSafeOutputsErrorPropagation tests error propagation from mergeSafeOutputConfig
 // This test verifies the error handling infrastructure is in place
 func TestMergeSafeOutputsErrorPropagation(t *testing.T) {
-	compiler := NewCompilerWithVersion("1.0.0")
+	compiler := NewCompiler(WithVersion("1.0.0"))
 
 	tests := []struct {
 		name          string
@@ -1388,7 +1479,7 @@ func TestMergeSafeOutputsErrorPropagation(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			result, err := compiler.MergeSafeOutputs(nil, tt.importedJSON)
+			result, err := compiler.MergeSafeOutputs(nil, tt.importedJSON, nil)
 
 			if tt.expectError {
 				require.Error(t, err, "Expected error")
@@ -1406,7 +1497,7 @@ func TestMergeSafeOutputsErrorPropagation(t *testing.T) {
 // This verifies that Jobs ARE properly imported when going through ParseWorkflowFile
 // (which uses the orchestrator's mergeSafeJobsFromIncludedConfigs)
 func TestMergeSafeOutputsWithJobsIntegration(t *testing.T) {
-	compiler := NewCompilerWithVersion("1.0.0")
+	compiler := NewCompiler(WithVersion("1.0.0"))
 
 	// Create a temporary directory for test files
 	tmpDir := t.TempDir()
@@ -1485,7 +1576,7 @@ This workflow imports jobs and safe-outputs.
 // TestProjectSafeOutputsImport tests that project-related safe-output types can be imported from shared workflows
 // This specifically tests the fix for the bug where CreateProjectStatusUpdates was not being merged from imports
 func TestProjectSafeOutputsImport(t *testing.T) {
-	compiler := NewCompilerWithVersion("1.0.0")
+	compiler := NewCompiler(WithVersion("1.0.0"))
 
 	// Create a temporary directory for test files
 	tmpDir := t.TempDir()
@@ -1566,7 +1657,7 @@ This workflow uses the imported project safe-output configuration.
 // TestAllMissingSafeOutputTypesImport tests that all previously missing safe-output types can be imported
 // This test ensures that all types in SafeOutputsConfig are properly merged from imports
 func TestAllMissingSafeOutputTypesImport(t *testing.T) {
-	compiler := NewCompilerWithVersion("1.0.0")
+	compiler := NewCompiler(WithVersion("1.0.0"))
 
 	// Create a temporary directory for test files
 	tmpDir := t.TempDir()
@@ -1662,7 +1753,7 @@ This workflow uses the imported safe-output configuration for previously missing
 
 // TestSafeOutputsImportMessagesAllFields tests that all message fields can be imported correctly
 func TestSafeOutputsImportMessagesAllFields(t *testing.T) {
-	compiler := NewCompilerWithVersion("1.0.0")
+	compiler := NewCompiler(WithVersion("1.0.0"))
 
 	// Create a temporary directory for test files
 	tmpDir := t.TempDir()
@@ -1740,7 +1831,7 @@ safe-outputs:
 
 // TestSafeOutputsImportMessagesAllFieldsPartialOverride tests that main workflow can selectively override imported message fields
 func TestSafeOutputsImportMessagesAllFieldsPartialOverride(t *testing.T) {
-	compiler := NewCompilerWithVersion("1.0.0")
+	compiler := NewCompiler(WithVersion("1.0.0"))
 
 	// Create a temporary directory for test files
 	tmpDir := t.TempDir()
@@ -1828,7 +1919,7 @@ safe-outputs:
 // explicitly disables threat-detection, imported fragments with no threat-detection key do not
 // re-enable it.
 func TestMergeSafeOutputsThreatDetectionExplicitDisableNotOverridden(t *testing.T) {
-	compiler := NewCompilerWithVersion("1.0.0")
+	compiler := NewCompiler(WithVersion("1.0.0"))
 
 	// Simulate main workflow that explicitly disabled threat-detection:
 	// threat-detection: false → parseThreatDetectionConfig returns nil.
@@ -1842,7 +1933,7 @@ func TestMergeSafeOutputsThreatDetectionExplicitDisableNotOverridden(t *testing.
 		`{"add-comment":{"max":1}}`,
 	}
 
-	result, err := compiler.MergeSafeOutputs(topConfig, importedJSON)
+	result, err := compiler.MergeSafeOutputs(topConfig, importedJSON, nil)
 	require.NoError(t, err, "MergeSafeOutputs should not error")
 	require.NotNil(t, result, "Result should not be nil")
 
@@ -1853,14 +1944,14 @@ func TestMergeSafeOutputsThreatDetectionExplicitDisableNotOverridden(t *testing.
 // TestMergeSafeOutputsThreatDetectionImportedWhenExplicit tests that an import that explicitly
 // carries a threat-detection key can set it when the main workflow has not configured it.
 func TestMergeSafeOutputsThreatDetectionImportedWhenExplicit(t *testing.T) {
-	compiler := NewCompilerWithVersion("1.0.0")
+	compiler := NewCompiler(WithVersion("1.0.0"))
 
 	// Import fragment that explicitly enables threat-detection.
 	importedJSON := []string{
 		`{"add-comment":{"max":1},"threat-detection":{"enabled":true}}`,
 	}
 
-	result, err := compiler.MergeSafeOutputs(nil, importedJSON)
+	result, err := compiler.MergeSafeOutputs(nil, importedJSON, nil)
 	require.NoError(t, err, "MergeSafeOutputs should not error")
 	require.NotNil(t, result, "Result should not be nil")
 
@@ -1872,7 +1963,7 @@ func TestMergeSafeOutputsThreatDetectionImportedWhenExplicit(t *testing.T) {
 // the bug where an imported fragment re-enables threat-detection that was explicitly disabled
 // in the main workflow. This caused a compilation error when sandbox.agent was also false.
 func TestSafeOutputsImportDoesNotReenableThreatDetection(t *testing.T) {
-	compiler := NewCompilerWithVersion("1.0.0")
+	compiler := NewCompiler(WithVersion("1.0.0"))
 
 	tmpDir := t.TempDir()
 	workflowsDir := filepath.Join(tmpDir, ".github", "workflows")
@@ -1926,4 +2017,388 @@ safe-outputs:
 
 	// The explicit disable must survive the import merge.
 	assert.Nil(t, workflowData.SafeOutputs.ThreatDetection, "ThreatDetection must remain nil when explicitly disabled by main workflow")
+}
+
+// TestSafeOutputsDifferentTypesFromImportsMerged reproduces the bug reported in
+// https://github.com/github/gh-aw/issues/<issue>:
+// When the main workflow defines one safe-outputs type (e.g. noop) and an imported
+// workflow defines a different type (e.g. threat-detection), the imported type should
+// be merged into the compiled output. Previously the auto-default applied by
+// extractSafeOutputsConfig (which enabled threat-detection by default whenever any
+// safe-outputs were present) caused threat-detection to appear as "already defined" in
+// topDefinedTypes, so the import's explicit threat-detection configuration was dropped.
+func TestSafeOutputsDifferentTypesFromImportsMerged(t *testing.T) {
+	compiler := NewCompiler(WithVersion("1.0.0"))
+
+	tmpDir := t.TempDir()
+	workflowsDir := filepath.Join(tmpDir, ".github", "workflows")
+	err := os.MkdirAll(workflowsDir, 0755)
+	require.NoError(t, err, "Failed to create workflows directory")
+
+	// Imported workflow: only defines threat-detection with a custom step
+	importedWorkflow := `---
+safe-outputs:
+  threat-detection:
+    steps:
+      - name: Print abc
+        run: echo "abc"
+---
+`
+	importedFile := filepath.Join(workflowsDir, "abc.md")
+	err = os.WriteFile(importedFile, []byte(importedWorkflow), 0644)
+	require.NoError(t, err, "Failed to write imported file")
+
+	// Main workflow: only defines noop, does NOT define threat-detection
+	mainWorkflow := `---
+description: hello world
+on:
+  workflow_dispatch:
+imports:
+  - ./abc.md
+safe-outputs:
+  noop:
+    report-as-issue: false
+---
+Print "hello world!".
+`
+	mainFile := filepath.Join(workflowsDir, "hello-world.md")
+	err = os.WriteFile(mainFile, []byte(mainWorkflow), 0644)
+	require.NoError(t, err, "Failed to write main file")
+
+	oldDir, err := os.Getwd()
+	require.NoError(t, err, "Failed to get current directory")
+	err = os.Chdir(workflowsDir)
+	require.NoError(t, err, "Failed to change directory")
+	defer func() { _ = os.Chdir(oldDir) }()
+
+	workflowData, err := compiler.ParseWorkflowFile("hello-world.md")
+	require.NoError(t, err, "ParseWorkflowFile should not error")
+	require.NotNil(t, workflowData.SafeOutputs, "SafeOutputs should not be nil")
+
+	// noop was explicitly set in the main workflow
+	require.NotNil(t, workflowData.SafeOutputs.NoOp, "NoOp should be set (from main workflow)")
+
+	// threat-detection was explicitly set in the import — it must be merged
+	require.NotNil(t, workflowData.SafeOutputs.ThreatDetection,
+		"ThreatDetection should be merged from the imported workflow")
+	assert.Len(t, workflowData.SafeOutputs.ThreatDetection.Steps, 1,
+		"ThreatDetection should have 1 custom step from the import")
+}
+
+// TestSafeOutputsAutoDefaultableTypesImportedWhenMainHasNone verifies that every
+// auto-defaultable type (noop, missing-tool, missing-data, report-incomplete,
+// threat-detection) is properly imported when the main workflow has no safe-outputs.
+// Previously, extractSafeOutputsConfig created auto-defaults for these types that
+// would silently block import merges.
+func TestSafeOutputsAutoDefaultableTypesImportedWhenMainHasNone(t *testing.T) {
+	compiler := NewCompiler(WithVersion("1.0.0"))
+
+	tmpDir := t.TempDir()
+	workflowsDir := filepath.Join(tmpDir, ".github", "workflows")
+	err := os.MkdirAll(workflowsDir, 0755)
+	require.NoError(t, err, "Failed to create workflows directory")
+
+	// Import defines all five auto-defaultable types with explicit custom values.
+	importedWorkflow := `---
+safe-outputs:
+  noop:
+    report-as-issue: false
+  missing-tool:
+    title-prefix: "[imported missing-tool] "
+  missing-data:
+    title-prefix: "[imported missing-data] "
+  report-incomplete:
+    title-prefix: "[imported report-incomplete] "
+  threat-detection:
+    steps:
+      - name: Custom detection step
+        run: echo "custom"
+---
+`
+	importedFile := filepath.Join(workflowsDir, "shared.md")
+	err = os.WriteFile(importedFile, []byte(importedWorkflow), 0644)
+	require.NoError(t, err, "Failed to write imported file")
+
+	// Main workflow has no safe-outputs section at all.
+	mainWorkflow := `---
+on:
+  workflow_dispatch:
+imports:
+  - ./shared.md
+---
+Run a task.
+`
+	mainFile := filepath.Join(workflowsDir, "main.md")
+	err = os.WriteFile(mainFile, []byte(mainWorkflow), 0644)
+	require.NoError(t, err, "Failed to write main file")
+
+	oldDir, err := os.Getwd()
+	require.NoError(t, err, "Failed to get current directory")
+	err = os.Chdir(workflowsDir)
+	require.NoError(t, err, "Failed to change directory")
+	defer func() { _ = os.Chdir(oldDir) }()
+
+	workflowData, err := compiler.ParseWorkflowFile("main.md")
+	require.NoError(t, err, "ParseWorkflowFile should not error")
+	require.NotNil(t, workflowData.SafeOutputs, "SafeOutputs should not be nil")
+
+	// noop: report-as-issue was explicitly set to false in the import
+	require.NotNil(t, workflowData.SafeOutputs.NoOp, "NoOp should be imported")
+	require.NotNil(t, workflowData.SafeOutputs.NoOp.ReportAsIssue, "NoOp.ReportAsIssue should be set")
+	assert.Equal(t, "false", *workflowData.SafeOutputs.NoOp.ReportAsIssue,
+		"NoOp.ReportAsIssue should be 'false' from the import")
+
+	// missing-tool with custom title-prefix
+	require.NotNil(t, workflowData.SafeOutputs.MissingTool, "MissingTool should be imported")
+	assert.Equal(t, "[imported missing-tool] ", workflowData.SafeOutputs.MissingTool.TitlePrefix,
+		"MissingTool.TitlePrefix should come from the import")
+
+	// missing-data with custom title-prefix
+	require.NotNil(t, workflowData.SafeOutputs.MissingData, "MissingData should be imported")
+	assert.Equal(t, "[imported missing-data] ", workflowData.SafeOutputs.MissingData.TitlePrefix,
+		"MissingData.TitlePrefix should come from the import")
+
+	// report-incomplete with custom title-prefix
+	require.NotNil(t, workflowData.SafeOutputs.ReportIncomplete, "ReportIncomplete should be imported")
+	assert.Equal(t, "[imported report-incomplete] ", workflowData.SafeOutputs.ReportIncomplete.TitlePrefix,
+		"ReportIncomplete.TitlePrefix should come from the import")
+
+	// threat-detection with custom step
+	require.NotNil(t, workflowData.SafeOutputs.ThreatDetection, "ThreatDetection should be imported")
+	assert.Len(t, workflowData.SafeOutputs.ThreatDetection.Steps, 1,
+		"ThreatDetection should have the 1 custom step from the import")
+}
+
+// TestSafeOutputsMainExplicitAutoDefaultableTypeOverridesImport verifies that when the main
+// workflow explicitly configures an auto-defaultable type (e.g. noop), an import that also
+// defines the same type is overridden by the main (main wins / override semantics).
+func TestSafeOutputsMainExplicitAutoDefaultableTypeOverridesImport(t *testing.T) {
+	compiler := NewCompiler(WithVersion("1.0.0"))
+
+	tmpDir := t.TempDir()
+	workflowsDir := filepath.Join(tmpDir, ".github", "workflows")
+	err := os.MkdirAll(workflowsDir, 0755)
+	require.NoError(t, err, "Failed to create workflows directory")
+
+	importedWorkflow := `---
+safe-outputs:
+  noop:
+    report-as-issue: true
+  missing-tool:
+    title-prefix: "[imported] "
+---
+`
+	importedFile := filepath.Join(workflowsDir, "shared.md")
+	err = os.WriteFile(importedFile, []byte(importedWorkflow), 0644)
+	require.NoError(t, err, "Failed to write imported file")
+
+	// Main explicitly sets noop (report-as-issue: false) — import's noop should be ignored.
+	mainWorkflow := `---
+on:
+  workflow_dispatch:
+imports:
+  - ./shared.md
+safe-outputs:
+  noop:
+    report-as-issue: false
+---
+Run a task.
+`
+	mainFile := filepath.Join(workflowsDir, "main.md")
+	err = os.WriteFile(mainFile, []byte(mainWorkflow), 0644)
+	require.NoError(t, err, "Failed to write main file")
+
+	oldDir, err := os.Getwd()
+	require.NoError(t, err, "Failed to get current directory")
+	err = os.Chdir(workflowsDir)
+	require.NoError(t, err, "Failed to change directory")
+	defer func() { _ = os.Chdir(oldDir) }()
+
+	workflowData, err := compiler.ParseWorkflowFile("main.md")
+	require.NoError(t, err, "ParseWorkflowFile should not error")
+	require.NotNil(t, workflowData.SafeOutputs, "SafeOutputs should not be nil")
+
+	// Main's noop (report-as-issue: false) must take precedence over import's (true).
+	require.NotNil(t, workflowData.SafeOutputs.NoOp, "NoOp should be present")
+	require.NotNil(t, workflowData.SafeOutputs.NoOp.ReportAsIssue, "NoOp.ReportAsIssue should be set")
+	assert.Equal(t, "false", *workflowData.SafeOutputs.NoOp.ReportAsIssue,
+		"Main's noop (report-as-issue: false) should override import's noop (true)")
+
+	// missing-tool was only in the import — it must still be merged.
+	require.NotNil(t, workflowData.SafeOutputs.MissingTool, "MissingTool should be imported")
+	assert.Equal(t, "[imported] ", workflowData.SafeOutputs.MissingTool.TitlePrefix,
+		"MissingTool.TitlePrefix should come from the import")
+}
+
+// TestSafeOutputsMultipleImportsEachContributeAutoDefaultableType verifies that when
+// several imports each contribute a different auto-defaultable type, all of them are
+// merged and none triggers a conflict error.
+func TestSafeOutputsMultipleImportsEachContributeAutoDefaultableType(t *testing.T) {
+	compiler := NewCompiler(WithVersion("1.0.0"))
+
+	tmpDir := t.TempDir()
+	workflowsDir := filepath.Join(tmpDir, ".github", "workflows")
+	err := os.MkdirAll(workflowsDir, 0755)
+	require.NoError(t, err, "Failed to create workflows directory")
+
+	// First import: noop
+	import1 := `---
+safe-outputs:
+  noop:
+    report-as-issue: false
+---
+`
+	err = os.WriteFile(filepath.Join(workflowsDir, "noop.md"), []byte(import1), 0644)
+	require.NoError(t, err, "Failed to write noop.md")
+
+	// Second import: missing-tool
+	import2 := `---
+safe-outputs:
+  missing-tool:
+    title-prefix: "[missing-tool import] "
+---
+`
+	err = os.WriteFile(filepath.Join(workflowsDir, "missing-tool.md"), []byte(import2), 0644)
+	require.NoError(t, err, "Failed to write missing-tool.md")
+
+	// Third import: report-incomplete
+	import3 := `---
+safe-outputs:
+  report-incomplete:
+    title-prefix: "[report-incomplete import] "
+---
+`
+	err = os.WriteFile(filepath.Join(workflowsDir, "report-incomplete.md"), []byte(import3), 0644)
+	require.NoError(t, err, "Failed to write report-incomplete.md")
+
+	// Main workflow: only defines create-issue; all three auto-defaultable types come from imports.
+	mainWorkflow := `---
+on:
+  workflow_dispatch:
+imports:
+  - ./noop.md
+  - ./missing-tool.md
+  - ./report-incomplete.md
+safe-outputs:
+  create-issue:
+    title-prefix: "[main] "
+---
+Run a task.
+`
+	mainFile := filepath.Join(workflowsDir, "main.md")
+	err = os.WriteFile(mainFile, []byte(mainWorkflow), 0644)
+	require.NoError(t, err, "Failed to write main file")
+
+	oldDir, err := os.Getwd()
+	require.NoError(t, err, "Failed to get current directory")
+	err = os.Chdir(workflowsDir)
+	require.NoError(t, err, "Failed to change directory")
+	defer func() { _ = os.Chdir(oldDir) }()
+
+	workflowData, err := compiler.ParseWorkflowFile("main.md")
+	require.NoError(t, err, "ParseWorkflowFile should not error — no conflicts expected")
+	require.NotNil(t, workflowData.SafeOutputs, "SafeOutputs should not be nil")
+
+	// create-issue from main
+	require.NotNil(t, workflowData.SafeOutputs.CreateIssues, "CreateIssues should be present from main")
+	assert.Equal(t, "[main] ", workflowData.SafeOutputs.CreateIssues.TitlePrefix)
+
+	// noop from first import
+	require.NotNil(t, workflowData.SafeOutputs.NoOp, "NoOp should be imported from noop.md")
+	require.NotNil(t, workflowData.SafeOutputs.NoOp.ReportAsIssue, "NoOp.ReportAsIssue should be set")
+	assert.Equal(t, "false", *workflowData.SafeOutputs.NoOp.ReportAsIssue)
+
+	// missing-tool from second import
+	require.NotNil(t, workflowData.SafeOutputs.MissingTool, "MissingTool should be imported from missing-tool.md")
+	assert.Equal(t, "[missing-tool import] ", workflowData.SafeOutputs.MissingTool.TitlePrefix)
+
+	// report-incomplete from third import
+	require.NotNil(t, workflowData.SafeOutputs.ReportIncomplete, "ReportIncomplete should be imported from report-incomplete.md")
+	assert.Equal(t, "[report-incomplete import] ", workflowData.SafeOutputs.ReportIncomplete.TitlePrefix)
+}
+
+func TestSafeOutputsNeedsMergedFromImports(t *testing.T) {
+	compiler := NewCompiler(WithVersion("1.0.0"))
+
+	tmpDir := t.TempDir()
+	workflowsDir := filepath.Join(tmpDir, ".github", "workflows")
+	err := os.MkdirAll(workflowsDir, 0755)
+	require.NoError(t, err, "Failed to create workflows directory")
+
+	importedWorkflow := `---
+safe-outputs:
+  needs: [imported_job, shared_job]
+---
+`
+	importedFile := filepath.Join(workflowsDir, "shared-needs.md")
+	err = os.WriteFile(importedFile, []byte(importedWorkflow), 0644)
+	require.NoError(t, err, "Failed to write imported file")
+
+	mainWorkflow := `---
+on:
+  workflow_dispatch:
+imports:
+  - ./shared-needs.md
+safe-outputs:
+  needs: [main_job, imported_job]
+jobs:
+  main_job:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "main"
+  imported_job:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "imported"
+  shared_job:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "shared"
+---
+Run a task.
+`
+	mainFile := filepath.Join(workflowsDir, "main.md")
+	err = os.WriteFile(mainFile, []byte(mainWorkflow), 0644)
+	require.NoError(t, err, "Failed to write main file")
+
+	oldDir, err := os.Getwd()
+	require.NoError(t, err, "Failed to get current directory")
+	err = os.Chdir(workflowsDir)
+	require.NoError(t, err, "Failed to change directory")
+	defer func() { _ = os.Chdir(oldDir) }()
+
+	workflowData, err := compiler.ParseWorkflowFile("main.md")
+	require.NoError(t, err, "ParseWorkflowFile should not error")
+	require.NotNil(t, workflowData.SafeOutputs, "SafeOutputs should not be nil")
+	assert.ElementsMatch(t, []string{"main_job", "imported_job", "shared_job"}, workflowData.SafeOutputs.Needs,
+		"safe-outputs.needs should merge main and imported dependencies with deduplication")
+
+	err = compiler.CompileWorkflow("main.md")
+	require.NoError(t, err, "CompileWorkflow should not error")
+
+	lockPath := filepath.Join(workflowsDir, "main.lock.yml")
+	lockContent, err := os.ReadFile(lockPath)
+	require.NoError(t, err, "compiled lock file should exist")
+
+	var compiled map[string]any
+	err = yaml.Unmarshal(lockContent, &compiled)
+	require.NoError(t, err, "compiled lock file should be valid YAML")
+
+	jobs, ok := compiled["jobs"].(map[string]any)
+	require.True(t, ok, "compiled workflow should include jobs")
+	safeOutputsJob, ok := jobs["safe_outputs"].(map[string]any)
+	require.True(t, ok, "compiled workflow should include safe_outputs job")
+	needsRaw, ok := safeOutputsJob["needs"].([]any)
+	require.True(t, ok, "safe_outputs job should include needs array")
+
+	needs := make([]string, 0, len(needsRaw))
+	for _, need := range needsRaw {
+		require.IsType(t, "", need, "safe_outputs needs entries should be strings")
+		needStr := need.(string)
+		needs = append(needs, needStr)
+	}
+
+	assert.Contains(t, needs, "main_job", "safe_outputs needs should include dependency from main workflow")
+	assert.Contains(t, needs, "imported_job", "safe_outputs needs should include deduped dependency from import")
+	assert.Contains(t, needs, "shared_job", "safe_outputs needs should include dependency from import")
 }

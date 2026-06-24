@@ -48,7 +48,7 @@ func (m *Miner) Train(line string) (*MatchResult, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	result, _ := m.match(tokens)
+	result, _ := m.findBestMatchingCluster(tokens)
 	if result != nil {
 		// Merge and update existing cluster.
 		c, _ := m.store.get(result.ClusterID)
@@ -73,29 +73,10 @@ func (m *Miner) Train(line string) (*MatchResult, error) {
 	}, nil
 }
 
-// Match performs inference only: it finds the best matching cluster but does
-// not mutate any state. Returns (result, true) when a match is found.
-// It is safe to call from multiple goroutines.
-func (m *Miner) Match(line string) (*MatchResult, bool, error) {
-	masked := m.masker.Mask(line)
-	tokens := Tokenize(masked)
-	if len(tokens) == 0 {
-		return nil, false, errors.New("agentdrain: Match: empty line after masking")
-	}
-
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-
-	result, _ := m.match(tokens)
-	if result == nil {
-		return nil, false, nil
-	}
-	return result, true, nil
-}
-
-// match is the internal (non-locking) lookup. Must be called with mu held.
-func (m *Miner) match(tokens []string) (*MatchResult, bool) {
+// findBestMatchingCluster is the internal (non-locking) lookup. Must be called with mu held.
+func (m *Miner) findBestMatchingCluster(tokens []string) (*MatchResult, bool) {
 	candidates := m.tree.search(tokens, m.cfg.Depth, m.cfg.ParamToken)
+	minerLog.Printf("findBestMatchingCluster: searching %d candidate cluster(s) for %d token(s)", len(candidates), len(tokens))
 	bestSim := -1.0
 	var best *Cluster
 	for _, id := range candidates {
@@ -110,9 +91,11 @@ func (m *Miner) match(tokens []string) (*MatchResult, bool) {
 		}
 	}
 	if best == nil || bestSim < m.cfg.SimThreshold {
+		minerLog.Printf("findBestMatchingCluster: no cluster matched (best_sim=%.2f, threshold=%.2f)", bestSim, m.cfg.SimThreshold)
 		return nil, false
 	}
 	params := extractParams(tokens, best.Template, m.cfg.ParamToken)
+	minerLog.Printf("findBestMatchingCluster: matched cluster id=%d, similarity=%.2f, params=%d", best.ID, bestSim, len(params))
 	return &MatchResult{
 		ClusterID:  best.ID,
 		Template:   strings.Join(best.Template, " "),
@@ -124,6 +107,7 @@ func (m *Miner) match(tokens []string) (*MatchResult, bool) {
 
 // TrainEvent flattens the AgentEvent and calls Train.
 func (m *Miner) TrainEvent(evt AgentEvent) (*MatchResult, error) {
+	minerLog.Printf("TrainEvent: stage=%s", evt.Stage)
 	line := FlattenEvent(evt, m.cfg.ExcludeFields)
 	result, err := m.Train(line)
 	if err != nil {
@@ -132,10 +116,10 @@ func (m *Miner) TrainEvent(evt AgentEvent) (*MatchResult, error) {
 	result.Stage = evt.Stage
 	// Propagate stage to cluster.
 	m.mu.Lock()
+	defer m.mu.Unlock()
 	if c, ok := m.store.get(result.ClusterID); ok && c.Stage == "" {
 		c.Stage = evt.Stage
 	}
-	m.mu.Unlock()
 	return result, nil
 }
 
@@ -150,9 +134,12 @@ func (m *Miner) AnalyzeEvent(evt AgentEvent) (*MatchResult, *AnomalyReport, erro
 		return nil, nil, errors.New("agentdrain: AnalyzeEvent: empty event after masking")
 	}
 
-	m.mu.RLock()
-	inferResult, _ := m.match(tokens)
-	m.mu.RUnlock()
+	inferResult := func() *MatchResult {
+		m.mu.RLock()
+		defer m.mu.RUnlock()
+		result, _ := m.findBestMatchingCluster(tokens)
+		return result
+	}()
 
 	isNew := inferResult == nil
 	result, err := m.TrainEvent(evt)
@@ -160,12 +147,17 @@ func (m *Miner) AnalyzeEvent(evt AgentEvent) (*MatchResult, *AnomalyReport, erro
 		return nil, nil, err
 	}
 
-	var cluster *Cluster
-	m.mu.RLock()
-	cluster, _ = m.store.get(result.ClusterID)
-	m.mu.RUnlock()
+	cluster := func() *Cluster {
+		m.mu.RLock()
+		defer m.mu.RUnlock()
+		c, _ := m.store.get(result.ClusterID)
+		return c
+	}()
 
-	detector := NewAnomalyDetector(m.cfg.SimThreshold, m.cfg.RareClusterThreshold)
+	detector, err := NewAnomalyDetector(m.cfg.SimThreshold, m.cfg.RareClusterThreshold)
+	if err != nil {
+		return nil, nil, fmt.Errorf("agentdrain: AnalyzeEvent: %w", err)
+	}
 	report := detector.Analyze(result, isNew, cluster)
 	return result, report, nil
 }
@@ -175,13 +167,6 @@ func (m *Miner) Clusters() []Cluster {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	return m.store.all()
-}
-
-// ClusterCount returns the number of known clusters.
-func (m *Miner) ClusterCount() int {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	return len(m.store.clusters)
 }
 
 // extractParams returns the token values at positions where the template has paramToken.

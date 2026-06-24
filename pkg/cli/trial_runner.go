@@ -108,7 +108,7 @@ func RunWorkflowTrials(ctx context.Context, workflowSpecs []string, opts TrialOp
 		trialLog.Printf("Using specified host repository: %s", hostRepoSlug)
 	} else {
 		// Use default trial repo with current username
-		username, err := getCurrentGitHubUsername()
+		username, err := getCurrentGitHubUsername(ctx)
 		if err != nil {
 			return fmt.Errorf("failed to get GitHub username for default trial repo: %w", err)
 		}
@@ -119,7 +119,18 @@ func RunWorkflowTrials(ctx context.Context, workflowSpecs []string, opts TrialOp
 
 	// Step 1.5: Show confirmation unless quiet mode
 	if !opts.Quiet {
-		if err := showTrialConfirmation(parsedSpecs, logicalRepoSlug, cloneRepoSlug, hostRepoSlug, opts.DeleteHostRepo, opts.ForceDelete, opts.AutoMergePRs, opts.RepeatCount, directTrialMode, opts.EngineOverride); err != nil {
+		if err := showTrialConfirmation(trialConfirmationOptions{
+			parsedSpecs:         parsedSpecs,
+			logicalRepoSlug:     logicalRepoSlug,
+			cloneRepoSlug:       cloneRepoSlug,
+			hostRepoSlug:        hostRepoSlug,
+			deleteHostRepo:      opts.DeleteHostRepo,
+			forceDeleteHostRepo: opts.ForceDelete,
+			autoMergePRs:        opts.AutoMergePRs,
+			repeatCount:         opts.RepeatCount,
+			directTrialMode:     directTrialMode,
+			engineOverride:      opts.EngineOverride,
+		}); err != nil {
 			return err
 		}
 	}
@@ -143,7 +154,8 @@ func RunWorkflowTrials(ctx context.Context, workflowSpecs []string, opts TrialOp
 		existingSecrets, err := getExistingSecretsInRepo(hostRepoSlug)
 		if err != nil {
 			trialLog.Printf("Warning: could not check existing secrets: %v", err)
-			existingSecrets = make(map[string]bool)
+			existingSecrets = make(map[string]struct {
+			})
 		}
 
 		// Ensure the required engine secret is available (prompts interactively if needed)
@@ -246,8 +258,8 @@ func RunWorkflowTrials(ctx context.Context, workflowSpecs []string, opts TrialOp
 }
 
 // getCurrentGitHubUsername gets the current GitHub username from gh CLI
-func getCurrentGitHubUsername() (string, error) {
-	output, err := workflow.RunGH("Fetching GitHub username...", "api", "user", "--jq", ".login")
+func getCurrentGitHubUsername(ctx context.Context) (string, error) {
+	output, err := workflow.RunGHContext(ctx, "Fetching GitHub username...", "api", "user", "--jq", ".login")
 	if err != nil {
 		return "", fmt.Errorf("failed to get GitHub username: %w", err)
 	}

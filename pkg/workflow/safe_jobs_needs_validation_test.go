@@ -7,6 +7,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/github/gh-aw/pkg/setutil"
 )
 
 // TestValidateSafeJobNeeds_NoSafeOutputs verifies that validation is a no-op
@@ -299,6 +301,90 @@ func TestValidateSafeJobNeeds_NeedsNormalization(t *testing.T) {
 		"needs entries should be normalized to underscore form")
 }
 
+func TestValidateSafeOutputsNeeds(t *testing.T) {
+	tests := []struct {
+		name        string
+		data        *WorkflowData
+		wantErr     bool
+		errContains string
+	}{
+		{
+			name: "valid custom job targets in needs",
+			data: &WorkflowData{
+				Jobs: map[string]any{
+					"secrets_fetcher": map[string]any{
+						"runs-on": "ubuntu-latest",
+						"steps":   []any{map[string]any{"run": "echo ok"}},
+					},
+				},
+				SafeOutputs: &SafeOutputsConfig{
+					Needs: []string{"secrets_fetcher"},
+				},
+			},
+		},
+		{
+			name: "unknown job in needs should fail",
+			data: &WorkflowData{
+				Jobs: map[string]any{
+					"secrets_fetcher": map[string]any{},
+				},
+				SafeOutputs: &SafeOutputsConfig{
+					Needs: []string{"missing_job"},
+				},
+			},
+			wantErr:     true,
+			errContains: `safe-outputs.needs: unknown job "missing_job"`,
+		},
+		{
+			name: "built-in job in needs should fail",
+			data: &WorkflowData{
+				Jobs: map[string]any{
+					"secrets_fetcher": map[string]any{},
+				},
+				SafeOutputs: &SafeOutputsConfig{
+					Needs: []string{"agent"},
+				},
+			},
+			wantErr:     true,
+			errContains: `safe-outputs.needs: built-in job "agent" is not allowed`,
+		},
+		{
+			name: "self reference safe_outputs should fail",
+			data: &WorkflowData{
+				Jobs: map[string]any{
+					"secrets_fetcher": map[string]any{},
+				},
+				SafeOutputs: &SafeOutputsConfig{
+					Needs: []string{"safe_outputs"},
+				},
+			},
+			wantErr:     true,
+			errContains: `safe-outputs.needs: built-in job "safe_outputs" is not allowed`,
+		},
+		{
+			name: "missing fields keeps behavior unchanged",
+			data: &WorkflowData{
+				Jobs: map[string]any{
+					"secrets_fetcher": map[string]any{},
+				},
+				SafeOutputs: &SafeOutputsConfig{},
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := validateSafeOutputsNeeds(tt.data)
+			if tt.wantErr {
+				require.Error(t, err, "expected validation error")
+				assert.Contains(t, err.Error(), tt.errContains, "error should include expected context")
+				return
+			}
+			require.NoError(t, err, "expected validation to pass")
+		})
+	}
+}
+
 // TestDetectSafeJobCycles tests cycle detection between custom safe-jobs.
 func TestDetectSafeJobCycles(t *testing.T) {
 	t.Run("no cycles – linear chain", func(t *testing.T) {
@@ -351,9 +437,9 @@ func TestComputeValidSafeJobNeeds(t *testing.T) {
 	t.Run("base – no safe-outputs", func(t *testing.T) {
 		data := &WorkflowData{}
 		valid := computeValidSafeJobNeeds(data)
-		assert.True(t, valid["agent"], "agent should always be valid")
-		assert.False(t, valid["detection"], "detection not valid without safe-outputs")
-		assert.False(t, valid["safe_outputs"], "safe_outputs not valid without safe-outputs")
+		assert.True(t, setutil.Contains(valid, "agent"), "agent should always be valid")
+		assert.False(t, setutil.Contains(valid, "detection"), "detection not valid without safe-outputs")
+		assert.False(t, setutil.Contains(valid, "safe_outputs"), "safe_outputs not valid without safe-outputs")
 	})
 
 	t.Run("only custom jobs configured – safe_outputs absent", func(t *testing.T) {
@@ -367,7 +453,7 @@ func TestComputeValidSafeJobNeeds(t *testing.T) {
 			},
 		}
 		valid := computeValidSafeJobNeeds(data)
-		assert.False(t, valid["safe_outputs"], "safe_outputs should not be valid when only custom jobs present")
+		assert.False(t, setutil.Contains(valid, "safe_outputs"), "safe_outputs should not be valid when only custom jobs present")
 	})
 
 	t.Run("builtin type configured – safe_outputs present", func(t *testing.T) {
@@ -378,11 +464,11 @@ func TestComputeValidSafeJobNeeds(t *testing.T) {
 			},
 		}
 		valid := computeValidSafeJobNeeds(data)
-		assert.True(t, valid["agent"])
-		assert.True(t, valid["safe_outputs"])
-		assert.True(t, valid["detection"], "detection enabled when ThreatDetection is non-nil")
-		assert.False(t, valid["upload_assets"])
-		assert.False(t, valid["unlock"])
+		assert.True(t, setutil.Contains(valid, "agent"))
+		assert.True(t, setutil.Contains(valid, "safe_outputs"))
+		assert.True(t, setutil.Contains(valid, "detection"), "detection enabled when ThreatDetection is non-nil")
+		assert.False(t, setutil.Contains(valid, "upload_assets"))
+		assert.False(t, setutil.Contains(valid, "unlock"))
 	})
 
 	t.Run("with upload-asset configured", func(t *testing.T) {
@@ -390,7 +476,7 @@ func TestComputeValidSafeJobNeeds(t *testing.T) {
 			SafeOutputs: &SafeOutputsConfig{UploadAssets: &UploadAssetsConfig{}},
 		}
 		valid := computeValidSafeJobNeeds(data)
-		assert.True(t, valid["upload_assets"])
+		assert.True(t, setutil.Contains(valid, "upload_assets"))
 	})
 
 	t.Run("with lock-for-agent enabled", func(t *testing.T) {
@@ -399,7 +485,7 @@ func TestComputeValidSafeJobNeeds(t *testing.T) {
 			SafeOutputs:  &SafeOutputsConfig{},
 		}
 		valid := computeValidSafeJobNeeds(data)
-		assert.True(t, valid["unlock"])
+		assert.True(t, setutil.Contains(valid, "unlock"))
 	})
 
 	t.Run("custom safe-job names are included", func(t *testing.T) {
@@ -412,8 +498,8 @@ func TestComputeValidSafeJobNeeds(t *testing.T) {
 			},
 		}
 		valid := computeValidSafeJobNeeds(data)
-		assert.True(t, valid["my_packager"], "dash-to-underscore normalized name should be valid")
-		assert.True(t, valid["notify_team"])
+		assert.True(t, setutil.Contains(valid, "my_packager"), "dash-to-underscore normalized name should be valid")
+		assert.True(t, setutil.Contains(valid, "notify_team"))
 	})
 }
 

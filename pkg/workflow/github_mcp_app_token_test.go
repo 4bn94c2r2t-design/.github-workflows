@@ -15,7 +15,7 @@ import (
 
 // TestGitHubMCPAppTokenConfiguration tests that app configuration is correctly parsed for GitHub tool
 func TestGitHubMCPAppTokenConfiguration(t *testing.T) {
-	compiler := NewCompilerWithVersion("1.0.0")
+	compiler := NewCompiler(WithVersion("1.0.0"))
 
 	markdown := `---
 on: issues
@@ -59,7 +59,7 @@ Test workflow with GitHub MCP Server app configuration.
 
 // TestGitHubMCPAppTokenMintingStep tests that token minting step is generated
 func TestGitHubMCPAppTokenMintingStep(t *testing.T) {
-	compiler := NewCompilerWithVersion("1.0.0")
+	compiler := NewCompiler(WithVersion("1.0.0"))
 
 	markdown := `---
 on: issues
@@ -100,7 +100,7 @@ Test workflow with GitHub MCP app token minting.
 	assert.Contains(t, lockContent, "Generate GitHub App token", "Token minting step should be present")
 	assert.Contains(t, lockContent, "actions/create-github-app-token", "Should use create-github-app-token action")
 	assert.Contains(t, lockContent, "id: github-mcp-app-token", "Should use github-mcp-app-token as step ID")
-	assert.Contains(t, lockContent, "app-id: ${{ vars.APP_ID }}", "Should use configured app ID")
+	assert.Contains(t, lockContent, "client-id: ${{ vars.APP_ID }}", "Should use configured app ID")
 	assert.Contains(t, lockContent, "private-key: ${{ secrets.APP_PRIVATE_KEY }}", "Should use configured private key")
 
 	// Verify permissions are passed to the app token minting
@@ -111,10 +111,9 @@ Test workflow with GitHub MCP app token minting.
 	// (masked values are silently dropped by the runner when used as job outputs)
 	assert.NotContains(t, lockContent, "github_mcp_app_token: ${{ steps.github-mcp-app-token.outputs.token }}", "Activation job must not expose github_mcp_app_token output")
 
-	// Verify token invalidation step is present in the agent job and references the step output
-	assert.Contains(t, lockContent, "Invalidate GitHub App token", "Token invalidation step should be present")
-	assert.Contains(t, lockContent, "if: always()", "Invalidation step should always run")
-	assert.Contains(t, lockContent, "steps.github-mcp-app-token.outputs.token", "Invalidation step should reference agent job step output")
+	// Explicit token invalidation step should not be generated in the agent job.
+	// actions/create-github-app-token handles revocation in its post step.
+	assert.NotContains(t, lockContent, "Invalidate GitHub App token", "Token invalidation step should not be present")
 
 	// Verify the app token is consumed from the step output within the agent job
 	assert.Contains(t, lockContent, "GITHUB_MCP_SERVER_TOKEN: ${{ steps.github-mcp-app-token.outputs.token }}", "Should use agent job step token for GitHub MCP Server")
@@ -122,7 +121,7 @@ Test workflow with GitHub MCP app token minting.
 
 // TestGitHubMCPAppTokenAndGitHubTokenMutuallyExclusive tests that setting both app and github-token is rejected
 func TestGitHubMCPAppTokenAndGitHubTokenMutuallyExclusive(t *testing.T) {
-	compiler := NewCompilerWithVersion("1.0.0")
+	compiler := NewCompiler(WithVersion("1.0.0"))
 
 	markdown := `---
 on: issues
@@ -156,7 +155,7 @@ Test that setting both app and github-token is an error.
 
 // TestGitHubMCPAppTokenWithRemoteMode tests that app token works with remote mode
 func TestGitHubMCPAppTokenWithRemoteMode(t *testing.T) {
-	compiler := NewCompilerWithVersion("1.0.0")
+	compiler := NewCompiler(WithVersion("1.0.0"))
 
 	markdown := `---
 on: issues
@@ -212,7 +211,7 @@ Test app token with remote GitHub MCP Server.
 
 // TestGitHubMCPAppTokenOrgWide tests org-wide GitHub MCP token with wildcard
 func TestGitHubMCPAppTokenOrgWide(t *testing.T) {
-	compiler := NewCompilerWithVersion("1.0.0")
+	compiler := NewCompiler(WithVersion("1.0.0"))
 
 	markdown := `---
 on: issues
@@ -259,7 +258,7 @@ Test org-wide GitHub MCP app token.
 
 	// Verify other fields are still present
 	assert.Contains(t, lockContent, "owner:", "Should include owner field")
-	assert.Contains(t, lockContent, "app-id:", "Should include app-id field")
+	assert.Contains(t, lockContent, "client-id:", "Should include client-id field")
 }
 
 // TestGitHubMCPAppTokenWithLockdownDetectionStep tests that determine-automatic-lockdown
@@ -267,7 +266,7 @@ Test org-wide GitHub MCP app token.
 // Repo-scoping from a GitHub App token does not substitute for author-integrity filtering
 // inside a repository; public repos still need automatic min-integrity: approved protection.
 func TestGitHubMCPAppTokenWithLockdownDetectionStep(t *testing.T) {
-	compiler := NewCompilerWithVersion("1.0.0")
+	compiler := NewCompiler(WithVersion("1.0.0"))
 
 	markdown := `---
 on: issues
@@ -324,7 +323,7 @@ Test that determine-automatic-lockdown is generated even when app is configured.
 // (see https://docs.github.com/en/rest/apps/apps#create-an-installation-access-token-for-an-app),
 // which maps to "permission-vulnerability-alerts" in actions/create-github-app-token.
 func TestGitHubMCPAppTokenWithDependabotToolset(t *testing.T) {
-	compiler := NewCompilerWithVersion("1.0.0")
+	compiler := NewCompiler(WithVersion("1.0.0"))
 
 	markdown := `---
 on: issues
@@ -367,14 +366,14 @@ Test that permission-vulnerability-alerts is emitted in the App token minting st
 	assert.Contains(t, lockContent, "permission-security-events: read", "Should also include security-events read permission in App token")
 	// Verify the token minting step is present
 	assert.Contains(t, lockContent, "id: github-mcp-app-token", "GitHub App token step should be generated")
-	// Verify that vulnerability-alerts does NOT appear in any job-level permissions block.
-	// It is a GitHub App-only permission and not a valid GitHub Actions workflow permission;
-	// GitHub Actions rejects workflows that declare it at the job level.
+	// Verify that vulnerability-alerts DOES appear in job-level permissions block.
+	// It is now a valid GITHUB_TOKEN permission scope.
 	var workflow map[string]any
 	require.NoError(t, goyaml.Unmarshal(content, &workflow), "Lock file should be valid YAML")
 	jobs, ok := workflow["jobs"].(map[string]any)
 	require.True(t, ok, "Should have jobs section")
-	for jobName, jobConfig := range jobs {
+	foundVulnAlerts := false
+	for _, jobConfig := range jobs {
 		jobMap, ok := jobConfig.(map[string]any)
 		if !ok {
 			continue
@@ -388,9 +387,10 @@ Test that permission-vulnerability-alerts is emitted in the App token minting st
 			continue
 		}
 		if _, found := permsMap["vulnerability-alerts"]; found {
-			t.Errorf("Job %q should not have vulnerability-alerts in job-level permissions block (it is a GitHub App-only permission)", jobName)
+			foundVulnAlerts = true
 		}
 	}
+	assert.True(t, foundVulnAlerts, "vulnerability-alerts should appear in at least one job-level permissions block (it is a GITHUB_TOKEN scope)")
 }
 
 // TestGitHubMCPAppTokenWithExtraPermissions tests that extra permissions under
@@ -398,7 +398,7 @@ Test that permission-vulnerability-alerts is emitted in the App token minting st
 // This allows org-level permissions (e.g. members: read) that are not valid GitHub
 // Actions scopes but are supported by GitHub Apps.
 func TestGitHubMCPAppTokenWithExtraPermissions(t *testing.T) {
-	compiler := NewCompilerWithVersion("1.0.0")
+	compiler := NewCompiler(WithVersion("1.0.0"))
 
 	markdown := `---
 on: issues
@@ -450,10 +450,10 @@ Test extra org-level permissions in GitHub App token.
 }
 
 // TestGitHubMCPAppTokenExtraPermissionsOverrideJobLevel tests that extra permissions
-// under tools.github.github-app.permissions can suppress a GitHub App-only scope
+// under tools.github.github-app.permissions can suppress a scope
 // that was set at job level by overriding it with 'none' (nested wins).
 func TestGitHubMCPAppTokenExtraPermissionsOverrideJobLevel(t *testing.T) {
-	compiler := NewCompilerWithVersion("1.0.0")
+	compiler := NewCompiler(WithVersion("1.0.0"))
 
 	markdown := `---
 on: issues
@@ -474,7 +474,7 @@ tools:
 
 # Test Workflow
 
-Test that nested permissions override job-level GitHub App-only scopes (nested wins).
+Test that nested permissions override job-level scopes (nested wins).
 `
 
 	tmpDir := t.TempDir()
@@ -503,7 +503,7 @@ Test that nested permissions override job-level GitHub App-only scopes (nested w
 // rejects a workflow where tools.github.github-app.permissions contains a "write"
 // value, since write access is not allowed for GitHub App-only scopes in this section.
 func TestGitHubMCPAppTokenExtraPermissionsWriteRejected(t *testing.T) {
-	compiler := NewCompilerWithVersion("1.0.0")
+	compiler := NewCompiler(WithVersion("1.0.0"))
 
 	markdown := `---
 on: issues
@@ -537,20 +537,20 @@ Test that write is rejected in tools.github.github-app.permissions.
 	assert.Contains(t, err.Error(), "members", "Error should mention the offending scope")
 }
 
-// TestCheckoutAppTokensNotMintedInAgentJob verifies that checkout-related GitHub App token
-// minting steps (create-github-app-token) do NOT appear in the agent job.
-// Checkout app tokens are minted in the activation job so that app-id / private-key secrets
-// never reach the agent's environment.
-// Note: the GitHub MCP App token (tools.github.github-app) IS minted in the agent job —
-// this is intentional because masked values are silently dropped by the runner when passed
-// as job outputs (runner v2.308+).
-func TestCheckoutAppTokensNotMintedInAgentJob(t *testing.T) {
+// TestCheckoutAppTokensMintedInAgentJob verifies that checkout-related GitHub App token
+// minting steps (create-github-app-token) appear directly in the agent job.
+// Previously, checkout tokens were minted in the activation job and passed via job outputs,
+// but the GitHub Actions runner silently drops masked values in job outputs (runner v2.308+),
+// causing actions/checkout to fail with "Input required and not supplied: token".
+// The fix mints checkout tokens in the agent job itself (same as github-mcp-app-token),
+// so the token is accessible as steps.checkout-app-token-{index}.outputs.token.
+func TestCheckoutAppTokensMintedInAgentJob(t *testing.T) {
 	tests := []struct {
 		name     string
 		markdown string
 	}{
 		{
-			name: "checkout.github-app token not minted in agent job",
+			name: "checkout.github-app token minted in agent job",
 			markdown: `---
 on: issues
 permissions:
@@ -564,11 +564,11 @@ checkout:
     private-key: ${{ secrets.APP_PRIVATE_KEY }}
 ---
 
-Test workflow - checkout app token must not be minted in agent job.
+Test workflow - checkout app token must be minted in agent job.
 `,
 		},
 		{
-			name: "top-level github-app fallback for checkout not minted in agent job",
+			name: "top-level github-app fallback for checkout minted in agent job",
 			markdown: `---
 on: issues
 permissions:
@@ -582,14 +582,14 @@ checkout:
   path: private
 ---
 
-Test workflow - top-level github-app checkout token must not be minted in agent job.
+Test workflow - top-level github-app checkout token must be minted in agent job.
 `,
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			compiler := NewCompilerWithVersion("1.0.0")
+			compiler := NewCompiler(WithVersion("1.0.0"))
 			tmpDir := t.TempDir()
 			testFile := filepath.Join(tmpDir, "test.md")
 			err := os.WriteFile(testFile, []byte(tt.markdown), 0644)
@@ -603,21 +603,33 @@ Test workflow - top-level github-app checkout token must not be minted in agent 
 			require.NoError(t, err, "Failed to read lock file")
 			lockContent := string(content)
 
-			// Locate the agent job section (after "  agent:" and before the next top-level job)
-			agentJobStart := strings.Index(lockContent, "\n  agent:\n")
-			require.NotEqual(t, -1, agentJobStart, "Agent job should be present")
+			// Extract the agent job section (from "  agent:" to the next top-level job).
+			// The token minting step must be inside the agent job, not the activation job.
+			agentJobSection := extractJobSection(lockContent, "agent")
+			require.NotEmpty(t, agentJobSection, "Agent job should be present")
 
-			// Find the next top-level job after agent (or end of file)
-			nextJobStart := strings.Index(lockContent[agentJobStart+len("\n  agent:\n"):], "\n  ")
-			var agentJobContent string
-			if nextJobStart == -1 {
-				agentJobContent = lockContent[agentJobStart:]
-			} else {
-				agentJobContent = lockContent[agentJobStart : agentJobStart+len("\n  agent:\n")+nextJobStart]
+			// The token minting step must appear inside the agent job section
+			assert.Contains(t, agentJobSection, "id: checkout-app-token-0",
+				"Checkout app token minting step must be inside the agent job")
+			assert.Contains(t, agentJobSection, "create-github-app-token",
+				"Checkout app token minting step must use create-github-app-token action")
+
+			// The token must be referenced via the step output (same-job), not via activation outputs.
+			// Activation job outputs of masked values are silently dropped by the runner (v2.308+).
+			assert.Contains(t, agentJobSection, "steps.checkout-app-token-0.outputs.token",
+				"Token must be referenced via step output within the same job")
+			assert.NotContains(t, lockContent, "needs.activation.outputs.checkout_app_token_0",
+				"Token must not be passed via activation job outputs (masked values are dropped by runner)")
+
+			// The activation job must NOT expose checkout_app_token as a job output or contain
+			// the minting step.
+			assert.NotContains(t, lockContent, "checkout_app_token_0: ${{ steps.checkout-app-token-0.outputs.token }}",
+				"Activation job must not expose checkout app token as a job output")
+			activationJobSection := extractJobSection(lockContent, "activation")
+			if activationJobSection != "" {
+				assert.NotContains(t, activationJobSection, "id: checkout-app-token-0",
+					"Checkout app token minting step must NOT be in the activation job")
 			}
-
-			assert.NotContains(t, agentJobContent, "create-github-app-token",
-				"Agent job must not mint checkout GitHub App tokens; checkout token minting must be in activation job")
 		})
 	}
 }
@@ -629,7 +641,7 @@ Test workflow - top-level github-app checkout token must not be minted in agent 
 // as job outputs (runner v2.308+). By minting within the agent job the token is
 // available as steps.github-mcp-app-token.outputs.token.
 func TestGitHubMCPAppTokenMintedInAgentJob(t *testing.T) {
-	compiler := NewCompilerWithVersion("1.0.0")
+	compiler := NewCompiler(WithVersion("1.0.0"))
 	markdown := `---
 on: issues
 permissions:

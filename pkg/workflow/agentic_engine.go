@@ -2,12 +2,14 @@ package workflow
 
 import (
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
 
 	"github.com/github/gh-aw/pkg/constants"
 	"github.com/github/gh-aw/pkg/logger"
+	"github.com/github/gh-aw/pkg/setutil"
 )
 
 var agenticEngineLog = logger.New("workflow:agentic_engine")
@@ -36,9 +38,7 @@ type GitHubActionStep []string
 //   └── IsExperimental()
 //
 //   CapabilityProvider (feature detection - optional)
-//   ├── SupportsToolsAllowlist()
-//   ├── SupportsMaxTurns()
-//   └── SupportsWebSearch()
+//   └── GetCapabilities()
 //
 //   WorkflowExecutor (compilation - required)
 //   ├── GetDeclaredOutputFiles()
@@ -101,21 +101,39 @@ type Engine interface {
 	IsExperimental() bool
 }
 
-// CapabilityProvider detects what capabilities an engine supports
-// Engines can optionally implement this to indicate feature support
+// EngineCapabilities captures optional engine features.
+// New capabilities should be added here so existing engines inherit the zero-value default.
+type EngineCapabilities struct {
+	// ToolsAllowlist reports whether the engine supports MCP tool allow-listing.
+	ToolsAllowlist bool
+
+	// MaxTurns reports whether the engine supports the max-turns feature.
+	MaxTurns bool
+
+	// WebSearch reports whether the engine has built-in support for the web-search tool.
+	WebSearch bool
+
+	// MaxContinuations reports whether the engine supports the max-continuations feature.
+	// When true, max-continuations > 1 enables autopilot/multi-run mode for the engine.
+	MaxContinuations bool
+
+	// NativeAgentFile reports whether the engine handles agent-file imports natively
+	// in its own execution steps (reading the file, stripping frontmatter, and prepending the
+	// content to the prompt at runtime). When false, the compiler is responsible for including
+	// the agent file content in prompt.txt during the activation job so that the engine just
+	// reads the standard /tmp/gh-aw/aw-prompts/prompt.txt as usual.
+	NativeAgentFile bool
+
+	// BareMode reports whether the engine supports the bare mode feature (engine.bare: true),
+	// which suppresses automatic loading of context and custom instructions. When false,
+	// specifying bare: true emits a warning and has no effect.
+	BareMode bool
+}
+
+// CapabilityProvider detects what capabilities an engine supports.
+// Engines can optionally implement this to indicate feature support.
 type CapabilityProvider interface {
-	// SupportsToolsAllowlist returns true if this engine supports MCP tool allow-listing
-	SupportsToolsAllowlist() bool
-
-	// SupportsMaxTurns returns true if this engine supports the max-turns feature
-	SupportsMaxTurns() bool
-
-	// SupportsWebSearch returns true if this engine has built-in support for the web-search tool
-	SupportsWebSearch() bool
-
-	// SupportsMaxContinuations returns true if this engine supports the max-continuations feature
-	// When true, max-continuations > 1 enables autopilot/multi-run mode for the engine
-	SupportsMaxContinuations() bool
+	GetCapabilities() EngineCapabilities
 }
 
 // WorkflowExecutor handles workflow compilation and execution
@@ -173,6 +191,12 @@ type LogParser interface {
 	// GetLogFileForParsing returns the log file path to use for JavaScript parsing in the workflow
 	// This may be different from the stdout/stderr log file if the engine produces separate detailed logs
 	GetLogFileForParsing() string
+
+	// GetErrorDetectionScriptId returns the name of the JavaScript script used to detect engine
+	// errors from the agent stdio log after execution. The script runs on the host runner (outside
+	// the AWF sandbox container) so it can write to GITHUB_OUTPUT. Returns empty string if the
+	// engine does not provide a post-execution error detection step.
+	GetErrorDetectionScriptId() string
 }
 
 // SecurityProvider handles security-related configuration
@@ -193,9 +217,19 @@ type SecurityProvider interface {
 // The default implementation in BaseEngine returns "" (no native env var).
 type ModelEnvVarProvider interface {
 	// GetModelEnvVarName returns the name of the native environment variable the CLI
-	// uses for model selection (e.g., "COPILOT_MODEL", "ANTHROPIC_MODEL", "GEMINI_MODEL").
+	// uses for model selection (e.g., "COPILOT_MODEL", "ANTHROPIC_MODEL", "ANTIGRAVITY_MODEL").
 	// Returns an empty string if the engine does not support a native model env var.
 	GetModelEnvVarName() string
+}
+
+// LLMProviderResolver is implemented by engines that support selecting
+// different inference providers at runtime (for example engine.model-provider).
+// This interface is intentionally separate from CodingAgentEngine so provider
+// concerns remain decoupled from core engine execution capabilities.
+type LLMProviderResolver interface {
+	// ResolveLLMProvider returns the effective provider for the workflow
+	// (for example "github", "anthropic", or "openai").
+	ResolveLLMProvider(workflowData *WorkflowData) string
 }
 
 // AgentFileProvider is an optional interface implemented by engines that have
@@ -225,6 +259,33 @@ type ConfigRenderer interface {
 	RenderConfig(target *ResolvedEngineTarget) ([]map[string]any, error)
 }
 
+// HarnessProvider is an optional interface implemented by engines that provide a
+// JavaScript harness script to wrap CLI execution with retry and recovery logic.
+// The harness is placed in the setup actions directory and executed via Node.js
+// as a transparent subprocess wrapper around the engine CLI.
+type HarnessProvider interface {
+	// GetHarnessScriptName returns the filename of the JavaScript harness script
+	// (located in the setup actions directory) used to wrap CLI execution.
+	// Returns an empty string if no harness is needed.
+	GetHarnessScriptName() string
+}
+
+// engineRequiresNodeHarness reports whether the engine's execution command wraps
+// the CLI with a harness script launched via node (see nodeRuntimeResolutionCommand
+// in copilot_engine_execution.go). Used by call sites that must ensure node is on
+// PATH before the harness runs — notably the detection job, which does not go
+// through DetectRuntimeRequirements.
+func engineRequiresNodeHarness(engine CodingAgentEngine) bool {
+	if engine == nil {
+		return false
+	}
+	hp, ok := engine.(HarnessProvider)
+	if !ok {
+		return false
+	}
+	return hp.GetHarnessScriptName() != ""
+}
+
 // CodingAgentEngine is a composite interface that combines all focused interfaces
 // This maintains backward compatibility with existing code while allowing more flexibility
 // Implementations can choose to implement only the interfaces they need by embedding BaseEngine
@@ -241,15 +302,12 @@ type CodingAgentEngine interface {
 
 // BaseEngine provides common functionality for agentic engines
 type BaseEngine struct {
-	id                       string
-	displayName              string
-	description              string
-	experimental             bool
-	supportsToolsAllowlist   bool
-	supportsMaxTurns         bool
-	supportsMaxContinuations bool
-	supportsWebSearch        bool
-	llmGatewayPort           int
+	id                      string
+	displayName             string
+	description             string
+	experimental            bool
+	capabilities            EngineCapabilities
+	dedicatedLLMGatewayPort int
 }
 
 func (e *BaseEngine) GetID() string {
@@ -268,24 +326,12 @@ func (e *BaseEngine) IsExperimental() bool {
 	return e.experimental
 }
 
-func (e *BaseEngine) SupportsToolsAllowlist() bool {
-	return e.supportsToolsAllowlist
+func (e *BaseEngine) GetCapabilities() EngineCapabilities {
+	return e.capabilities
 }
 
-func (e *BaseEngine) SupportsMaxTurns() bool {
-	return e.supportsMaxTurns
-}
-
-func (e *BaseEngine) SupportsWebSearch() bool {
-	return e.supportsWebSearch
-}
-
-func (e *BaseEngine) SupportsMaxContinuations() bool {
-	return e.supportsMaxContinuations
-}
-
-func (e *BaseEngine) getLLMGatewayPort() int {
-	return e.llmGatewayPort
+func (e *BaseEngine) getDedicatedLLMGatewayPort() int {
+	return e.dedicatedLLMGatewayPort
 }
 
 // GetDeclaredOutputFiles returns an empty list by default (engines can override)
@@ -310,7 +356,7 @@ func (e *BaseEngine) GetModelEnvVarName() string {
 // Engines can override this to use engine-specific log files
 func (e *BaseEngine) GetLogFileForParsing() string {
 	// Default to agent-stdio.log which contains stdout/stderr
-	return "/tmp/gh-aw/agent-stdio.log"
+	return constants.AgentStdioLogPath
 }
 
 // GetRequiredSecretNames returns an empty list by default
@@ -326,7 +372,10 @@ func (e *BaseEngine) GetSecretValidationStep(workflowData *WorkflowData) GitHubA
 }
 
 // GetFirewallLogsCollectionStep returns an empty slice by default.
-// Engines that need to copy session or firewall state files before secret redaction should override this.
+// Firewall logs are written to a known location (/tmp/gh-aw/sandbox/firewall/logs/)
+// and do not require a separate collection step. The method is still called from
+// compiler_yaml_main_job.go to maintain a consistent interface; engines that need
+// to copy session or firewall state files before secret redaction should override it.
 func (e *BaseEngine) GetFirewallLogsCollectionStep(workflowData *WorkflowData) []GitHubActionStep {
 	return []GitHubActionStep{}
 }
@@ -353,6 +402,13 @@ func (e *BaseEngine) ParseLogMetrics(logContent string, verbose bool) LogMetrics
 // GetLogParserScriptId returns empty string by default (no JavaScript parser)
 // Engines can override this to provide a JavaScript parser for log analysis
 func (e *BaseEngine) GetLogParserScriptId() string {
+	return ""
+}
+
+// GetErrorDetectionScriptId returns empty string by default (no post-execution error detection)
+// Engines can override this to provide a host-runner script that detects errors in the agent
+// stdio log and writes them as GITHUB_OUTPUT values after the AWF container exits.
+func (e *BaseEngine) GetErrorDetectionScriptId() string {
 	return ""
 }
 
@@ -384,6 +440,11 @@ func (e *BaseEngine) RenderConfig(_ *ResolvedEngineTarget) ([]map[string]any, er
 // EngineRegistry manages available agentic engines
 type EngineRegistry struct {
 	engines map[string]CodingAgentEngine
+
+	// Cached results for GetAllAgentManifestFiles and GetAllAgentManifestFolders.
+	// These are computed once on first call and never change after engine registration.
+	cachedManifestFiles   []string
+	cachedManifestFolders []string
 }
 
 var (
@@ -391,7 +452,8 @@ var (
 	registryInitOnce sync.Once
 )
 
-// NewEngineRegistry creates a new engine registry with built-in engines
+// NewEngineRegistry creates a new engine registry with built-in engines.
+// Panics on invalid built-in engine registration.
 func NewEngineRegistry() *EngineRegistry {
 	agenticEngineLog.Print("Creating new engine registry")
 
@@ -400,12 +462,32 @@ func NewEngineRegistry() *EngineRegistry {
 	}
 
 	// Register built-in engines
-	registry.Register(NewClaudeEngine())
-	registry.Register(NewCodexEngine())
-	registry.Register(NewCopilotEngine())
-	registry.Register(NewGeminiEngine())
+	builtins := []CodingAgentEngine{
+		NewClaudeEngine(),
+		NewCodexEngine(),
+		NewCopilotEngine(),
+		NewGeminiEngine(),
+		NewAntigravityEngine(),
+		NewOpenCodeEngine(),
+		NewCrushEngine(),
+		NewPiEngine(),
+	}
+	for _, engine := range builtins {
+		if err := registry.Register(engine); err != nil {
+			panic(fmt.Sprintf("BUG: failed to register built-in engine: %v", err))
+		}
+	}
 
 	agenticEngineLog.Printf("Registered %d engines", len(registry.engines))
+
+	// Pre-compute and cache the manifest file/folder lists now that all engines are
+	// registered. These lists are derived solely from the registered engine set, which
+	// is fixed after construction.  Pre-computing here guarantees thread-safe access:
+	// callers that read the cached slices later see a fully-initialised, immutable
+	// value and never trigger concurrent writes.
+	registry.cachedManifestFolders = registry.computeAllAgentManifestFolders()
+	registry.cachedManifestFiles = registry.computeAllAgentManifestFiles()
+
 	return registry
 }
 
@@ -417,14 +499,16 @@ func GetGlobalEngineRegistry() *EngineRegistry {
 	return globalRegistry
 }
 
-// Register adds an engine to the registry
-func (r *EngineRegistry) Register(engine CodingAgentEngine) {
-	type portProvider interface{ getLLMGatewayPort() int }
-	if p, ok := engine.(portProvider); ok && p.getLLMGatewayPort() < 0 {
-		panic(fmt.Sprintf("engine '%s': llmGatewayPort must be >= 0, got %d", engine.GetID(), p.getLLMGatewayPort()))
+// Register adds an engine to the registry. It returns an error if the engine
+// has an invalid configuration (e.g., dedicatedLLMGatewayPort < 0).
+func (r *EngineRegistry) Register(engine CodingAgentEngine) error {
+	type portProvider interface{ getDedicatedLLMGatewayPort() int }
+	if p, ok := engine.(portProvider); ok && p.getDedicatedLLMGatewayPort() < 0 {
+		return fmt.Errorf("engine '%s': dedicatedLLMGatewayPort must be >= 0, got %d", engine.GetID(), p.getDedicatedLLMGatewayPort())
 	}
 	agenticEngineLog.Printf("Registering engine: id=%s, name=%s", engine.GetID(), engine.GetDisplayName())
 	r.engines[engine.GetID()] = engine
+	return nil
 }
 
 // GetEngine retrieves an engine by ID
@@ -461,6 +545,87 @@ func (r *EngineRegistry) GetDefaultEngine() CodingAgentEngine {
 	return r.engines[string(constants.DefaultEngine)]
 }
 
+// GetAllAgentManifestFolders returns the union of all engines' GetAgentManifestPathPrefixes()
+// with trailing slashes stripped, plus ".agents" as the gh-aw platform agent directory.
+// The returned list is sorted and deduplicated, making the engine implementations the
+// single source of truth for which directories the save/restore scripts protect.
+//
+// When created via NewEngineRegistry the result is pre-computed at construction time
+// so subsequent calls are allocation-free.  Registries created directly (e.g. in tests)
+// fall back to computing on demand.
+func (r *EngineRegistry) GetAllAgentManifestFolders() []string {
+	if r.cachedManifestFolders != nil {
+		return r.cachedManifestFolders
+	}
+	return r.computeAllAgentManifestFolders()
+}
+
+// computeAllAgentManifestFolders computes the manifest folders list from the registered engines.
+// Called once during NewEngineRegistry to populate cachedManifestFolders.
+func (r *EngineRegistry) computeAllAgentManifestFolders() []string {
+	seen := map[string]struct {
+	}{}
+	var result []string
+	for _, engine := range r.engines {
+		provider, ok := engine.(AgentFileProvider)
+		if !ok {
+			continue
+		}
+		for _, prefix := range provider.GetAgentManifestPathPrefixes() {
+			folder := strings.TrimSuffix(prefix, "/")
+			if folder != "" && !setutil.Contains(seen, folder) {
+				seen[folder] = struct {
+				}{}
+				result = append(result, folder)
+			}
+		}
+	}
+	// Always include .agents — the gh-aw platform agent directory.
+	// It is not owned by any specific engine but must always be snapshotted.
+	if !setutil.Contains(seen, ".agents") {
+		result = append(result, ".agents")
+	}
+	sort.Strings(result)
+	return result
+}
+
+// GetAllAgentManifestFiles returns the union of all engines' GetAgentManifestFiles().
+// The returned list is sorted and deduplicated, making the engine implementations the
+// single source of truth for which root-level instruction files the save/restore scripts protect.
+//
+// When created via NewEngineRegistry the result is pre-computed at construction time
+// so subsequent calls are allocation-free.  Registries created directly (e.g. in tests)
+// fall back to computing on demand.
+func (r *EngineRegistry) GetAllAgentManifestFiles() []string {
+	if r.cachedManifestFiles != nil {
+		return r.cachedManifestFiles
+	}
+	return r.computeAllAgentManifestFiles()
+}
+
+// computeAllAgentManifestFiles computes the manifest files list from the registered engines.
+// Called once during NewEngineRegistry to populate cachedManifestFiles.
+func (r *EngineRegistry) computeAllAgentManifestFiles() []string {
+	seen := map[string]struct {
+	}{}
+	var result []string
+	for _, engine := range r.engines {
+		provider, ok := engine.(AgentFileProvider)
+		if !ok {
+			continue
+		}
+		for _, file := range provider.GetAgentManifestFiles() {
+			if !setutil.Contains(seen, file) {
+				seen[file] = struct {
+				}{}
+				result = append(result, file)
+			}
+		}
+	}
+	sort.Strings(result)
+	return result
+}
+
 // GetEngineByPrefix returns an engine that matches the given prefix
 // This is useful for backward compatibility with strings like "codex-experimental"
 func (r *EngineRegistry) GetEngineByPrefix(prefix string) (CodingAgentEngine, error) {
@@ -479,7 +644,16 @@ func (r *EngineRegistry) GetEngineByPrefix(prefix string) (CodingAgentEngine, er
 		agenticEngineLog.Printf("No engine found matching prefix: %s", prefix)
 		return nil, fmt.Errorf("no engine found matching prefix: %s", prefix)
 	}
-	sort.Slice(candidates, func(i, j int) bool { return candidates[i].id < candidates[j].id })
+	slices.SortFunc(candidates, func(a, b engineCandidate) int {
+		switch {
+		case a.id < b.id:
+			return -1
+		case a.id > b.id:
+			return 1
+		default:
+			return 0
+		}
+	})
 	agenticEngineLog.Printf("Found %d engine candidate(s) for prefix %s, using: %s", len(candidates), prefix, candidates[0].id)
 	return candidates[0].engine, nil
 }

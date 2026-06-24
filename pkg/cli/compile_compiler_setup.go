@@ -19,7 +19,7 @@
 //
 // Configuration:
 //   - configureCompilerFlags() - Sets validation, strict mode, trial mode flags
-//   - setupActionMode() - Configures action script inlining mode
+//   - setupActionMode() - Configures how gh-aw action scripts are referenced (--action-mode / --action-tag / --gh-aw-ref)
 //   - setupRepositoryContext() - Sets repository slug for schedule scattering
 //
 // These functions abstract compiler setup, allowing the main compile
@@ -35,6 +35,7 @@ import (
 	"strings"
 
 	"github.com/github/gh-aw/pkg/console"
+	"github.com/github/gh-aw/pkg/constants"
 	"github.com/github/gh-aw/pkg/logger"
 	"github.com/github/gh-aw/pkg/workflow"
 )
@@ -70,7 +71,7 @@ func resetActionPinsFile() error {
 	data = append(data, '\n')
 
 	// Write the file
-	if err := os.WriteFile(actionPinsPath, data, 0644); err != nil {
+	if err := os.WriteFile(actionPinsPath, data, constants.FilePermPublic); err != nil {
 		return fmt.Errorf("failed to write action_pins.json: %w", err)
 	}
 
@@ -134,6 +135,8 @@ func configureCompilerFlags(compiler *workflow.Compiler, config CompileConfig) {
 
 	// Set strict mode if specified
 	compiler.SetStrictMode(config.Strict)
+	compiler.SetAllowActionRefs(config.AllowActionRefs)
+	compiler.SetForceStaged(config.Staged)
 
 	// Set trial mode if specified
 	if config.TrialMode {
@@ -142,6 +145,12 @@ func configureCompilerFlags(compiler *workflow.Compiler, config CompileConfig) {
 		if config.TrialLogicalRepoSlug != "" {
 			compiler.SetTrialLogicalRepoSlug(config.TrialLogicalRepoSlug)
 		}
+	}
+
+	// Replace the agentic step with a deterministic samples replay driver when requested (hidden feature).
+	if config.UseSamples {
+		compileCompilerSetupLog.Print("Enabling --use-samples: agentic step will be replaced by a deterministic replay driver")
+		compiler.SetUseSamples(true)
 	}
 
 	// Set refresh stop time flag
@@ -155,16 +164,51 @@ func configureCompilerFlags(compiler *workflow.Compiler, config CompileConfig) {
 	if config.ForceRefreshActionPins {
 		compileCompilerSetupLog.Print("Force refresh action pins enabled: will clear cache and resolve all actions from GitHub API")
 	}
+
+	// Set safe update flag: when set via CLI it disables/skips safe update enforcement
+	// regardless of the workflow's strict mode setting.
+	compiler.SetApprove(config.Approve)
+	if config.Approve {
+		compileCompilerSetupLog.Print("Safe update changes approved via --approve flag: skipping safe update enforcement for new restricted secrets or unapproved action additions/removals")
+	}
+
+	// Set require docker flag: when set, container image validation fails instead of
+	// silently skipping when Docker is not available.
+	compiler.SetRequireDocker(config.ValidateImages)
+	if config.ValidateImages {
+		compileCompilerSetupLog.Print("Container image validation requires Docker (--validate-images flag)")
+	}
+
+	// Set GHES compatibility mode when the --ghes flag is passed.
+	// When enabled, the compiler emits v3.x artifact action pins for GHES compatibility.
+	compiler.SetGHESCompat(config.GHESCompat)
+	if config.GHESCompat {
+		compileCompilerSetupLog.Print("GHES compatibility mode enabled via --ghes flag: artifact actions will use v3.x pins")
+	}
+
+	// Load pre-cached manifests from file (written by MCP server at startup).
+	// These take precedence over git HEAD / filesystem reads for safe update enforcement.
+	if config.PriorManifestFile != "" {
+		if err := loadPriorManifestFile(compiler, config.PriorManifestFile); err != nil {
+			compileCompilerSetupLog.Printf("Failed to load prior manifest file %s: %v (safe update will fall back to git HEAD / filesystem)", config.PriorManifestFile, err)
+		}
+	}
 }
 
-// setupActionMode configures the action script inlining mode
+// setupActionMode configures how gh-aw action scripts are referenced in compiled workflows.
+// Priority order (after --gh-aw-ref resolution):
+//   - actionTag != ""                  → pin to that SHA/tag; use ActionModeRelease unless actionMode is explicitly "action"
+//   - actionTag == "" && actionMode != "" → honour the explicit mode
+//   - neither set                      → auto-detect from the binary build type via DetectActionMode
 func setupActionMode(compiler *workflow.Compiler, actionMode string, actionTag string) {
 	compileCompilerSetupLog.Printf("Setting up action mode: %s, actionTag: %s", actionMode, actionTag)
 
-	// If actionTag is specified, it pins the version used in action/release references.
-	// When --action-mode action is explicitly set alongside --action-tag, honour the explicit
-	// action mode so that the external actions repo (--actions-repo) is also respected.
-	// Without an explicit action mode, --action-tag still defaults to release mode (original behaviour).
+	// --action-tag pins the version used in action/release references.
+	// When --action-mode action is also explicitly set, honour it so that the
+	// external actions repo (--actions-repo) is respected too.
+	// Otherwise --action-tag implies release mode.
+	// Note: --gh-aw-ref is mutually exclusive with both flags and resolves to a
+	// full SHA before calling this function, so there is no double-set risk here.
 	if actionTag != "" {
 		compiler.SetActionTag(actionTag)
 		if actionMode == string(workflow.ActionModeAction) {
@@ -172,7 +216,7 @@ func setupActionMode(compiler *workflow.Compiler, actionMode string, actionTag s
 			compiler.SetActionMode(workflow.ActionModeAction)
 			compileCompilerSetupLog.Printf("Action mode set to: action with tag/SHA: %s", actionTag)
 		} else {
-			compileCompilerSetupLog.Printf("--action-tag specified (%s), overriding to release mode", actionTag)
+			compileCompilerSetupLog.Printf("--action-tag specified (%s), defaulting to release mode", actionTag)
 			compiler.SetActionMode(workflow.ActionModeRelease)
 			compileCompilerSetupLog.Printf("Action mode set to: release with tag/SHA: %s", actionTag)
 		}
@@ -211,17 +255,53 @@ func setupRepositoryContext(compiler *workflow.Compiler, config CompileConfig) {
 			))
 		} else {
 			compiler.SetRepositorySlug(config.ScheduleSeed)
+			compiler.LockRepositorySlug()
 			compileCompilerSetupLog.Printf("Repository slug overridden via --schedule-seed: %s", config.ScheduleSeed)
 			return
 		}
 	}
 
 	// Set repository slug for schedule scattering
-	repoSlug := getRepositorySlugFromRemote()
+	repoSlug := getRepositorySlugFromRemotePreferringUpstream()
 	if repoSlug != "" {
 		compiler.SetRepositorySlug(repoSlug)
 		compileCompilerSetupLog.Printf("Repository slug set: %s", repoSlug)
 	} else {
 		compileCompilerSetupLog.Print("No repository slug found")
 	}
+}
+
+// loadPriorManifestFile reads a JSON file containing pre-cached manifests and
+// registers each entry with the compiler.  The file must contain a JSON object
+// mapping lock-file paths to serialised GHAWManifest objects, as written by
+// writePriorManifestFile in the MCP server startup path.
+func loadPriorManifestFile(compiler *workflow.Compiler, filePath string) error {
+	data, err := os.ReadFile(filePath)
+	if err != nil {
+		return fmt.Errorf("read prior manifest file: %w", err)
+	}
+
+	var raw map[string]*json.RawMessage
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return fmt.Errorf("unmarshal prior manifest file: %w", err)
+	}
+
+	manifests := make(map[string]*workflow.GHAWManifest, len(raw))
+	for lockFile, msg := range raw {
+		if msg == nil {
+			// nil entry means "treat as empty manifest" (new workflow with no prior lock file)
+			manifests[lockFile] = nil
+			continue
+		}
+		var m workflow.GHAWManifest
+		if err := json.Unmarshal(*msg, &m); err != nil {
+			compileCompilerSetupLog.Printf("Skipping malformed manifest for %s: %v", lockFile, err)
+			continue
+		}
+		manifests[lockFile] = &m
+	}
+
+	compiler.SetPriorManifests(manifests)
+	compileCompilerSetupLog.Printf("Loaded %d pre-cached manifest(s) from %s", len(manifests), filePath)
+	return nil
 }

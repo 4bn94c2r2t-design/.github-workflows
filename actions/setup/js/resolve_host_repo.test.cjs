@@ -1,238 +1,183 @@
 // @ts-check
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
+import { main, parseDispatchRef } from "./resolve_host_repo.cjs";
 
-// Mock the global objects that GitHub Actions provides
-const mockCore = {
-  info: vi.fn(),
-  warning: vi.fn(),
-  error: vi.fn(),
-  setFailed: vi.fn(),
-  setOutput: vi.fn(),
-  summary: {
-    addRaw: vi.fn().mockReturnThis(),
-    write: vi.fn().mockResolvedValue(undefined),
-  },
-};
+describe("parseDispatchRef", () => {
+  it("parses refs/heads/main from a standard workflow_ref", () => {
+    expect(parseDispatchRef("owner/repo/.github/workflows/file.yml@refs/heads/main")).toBe("refs/heads/main");
+  });
 
-// Set up global mocks before importing the module
-global.core = mockCore;
+  it("parses refs/tags/v1.2.3 from a tag-triggered workflow_ref", () => {
+    expect(parseDispatchRef("owner/repo/.github/workflows/file.yml@refs/tags/v1.2.3")).toBe("refs/tags/v1.2.3");
+  });
 
-describe("resolve_host_repo.cjs", () => {
-  let main;
+  it("parses refs/heads/feature/my-branch from a nested branch name", () => {
+    expect(parseDispatchRef("org/repo/.github/workflows/ci.yml@refs/heads/feature/my-branch")).toBe("refs/heads/feature/my-branch");
+  });
 
-  beforeEach(async () => {
-    vi.clearAllMocks();
-    mockCore.summary.addRaw.mockReturnThis();
-    mockCore.summary.write.mockResolvedValue(undefined);
+  it("returns empty string when JOB_WORKFLOW_REF is empty", () => {
+    expect(parseDispatchRef("")).toBe("");
+  });
 
-    const module = await import("./resolve_host_repo.cjs");
-    main = module.main;
+  it("returns empty string when JOB_WORKFLOW_REF has no '@' separator", () => {
+    expect(parseDispatchRef("owner/repo/.github/workflows/file.yml")).toBe("");
+  });
+
+  it("returns empty string when JOB_WORKFLOW_REF ends with a 40-hex commit SHA", () => {
+    // workflow_call can reference a workflow by commit SHA, but createWorkflowDispatch
+    // rejects SHAs — parseDispatchRef must return "" to prevent dispatch failures.
+    const sha = "abc123def456abc123def456abc123def456abc1";
+    expect(parseDispatchRef(`owner/repo/.github/workflows/file.yml@${sha}`)).toBe("");
+  });
+
+  it("uses lastIndexOf so an '@' in the workflow path does not mis-parse the ref", () => {
+    // Pathological but valid: if the path segment contained '@', lastIndexOf ensures
+    // we capture the ref portion after the final '@'.
+    expect(parseDispatchRef("owner/repo@org/.github/workflows/file.yml@refs/heads/main")).toBe("refs/heads/main");
+  });
+
+  it("does not return a SHA-like value for a tag ref", () => {
+    const result = parseDispatchRef("owner/repo/.github/workflows/file.yml@refs/tags/v2.0.0");
+    expect(result).toBe("refs/tags/v2.0.0");
+    // Must not look like a SHA (40 hex chars)
+    expect(result).not.toMatch(/^[0-9a-f]{40}$/);
+  });
+});
+
+describe("resolve_host_repo main", () => {
+  let outputs;
+  let warnings;
+  let infos;
+  let originalEnv;
+
+  beforeEach(() => {
+    outputs = {};
+    warnings = [];
+    infos = [];
+
+    global.core = {
+      info: vi.fn(msg => infos.push(msg)),
+      warning: vi.fn(msg => warnings.push(msg)),
+      error: vi.fn(),
+      setOutput: vi.fn((key, value) => {
+        outputs[key] = value;
+      }),
+    };
+
+    originalEnv = {
+      JOB_WORKFLOW_REPOSITORY: process.env.JOB_WORKFLOW_REPOSITORY,
+      JOB_WORKFLOW_SHA: process.env.JOB_WORKFLOW_SHA,
+      JOB_WORKFLOW_REF: process.env.JOB_WORKFLOW_REF,
+      JOB_WORKFLOW_FILE_PATH: process.env.JOB_WORKFLOW_FILE_PATH,
+      GITHUB_REPOSITORY: process.env.GITHUB_REPOSITORY,
+    };
   });
 
   afterEach(() => {
-    delete process.env.GITHUB_WORKFLOW_REF;
-    delete process.env.GITHUB_REPOSITORY;
-    delete process.env.GITHUB_REF;
+    for (const [key, value] of Object.entries(originalEnv)) {
+      if (value === undefined) {
+        delete process.env[key];
+      } else {
+        process.env[key] = value;
+      }
+    }
   });
 
-  it("should output the platform repo when invoked cross-repo", async () => {
-    process.env.GITHUB_WORKFLOW_REF = "my-org/platform-repo/.github/workflows/gateway.lock.yml@refs/heads/main";
-    process.env.GITHUB_REPOSITORY = "my-org/app-repo";
+  it("emits target_checkout_ref as the commit SHA from JOB_WORKFLOW_SHA", async () => {
+    process.env.JOB_WORKFLOW_REPOSITORY = "owner/platform-repo";
+    process.env.JOB_WORKFLOW_SHA = "abc123def456abc123def456abc123def456abc1";
+    process.env.JOB_WORKFLOW_REF = "owner/platform-repo/.github/workflows/orchestrator.yml@refs/heads/main";
+    process.env.GITHUB_REPOSITORY = "owner/platform-repo";
 
     await main();
 
-    expect(mockCore.setOutput).toHaveBeenCalledWith("target_repo", "my-org/platform-repo");
+    expect(outputs["target_checkout_ref"]).toBe("abc123def456abc123def456abc123def456abc1");
   });
 
-  it("should log a cross-repo detection message and write step summary", async () => {
-    process.env.GITHUB_WORKFLOW_REF = "my-org/platform-repo/.github/workflows/gateway.lock.yml@refs/heads/main";
-    process.env.GITHUB_REPOSITORY = "my-org/app-repo";
+  it("emits target_ref as the dispatch-compatible branch ref from JOB_WORKFLOW_REF", async () => {
+    process.env.JOB_WORKFLOW_REPOSITORY = "owner/platform-repo";
+    process.env.JOB_WORKFLOW_SHA = "abc123def456abc123def456abc123def456abc1";
+    process.env.JOB_WORKFLOW_REF = "owner/platform-repo/.github/workflows/orchestrator.yml@refs/heads/main";
+    process.env.GITHUB_REPOSITORY = "owner/platform-repo";
 
     await main();
 
-    expect(mockCore.info).toHaveBeenCalledWith(expect.stringContaining("Cross-repo invocation detected"));
-    expect(mockCore.summary.addRaw).toHaveBeenCalled();
-    expect(mockCore.summary.write).toHaveBeenCalled();
+    expect(outputs["target_ref"]).toBe("refs/heads/main");
   });
 
-  it("should output the current repo when same-repo invocation", async () => {
-    process.env.GITHUB_WORKFLOW_REF = "my-org/platform-repo/.github/workflows/gateway.lock.yml@refs/heads/main";
-    process.env.GITHUB_REPOSITORY = "my-org/platform-repo";
+  it("emits a tag as target_ref when workflow_ref contains a tag", async () => {
+    process.env.JOB_WORKFLOW_REPOSITORY = "owner/platform-repo";
+    process.env.JOB_WORKFLOW_SHA = "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef";
+    process.env.JOB_WORKFLOW_REF = "owner/platform-repo/.github/workflows/release.yml@refs/tags/v1.2.3";
+    process.env.GITHUB_REPOSITORY = "owner/platform-repo";
 
     await main();
 
-    expect(mockCore.setOutput).toHaveBeenCalledWith("target_repo", "my-org/platform-repo");
-    expect(mockCore.info).toHaveBeenCalledWith(expect.stringContaining("Same-repo invocation"));
+    expect(outputs["target_ref"]).toBe("refs/tags/v1.2.3");
   });
 
-  it("should not write step summary for same-repo invocations", async () => {
-    process.env.GITHUB_WORKFLOW_REF = "my-org/platform-repo/.github/workflows/gateway.lock.yml@refs/heads/main";
-    process.env.GITHUB_REPOSITORY = "my-org/platform-repo";
+  it("target_ref is never a SHA when JOB_WORKFLOW_REF is provided", async () => {
+    const sha = "abc123def456abc123def456abc123def456abc1";
+    process.env.JOB_WORKFLOW_REPOSITORY = "owner/platform-repo";
+    process.env.JOB_WORKFLOW_SHA = sha;
+    process.env.JOB_WORKFLOW_REF = "owner/platform-repo/.github/workflows/file.yml@refs/heads/main";
+    process.env.GITHUB_REPOSITORY = "owner/platform-repo";
 
     await main();
 
-    expect(mockCore.summary.write).not.toHaveBeenCalled();
+    expect(outputs["target_ref"]).not.toBe(sha);
+    expect(outputs["target_ref"]).toBe("refs/heads/main");
   });
 
-  it("should fall back to GITHUB_REPOSITORY when GITHUB_WORKFLOW_REF is empty", async () => {
-    process.env.GITHUB_WORKFLOW_REF = "";
-    process.env.GITHUB_REPOSITORY = "my-org/fallback-repo";
+  it("emits target_ref as empty string and warns when JOB_WORKFLOW_REF is missing", async () => {
+    process.env.JOB_WORKFLOW_REPOSITORY = "owner/platform-repo";
+    process.env.JOB_WORKFLOW_SHA = "abc123def456abc123def456abc123def456abc1";
+    delete process.env.JOB_WORKFLOW_REF;
+    process.env.GITHUB_REPOSITORY = "owner/platform-repo";
 
     await main();
 
-    expect(mockCore.setOutput).toHaveBeenCalledWith("target_repo", "my-org/fallback-repo");
+    expect(outputs["target_ref"]).toBe("");
+    expect(warnings.length).toBeGreaterThan(0);
+    expect(warnings[0]).toContain("Could not parse");
   });
 
-  it("should fall back to GITHUB_REPOSITORY when GITHUB_WORKFLOW_REF has unexpected format", async () => {
-    process.env.GITHUB_WORKFLOW_REF = "not-a-valid-ref";
-    process.env.GITHUB_REPOSITORY = "my-org/fallback-repo";
+  it("emits target_ref as empty string and warns when JOB_WORKFLOW_REF has no '@' separator", async () => {
+    process.env.JOB_WORKFLOW_REPOSITORY = "owner/platform-repo";
+    process.env.JOB_WORKFLOW_SHA = "abc123def456abc123def456abc123def456abc1";
+    process.env.JOB_WORKFLOW_REF = "owner/platform-repo/.github/workflows/file.yml";
+    process.env.GITHUB_REPOSITORY = "owner/platform-repo";
 
     await main();
 
-    expect(mockCore.setOutput).toHaveBeenCalledWith("target_repo", "my-org/fallback-repo");
+    expect(outputs["target_ref"]).toBe("");
+    expect(warnings.length).toBeGreaterThan(0);
   });
 
-  it("should handle event-driven relay (issue_comment) that calls a cross-repo workflow", async () => {
-    // This is the exact scenario from the bug report:
-    // An issue_comment event in app-repo triggers a relay that calls the platform workflow.
-    // GITHUB_WORKFLOW_REF reflects the platform workflow, GITHUB_REPOSITORY is the caller.
-    process.env.GITHUB_WORKFLOW_REF = "my-org/platform-repo/.github/workflows/my-workflow.lock.yml@main";
-    process.env.GITHUB_REPOSITORY = "my-org/app-repo";
+  it("emits target_ref as empty string and warns when JOB_WORKFLOW_REF ends with a commit SHA", async () => {
+    // workflow_call can pin to a SHA; createWorkflowDispatch cannot accept a SHA as ref.
+    const sha = "abc123def456abc123def456abc123def456abc1";
+    process.env.JOB_WORKFLOW_REPOSITORY = "owner/platform-repo";
+    process.env.JOB_WORKFLOW_SHA = sha;
+    process.env.JOB_WORKFLOW_REF = `owner/platform-repo/.github/workflows/file.yml@${sha}`;
+    process.env.GITHUB_REPOSITORY = "owner/platform-repo";
 
     await main();
 
-    expect(mockCore.setOutput).toHaveBeenCalledWith("target_repo", "my-org/platform-repo");
-    expect(mockCore.info).toHaveBeenCalledWith(expect.stringContaining("Cross-repo invocation detected"));
+    expect(outputs["target_ref"]).toBe("");
+    expect(warnings.length).toBeGreaterThan(0);
+    expect(outputs["target_checkout_ref"]).toBe(sha);
   });
 
-  it("should fall back to empty string when GITHUB_REPOSITORY is also undefined", async () => {
-    process.env.GITHUB_WORKFLOW_REF = "my-org/platform-repo/.github/workflows/gateway.lock.yml@refs/heads/main";
-    delete process.env.GITHUB_REPOSITORY;
+  it("emits target_repo and target_repo_name correctly", async () => {
+    process.env.JOB_WORKFLOW_REPOSITORY = "my-org/my-platform";
+    process.env.JOB_WORKFLOW_SHA = "abc123def456abc123def456abc123def456abc1";
+    process.env.JOB_WORKFLOW_REF = "my-org/my-platform/.github/workflows/file.yml@refs/heads/main";
+    process.env.GITHUB_REPOSITORY = "my-org/my-caller";
 
     await main();
 
-    // workflowRepo parsed from GITHUB_WORKFLOW_REF is "my-org/platform-repo"
-    // currentRepo is "" since env var is deleted
-    // targetRepo = workflowRepo || currentRepo = "my-org/platform-repo"
-    expect(mockCore.setOutput).toHaveBeenCalledWith("target_repo", "my-org/platform-repo");
-  });
-
-  it("should log GITHUB_WORKFLOW_REF and GITHUB_REPOSITORY", async () => {
-    process.env.GITHUB_WORKFLOW_REF = "my-org/platform-repo/.github/workflows/gateway.lock.yml@refs/heads/main";
-    process.env.GITHUB_REPOSITORY = "my-org/app-repo";
-
-    await main();
-
-    expect(mockCore.info).toHaveBeenCalledWith(expect.stringContaining("GITHUB_WORKFLOW_REF:"));
-    expect(mockCore.info).toHaveBeenCalledWith(expect.stringContaining("GITHUB_REPOSITORY:"));
-  });
-
-  it("should output target_ref extracted from GITHUB_WORKFLOW_REF", async () => {
-    process.env.GITHUB_WORKFLOW_REF = "my-org/platform-repo/.github/workflows/gateway.lock.yml@refs/heads/feature-branch";
-    process.env.GITHUB_REPOSITORY = "my-org/app-repo";
-
-    await main();
-
-    expect(mockCore.setOutput).toHaveBeenCalledWith("target_ref", "refs/heads/feature-branch");
-  });
-
-  it("should output target_ref for a short branch ref (not refs/heads/...)", async () => {
-    process.env.GITHUB_WORKFLOW_REF = "my-org/platform-repo/.github/workflows/gateway.lock.yml@main";
-    process.env.GITHUB_REPOSITORY = "my-org/app-repo";
-
-    await main();
-
-    expect(mockCore.setOutput).toHaveBeenCalledWith("target_ref", "main");
-  });
-
-  it("should output target_ref for a feature branch in a caller-hosted relay", async () => {
-    // This is the exact scenario from the bug report:
-    // relay is pinned to @feature-branch, activation should check out feature-branch
-    process.env.GITHUB_WORKFLOW_REF = "my-org/platform-repo/.github/workflows/platform-gateway.lock.yml@refs/heads/my-feature";
-    process.env.GITHUB_REPOSITORY = "my-org/app-repo";
-
-    await main();
-
-    expect(mockCore.setOutput).toHaveBeenCalledWith("target_repo", "my-org/platform-repo");
-    expect(mockCore.setOutput).toHaveBeenCalledWith("target_ref", "refs/heads/my-feature");
-  });
-
-  it("should output empty target_ref when GITHUB_WORKFLOW_REF has no @ segment (no GITHUB_REF fallback)", async () => {
-    // When GITHUB_WORKFLOW_REF has no '@', we cannot determine the callee ref.
-    // We intentionally do NOT fall back to GITHUB_REF because in cross-repo scenarios
-    // GITHUB_REF is the caller's ref, not the callee's. Empty string tells actions/checkout
-    // to use the repository's default branch.
-    process.env.GITHUB_WORKFLOW_REF = "not-a-valid-ref";
-    process.env.GITHUB_REF = "refs/heads/fallback-branch";
-    process.env.GITHUB_REPOSITORY = "my-org/fallback-repo";
-
-    await main();
-
-    expect(mockCore.setOutput).toHaveBeenCalledWith("target_ref", "");
-  });
-
-  it("should output empty target_ref when GITHUB_WORKFLOW_REF is empty", async () => {
-    process.env.GITHUB_WORKFLOW_REF = "";
-    delete process.env.GITHUB_REF;
-    process.env.GITHUB_REPOSITORY = "my-org/fallback-repo";
-
-    await main();
-
-    expect(mockCore.setOutput).toHaveBeenCalledWith("target_ref", "");
-  });
-
-  it("should output target_ref for a tag ref", async () => {
-    process.env.GITHUB_WORKFLOW_REF = "my-org/platform-repo/.github/workflows/gateway.lock.yml@refs/tags/v1.0.0";
-    process.env.GITHUB_REPOSITORY = "my-org/app-repo";
-
-    await main();
-
-    expect(mockCore.setOutput).toHaveBeenCalledWith("target_ref", "refs/tags/v1.0.0");
-  });
-
-  it("should output target_ref for a commit SHA", async () => {
-    process.env.GITHUB_WORKFLOW_REF = "my-org/platform-repo/.github/workflows/gateway.lock.yml@abc123def456";
-    process.env.GITHUB_REPOSITORY = "my-org/app-repo";
-
-    await main();
-
-    expect(mockCore.setOutput).toHaveBeenCalledWith("target_ref", "abc123def456");
-  });
-
-  it("should output target_repo_name when invoked cross-repo", async () => {
-    process.env.GITHUB_WORKFLOW_REF = "my-org/platform-repo/.github/workflows/gateway.lock.yml@refs/heads/main";
-    process.env.GITHUB_REPOSITORY = "my-org/app-repo";
-
-    await main();
-
-    expect(mockCore.setOutput).toHaveBeenCalledWith("target_repo_name", "platform-repo");
-  });
-
-  it("should output target_repo_name when same-repo invocation", async () => {
-    process.env.GITHUB_WORKFLOW_REF = "my-org/platform-repo/.github/workflows/gateway.lock.yml@refs/heads/main";
-    process.env.GITHUB_REPOSITORY = "my-org/platform-repo";
-
-    await main();
-
-    expect(mockCore.setOutput).toHaveBeenCalledWith("target_repo_name", "platform-repo");
-  });
-
-  it("should output target_repo_name without owner prefix when falling back to GITHUB_REPOSITORY", async () => {
-    process.env.GITHUB_WORKFLOW_REF = "";
-    process.env.GITHUB_REPOSITORY = "my-org/fallback-repo";
-
-    await main();
-
-    expect(mockCore.setOutput).toHaveBeenCalledWith("target_repo_name", "fallback-repo");
-  });
-
-  it("should include target_ref in step summary for cross-repo invocations", async () => {
-    process.env.GITHUB_WORKFLOW_REF = "my-org/platform-repo/.github/workflows/gateway.lock.yml@refs/heads/feature-branch";
-    process.env.GITHUB_REPOSITORY = "my-org/app-repo";
-
-    await main();
-
-    expect(mockCore.summary.addRaw).toHaveBeenCalledWith(expect.stringContaining("refs/heads/feature-branch"));
-    expect(mockCore.summary.write).toHaveBeenCalled();
+    expect(outputs["target_repo"]).toBe("my-org/my-platform");
+    expect(outputs["target_repo_name"]).toBe("my-platform");
   });
 });

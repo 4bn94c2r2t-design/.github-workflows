@@ -8,6 +8,7 @@ import (
 
 	"github.com/github/gh-aw/pkg/logger"
 	"github.com/github/gh-aw/pkg/parser"
+	"github.com/github/gh-aw/pkg/setutil"
 	"github.com/github/gh-aw/pkg/workflow"
 )
 
@@ -230,55 +231,22 @@ func (g *DependencyGraph) extractImportsFromFrontmatter(workflowPath string, fro
 
 // resolveImportPath resolves an import path to an absolute file path
 func (g *DependencyGraph) resolveImportPath(importPath string, baseDir string) string {
-	// Handle section references (file.md#Section) - strip the section part
-	if strings.Contains(importPath, "#") {
-		parts := strings.SplitN(importPath, "#", 2)
-		importPath = parts[0]
-	}
-
-	// Try to resolve as relative path first
-	if !filepath.IsAbs(importPath) {
-		absPath := filepath.Join(baseDir, importPath)
-		if _, err := os.Stat(absPath); err == nil {
-			depGraphLog.Printf("Resolved import %s to %s", importPath, absPath)
-			return absPath
-		}
-	}
-
-	// If that fails, try resolving with parser's cache-aware resolution
-	// Note: We create a minimal cache here just for resolution
-	importCache := parser.NewImportCache(g.findGitRoot())
-	fullPath, err := parser.ResolveIncludePath(importPath, baseDir, importCache)
+	gitRoot, err := findGitRootForPath(g.workflowsDir)
 	if err != nil {
-		depGraphLog.Printf("Failed to resolve import path %s: %v", importPath, err)
-		return ""
+		depGraphLog.Printf("Failed to find git root, using fallback: %v", err)
+		gitRoot = g.workflowsDir
 	}
-
-	depGraphLog.Printf("Resolved import %s to %s", importPath, fullPath)
+	fullPath := resolveImportPath(importPath, baseDir, importPathResolverOpts{
+		StripSectionRef:   true,
+		UseParserFallback: true,
+		ParserGitRoot:     gitRoot,
+	})
+	if fullPath != "" {
+		depGraphLog.Printf("Resolved import %s to %s", importPath, fullPath)
+	} else {
+		depGraphLog.Printf("Failed to resolve import path %s", importPath)
+	}
 	return fullPath
-}
-
-// findGitRoot finds the git repository root
-func (g *DependencyGraph) findGitRoot() string {
-	depGraphLog.Printf("Finding git root starting from: %s", g.workflowsDir)
-	// Start from workflows directory and walk up
-	dir := g.workflowsDir
-	for {
-		gitDir := filepath.Join(dir, ".git")
-		if _, err := os.Stat(gitDir); err == nil {
-			depGraphLog.Printf("Found git root at: %s", dir)
-			return dir
-		}
-		parent := filepath.Dir(dir)
-		if parent == dir {
-			// Reached filesystem root
-			depGraphLog.Printf("Reached filesystem root, no .git directory found")
-			break
-		}
-		dir = parent
-	}
-	depGraphLog.Printf("Using fallback git root: %s", g.workflowsDir)
-	return g.workflowsDir // Fallback to workflows dir
 }
 
 // GetAffectedWorkflows returns the list of workflows that need to be recompiled
@@ -314,12 +282,14 @@ func (g *DependencyGraph) GetAffectedWorkflows(modifiedPath string) []string {
 
 // findAffectedTopLevelWorkflows finds all top-level workflows that depend on the given file
 func (g *DependencyGraph) findAffectedTopLevelWorkflows(filePath string) []string {
-	visited := make(map[string]bool)
+	visited := make(map[string]struct {
+	})
 	var topLevelWorkflows []string
 
 	// BFS to find all workflows that import this file
 	queue := []string{filePath}
-	visited[filePath] = true
+	visited[filePath] = struct {
+	}{}
 
 	for len(queue) > 0 {
 		current := queue[0]
@@ -328,10 +298,11 @@ func (g *DependencyGraph) findAffectedTopLevelWorkflows(filePath string) []strin
 		// Get all workflows that import this file
 		importers := g.reverseImports[current]
 		for _, importer := range importers {
-			if visited[importer] {
+			if setutil.Contains(visited, importer) {
 				continue
 			}
-			visited[importer] = true
+			visited[importer] = struct {
+			}{}
 
 			node := g.nodes[importer]
 			if node != nil && node.IsTopLevel {

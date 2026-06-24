@@ -1,10 +1,8 @@
 package parser
 
 import (
-	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -13,22 +11,21 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/github/gh-aw/pkg/jsonutil"
 	"github.com/github/gh-aw/pkg/logger"
+	"github.com/github/gh-aw/pkg/setutil"
+	"github.com/github/gh-aw/pkg/typeutil"
 )
 
 var frontmatterHashLog = logger.New("parser:frontmatter_hash")
 
+// templateExpressionRegex matches ${{ ... }} expressions (pre-compiled for performance)
+var templateExpressionRegex = regexp.MustCompile(`\$\{\{(.*?)\}\}`)
+
 // parseBoolFromFrontmatter extracts a boolean value from a frontmatter map.
 // Returns false if the key is absent, the map is nil, or the value is not a bool.
 func parseBoolFromFrontmatter(m map[string]any, key string) bool {
-	if m == nil {
-		return false
-	}
-	if v, ok := m[key]; ok {
-		b, _ := v.(bool)
-		return b
-	}
-	return false
+	return typeutil.ParseBool(m, key)
 }
 
 // FileReader is a function type that reads file content
@@ -38,91 +35,107 @@ type FileReader func(filePath string) ([]byte, error)
 // DefaultFileReader reads files from disk using os.ReadFile
 var DefaultFileReader FileReader = os.ReadFile
 
+const maxFrontmatterHashInputBytes = 1 << 20
+
 // marshalJSONWithoutHTMLEscape marshals a value to JSON without HTML escaping
 // This matches JavaScript's JSON.stringify behavior
 func marshalJSONWithoutHTMLEscape(v any) (string, error) {
-	var buf bytes.Buffer
-	enc := json.NewEncoder(&buf)
-	enc.SetEscapeHTML(false)
-	if err := enc.Encode(v); err != nil {
-		return "", err
-	}
-	// Remove the trailing newline that Encoder adds
-	result := buf.String()
-	return strings.TrimSuffix(result, "\n"), nil
+	return jsonutil.MarshalCompactNoHTMLEscape(v)
 }
 
 // marshalSorted recursively marshals data with sorted keys
 func marshalSorted(data any) string {
 	switch v := data.(type) {
 	case map[string]any:
-		if len(v) == 0 {
-			return "{}"
-		}
-
-		// Sort keys
-		keys := make([]string, 0, len(v))
-		for key := range v {
-			keys = append(keys, key)
-		}
-		sort.Strings(keys)
-
-		// Build JSON string with sorted keys
-		var result strings.Builder
-		result.WriteString("{")
-		for i, key := range keys {
-			if i > 0 {
-				result.WriteString(",")
-			}
-			// Marshal the key without HTML escaping
-			keyJSON, err := marshalJSONWithoutHTMLEscape(key)
-			if err != nil {
-				frontmatterHashLog.Printf("Warning: failed to marshal key %s: %v", key, err)
-				continue
-			}
-			result.WriteString(keyJSON)
-			result.WriteString(":")
-			// Marshal the value recursively
-			result.WriteString(marshalSorted(v[key]))
-		}
-		result.WriteString("}")
-		return result.String()
+		return marshalSortedMap(v)
 
 	case []any:
-		if len(v) == 0 {
-			return "[]"
-		}
-
-		var result strings.Builder
-		result.WriteString("[")
-		for i, elem := range v {
-			if i > 0 {
-				result.WriteString(",")
-			}
-			result.WriteString(marshalSorted(elem))
-		}
-		result.WriteString("]")
-		return result.String()
+		return marshalSortedSlice(v)
 
 	case string, int, int64, float64, bool, nil:
-		// Use JSON marshaling without HTML escaping to match JavaScript behavior
-		jsonStr, err := marshalJSONWithoutHTMLEscape(v)
-		if err != nil {
-			// This should rarely happen for primitives, but log it for debugging
-			frontmatterHashLog.Printf("Warning: failed to marshal primitive value: %v", err)
-			return "null"
-		}
-		return jsonStr
+		return marshalSortedValue(v, "primitive value")
 
 	default:
-		// Fallback to JSON marshaling without HTML escaping
-		jsonStr, err := marshalJSONWithoutHTMLEscape(v)
-		if err != nil {
-			frontmatterHashLog.Printf("Warning: failed to marshal value of type %T: %v", v, err)
-			return "null"
-		}
-		return jsonStr
+		return marshalSortedValue(v, fmt.Sprintf("value of type %T", v))
 	}
+}
+
+func marshalSortedMap(v map[string]any) string {
+	if len(v) == 0 {
+		return "{}"
+	}
+
+	keys := make([]string, 0, len(v))
+	for key := range v {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+
+	var result strings.Builder
+	result.WriteString("{")
+	for i, key := range keys {
+		if i > 0 {
+			result.WriteString(",")
+		}
+		keyJSON, err := marshalJSONWithoutHTMLEscape(key)
+		if err != nil {
+			frontmatterHashLog.Printf("Warning: failed to marshal key %s: %v", key, err)
+			continue
+		}
+		result.WriteString(keyJSON)
+		result.WriteString(":")
+		result.WriteString(marshalSorted(v[key]))
+	}
+	result.WriteString("}")
+	return result.String()
+}
+
+func marshalSortedSlice(v []any) string {
+	if len(v) == 0 {
+		return "[]"
+	}
+
+	var result strings.Builder
+	result.WriteString("[")
+	for i, elem := range v {
+		if i > 0 {
+			result.WriteString(",")
+		}
+		result.WriteString(marshalSorted(elem))
+	}
+	result.WriteString("]")
+	return result.String()
+}
+
+func marshalSortedValue(v any, valueDescription string) string {
+	jsonStr, err := marshalJSONWithoutHTMLEscape(v)
+	if err != nil {
+		frontmatterHashLog.Printf("Warning: failed to marshal %s: %v", valueDescription, err)
+		return "null"
+	}
+	return jsonStr
+}
+
+// ComputeFrontmatterHashFromParsedContent computes the frontmatter hash from already-parsed
+// workflow data, avoiding a redundant file read when content has already been loaded.
+// frontmatterText is the raw text between the --- delimiters (e.g. WorkflowData.FrontmatterYAML).
+// markdownBody is the raw markdown body before include expansion (e.g. WorkflowData.RawMarkdown).
+// parsedFrontmatter is used to detect the inlined-imports flag.
+// baseDir is the directory containing the workflow file, used for resolving imports.
+func ComputeFrontmatterHashFromParsedContent(frontmatterText, markdownBody string, parsedFrontmatter map[string]any, baseDir string, cache *ImportCache, fileReader FileReader) (string, error) {
+	frontmatterHashLog.Printf("Computing hash from parsed content (baseDir=%s)", baseDir)
+
+	inlinedImports := parseBoolFromFrontmatter(parsedFrontmatter, "inlined-imports")
+
+	var relevantExpressions []string
+	var fullBody string
+	if inlinedImports {
+		fullBody = normalizeFrontmatterText(markdownBody)
+	} else {
+		relevantExpressions = extractRelevantTemplateExpressions(markdownBody)
+	}
+
+	return computeFrontmatterHashTextBasedWithReader(frontmatterText, fullBody, baseDir, cache, relevantExpressions, fileReader)
 }
 
 // ComputeFrontmatterHashFromFile computes the frontmatter hash for a workflow file
@@ -170,6 +183,8 @@ func ComputeFrontmatterHashFromFileWithReader(filePath string, cache *ImportCach
 // computeFrontmatterHashFromContent is the shared core that computes the hash given the
 // already-read file content and pre-parsed frontmatter map (may be nil).
 func computeFrontmatterHashFromContent(content string, parsedFrontmatter map[string]any, filePath string, cache *ImportCache, fileReader FileReader) (string, error) {
+	frontmatterHashLog.Printf("Computing hash from content: filePath=%s, content_size=%d bytes", filePath, len(content))
+
 	// Extract frontmatter and markdown as text (no YAML parsing)
 	frontmatterText, markdown, err := extractFrontmatterAndBodyText(content)
 	if err != nil {
@@ -182,6 +197,7 @@ func computeFrontmatterHashFromContent(content string, parsedFrontmatter map[str
 	// Detect inlined-imports from the pre-parsed frontmatter map.
 	// If nil (parsing failed or not provided), inlined-imports is treated as false.
 	inlinedImports := parseBoolFromFrontmatter(parsedFrontmatter, "inlined-imports")
+	frontmatterHashLog.Printf("Hash strategy: inlined_imports=%v, markdown_size=%d bytes", inlinedImports, len(markdown))
 
 	// When inlined-imports is enabled, the entire markdown body is compiled into the lock
 	// file, so any change to the body must invalidate the hash. Include the full body text.
@@ -201,12 +217,13 @@ func computeFrontmatterHashFromContent(content string, parsedFrontmatter map[str
 // extractRelevantTemplateExpressions extracts template expressions from markdown
 // that reference env. or vars. contexts
 func extractRelevantTemplateExpressions(markdown string) []string {
+	frontmatterHashLog.Printf("Extracting relevant template expressions from markdown: size=%d bytes", len(markdown))
 	var expressions []string
-	seen := make(map[string]bool)
+	seen := make(map[string]struct {
+	})
 
 	// Regex to match ${{ ... }} expressions
-	expressionRegex := regexp.MustCompile(`\$\{\{(.*?)\}\}`)
-	matches := expressionRegex.FindAllStringSubmatch(markdown, -1)
+	matches := templateExpressionRegex.FindAllStringSubmatch(markdown, -1)
 
 	for _, match := range matches {
 		if len(match) < 2 {
@@ -220,15 +237,17 @@ func extractRelevantTemplateExpressions(markdown string) []string {
 			// Store the full expression including ${{ }}
 			expr := match[0]
 			// Deduplicate expressions
-			if !seen[expr] {
+			if !setutil.Contains(seen, expr) {
 				expressions = append(expressions, expr)
-				seen[expr] = true
+				seen[expr] = struct {
+				}{}
 			}
 		}
 	}
 
 	// Sort for deterministic output
 	sort.Strings(expressions)
+	frontmatterHashLog.Printf("Found %d relevant template expression(s) referencing env./vars.", len(expressions))
 	return expressions
 }
 
@@ -281,6 +300,19 @@ func normalizeFrontmatterText(text string) string {
 	return strings.TrimSpace(normalized)
 }
 
+func validateFrontmatterHashInputSize(normalizedFrontmatterText string, normalizedImportedFrontmatterTexts []string) error {
+	totalBytes := len(normalizedFrontmatterText)
+	for _, text := range normalizedImportedFrontmatterTexts {
+		totalBytes += len(text)
+	}
+
+	if totalBytes > maxFrontmatterHashInputBytes {
+		return fmt.Errorf("frontmatter hash input exceeds %d bytes after normalization", maxFrontmatterHashInputBytes)
+	}
+
+	return nil
+}
+
 // extractImportsFromText extracts import paths from frontmatter text using simple text parsing.
 // For the array form, extracts all top-level array items under "imports:".
 // For the object form, extracts array items under "imports.aw:" only
@@ -289,82 +321,101 @@ func extractImportsFromText(frontmatterText string) []string {
 	var imports []string
 	lines := strings.Split(frontmatterText, "\n")
 
-	inImports := false
-	baseIndent := 0
-	inAwSubfield := false // true when inside the "aw:" subfield of the object form
-	awIndent := 0
-	isObjectForm := false // true when imports is in object form (map)
+	state := importExtractionState{}
 
 	for i := range lines {
 		line := lines[i]
 		trimmed := strings.TrimSpace(line)
 
-		// Skip empty lines and comments
 		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
 			continue
 		}
 
-		// Check if this is the imports: key
-		if strings.HasPrefix(trimmed, "imports:") {
-			inImports = true
-			inAwSubfield = false
-			isObjectForm = false
-			// Find the base indentation (position of first non-whitespace character)
-			baseIndent = len(line) - len(strings.TrimLeft(line, " \t"))
+		if state.beginImportsBlock(line, trimmed) {
 			continue
 		}
 
-		if inImports {
-			// Calculate current line's indentation
-			lineIndent := len(line) - len(strings.TrimLeft(line, " \t"))
+		if !state.inImports {
+			continue
+		}
 
-			// If indentation decreased or same level, we're out of the imports block
-			if lineIndent <= baseIndent && trimmed != "" && !strings.HasPrefix(trimmed, "#") {
-				break
-			}
+		lineIndent := indentationOf(line)
+		if state.exitsImportsBlock(trimmed, lineIndent) {
+			break
+		}
+		if state.handleSubfield(trimmed, lineIndent) {
+			continue
+		}
 
-			// Detect the 'aw:' subfield (object form)
-			if lineIndent == baseIndent+2 && strings.HasPrefix(trimmed, "aw:") {
-				isObjectForm = true
-				inAwSubfield = true
-				awIndent = lineIndent
-				continue
-			}
-
-			// Detect other object-form subfields (e.g. 'apm-packages:') — skip their contents
-			if isObjectForm && lineIndent == baseIndent+2 && strings.Contains(trimmed, ":") && !strings.HasPrefix(trimmed, "-") {
-				inAwSubfield = false
-				continue
-			}
-
-			// In array form: collect top-level array items directly under imports:
-			// In object form: collect array items only under the 'aw:' subfield
-			if strings.HasPrefix(trimmed, "-") {
-				if !isObjectForm {
-					// Array form — all items belong to imports
-					item := strings.TrimSpace(trimmed[1:])
-					item = strings.Trim(item, `"'`)
-					if item != "" {
-						imports = append(imports, item)
-					}
-				} else if inAwSubfield && lineIndent > awIndent {
-					// Object form — only items under 'aw:' are import paths
-					item := strings.TrimSpace(trimmed[1:])
-					item = strings.Trim(item, `"'`)
-					if item != "" {
-						imports = append(imports, item)
-					}
-				}
-			}
+		if item, ok := state.extractImportItem(trimmed, lineIndent); ok {
+			imports = append(imports, item)
 		}
 	}
 
 	return imports
 }
 
+type importExtractionState struct {
+	inImports    bool
+	baseIndent   int
+	inAwSubfield bool
+	awIndent     int
+	isObjectForm bool
+}
+
+func (s *importExtractionState) beginImportsBlock(line, trimmed string) bool {
+	if !strings.HasPrefix(trimmed, "imports:") {
+		return false
+	}
+	s.inImports = true
+	s.inAwSubfield = false
+	s.isObjectForm = false
+	s.baseIndent = indentationOf(line)
+	return true
+}
+
+func (s *importExtractionState) exitsImportsBlock(trimmed string, lineIndent int) bool {
+	return lineIndent <= s.baseIndent && trimmed != "" && !strings.HasPrefix(trimmed, "#")
+}
+
+func (s *importExtractionState) handleSubfield(trimmed string, lineIndent int) bool {
+	if lineIndent == s.baseIndent+2 && strings.HasPrefix(trimmed, "aw:") {
+		s.isObjectForm = true
+		s.inAwSubfield = true
+		s.awIndent = lineIndent
+		return true
+	}
+	if s.isObjectForm && lineIndent == s.baseIndent+2 && strings.Contains(trimmed, ":") && !strings.HasPrefix(trimmed, "-") {
+		s.inAwSubfield = false
+		return true
+	}
+	return false
+}
+
+func (s *importExtractionState) extractImportItem(trimmed string, lineIndent int) (string, bool) {
+	if !strings.HasPrefix(trimmed, "-") {
+		return "", false
+	}
+	if s.isObjectForm && (!s.inAwSubfield || lineIndent <= s.awIndent) {
+		return "", false
+	}
+
+	item := strings.TrimSpace(trimmed[1:])
+	item = strings.Trim(item, `"'`)
+	if item == "" {
+		return "", false
+	}
+	return item, true
+}
+
+func indentationOf(line string) int {
+	return len(line) - len(strings.TrimLeft(line, " \t"))
+}
+
 // processImportsTextBased processes imports from frontmatter using text-based parsing
 // Returns: importedFiles (list of import paths), importedFrontmatterTexts (list of frontmatter texts)
-func processImportsTextBased(frontmatterText, baseDir string, visited map[string]bool, fileReader FileReader) ([]string, []string, error) {
+func processImportsTextBased(frontmatterText, baseDir string, visited map[string]struct {
+}, fileReader FileReader) ([]string, []string, error) {
 	var importedFiles []string
 	var importedFrontmatterTexts []string
 
@@ -375,6 +426,8 @@ func processImportsTextBased(frontmatterText, baseDir string, visited map[string
 		return importedFiles, importedFrontmatterTexts, nil
 	}
 
+	frontmatterHashLog.Printf("Processing %d import(s) text-based from baseDir=%s", len(imports), baseDir)
+
 	// Sort imports for deterministic processing
 	sort.Strings(imports)
 
@@ -383,10 +436,12 @@ func processImportsTextBased(frontmatterText, baseDir string, visited map[string
 		fullPath := filepath.Join(baseDir, importPath)
 
 		// Skip if already visited (cycle detection)
-		if visited[fullPath] {
+		if setutil.Contains(visited, fullPath) {
+			frontmatterHashLog.Printf("Skipping already-visited import (cycle detection): %s", fullPath)
 			continue
 		}
-		visited[fullPath] = true
+		visited[fullPath] = struct {
+		}{}
 
 		// Read imported file using the provided file reader
 		content, err := fileReader(fullPath)
@@ -419,7 +474,106 @@ func processImportsTextBased(frontmatterText, baseDir string, visited map[string
 		importedFrontmatterTexts = append(importedFrontmatterTexts, nestedTexts...)
 	}
 
+	frontmatterHashLog.Printf("Processed imports: found %d imported file(s) from baseDir=%s", len(importedFiles), baseDir)
 	return importedFiles, importedFrontmatterTexts, nil
+}
+
+// collectImportedBodies processes imports from frontmatter and returns the body texts of all
+// transitively imported files. Used to include imported file bodies in the body hash.
+func collectImportedBodies(frontmatterText, baseDir string, visited map[string]struct {
+}, fileReader FileReader) ([]string, error) {
+	var importedBodyTexts []string
+
+	imports := extractImportsFromText(frontmatterText)
+	if len(imports) == 0 {
+		return importedBodyTexts, nil
+	}
+
+	sort.Strings(imports)
+
+	for _, importPath := range imports {
+		fullPath := filepath.Join(baseDir, importPath)
+
+		if setutil.Contains(visited, fullPath) {
+			continue
+		}
+		visited[fullPath] = struct {
+		}{}
+
+		content, err := fileReader(fullPath)
+		if err != nil {
+			continue
+		}
+
+		importFrontmatterText, importBody, err := extractFrontmatterAndBodyText(string(content))
+		if err != nil {
+			continue
+		}
+
+		importedBodyTexts = append(importedBodyTexts, importBody)
+
+		importBaseDir := filepath.Dir(fullPath)
+		nestedBodies, err := collectImportedBodies(importFrontmatterText, importBaseDir, visited, fileReader)
+		if err != nil {
+			continue
+		}
+		importedBodyTexts = append(importedBodyTexts, nestedBodies...)
+	}
+
+	return importedBodyTexts, nil
+}
+
+// ComputeBodyHashFromParsedContent computes a SHA-256 hash of the markdown body (after frontmatter)
+// including the bodies of all transitively imported files. This hash covers changes to the prompt
+// body that are not captured by the frontmatter hash.
+// markdownBody is the raw markdown body (after the frontmatter --- delimiter).
+// frontmatterText is the raw frontmatter text, used to resolve imports.
+func ComputeBodyHashFromParsedContent(markdownBody, frontmatterText, baseDir string, fileReader FileReader) (string, error) {
+	frontmatterHashLog.Printf("Computing body hash from parsed content (baseDir=%s)", baseDir)
+
+	normalizedBody := normalizeFrontmatterText(markdownBody)
+
+	visited := make(map[string]struct {
+	})
+	importedBodies, err := collectImportedBodies(frontmatterText, baseDir, visited, fileReader)
+	if err != nil {
+		return "", fmt.Errorf("failed to process imports for body hash: %w", err)
+	}
+
+	allParts := []string{normalizedBody}
+
+	if len(importedBodies) > 0 {
+		normalizedBodies := make([]string, len(importedBodies))
+		for i, b := range importedBodies {
+			normalizedBodies[i] = normalizeFrontmatterText(b)
+		}
+		sort.Strings(normalizedBodies)
+		allParts = append(allParts, normalizedBodies...)
+	}
+
+	combined := strings.Join(allParts, "\n---\n")
+	frontmatterHashLog.Printf("Body hash combined length: %d bytes", len(combined))
+
+	hash := sha256.Sum256([]byte(combined))
+	hashHex := hex.EncodeToString(hash[:])
+	frontmatterHashLog.Printf("Computed body hash: %s", hashHex)
+	return hashHex, nil
+}
+
+// ComputeBodyHashFromFile computes the body hash for a workflow file from disk.
+func ComputeBodyHashFromFile(filePath string) (string, error) {
+	content, err := DefaultFileReader(filePath)
+	if err != nil {
+		return "", fmt.Errorf("failed to read file: %w", err)
+	}
+
+	frontmatterText, markdownBody, err := extractFrontmatterAndBodyText(string(content))
+	if err != nil {
+		return "", fmt.Errorf("failed to extract frontmatter: %w", err)
+	}
+
+	baseDir := filepath.Dir(filePath)
+	return ComputeBodyHashFromParsedContent(markdownBody, frontmatterText, baseDir, DefaultFileReader)
 }
 
 // computeFrontmatterHashTextBasedWithReader computes the hash using text-based approach with custom file reader.
@@ -429,7 +583,8 @@ func computeFrontmatterHashTextBasedWithReader(frontmatterText, markdown, baseDi
 	frontmatterHashLog.Print("Computing frontmatter hash using text-based approach")
 
 	// Process imports using text-based parsing with custom file reader
-	visited := make(map[string]bool)
+	visited := make(map[string]struct {
+	})
 	importedFiles, importedFrontmatterTexts, err := processImportsTextBased(frontmatterText, baseDir, visited, fileReader)
 	if err != nil {
 		return "", fmt.Errorf("failed to process imports: %w", err)
@@ -438,8 +593,18 @@ func computeFrontmatterHashTextBasedWithReader(frontmatterText, markdown, baseDi
 	// Build canonical representation from text
 	canonical := make(map[string]any)
 
+	normalizedFrontmatterText := normalizeFrontmatterText(frontmatterText)
+	normalizedImportedTexts := make([]string, len(importedFrontmatterTexts))
+	for i, text := range importedFrontmatterTexts {
+		normalizedImportedTexts[i] = normalizeFrontmatterText(text)
+	}
+
+	if err := validateFrontmatterHashInputSize(normalizedFrontmatterText, normalizedImportedTexts); err != nil {
+		return "", err
+	}
+
 	// Add the main frontmatter text as-is (trimmed and normalized)
-	canonical["frontmatter-text"] = normalizeFrontmatterText(frontmatterText)
+	canonical["frontmatter-text"] = normalizedFrontmatterText
 
 	// Add sorted imported files list
 	if len(importedFiles) > 0 {
@@ -448,14 +613,9 @@ func computeFrontmatterHashTextBasedWithReader(frontmatterText, markdown, baseDi
 	}
 
 	// Add sorted imported frontmatter texts (concatenated with delimiter)
-	if len(importedFrontmatterTexts) > 0 {
-		// Normalize and sort all imported texts
-		normalizedTexts := make([]string, len(importedFrontmatterTexts))
-		for i, text := range importedFrontmatterTexts {
-			normalizedTexts[i] = normalizeFrontmatterText(text)
-		}
-		sort.Strings(normalizedTexts)
-		canonical["imported-frontmatters"] = strings.Join(normalizedTexts, "\n---\n")
+	if len(normalizedImportedTexts) > 0 {
+		sort.Strings(normalizedImportedTexts)
+		canonical["imported-frontmatters"] = strings.Join(normalizedImportedTexts, "\n---\n")
 	}
 
 	// When inlined-imports is enabled, include the full markdown body so any content

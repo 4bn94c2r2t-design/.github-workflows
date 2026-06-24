@@ -4,7 +4,9 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/github/gh-aw/pkg/constants"
 	"github.com/github/gh-aw/pkg/logger"
+	"github.com/github/gh-aw/pkg/semverutil"
 )
 
 var runtimeSetupLog = logger.New("workflow:runtime_setup")
@@ -22,6 +24,32 @@ func DetectRuntimeRequirements(workflowData *WorkflowData) []RuntimeRequirement 
 	// Detect from MCP server configurations
 	if workflowData.ParsedTools != nil {
 		detectFromMCPConfigs(workflowData.ParsedTools, requirements)
+	}
+	if workflowData.MCPScripts != nil {
+		detectFromMCPScripts(workflowData.MCPScripts, requirements)
+	}
+
+	// When using a custom image runner, ensure Node.js is set up.
+	// Standard GitHub-hosted runners (ubuntu-*, windows-*) have Node.js pre-installed,
+	// but custom image runners (self-hosted, enterprise runners, non-standard labels) may not.
+	// Node.js is required for gh-aw scripts such as start_safe_outputs_server.sh and
+	// start_mcp_scripts_server.sh that invoke `node` directly.
+	if isCustomImageRunner(workflowData.RunsOn) {
+		runtimeSetupLog.Printf("Custom image runner detected (%q), ensuring Node.js is set up", workflowData.RunsOn)
+		nodeRuntime := findRuntimeByID("node")
+		if nodeRuntime != nil {
+			updateRequiredRuntime(nodeRuntime, "", requirements)
+		}
+	}
+
+	// When a custom harness script is configured for an engine that currently supports
+	// harness wrappers, require Node.js runtime setup with the default version so workflows
+	// consistently execute the harness with Node 24.
+	if requiresNodeForEngineHarness(workflowData) {
+		nodeRuntime := findRuntimeByID("node")
+		if nodeRuntime != nil {
+			updateRequiredRuntime(nodeRuntime, string(constants.DefaultNodeVersion), requirements)
+		}
 	}
 
 	// Apply runtime overrides from frontmatter
@@ -63,9 +91,31 @@ func DetectRuntimeRequirements(workflowData *WorkflowData) []RuntimeRequirement 
 	return result
 }
 
+// requiresNodeForEngineHarness returns true when workflow runtime setup must ensure Node.js
+// for engine.harness execution based on current engine wrapper support.
+func requiresNodeForEngineHarness(workflowData *WorkflowData) bool {
+	if workflowData == nil || workflowData.EngineConfig == nil || workflowData.EngineConfig.HarnessScript == "" {
+		return false
+	}
+
+	engineID := workflowData.EngineConfig.ID
+	if engineID == "" {
+		engineID = workflowData.AI
+	}
+	if engineID == "" {
+		engineID = string(constants.DefaultEngine)
+	}
+
+	// Both Copilot and Claude consume engine.harness in execution command generation.
+	// Claude is excluded here because Node.js is already provisioned as part of its
+	// installation steps (GenerateNpmInstallSteps with includeNodeSetup=true), so no
+	// additional Node runtime requirement is needed for custom harness execution.
+	return strings.EqualFold(engineID, string(constants.CopilotEngine))
+}
+
 // detectFromCustomSteps scans custom steps YAML for runtime commands
 func detectFromCustomSteps(customSteps string, requirements map[string]*RuntimeRequirement) {
-	log.Print("Scanning custom steps for runtime commands")
+	workflowLog.Print("Scanning custom steps for runtime commands")
 	lines := strings.SplitSeq(customSteps, "\n")
 	for line := range lines {
 		// Look for run: commands
@@ -86,6 +136,16 @@ func detectRuntimeFromCommand(cmdLine string, requirements map[string]*RuntimeRe
 	words := strings.FieldsFunc(cmdLine, func(r rune) bool {
 		return r == ' ' || r == '|' || r == '&' || r == ';' || r == '\n' || r == '\t'
 	})
+
+	// Special handling for "gh aw" command pair.
+	for i := range len(words) - 1 {
+		if strings.EqualFold(words[i], "gh") && strings.EqualFold(words[i+1], "aw") {
+			if runtime := findRuntimeByID("gh-aw"); runtime != nil {
+				updateRequiredRuntime(runtime, getDefaultGhAWRuntimeVersion(), requirements)
+			}
+			break
+		}
+	}
 
 	for _, word := range words {
 		// Check if this word matches a known command
@@ -115,6 +175,16 @@ func detectRuntimeFromCommand(cmdLine string, requirements map[string]*RuntimeRe
 	}
 }
 
+// getDefaultGhAWRuntimeVersion returns the default gh-aw runtime version to inject.
+// Release builds use the released compiler version; dev builds use the current build version.
+func getDefaultGhAWRuntimeVersion() string {
+	version := GetVersion()
+	if version == "" {
+		return "dev"
+	}
+	return version
+}
+
 // detectFromMCPConfigs scans MCP server configurations for runtime commands
 func detectFromMCPConfigs(tools *ToolsConfig, requirements map[string]*RuntimeRequirement) {
 	if tools == nil {
@@ -122,7 +192,7 @@ func detectFromMCPConfigs(tools *ToolsConfig, requirements map[string]*RuntimeRe
 	}
 
 	allTools := tools.ToMap()
-	log.Printf("Scanning %d MCP configurations for runtime commands", len(allTools))
+	workflowLog.Printf("Scanning %d MCP configurations for runtime commands", len(allTools))
 
 	// Scan custom MCP tools for runtime commands
 	// Skip containerized MCP servers as they don't need host runtime setup
@@ -139,6 +209,31 @@ func detectFromMCPConfigs(tools *ToolsConfig, requirements map[string]*RuntimeRe
 				updateRequiredRuntime(runtime, "", requirements)
 			}
 		}
+
+	}
+}
+
+// detectFromMCPScripts scans mcp-scripts tool definitions for language runtimes.
+func detectFromMCPScripts(mcpScripts *MCPScriptsConfig, requirements map[string]*RuntimeRequirement) {
+	if mcpScripts == nil {
+		return
+	}
+
+	for _, tool := range mcpScripts.Tools {
+		switch {
+		case tool.Script != "":
+			if runtime := findRuntimeByID("node"); runtime != nil {
+				updateRequiredRuntime(runtime, "", requirements)
+			}
+		case tool.Py != "":
+			if runtime := findRuntimeByID("python"); runtime != nil {
+				updateRequiredRuntime(runtime, "", requirements)
+			}
+		case tool.Go != "":
+			if runtime := findRuntimeByID("go"); runtime != nil {
+				updateRequiredRuntime(runtime, "", requirements)
+			}
+		}
 	}
 }
 
@@ -149,8 +244,9 @@ func updateRequiredRuntime(runtime *Runtime, newVersion string, requirements map
 	if !exists {
 		runtimeSetupLog.Printf("Adding new runtime requirement: %s (version=%s)", runtime.ID, newVersion)
 		requirements[runtime.ID] = &RuntimeRequirement{
-			Runtime: runtime,
-			Version: newVersion,
+			Runtime:  runtime,
+			Version:  newVersion,
+			Cooldown: true,
 		}
 		return
 	}
@@ -167,7 +263,71 @@ func updateRequiredRuntime(runtime *Runtime, newVersion string, requirements map
 	}
 
 	// Compare versions and keep the higher one
-	if compareVersions(newVersion, existing.Version) > 0 {
+	if semverutil.Compare(newVersion, existing.Version) > 0 {
 		existing.Version = newVersion
 	}
+}
+
+// standardGitHubHostedRunners is the allowlist of known runner labels that
+// ship with Node.js pre-installed. Only exact labels (case-insensitive) listed here are
+// considered standard; everything else is treated as a custom image runner.
+//
+// Note: "ubuntu-slim" is gh-aw's own default framework runner image and it has Node.js
+// pre-installed, so it is included in this allowlist alongside the official GitHub-hosted labels.
+//
+// Sources:
+//   - https://docs.github.com/en/actions/using-github-hosted-runners/using-github-hosted-runners/about-github-hosted-runners
+//   - https://docs.github.com/en/actions/using-github-hosted-runners/using-larger-runners/about-larger-runners
+var standardGitHubHostedRunners = map[string]bool{
+	// gh-aw default framework runner (Node.js pre-installed)
+	"ubuntu-slim": true,
+	// Linux
+	"ubuntu-latest": true,
+	"ubuntu-24.04":  true,
+	"ubuntu-22.04":  true,
+	"ubuntu-20.04":  true,
+	// Linux ARM
+	"ubuntu-latest-arm": true,
+	"ubuntu-24.04-arm":  true,
+	"ubuntu-22.04-arm":  true,
+	// Windows
+	"windows-latest": true,
+	"windows-2025":   true,
+	"windows-2022":   true,
+	"windows-2019":   true,
+	// Windows ARM
+	"windows-latest-arm": true,
+	"windows-11-arm":     true,
+}
+
+// isCustomImageRunner returns true if the runs-on configuration indicates a non-standard
+// runner (custom image, self-hosted runner, or runner group). Custom image runners may not
+// have Node.js pre-installed, so the compiler ensures Node.js is set up.
+//
+// Only the labels in standardGitHubHostedRunners are considered standard; everything else
+// (e.g. "self-hosted", enterprise labels, GPU runner labels) is treated as custom.
+//
+// The runsOn parameter is a YAML string in the form produced by extractTopLevelYAMLSection,
+// for example:
+//   - "runs-on: ubuntu-latest"       → standard runner → returns false
+//   - "runs-on: ubuntu-22.04"        → standard runner → returns false
+//   - "runs-on: ubuntu-slim"         → standard runner → returns false
+//   - "runs-on: self-hosted"         → custom runner   → returns true
+//   - "runs-on:\n- self-hosted\n..."  → array form      → returns true
+//   - "runs-on:\n  group: ..."        → object form     → returns true
+func isCustomImageRunner(runsOn string) bool {
+	if runsOn == "" {
+		// Empty means the default "ubuntu-latest" will be applied — not a custom runner.
+		return false
+	}
+
+	const keyPrefix = "runs-on: "
+	if value, ok := strings.CutPrefix(runsOn, keyPrefix); ok {
+		// Single-line value: check the label against the known-standard allowlist.
+		value = strings.TrimSpace(strings.ToLower(value))
+		return !standardGitHubHostedRunners[value]
+	}
+
+	// Multi-line value (array or object form) — always treat as custom image runner.
+	return true
 }

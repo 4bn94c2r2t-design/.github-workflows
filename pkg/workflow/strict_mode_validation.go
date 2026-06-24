@@ -7,6 +7,9 @@
 //   - strict_mode_permissions_validation.go: permissions, deprecated fields, firewall
 //   - strict_mode_network_validation.go: network, MCP network, tools checks
 //   - strict_mode_env_validation.go: environment secrets validation
+//   - strict_mode_steps_validation.go: steps and bash tool validation
+//   - strict_mode_sandbox_validation.go: sandbox configuration validation
+//   - strict_mode_update_check_validation.go: check-for-updates flag validation
 //
 // # Integration with Security Scanners
 //
@@ -30,6 +33,7 @@ var strictModeValidationLog = newValidationLogger("strict_mode")
 //  3. validateStrictMCPNetwork() - Requires top-level network config for container-based MCP servers
 //  4. validateStrictTools() - Validates tools configuration (e.g., serena local mode)
 //  5. validateStrictDeprecatedFields() - Refuses deprecated fields
+//  6. validateStrictDisableXPIA() - Refuses disable-xpia-prompt feature flag
 //
 // Note: Env secrets validation (validateEnvSecrets) is called separately outside of strict mode
 // to emit warnings in non-strict mode and errors in strict mode.
@@ -78,6 +82,13 @@ func (c *Compiler) validateStrictMode(frontmatter map[string]any, networkPermiss
 
 	// 5. Refuse deprecated fields
 	if err := c.validateStrictDeprecatedFields(frontmatter); err != nil {
+		if returnErr := collector.Add(err); returnErr != nil {
+			return returnErr // Fail-fast mode
+		}
+	}
+
+	// 6. Refuse disable-xpia-prompt feature flag
+	if err := c.validateStrictDisableXPIA(frontmatter); err != nil {
 		if returnErr := collector.Add(err); returnErr != nil {
 			return returnErr // Fail-fast mode
 		}

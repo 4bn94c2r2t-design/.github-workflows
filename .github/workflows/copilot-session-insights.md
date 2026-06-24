@@ -1,4 +1,6 @@
 ---
+private: true
+emoji: "📊"
 name: Copilot Session Insights
 description: Analyzes GitHub Copilot coding agent sessions to provide detailed insights on usage patterns, success rates, and performance metrics
 on:
@@ -7,6 +9,7 @@ on:
     - cron: daily
   workflow_dispatch:
 
+max-daily-ai-credits: 10000
 permissions:
   contents: read
   actions: read
@@ -23,18 +26,21 @@ network:
     - python
 
 tools:
+  cli-proxy: true
   github:
+    mode: gh-proxy
     toolsets: [default]
   bash:
     - "jq *"
-    - "find /tmp -type f"
-    - "cat /tmp/*"
+    - "find /tmp/gh-aw/agent -type f"
+    - "cat /tmp/gh-aw/agent/*"
     - "mkdir -p *"
     - "find * -maxdepth 1"
     - "date *"
+  timeout: 300
 
 imports:
-  - uses: shared/daily-audit-discussion.md
+  - uses: shared/daily-audit-base.md
     with:
       title-prefix: "[copilot-session-insights] "
       expires: 1d
@@ -42,14 +48,15 @@ imports:
     with:
       branch-name: "memory/session-insights"
       description: "Historical session analysis data"
-  - shared/jqschema.md  # Must come before copilot-session-data-fetch.md (dependency)
+  - ../skills/jqschema/SKILL.md  # Must come before copilot-session-data-fetch.md (dependency)
   - shared/copilot-session-data-fetch.md
   - shared/session-analysis-charts.md
   - shared/session-analysis-strategies.md
-  - shared/reporting.md
 
-timeout-minutes: 20
-
+  - shared/otlp.md
+timeout-minutes: 45
+features:
+  gh-aw-detection: true
 ---
 # Copilot coding agent Session Analysis
 
@@ -72,7 +79,7 @@ Create a comprehensive report and publish it as a GitHub Discussion for team rev
 - **Repository**: ${{ github.repository }}
 - **Analysis Period**: Most recent ~50 agent sessions
 - **Cache Memory**: `/tmp/gh-aw/cache-memory/`
-- **Pre-fetched Data**: Available at `/tmp/gh-aw/session-data/`
+- **Pre-fetched Data**: Available at `/tmp/gh-aw/agent/session-data/`
 - **Conversation Logs**: Now available with agent's internal monologue and reasoning
 
 ## Task Overview
@@ -80,8 +87,8 @@ Create a comprehensive report and publish it as a GitHub Discussion for team rev
 ### Phase 0: Setup and Prerequisites
 
 **Pre-fetched Data Available**: Session data has been fetched by the `copilot-session-data-fetch` shared module:
-- `/tmp/gh-aw/session-data/sessions-list.json` - List of sessions with metadata
-- `/tmp/gh-aw/session-data/logs/` - **Conversation transcript files** (new!)
+- `/tmp/gh-aw/agent/session-data/sessions-list.json` - List of sessions with metadata
+- `/tmp/gh-aw/agent/session-data/logs/` - **Conversation transcript files** (new!)
   - `{session_number}-conversation.txt` - Agent's internal monologue, reasoning, and tool usage
   - `{session_number}/` - GitHub Actions logs (fallback only)
 
@@ -100,7 +107,7 @@ Create a comprehensive report and publish it as a GitHub Discussion for team rev
 
 ### Phase 1: Session Analysis
 
-For each downloaded session in `/tmp/gh-aw/session-data/`:
+For each downloaded session in `/tmp/gh-aw/agent/session-data/`:
 
 1. **Load Conversation Logs**: Read the agent's conversation transcript from `{session_number}-conversation.txt` files. These contain:
    - Agent's internal reasoning and planning
@@ -134,6 +141,110 @@ Follow the chart generation process defined in the `session-analysis-charts` sha
 
 Upload charts and collect URLs for embedding in the report.
 
+### Phase 2b: Orphaned Branch Escalation Detection
+
+Identify **orphaned branches** — branches with active CI gate sweeps but no Copilot agent assigned — that have been waiting for more than 1 hour and have a high gate footprint.
+
+**Data Collection**:
+```bash
+# Fetch all open PRs (paginated to handle repos with >100 open PRs)
+gh api "repos/$GITHUB_REPOSITORY/pulls?state=open&per_page=100" \
+  --paginate \
+  --jq '.[] | {number, title, head_branch: .head.ref, created_at, updated_at, assignees: [.assignees[].login], requested_reviewers: [.requested_reviewers[].login]}' \
+  | jq -s '.' \
+  > /tmp/gh-aw/agent/session-data/open-prs.json
+
+# Fetch in-progress workflow runs from the last 6 hours (paginated)
+SIX_HOURS_AGO=$(date -d '6 hours ago' '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null || date -v-6H '+%Y-%m-%dT%H:%M:%SZ')
+gh api "repos/$GITHUB_REPOSITORY/actions/runs?status=in_progress&per_page=100" \
+  --paginate \
+  --jq ".workflow_runs[] | select(.created_at >= \"${SIX_HOURS_AGO}\") | {run_id: .id, branch: .head_branch, workflow_name: .name, created_at, status}" \
+  | jq -s '.' \
+  > /tmp/gh-aw/agent/session-data/active-runs.json
+
+echo "Fetched $(jq 'length' /tmp/gh-aw/agent/session-data/open-prs.json) open PRs"
+echo "Fetched $(jq 'length' /tmp/gh-aw/agent/session-data/active-runs.json) in-progress runs"
+```
+
+**Orphan Detection Logic**:
+
+Build the escalation candidate list entirely in jq to keep structured data throughout:
+
+```bash
+TWO_HOURS_AGO=$(date -d '2 hours ago' '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null || date -v-2H '+%Y-%m-%dT%H:%M:%SZ')
+ONE_HOUR_AGO=$(date -d '1 hour ago' '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null || date -v-1H '+%Y-%m-%dT%H:%M:%SZ')
+
+# Combine open PR data with gate counts using jq:
+# 1. Compute gate_count per branch from active-runs.json
+# 2. Join with open-prs.json on head_branch
+# 3. Filter: gate_count >= 5, no copilot agent assigned, created_at < two_hours_ago
+# 4. Classify severity and emit escalation records
+jq -n \
+  --slurpfile prs /tmp/gh-aw/agent/session-data/open-prs.json \
+  --slurpfile runs /tmp/gh-aw/agent/session-data/active-runs.json \
+  --arg two_hours_ago "$TWO_HOURS_AGO" \
+  --arg one_hour_ago "$ONE_HOUR_AGO" '
+  # Build a map of branch -> gate_count from in-progress runs
+  ($runs[0] | group_by(.branch) | map({key: .[0].branch, value: length}) | from_entries) as $gate_counts |
+
+  # Process each open PR
+  $prs[0] | map(
+    . as $pr |
+    ($gate_counts[$pr.head_branch] // 0) as $gates |
+
+    # Check agent assignment: look for copilot-swe-agent in assignees
+    ([$pr.assignees[] | select(. == "copilot-swe-agent")] | length == 0) as $no_agent |
+
+    # Only include PRs with >= 5 gates and no agent assigned
+    select($gates >= 5 and $no_agent) |
+
+    # Determine wait-time severity based on created_at
+    (if $pr.created_at < $two_hours_ago then "critical_or_high"
+     elif $pr.created_at < $one_hour_ago then "warning"
+     else "none" end) as $wait_class |
+
+    # Only escalate if waiting long enough (>= 1 hour)
+    select($wait_class != "none") |
+
+    # Classify severity
+    (if $gates >= 10 and $wait_class == "critical_or_high" then "critical"
+     elif $gates >= 5  and $wait_class == "critical_or_high" then "high"
+     else "warning" end) as $severity |
+
+    {
+      pr_number:   $pr.number,
+      title:       $pr.title,
+      branch:      $pr.head_branch,
+      gate_count:  $gates,
+      created_at:  $pr.created_at,
+      severity:    $severity,
+      assignees:   $pr.assignees,
+      recommended_action: (if $severity == "critical" then "immediate manual review"
+                           else "priority agent assignment" end)
+    }
+  ) | sort_by(-.gate_count)
+' > /tmp/gh-aw/agent/session-data/orphan-escalations.json
+
+echo "Escalation candidates found: $(jq 'length' /tmp/gh-aw/agent/session-data/orphan-escalations.json)"
+jq '.' /tmp/gh-aw/agent/session-data/orphan-escalations.json
+```
+
+Use this data to populate the **Orphaned Branch Escalation Alerts** section in the report.
+
+**Escalation Thresholds**:
+- **≥10 simultaneous gate firings** + **no agent assigned** + **>2 hours wait** → critical — recommend immediate manual review
+- **5–9 simultaneous gate firings** + **no agent assigned** + **>2 hours wait** → high priority — flag for agent assignment
+- **≥5 simultaneous gate firings** + **no agent assigned** + **1–2 hours wait** → warning — monitor closely
+
+**Historical Comparison**:
+- Compare today's orphaned rate against the historical baseline (~40%) stored in cache memory.
+- If today's rate exceeds 50%, flag as an elevated waste pattern.
+- Save orphan metrics to cache for trend tracking:
+  ```bash
+  mkdir -p /tmp/gh-aw/cache-memory/session-analysis/
+  # Append today's orphan stats to history.json (see cache memory management section)
+  ```
+
 ### Phase 3: Insight Synthesis
 
 Aggregate observations across all analyzed sessions using the synthesis patterns from the `session-analysis-strategies` module:
@@ -155,12 +266,18 @@ Generate a human-readable Markdown report and create a discussion.
 Daily Copilot Agent Session Analysis — [YYYY-MM-DD]
 ```
 
+### Report Formatting
+
+- Use h3 (`###`) or lower for all headers in the discussion body. Never use h1 (`#`) or h2 (`##`) — these are reserved for the discussion title.
+- Wrap long sections in `<details><summary><b>Section Name</b></summary>` tags to improve readability and reduce scrolling.
+- Keep Executive Summary, Key Metrics, and Recommendations always visible; collapse verbose per-session data in `<details>` blocks.
+
 **Discussion Template**:
 
 ```markdown
-# 🤖 Copilot Agent Session Analysis — [DATE]
+### 🤖 Copilot Agent Session Analysis — [DATE]
 
-## Executive Summary
+#### Executive Summary
 
 - **Sessions Analyzed**: [NUMBER]
 - **Analysis Period**: [DATE RANGE]
@@ -168,7 +285,7 @@ Daily Copilot Agent Session Analysis — [YYYY-MM-DD]
 - **Average Duration**: [TIME]
 - **Experimental Strategy**: [STRATEGY NAME] (if applicable)
 
-## Key Metrics
+#### Key Metrics
 
 | Metric | Value | Trend |
 |--------|-------|-------|
@@ -179,7 +296,7 @@ Daily Copilot Agent Session Analysis — [YYYY-MM-DD]
 | Loop Detection Rate | [N] ([%]) | [↑↓→] |
 | Context Issues | [N] ([%]) | [↑↓→] |
 
-## Success Factors ✅
+#### Success Factors ✅
 
 Patterns associated with successful task completion:
 
@@ -193,7 +310,7 @@ Patterns associated with successful task completion:
 
 [Include 3-5 key success patterns]
 
-## Failure Signals ⚠️
+#### Failure Signals ⚠️
 
 Common indicators of inefficiency or failure:
 
@@ -207,9 +324,12 @@ Common indicators of inefficiency or failure:
 
 [Include 3-5 key failure patterns]
 
-## Prompt Quality Analysis 📝
+#### Prompt Quality Analysis 📝
 
-### High-Quality Prompt Characteristics
+<details>
+<summary><b>Per-Prompt Breakdown</b></summary>
+
+##### High-Quality Prompt Characteristics
 
 - [Characteristic 1]: Found in [%] of successful sessions
 - [Characteristic 2]: Found in [%] of successful sessions
@@ -220,7 +340,7 @@ Common indicators of inefficiency or failure:
 [Example of an effective task description]
 ```
 
-### Low-Quality Prompt Characteristics
+##### Low-Quality Prompt Characteristics
 
 - [Characteristic 1]: Found in [%] of failed sessions
 - [Characteristic 2]: Found in [%] of failed sessions
@@ -230,24 +350,59 @@ Common indicators of inefficiency or failure:
 [Example of an ineffective task description]
 ```
 
-## Notable Observations
+</details>
 
-### Loop Detection
+#### Orphaned Branch Escalation Alerts 🚨
+
+> Branches with ≥5 simultaneous gate firings and no Copilot agent assigned for >2 hours.
+
+##### Summary
+
+- **Orphaned Branches Today**: [N] out of [TOTAL] active branches ([%])
+- **Historical Baseline**: ~40% orphaned rate
+- **Status**: [NORMAL / ⚠️ ELEVATED] (flag if today's rate > 50%)
+
+<details>
+<summary><b>Escalation Candidate Details</b></summary>
+
+##### Escalation Candidates
+
+| Branch | PR | Gate Count | Wait Time | Severity | Recommended Action |
+|--------|-----|------------|-----------|----------|--------------------|
+| [branch-name] | #[N] | [N] gates | [Xh Ym] | 🔴 Critical / 🟠 High / 🟡 Warning | Assign agent / Manual review |
+
+_(If no escalation candidates: "✅ No orphaned branches exceed the escalation threshold today.")_
+
+##### CI Waste Estimate
+
+- **Orphaned gate-hours today**: [N] gate × [Xh] ≈ [N] CI-minutes wasted
+- **Recoverable capacity**: Assigning agents to critical/high branches could recover ~[%] of orphaned CI capacity
+
+</details>
+
+#### Notable Observations
+
+<details>
+<summary><b>Loop Detection and Session Diagnostics</b></summary>
+
+##### Loop Detection
 - **Sessions with loops**: [N] ([%])
 - **Average loop count**: [NUMBER]
 - **Common loop patterns**: [Description]
 
-### Tool Usage
+##### Tool Usage
 - **Most used tools**: [List]
 - **Tool success rates**: [Statistics]
 - **Missing tools**: [List of requested but unavailable tools]
 
-### Context Issues
+##### Context Issues
 - **Sessions with confusion**: [N] ([%])
 - **Common confusion points**: [List]
 - **Clarification requests**: [N]
 
-## Experimental Analysis
+</details>
+
+#### Experimental Analysis
 
 **This run included experimental strategy**: [STRATEGY NAME]
 
@@ -263,9 +418,9 @@ Common indicators of inefficiency or failure:
 
 [If not experimental, include note: "Standard analysis only - no experimental strategy this run"]
 
-## Actionable Recommendations
+#### Actionable Recommendations
 
-### For Users Writing Task Descriptions
+##### For Users Writing Task Descriptions
 
 1. **[Recommendation 1]**: [Specific guidance]
    - Example: [Before/After example]
@@ -276,7 +431,7 @@ Common indicators of inefficiency or failure:
 3. **[Recommendation 3]**: [Specific guidance]
    - Example: [Before/After example]
 
-### For System Improvements
+##### For System Improvements
 
 1. **[Improvement Area]**: [Description]
    - Potential impact: [High/Medium/Low]
@@ -284,13 +439,16 @@ Common indicators of inefficiency or failure:
 2. **[Improvement Area]**: [Description]
    - Potential impact: [High/Medium/Low]
 
-### For Tool Development
+##### For Tool Development
 
 1. **[Missing Tool/Capability]**: [Description]
    - Frequency of need: [NUMBER] sessions
    - Use case: [Description]
 
-## Trends Over Time
+<details>
+<summary><b>Historical Trends and Statistical Summary</b></summary>
+
+#### Trends Over Time
 
 [Compare with historical data from cache memory if available]
 
@@ -298,7 +456,7 @@ Common indicators of inefficiency or failure:
 - **Average duration trend**: [Description]
 - **Quality improvement**: [Description]
 
-## Statistical Summary
+#### Statistical Summary
 
 ```
 Total Sessions Analyzed:     [N]
@@ -321,7 +479,9 @@ Medium-Quality Prompts:    [N] ([%])
 Low-Quality Prompts:       [N] ([%])
 ```
 
-## Next Steps
+</details>
+
+#### Next Steps
 
 - [ ] Review recommendations with team
 - [ ] Implement high-priority prompt improvements
@@ -350,13 +510,13 @@ _Workflow: ${{ github.workflow }}_
 **Accessing Logs**:
 ```bash
 # List available conversation logs
-find /tmp/gh-aw/session-data/logs -type f -name "*-conversation.txt"
+find /tmp/gh-aw/agent/session-data/logs -type f -name "*-conversation.txt"
 
 # Read a specific conversation log
-cat /tmp/gh-aw/session-data/logs/123-conversation.txt
+cat /tmp/gh-aw/agent/session-data/logs/123-conversation.txt
 
 # Count conversation logs
-find /tmp/gh-aw/session-data/logs -type f -name "*-conversation.txt" | wc -l
+find /tmp/gh-aw/agent/session-data/logs -type f -name "*-conversation.txt" | wc -l
 ```
 
 **What to Look For in Conversation Logs**:
@@ -446,6 +606,9 @@ A successful analysis includes:
 - ✅ Created comprehensive GitHub Discussion
 - ✅ Included experimental strategy (if 30% probability triggered)
 - ✅ Provided clear, data-driven insights
+- ✅ Detected orphaned branches with ≥5 gate firings and no agent for >2 hours
+- ✅ Reported escalation alerts in the "Orphaned Branch Escalation Alerts" section
+- ✅ Compared today's orphaned rate against historical baseline and flagged elevated patterns
 
 ## Notes
 
@@ -459,8 +622,4 @@ A successful analysis includes:
 
 Begin your analysis by verifying the downloaded session data, loading historical context from cache memory, and proceeding through the analysis phases systematically.
 
-**Important**: If no action is needed after completing your analysis, you **MUST** call the `noop` safe-output tool with a brief explanation. Failing to call any safe-output tool is the most common cause of safe-output workflow failures.
-
-```json
-{"noop": {"message": "No action needed: [brief explanation of what was analyzed and why]"}}
-```
+{{#runtime-import shared/noop-reminder.md}}

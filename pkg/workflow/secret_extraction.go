@@ -10,14 +10,8 @@ import (
 
 var secretLog = logger.New("workflow:secret_extraction")
 
-// Pre-compiled regex for secret extraction (performance optimization)
-// Matches: ${{ secrets.SECRET_NAME }} or ${{ secrets.SECRET_NAME || 'default' }}
-var secretExprPattern = regexp.MustCompile(`\$\{\{\s*secrets\.([A-Z_][A-Z0-9_]*)\s*(?:\|\|.*?)?\s*\}\}`)
-
 // Pre-compiled regex patterns for ExtractSecretsFromValue (performance optimization)
 var (
-	// secretsExprFindPattern matches all ${{ ... }} expressions in a value
-	secretsExprFindPattern = regexp.MustCompile(`\$\{\{[^}]+\}\}`)
 	// secretsNamePattern extracts the secret variable name from an expression
 	secretsNamePattern = regexp.MustCompile(`secrets\.([A-Z_][A-Z0-9_]*)`)
 )
@@ -34,7 +28,7 @@ type SecretExpression struct {
 //   - "${{ secrets.DD_SITE || 'datadoghq.com' }}" -> "DD_SITE"
 //   - "plain value" -> ""
 func ExtractSecretName(value string) string {
-	matches := secretExprPattern.FindStringSubmatch(value)
+	matches := SecretExpressionPattern.FindStringSubmatch(value)
 	if len(matches) >= 2 {
 		return matches[1]
 	}
@@ -55,7 +49,7 @@ func ExtractSecretsFromValue(value string) map[string]string {
 
 	// Find all ${{ ... }} expressions in the value
 	// Pattern matches from ${{ to }} allowing nested content
-	expressions := secretsExprFindPattern.FindAllString(value, -1)
+	expressions := InlineExpressionPattern.FindAllString(value, -1)
 
 	// For each expression, check if it contains secrets.VARIABLE_NAME
 	// This handles both simple cases like "${{ secrets.TOKEN }}"
@@ -121,9 +115,32 @@ func ExtractEnvExpressionsFromMap(values map[string]string) map[string]string {
 // The backslash is used to escape the ${} for proper JSON rendering in Copilot configs
 func ReplaceSecretsWithEnvVars(value string, secrets map[string]string) string {
 	result := value
-	for varName, secretExpr := range secrets {
+	// Sort keys for deterministic output. When multiple secret names share the same
+	// expression (e.g. "${{ secrets.DD_APPLICATION_KEY || secrets.DD_APP_KEY }}" maps
+	// to both "DD_APPLICATION_KEY" and "DD_APP_KEY"), the alphabetically first key is
+	// processed first and its replacement wins; subsequent keys find the expression
+	// already replaced and are no-ops. This ensures stable lock-file output across runs.
+	for _, varName := range sortedMapKeys(secrets) {
+		secretExpr := secrets[varName]
 		// Replace ${{ secrets.VAR }} with \${VAR} (backslash-escaped for copilot JSON config)
 		result = strings.ReplaceAll(result, secretExpr, "\\${"+varName+"}")
+	}
+	return result
+}
+
+// ReplaceSecretsWithBashVars replaces secret expressions in a value with bash env var references.
+// Example: "${{ secrets.DD_API_KEY }}" -> "${DD_API_KEY}"
+// Unlike ReplaceSecretsWithEnvVars, this does NOT add a backslash prefix, so bash expands
+// the variable at runtime. Used for non-Copilot MCP server env blocks where the step env block
+// already holds the corresponding env vars (injected by collectMCPEnvironmentVariables),
+// preventing direct secret interpolation in run blocks (RGS-008 compliance).
+func ReplaceSecretsWithBashVars(value string) string {
+	result := value
+	secrets := ExtractSecretsFromValue(value)
+	// Sort keys for deterministic output; see ReplaceSecretsWithEnvVars for rationale.
+	for _, varName := range sortedMapKeys(secrets) {
+		secretExpr := secrets[varName]
+		result = strings.ReplaceAll(result, secretExpr, "${"+varName+"}")
 	}
 	return result
 }
@@ -178,6 +195,125 @@ func ExtractEnvExpressionsFromValue(value string) map[string]string {
 	return envExpressions
 }
 
+// gitHubContextExprPattern matches ${{ github.PROPERTY }} expressions where PROPERTY is a
+// simple dotted identifier (e.g., github.workflow, github.ref_name, github.run_id).
+// Complex expressions with operators (||, &&) are excluded by the regex. Nested dotted
+// properties such as github.event.issue.title may still match this pattern, but are only
+// accepted later if they are present in gitHubContextEnvVarMap.
+var gitHubContextExprPattern = regexp.MustCompile(`\$\{\{\s*github\.([a-z][a-z0-9_.]*)\s*\}\}`)
+
+// workflowInputDotExprPattern matches simple ${{ inputs.NAME }} expressions.
+// NAME must start with a letter or underscore, followed by alphanumeric
+// characters, underscores, or dashes.
+var workflowInputDotExprPattern = regexp.MustCompile(`\$\{\{\s*inputs\.([a-zA-Z_][a-zA-Z0-9_-]*)\s*\}\}`)
+
+// workflowInputBracketExprPattern matches bracket-notation input expressions:
+// ${{ inputs['NAME'] }} and ${{ inputs["NAME"] }}. NAME must start with a
+// letter or underscore, followed by alphanumeric characters, underscores, or dashes.
+var workflowInputBracketExprPattern = regexp.MustCompile(`\$\{\{\s*inputs\[\s*['"]([a-zA-Z_][a-zA-Z0-9_-]*)['"]\s*\]\s*\}\}`)
+
+// gitHubContextEnvVarMap maps common github.* context properties to their corresponding
+// GitHub Actions runner environment variables (always available on all runners).
+// See: https://docs.github.com/en/actions/learn-github-actions/variables#default-environment-variables
+var gitHubContextEnvVarMap = map[string]string{
+	"workflow":         "GITHUB_WORKFLOW",
+	"run_id":           "GITHUB_RUN_ID",
+	"run_number":       "GITHUB_RUN_NUMBER",
+	"run_attempt":      "GITHUB_RUN_ATTEMPT",
+	"actor":            "GITHUB_ACTOR",
+	"repository":       "GITHUB_REPOSITORY",
+	"event_name":       "GITHUB_EVENT_NAME",
+	"sha":              "GITHUB_SHA",
+	"ref":              "GITHUB_REF",
+	"ref_name":         "GITHUB_REF_NAME",
+	"ref_type":         "GITHUB_REF_TYPE",
+	"head_ref":         "GITHUB_HEAD_REF",
+	"base_ref":         "GITHUB_BASE_REF",
+	"server_url":       "GITHUB_SERVER_URL",
+	"job":              "GITHUB_JOB",
+	"action":           "GITHUB_ACTION",
+	"workspace":        "GITHUB_WORKSPACE",
+	"workflow_ref":     "GITHUB_WORKFLOW_REF",
+	"workflow_sha":     "GITHUB_WORKFLOW_SHA",
+	"repository_owner": "GITHUB_REPOSITORY_OWNER",
+	"triggering_actor": "GITHUB_TRIGGERING_ACTOR",
+	"token":            "GITHUB_TOKEN",
+}
+
+// ExtractGitHubContextExpressionsFromValue extracts all simple ${{ github.X }} expressions from a
+// string value and maps them to their corresponding GitHub Actions runner environment variable names.
+// Only well-known context properties present in gitHubContextEnvVarMap are extracted; nested
+// properties like github.event.issue.title are matched by the regex but filtered out by the map.
+// Returns a map of env var name -> full expression.
+//
+// Examples:
+//   - "${{ github.workflow }}" -> {"GITHUB_WORKFLOW": "${{ github.workflow }}"}
+//   - "${{ github.ref_name }}" -> {"GITHUB_REF_NAME": "${{ github.ref_name }}"}
+//   - "${{ github.event.issue.title }}" -> {} (not in gitHubContextEnvVarMap, skipped)
+func ExtractGitHubContextExpressionsFromValue(value string) map[string]string {
+	result := make(map[string]string)
+
+	matches := gitHubContextExprPattern.FindAllStringSubmatch(value, -1)
+	for _, match := range matches {
+		if len(match) < 2 {
+			continue
+		}
+		property := match[1]
+		fullExpr := match[0]
+
+		if envVar, known := gitHubContextEnvVarMap[property]; known {
+			result[envVar] = fullExpr
+			secretLog.Printf("Extracted GitHub context expression: %s -> %s", fullExpr, envVar)
+		}
+	}
+
+	return result
+}
+
+// ExtractWorkflowInputExpressionsFromValue extracts simple workflow input expressions from a
+// string value and maps them to deterministic environment variable names.
+// Returns a map of env var name -> full expression.
+//
+// Examples:
+//   - "${{ inputs.target_repo }}" -> {"GH_AW_INPUT_TARGET_REPO": "${{ inputs.target_repo }}"}
+//   - "${{ inputs['base-branch'] }}" -> {"GH_AW_INPUT_BASE_BRANCH": "${{ inputs['base-branch'] }}"}
+func ExtractWorkflowInputExpressionsFromValue(value string) map[string]string {
+	result := make(map[string]string)
+
+	processMatch := func(match []string) {
+		if len(match) < 2 {
+			return
+		}
+		inputName := match[1]
+		fullExpr := match[0]
+		envVar := formatInputNameAsEnvVar(inputName)
+		result[envVar] = fullExpr
+		secretLog.Printf("Extracted workflow input expression: %s -> %s", fullExpr, envVar)
+	}
+
+	for _, match := range workflowInputDotExprPattern.FindAllStringSubmatch(value, -1) {
+		processMatch(match)
+	}
+
+	for _, match := range workflowInputBracketExprPattern.FindAllStringSubmatch(value, -1) {
+		processMatch(match)
+	}
+
+	return result
+}
+
+func formatInputNameAsEnvVar(inputName string) string {
+	normalized := strings.Map(func(r rune) rune {
+		switch {
+		case (r >= 'A' && r <= 'Z') || (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9'):
+			return r
+		default:
+			return '_'
+		}
+	}, inputName)
+	return "GH_AW_INPUT_" + strings.ToUpper(normalized)
+}
+
 // ReplaceTemplateExpressionsWithEnvVars replaces all template expressions with environment variable references
 // Handles: secrets.*, env.*, and github.workspace
 // Examples:
@@ -187,15 +323,18 @@ func ExtractEnvExpressionsFromValue(value string) map[string]string {
 func ReplaceTemplateExpressionsWithEnvVars(value string) string {
 	result := value
 
-	// Extract and replace secrets
+	// Extract and replace secrets — sort keys for deterministic output; see
+	// ReplaceSecretsWithEnvVars for rationale.
 	secrets := ExtractSecretsFromValue(value)
-	for varName, secretExpr := range secrets {
+	for _, varName := range sortedMapKeys(secrets) {
+		secretExpr := secrets[varName]
 		result = strings.ReplaceAll(result, secretExpr, "\\${"+varName+"}")
 	}
 
-	// Extract and replace env vars
+	// Extract and replace env vars — sort keys for deterministic output.
 	envVars := ExtractEnvExpressionsFromValue(value)
-	for varName, envExpr := range envVars {
+	for _, varName := range sortedMapKeys(envVars) {
+		envExpr := envVars[varName]
 		result = strings.ReplaceAll(result, envExpr, "\\${"+varName+"}")
 	}
 

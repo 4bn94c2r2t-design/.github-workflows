@@ -8,7 +8,7 @@
 //
 // # Validation Functions
 //
-//   - validateNoTemplateInjection() - Validates compiled YAML for template injection risks
+//   - validateNoTemplateInjectionFromParsed() - Validates parsed YAML for template injection risks
 //
 // # Validation Pattern: Security Detection
 //
@@ -48,57 +48,119 @@
 package workflow
 
 import (
-	"fmt"
 	"regexp"
 	"strings"
-
-	"github.com/goccy/go-yaml"
 )
 
 var templateInjectionValidationLog = newValidationLogger("template_injection")
 
 // Pre-compiled regex patterns for template injection detection
 var (
-	// inlineExpressionRegex matches GitHub Actions template expressions ${{ ... }}
-	inlineExpressionRegex = regexp.MustCompile(`\$\{\{[^}]+\}\}`)
-
-	// unsafeContextRegex matches high-risk context expressions that could contain user input
-	// These patterns are particularly dangerous when used directly in shell commands
-	unsafeContextRegex = regexp.MustCompile(`\$\{\{\s*(github\.event\.|steps\.[^}]+\.outputs\.|inputs\.)[^}]+\}\}`)
+	// allowedRunScriptExpressionRegex matches trusted compiler-owned expressions that are
+	// intentionally rendered in generated run scripts and are not user-controlled.
+	allowedRunScriptExpressionRegex = regexp.MustCompile(`^\$\{\{\s*(env\.[^}]+|vars\.[^}]+|runner\.[^}]+|github\.(repository|run_id|workspace)|steps\.parse-guard-vars\.outputs\.(approval_labels|blocked_users|trusted_users)|job\.services\[[^]]+\]\.ports\[[^]]+\])\s*\}\}$`)
+	runKeyPattern                   = regexp.MustCompile(`(?:^|[\s{,])(?:run|["']run["']):`)
 )
 
-// validateNoTemplateInjection checks compiled YAML for template injection vulnerabilities
-// It detects cases where GitHub Actions expressions are used directly in shell commands
-// instead of being passed through environment variables
-func validateNoTemplateInjection(yamlContent string) error {
-	templateInjectionValidationLog.Print("Validating compiled YAML for template injection risks")
+func findRunValue(keyPart string) (string, bool) {
+	loc := runKeyPattern.FindStringIndex(keyPart)
+	if loc == nil {
+		return "", false
+	}
+	return strings.TrimSpace(keyPart[loc[1]:]), true
+}
 
-	// Fast-path: if the YAML contains no unsafe context expressions at all, skip the
-	// expensive full YAML parse.  The unsafe patterns we detect are:
-	//   ${{ github.event.* }}, ${{ steps.*.outputs.* }}, ${{ inputs.* }}
-	// If none of those strings appear anywhere in the compiled YAML, there can be
-	// no violations.
-	if !unsafeContextRegex.MatchString(yamlContent) {
-		templateInjectionValidationLog.Print("No unsafe context expressions found – skipping template injection check")
-		return nil
+// walkRunBlockLines scans raw YAML text and visits each inline run value or line inside a
+// multiline run block. It recognizes plain run: keys as well as quoted and flow-style forms
+// so Path B stays aligned with the parsed-YAML validators.
+func walkRunBlockLines(yamlContent string, visit func(line string) bool) bool {
+	inRunBlock := false
+	runBlockIndent := 0
+
+	for line := range strings.SplitSeq(yamlContent, "\n") {
+		trimmed := strings.TrimLeft(line, " \t")
+		if trimmed == "" {
+			continue
+		}
+		indent := len(line) - len(trimmed)
+
+		if inRunBlock {
+			if indent <= runBlockIndent {
+				inRunBlock = false
+				// Fall through: check whether this line starts a new run: block.
+			} else {
+				if visit(line) {
+					return true
+				}
+				continue
+			}
+		}
+
+		keyPart := trimmed
+		if strings.HasPrefix(keyPart, "-") {
+			keyPart = strings.TrimSpace(keyPart[1:])
+		}
+
+		rest, ok := findRunValue(keyPart)
+		if !ok {
+			continue
+		}
+
+		if rest == "" || rest[0] == '|' || rest[0] == '>' {
+			inRunBlock = true
+			runBlockIndent = indent
+			continue
+		}
+
+		if visit(rest) {
+			return true
+		}
 	}
 
-	// Parse YAML to walk the tree and extract run fields
-	var workflow map[string]any
-	if err := yaml.Unmarshal([]byte(yamlContent), &workflow); err != nil {
-		templateInjectionValidationLog.Printf("Failed to parse YAML: %v", err)
-		// Fall back to skipping validation if YAML is malformed
-		// (compilation would have already failed if YAML is invalid)
-		return nil
+	return false
+}
+
+// hasNonAllowedExpressionInRunContent performs a fast line-by-line text scan to
+// determine whether any GitHub Actions expression (${{ ... }}) that is NOT in the
+// compiler-owned allow-list appears inside a YAML run: block.
+//
+// Unlike hasAnyExpressionInRunContent, this function skips expressions that match
+// allowedRunScriptExpressionRegex (e.g. ${{ runner.temp }}, ${{ env.FOO }}). It is
+// used as a fast pre-check for the regression guardrail inside validateTemplateInjection
+// (Path B) to avoid a yaml.Unmarshal when every run-block expression is compiler-owned.
+func hasNonAllowedExpressionInRunContent(yamlContent string) bool {
+	// Fast-path: no inline expressions anywhere → nothing to check.
+	if !InlineExpressionPattern.MatchString(yamlContent) {
+		return false
 	}
 
-	return validateNoTemplateInjectionFromParsed(workflow)
+	return walkRunBlockLines(yamlContent, func(line string) bool {
+		if !InlineExpressionPattern.MatchString(line) {
+			return false
+		}
+		for _, expr := range InlineExpressionPattern.FindAllString(line, -1) {
+			if !allowedRunScriptExpressionRegex.MatchString(expr) {
+				return true
+			}
+		}
+		return false
+	})
+}
+
+func hasExpressionInRunContent(yamlContent string, expressionRegex *regexp.Regexp) bool {
+	// Fast-path: no matching expressions anywhere → definitely no violation.
+	if !expressionRegex.MatchString(yamlContent) {
+		return false
+	}
+
+	// Matching expressions exist somewhere; scan for any that appear inside a run: block
+	// without doing a full YAML parse.
+	return walkRunBlockLines(yamlContent, expressionRegex.MatchString)
 }
 
 // validateNoTemplateInjectionFromParsed checks a pre-parsed workflow map for template
-// injection vulnerabilities.  It is called by validateNoTemplateInjection (which
-// handles the YAML parse) and may also be called directly when the caller already
-// holds a parsed representation of the compiled YAML, avoiding a redundant parse.
+// injection vulnerabilities. It is called when the caller already holds a parsed
+// representation of the compiled YAML, avoiding a redundant parse.
 func validateNoTemplateInjectionFromParsed(workflow map[string]any) error {
 	// Extract all run blocks from the workflow
 	runBlocks := extractRunBlocks(workflow)
@@ -108,21 +170,21 @@ func validateNoTemplateInjectionFromParsed(workflow map[string]any) error {
 
 	for _, runContent := range runBlocks {
 		// Check if this run block contains inline expressions
-		if !inlineExpressionRegex.MatchString(runContent) {
+		if !InlineExpressionPattern.MatchString(runContent) {
 			continue
 		}
 
-		// Remove heredoc content from the run block to avoid false positives
-		// Heredocs (e.g., << 'EOF' ... EOF) safely contain template expressions
-		// because they're written to files, not executed in shell
-		contentWithoutHeredocs := removeHeredocContent(runContent)
+		// Remove non-executable regions from the run block to avoid false positives:
+		//   - heredocs are written to files/stdin, not executed directly
+		//   - bash # comments are ignored by the shell
+		contentWithoutHeredocs := stripShellLineComments(removeHeredocContent(runContent))
 
 		// Extract all inline expressions from this run block (excluding heredocs)
-		expressions := inlineExpressionRegex.FindAllString(contentWithoutHeredocs, -1)
+		expressions := InlineExpressionPattern.FindAllString(contentWithoutHeredocs, -1)
 
 		// Check each expression for unsafe contexts
 		for _, expr := range expressions {
-			if unsafeContextRegex.MatchString(expr) {
+			if UnsafeContextPattern.MatchString(expr) {
 				// Found an unsafe pattern - extract a snippet for context
 				snippet := extractRunSnippet(contentWithoutHeredocs, expr)
 				violations = append(violations, TemplateInjectionViolation{
@@ -146,161 +208,41 @@ func validateNoTemplateInjectionFromParsed(workflow map[string]any) error {
 	return nil
 }
 
-// extractRunBlocks walks the YAML tree and extracts all run: field values
-func extractRunBlocks(data any) []string {
-	var runBlocks []string
+// validateNoGitHubExpressionsInRunScriptsFromParsed checks a pre-parsed workflow map
+// for any GitHub Actions expression usage in run: scripts.
+//
+// This is a compiler regression guardrail: run: scripts in compiled lock files should
+// never contain ${{ ... }} directly because the compiler must rewrite expressions into
+// env: variables. It runs after validateNoTemplateInjectionFromParsed as a broader
+// catch-all for any remaining expression contexts.
+func validateNoGitHubExpressionsInRunScriptsFromParsed(workflow map[string]any) error {
+	runBlocks := extractRunBlocks(workflow)
+	templateInjectionValidationLog.Printf("Found %d run blocks to scan for raw expressions", len(runBlocks))
 
-	switch v := data.(type) {
-	case map[string]any:
-		// Check if this map has a "run" key
-		if runValue, ok := v["run"]; ok {
-			if runStr, ok := runValue.(string); ok {
-				runBlocks = append(runBlocks, runStr)
+	var violations []TemplateInjectionViolation
+
+	for _, runContent := range runBlocks {
+		// Align with template-injection validation by excluding non-executable regions:
+		// heredoc bodies and bash # comments.
+		contentWithoutHeredocs := stripShellLineComments(removeHeredocContent(runContent))
+		expressions := InlineExpressionPattern.FindAllString(contentWithoutHeredocs, -1)
+		for _, expr := range expressions {
+			if allowedRunScriptExpressionRegex.MatchString(expr) {
+				continue
 			}
-		}
-		// Recursively process all values in the map
-		for _, value := range v {
-			runBlocks = append(runBlocks, extractRunBlocks(value)...)
-		}
-	case []any:
-		// Recursively process all items in the slice
-		for _, item := range v {
-			runBlocks = append(runBlocks, extractRunBlocks(item)...)
+			snippet := extractRunSnippet(contentWithoutHeredocs, expr)
+			violations = append(violations, TemplateInjectionViolation{
+				Expression: expr,
+				Snippet:    snippet,
+				Context:    detectExpressionContext(expr),
+			})
 		}
 	}
 
-	return runBlocks
-}
-
-// heredocPattern holds pre-compiled regexp patterns for a single heredoc delimiter suffix.
-type heredocPattern struct {
-	quoted   *regexp.Regexp
-	unquoted *regexp.Regexp
-}
-
-// heredocPatterns are compiled once at program start for performance.
-// Each entry covers one of the common delimiter suffixes used by heredocs in shell scripts.
-// Since Go regex doesn't support backreferences, we match common heredoc delimiter suffixes explicitly.
-// Matches both exact delimiters (EOF) and prefixed delimiters (GH_AW_SAFE_OUTPUTS_CONFIG_EOF).
-var heredocPatterns = func() []heredocPattern {
-	suffixes := []string{"EOF", "EOL", "END", "HEREDOC", "JSON", "YAML", "SQL"}
-	patterns := make([]heredocPattern, len(suffixes))
-	for i, suffix := range suffixes {
-		// Pattern for quoted delimiter ending with suffix: << 'PREFIX_SUFFIX' or << "PREFIX_SUFFIX"
-		// \w* matches zero or more word characters (allowing both exact match and prefixes)
-		// (?ms) enables multiline and dotall modes, .*? is non-greedy
-		// \s*\w*%s\s*$ allows for leading/trailing whitespace on the closing delimiter
-		patterns[i] = heredocPattern{
-			quoted:   regexp.MustCompile(fmt.Sprintf(`(?ms)<<\s*['"]\w*%s['"].*?\n\s*\w*%s\s*$`, suffix, suffix)),
-			unquoted: regexp.MustCompile(fmt.Sprintf(`(?ms)<<\s*\w*%s.*?\n\s*\w*%s\s*$`, suffix, suffix)),
-		}
-	}
-	return patterns
-}()
-
-// removeHeredocContent removes heredoc sections from shell commands.
-// Heredocs (e.g., cat > file << 'EOF' ... EOF) are safe for template expressions
-// because the content is written to files, not executed in the shell.
-func removeHeredocContent(content string) string {
-	result := content
-	for _, p := range heredocPatterns {
-		result = p.quoted.ReplaceAllString(result, "# heredoc removed")
-		result = p.unquoted.ReplaceAllString(result, "# heredoc removed")
-	}
-	return result
-}
-
-// TemplateInjectionViolation represents a detected template injection risk
-type TemplateInjectionViolation struct {
-	Expression string // The unsafe expression (e.g., "${{ github.event.issue.title }}")
-	Snippet    string // Code snippet showing the violation context
-	Context    string // Expression context (e.g., "github.event", "steps.*.outputs")
-}
-
-// extractRunSnippet extracts a relevant snippet from the run block containing the expression
-func extractRunSnippet(runContent string, expression string) string {
-	lines := strings.SplitSeq(runContent, "\n")
-
-	for line := range lines {
-		if strings.Contains(line, expression) {
-			// Return the trimmed line containing the expression
-			trimmed := strings.TrimSpace(line)
-			// Limit snippet length to avoid overwhelming error messages
-			if len(trimmed) > 100 {
-				return trimmed[:97] + "..."
-			}
-			return trimmed
-		}
+	if len(violations) > 0 {
+		templateInjectionValidationLog.Printf("Run-script expression guardrail failed: %d violation(s) found", len(violations))
+		return formatRunScriptExpressionGuardrailError(violations)
 	}
 
-	// Fallback: return the expression itself
-	return expression
-}
-
-// detectExpressionContext identifies what type of expression this is
-func detectExpressionContext(expression string) string {
-	templateInjectionValidationLog.Printf("Detecting expression context for: %s", expression)
-	if strings.Contains(expression, "github.event.") {
-		return "github.event"
-	}
-	if strings.Contains(expression, "steps.") && strings.Contains(expression, ".outputs.") {
-		return "steps.*.outputs"
-	}
-	if strings.Contains(expression, "inputs.") {
-		return "workflow inputs"
-	}
-	return "unknown context"
-}
-
-// formatTemplateInjectionError formats a user-friendly error message for template injection violations
-func formatTemplateInjectionError(violations []TemplateInjectionViolation) error {
-	var builder strings.Builder
-
-	builder.WriteString("template injection vulnerabilities detected in compiled workflow\n\n")
-	builder.WriteString("The following expressions are used directly in shell commands, which enables template injection attacks:\n\n")
-
-	// Group violations by context for clearer reporting
-	contextGroups := make(map[string][]TemplateInjectionViolation)
-	for _, v := range violations {
-		contextGroups[v.Context] = append(contextGroups[v.Context], v)
-	}
-
-	// Report violations grouped by context
-	for context, contextViolations := range contextGroups {
-		fmt.Fprintf(&builder, "  %s context (%d occurrence(s)):\n", context, len(contextViolations))
-
-		// Show up to 3 examples per context to keep error message manageable
-		maxExamples := 3
-		for i, v := range contextViolations {
-			if i >= maxExamples {
-				fmt.Fprintf(&builder, "    ... and %d more\n", len(contextViolations)-maxExamples)
-				break
-			}
-			fmt.Fprintf(&builder, "    - %s\n", v.Expression)
-			fmt.Fprintf(&builder, "      in: %s\n", v.Snippet)
-		}
-		builder.WriteString("\n")
-	}
-
-	builder.WriteString("Security Risk:\n")
-	builder.WriteString("  When expressions are used directly in shell commands, an attacker can inject\n")
-	builder.WriteString("  malicious code through user-controlled inputs (issue titles, PR descriptions,\n")
-	builder.WriteString("  comments, etc.) to execute arbitrary commands, steal secrets, or modify the repository.\n\n")
-
-	builder.WriteString("Safe Pattern - Use environment variables instead:\n")
-	builder.WriteString("  env:\n")
-	builder.WriteString("    MY_VALUE: ${{ github.event.issue.title }}\n")
-	builder.WriteString("  run: |\n")
-	builder.WriteString("    echo \"Title: $MY_VALUE\"\n\n")
-
-	builder.WriteString("Unsafe Pattern - Do NOT use expressions directly:\n")
-	builder.WriteString("  run: |\n")
-	builder.WriteString("    echo \"Title: ${{ github.event.issue.title }}\"  # UNSAFE!\n\n")
-
-	builder.WriteString("References:\n")
-	builder.WriteString("  - https://docs.github.com/en/actions/security-guides/security-hardening-for-github-actions\n")
-	builder.WriteString("  - https://docs.zizmor.sh/audits/#template-injection\n")
-	builder.WriteString("  - scratchpad/template-injection-prevention.md\n")
-
-	return fmt.Errorf("%s", builder.String())
+	return nil
 }

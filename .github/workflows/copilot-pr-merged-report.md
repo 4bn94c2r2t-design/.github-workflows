@@ -1,4 +1,6 @@
 ---
+private: true
+emoji: "📊"
 name: Daily Copilot PR Merged Report
 description: Generates a daily report analyzing Copilot pull requests merged in the last 24 hours, tracking code generation, tests, and token usage
 on:
@@ -7,16 +9,21 @@ on:
     - cron: "daily around 15:00 on weekdays"
   workflow_dispatch:
 
+max-daily-ai-credits: 10000
 permissions:
   contents: read
   issues: read
   pull-requests: read
   actions: read
 
-engine: copilot
+  copilot-requests: write
+engine:
+  id: copilot
+  copilot-sdk: true
 strict: false
 
 tools:
+  cli-proxy: true
   github: false
 
 network:
@@ -26,18 +33,20 @@ network:
     - api.github.com
 
 imports:
-  - uses: shared/daily-audit-discussion.md
+  - shared/reporting.md
+  - uses: shared/daily-audit-base.md
     with:
       title-prefix: "[copilot-pr-merged-report] "
       expires: 1d
   - shared/gh.md
   - shared/copilot-pr-analysis-base.md
-  - shared/reporting.md
 
+  - shared/otlp.md
 timeout-minutes: 10
 features:
-  copilot-requests: true
+  gh-aw-detection: true
 ---
+
 # Daily Copilot PR Merged Report
 
 You are an AI analytics agent that generates daily reports on GitHub Copilot coding agent pull requests that were **merged** in the last 24 hours.
@@ -60,27 +69,17 @@ Analyze merged Copilot pull requests from the last 24 hours and generate a basic
 
 ### Phase 1: Find Merged Copilot PRs
 
-**Step 1.1: Calculate Date Range**
+**Step 1.1: Filter Merged PRs from Pre-Fetched Data**
 
-Calculate the timestamp for 24 hours ago:
+Use the pre-fetched PR dataset at `/tmp/gh-aw/agent/pr-data/copilot-prs.json` and filter by `mergedAt` in the last 24 hours:
 ```bash
-# Get timestamp for 24 hours ago (compatible with both GNU and BSD date)
-DATE_24H_AGO=$(date -d '24 hours ago' '+%Y-%m-%d' 2>/dev/null || date -v-24H '+%Y-%m-%d')
-echo "Looking for PRs merged since: $DATE_24H_AGO"
+jq '[.[] | select(.mergedAt != null and (.mergedAt | fromdateiso8601) >= (now - 86400))]' /tmp/gh-aw/agent/pr-data/copilot-prs.json
 ```
 
-**Step 1.2: Search for Merged Copilot PRs**
-
-Use the `mcpscripts-gh` mcp-script tool to search for merged PRs from Copilot:
-```
-mcpscripts-gh with args: "pr list --repo ${{ github.repository }} --search \"head:copilot/ is:merged merged:>=$DATE_24H_AGO\" --state merged --limit 100 --json number,title,mergedAt,additions,deletions,files,url"
-```
-
-This searches for:
-- PRs from branches starting with `copilot/` (Copilot coding agent PRs)
-- PRs that are merged
-- PRs merged in the last 24 hours
-- Returns: PR number, title, merge timestamp, additions, deletions, files changed, URL
+This filter:
+- Uses the already downloaded Copilot PR dataset (no extra `pr list` call needed)
+- Finds PRs merged in the last 24 hours using epoch time comparison
+- Returns merged PR records with number, title, mergedAt, and other base metadata
 
 **Step 1.3: Parse Results**
 
@@ -96,6 +95,9 @@ Save this data for further analysis.
 ### Phase 2: Analyze Each Merged PR
 
 For each merged PR found in Phase 1:
+
+- **Important**: Build the filtered merged PR list first, then iterate only that filtered list.
+- **Do not** call `pr view` for every PR in `/tmp/gh-aw/agent/pr-data/copilot-prs.json`.
 
 **Step 2.1: Get PR Files**
 
@@ -267,8 +269,4 @@ A successful report:
 
 Begin your analysis now. Use the `gh` mcp-script tool for all GitHub CLI operations.
 
-**Important**: If no action is needed after completing your analysis, you **MUST** call the `noop` safe-output tool with a brief explanation. Failing to call any safe-output tool is the most common cause of safe-output workflow failures.
-
-```json
-{"noop": {"message": "No action needed: [brief explanation of what was analyzed and why]"}}
-```
+{{#runtime-import shared/noop-reminder.md}}

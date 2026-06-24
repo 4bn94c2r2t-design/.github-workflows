@@ -68,9 +68,51 @@ on:
   schedule: weekly on monday
 ```
 
-**Note**: You cannot combine `slash_command` with `issues`, `issue_comment`, or `pull_request` as they would conflict.
+### Centralized trigger strategy
+
+Set `on.slash_command.strategy: centralized` to opt a workflow into centralized slash-command routing.
+When enabled, the workflow compiles as `workflow_dispatch`-centric, and the compiler generates one
+shared `agentic_commands.yml` workflow that listens to merged slash-command events and
+dispatches matching target workflows with `aw_context`.
+
+When centralized routing is active, a builtin `/help` command is also enabled. It posts a comment in the current issue, pull request, or discussion with the supported slash commands (both centralized and non-centralized) and their descriptions, plus a link to this documentation.
+
+To disable the builtin handler, set the top-level `help_command` field in `.github/workflows/aw.json`:
+
+```json
+{
+  "help_command": false
+}
+```
+
+```yaml wrap
+on:
+  slash_command:
+    name: my-bot
+    strategy: centralized
+```
+
+**Note**: With default inline strategy, you cannot combine `slash_command` with `issues`, `issue_comment`, or `pull_request` as they would conflict. With `strategy: centralized`, non-slash events are preserved because slash matching is handled in the generated central trigger workflow.
 
 **Exception for Label-Only Events**: You CAN combine `slash_command` with `issues` or `pull_request` if those events are configured for label-only triggers (`labeled` or `unlabeled` types only). This allows workflows to respond to slash commands while also reacting to label changes.
+
+### Combining `slash_command` with `bots:`
+
+:::caution[Concurrency clash]
+Combining `slash_command` with `on.bots:` produces a compile-time warning. When a bot listed in `bots:` posts a comment that begins with the slash command text (e.g., `/command-name`), the command check passes and the bot triggers the workflow — occupying the concurrency slot and potentially blocking a simultaneous manual invocation, since `cancel-in-progress` is disabled for command-trigger workflows.
+
+To ensure the workflow only runs on explicit user commands, remove the `bots:` field.
+:::
+
+```yaml wrap
+# This configuration produces a compile-time warning:
+on:
+  slash_command:
+    name: rust-review
+    events: [pull_request, pull_request_comment]
+  bots:
+    - "copilot[bot]"
+```
 
 ```yaml wrap
 on:
@@ -83,7 +125,7 @@ This pattern is useful when you want a workflow that can be triggered both manua
 
 ## Filtering Command Events
 
-By default, command triggers respond to `/command-name` mentions in all comment-related contexts. Use the `events:` field to restrict where commands are active:
+By default, command triggers listen to all comment-related events, which can create skipped runs in the Actions UI. Use the `events:` field to restrict where commands are active:
 
 ```yaml wrap
 on:
@@ -92,58 +134,30 @@ on:
     events: [issues, issue_comment]  # Only in issue bodies and issue comments
 ```
 
-**Supported events:** `issues` (issue bodies), `issue_comment` (issue comments only), `pull_request_comment` (PR comments only), `pull_request` (PR bodies), `pull_request_review_comment` (PR review comments), `discussion` (discussion bodies), `discussion_comment` (discussion comments), or `*` (all comment events, default).
+**Supported events:** `issues`, `issue_comment`, `pull_request`, `pull_request_comment`, `pull_request_review_comment`, `discussion`, `discussion_comment`, or `*` (all, default).
+
+:::note
+Both `issue_comment` and `pull_request_comment` map to GitHub Actions' `issue_comment` event with automatic filtering to distinguish between issue and PR comments.
+:::
 
 ### Example command workflow
 
-Using object format:
+Issue-only command (avoids skipped runs from PR events):
 
-```aw wrap
----
+```yaml wrap
 on:
   slash_command:
-    name: summarize-issue
-tools:
-  github:
-    toolsets: [issues]
----
-
-# Issue Summarizer
-
-When someone mentions /summarize-issue in an issue or comment, 
-analyze and provide a helpful summary.
-
-The current context text is: "${{ steps.sanitized.outputs.text }}"
+    name: investigate
+    events: [issues, issue_comment]
 ```
 
-PR-focused example using event filtering to restrict to pull requests and PR comments:
+PR-only command:
 
-```aw wrap
----
+```yaml wrap
 on:
   slash_command:
     name: code-review
     events: [pull_request, pull_request_comment]
-permissions:
-  contents: read
-tools:
-  github:
-    toolsets: [pull_requests]
-safe-outputs:
-  add-comment:
-    max: 5
-timeout-minutes: 10
----
-
-# Code Review Assistant
-
-When someone mentions /code-review in a pull request or PR comment,
-analyze the code changes and provide detailed feedback.
-
-The current context is: "${{ steps.sanitized.outputs.text }}"
-
-Review the pull request changes and add helpful review comments on specific
-lines of code where improvements can be made.
 ```
 
 ## Context Text
@@ -166,21 +180,57 @@ Title: "${{ github.event.issue.title }}"
 Body: "${{ github.event.issue.body }}"
 ```
 
-## Reactions
+## Reactions and Status Comments
 
-Command workflows automatically add the "eyes" (👀) emoji reaction to triggering comments and edit them with workflow run links, providing immediate feedback. Customize the reaction:
+Command workflows enable `reaction: eyes` (👀) and `status-comment: true` by default. The reaction adds a visual indicator to triggering comments; the status comment posts a started/completed notification with a workflow run link.
+
+Customize or disable either:
 
 ```yaml wrap
 on:
   slash_command:
     name: my-bot
-  reaction: "rocket"  # Override default "eyes"
+  reaction: "rocket"       # Override default "eyes"
+  status-comment: false    # Disable the status comment
 ```
 
-See [Reactions](/gh-aw/reference/frontmatter/) for available reactions and detailed behavior.
+To disable the reaction entirely, use `reaction: none`.
+
+See [Reactions and Status Comments](/gh-aw/reference/triggers/#reactions-reaction) for all available reactions and detailed behavior.
+
+## Customizing the Run-Again Hint (`placeholder`)
+
+When a workflow has a `slash_command:` trigger, the default footer on generated issues and pull requests includes a hint showing how to invoke the workflow again:
+
+> <sub>Comment <em>/my-bot</em> to run again</sub>
+
+Override the trailing `"to run again"` suffix with `placeholder:`:
+
+```yaml wrap
+on:
+  slash_command:
+    name: review-bot
+    placeholder: to review this PR
+```
+
+The footer hint then reads:
+
+> <sub>Comment <em>/review-bot</em> to review this PR</sub>
+
+The hint is appended only by the default footer template. Custom footer templates are unaffected.
+
+## Slash Commands from a Side Repository
+
+GitHub Actions only delivers events to the repository where they occur. When workflows live in a separate side repository, events from the main repository are never delivered there. **Slash command triggers cannot be used directly in a workflow hosted in a side repository.**
+
+The recommended solution is a **bridge pattern**: a thin relay workflow in the main repository receives the slash command and forwards it to the side repository via `workflow_dispatch`.
+
+See [Triage from Side Repo](/gh-aw/examples/multi-repo/triage-from-side-repo/) for a full walkthrough with examples and trade-offs.
 
 ## Related Documentation
 
 - [Frontmatter](/gh-aw/reference/frontmatter/) - All configuration options for workflows
 - [Workflow Structure](/gh-aw/reference/workflow-structure/) - Directory layout and organization
 - [CLI Commands](/gh-aw/setup/cli/) - CLI commands for workflow management
+- [MultiRepoOps](/gh-aw/patterns/multi-repo-ops/) — Running workflows from a separate repository
+- [ChatOps](/gh-aw/patterns/chat-ops/) - Interactive automation with slash commands

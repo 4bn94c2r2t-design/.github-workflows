@@ -15,7 +15,7 @@ import (
 // TestBuildCallWorkflowJobs_GeneratesConditionalJobs tests that call-workflow generates
 // conditional `uses:` jobs for each worker in the allowlist
 func TestBuildCallWorkflowJobs_GeneratesConditionalJobs(t *testing.T) {
-	compiler := NewCompilerWithVersion("1.0.0")
+	compiler := NewCompiler(WithVersion("1.0.0"))
 
 	workflowData := &WorkflowData{
 		SafeOutputs: &SafeOutputsConfig{
@@ -46,12 +46,15 @@ func TestBuildCallWorkflowJobs_GeneratesConditionalJobs(t *testing.T) {
 	assert.Equal(t, "needs.safe_outputs.outputs.call_workflow_name == 'spring-boot-bugfix'", job.If, "Should have correct if condition")
 	assert.Equal(t, "./.github/workflows/spring-boot-bugfix.lock.yml", job.Uses, "Should use correct workflow path")
 	assert.True(t, job.SecretsInherit, "Should inherit secrets")
-	assert.Equal(t, "${{ needs.safe_outputs.outputs.call_workflow_payload }}", job.With["payload"], "Should pass payload")
+	// With no markdown path the worker inputs cannot be resolved, so no inputs
+	// (including the canonical payload) are forwarded.
+	_, hasPayload := job.With["payload"]
+	assert.False(t, hasPayload, "Should not pass payload when worker inputs are unknown")
 }
 
 // TestBuildCallWorkflowJobs_NoConfig returns nil when call-workflow is not configured
 func TestBuildCallWorkflowJobs_NoConfig(t *testing.T) {
-	compiler := NewCompilerWithVersion("1.0.0")
+	compiler := NewCompiler(WithVersion("1.0.0"))
 
 	workflowData := &WorkflowData{
 		SafeOutputs: &SafeOutputsConfig{},
@@ -64,7 +67,7 @@ func TestBuildCallWorkflowJobs_NoConfig(t *testing.T) {
 
 // TestBuildCallWorkflowJobs_FallbackPath tests that missing WorkflowFiles falls back to default path
 func TestBuildCallWorkflowJobs_FallbackPath(t *testing.T) {
-	compiler := NewCompilerWithVersion("1.0.0")
+	compiler := NewCompiler(WithVersion("1.0.0"))
 
 	workflowData := &WorkflowData{
 		SafeOutputs: &SafeOutputsConfig{
@@ -90,7 +93,7 @@ func TestBuildCallWorkflowJobs_FallbackPath(t *testing.T) {
 // TestSafeOutputsJobOutputs_CallWorkflow tests that safe_outputs job includes
 // call_workflow_name and call_workflow_payload outputs when call-workflow is configured
 func TestSafeOutputsJobOutputs_CallWorkflow(t *testing.T) {
-	compiler := NewCompilerWithVersion("1.0.0")
+	compiler := NewCompiler(WithVersion("1.0.0"))
 
 	tmpDir := t.TempDir()
 	workflowsDir := filepath.Join(tmpDir, ".github", "workflows")
@@ -255,7 +258,7 @@ func TestGenerateCallWorkflowTool_EmptyInputs(t *testing.T) {
 
 // TestCallWorkflowJobYAMLOutput tests the YAML output of a call-workflow job
 func TestCallWorkflowJobYAMLOutput(t *testing.T) {
-	compiler := NewCompilerWithVersion("1.0.0")
+	compiler := NewCompiler(WithVersion("1.0.0"))
 
 	workflowData := &WorkflowData{
 		SafeOutputs: &SafeOutputsConfig{
@@ -278,11 +281,14 @@ func TestCallWorkflowJobYAMLOutput(t *testing.T) {
 	require.True(t, exists, "Job should exist")
 
 	// Render all jobs to YAML
-	yamlOutput := compiler.jobManager.RenderToYAML()
+	var yamlBuf strings.Builder
+	compiler.jobManager.WriteJobsYAML(&yamlBuf)
+	yamlOutput := yamlBuf.String()
 
 	assert.Contains(t, yamlOutput, "uses: ./.github/workflows/worker-a.lock.yml", "Should contain uses directive")
 	assert.Contains(t, yamlOutput, "secrets: inherit", "Should inherit secrets")
-	assert.Contains(t, yamlOutput, "payload: ${{ needs.safe_outputs.outputs.call_workflow_payload }}", "Should pass payload")
+	// With no markdown path the worker inputs cannot be resolved, so payload is not forwarded.
+	assert.NotContains(t, yamlOutput, "payload: ${{ needs.safe_outputs.outputs.call_workflow_payload }}", "Should not pass payload when worker inputs are unknown")
 	assert.Contains(t, yamlOutput, "if: needs.safe_outputs.outputs.call_workflow_name == 'worker-a'", "Should have if condition")
 
 	// Should not have runs-on (reusable workflows don't have this)
@@ -333,7 +339,7 @@ jobs:
 
 // TestCallWorkflowConclusionDependencies tests that conclusion job depends on call-workflow jobs
 func TestCallWorkflowConclusionDependencies(t *testing.T) {
-	compiler := NewCompilerWithVersion("1.0.0")
+	compiler := NewCompiler(WithVersion("1.0.0"))
 
 	tmpDir := t.TempDir()
 	workflowsDir := filepath.Join(tmpDir, ".github", "workflows")
@@ -418,7 +424,7 @@ jobs:
 	gatewayFile := filepath.Join(workflowsDir, "gateway.md")
 	require.NoError(t, os.WriteFile(gatewayFile, []byte("# Gateway"), 0644))
 
-	compiler := NewCompilerWithVersion("1.0.0")
+	compiler := NewCompiler(WithVersion("1.0.0"))
 	workflowData := &WorkflowData{
 		SafeOutputs: &SafeOutputsConfig{
 			CallWorkflow: &CallWorkflowConfig{
@@ -461,34 +467,132 @@ jobs:
 		"payload canonical entry must be the raw step output, not a fromJSON expression")
 }
 
-// TestExtractWorkflowCallInputsFromParsed tests the parsing of workflow_call inputs
-// from an already-parsed workflow map
-func TestExtractWorkflowCallInputsFromParsed(t *testing.T) {
-	workflow := map[string]any{
-		"on": map[string]any{
-			"workflow_call": map[string]any{
-				"inputs": map[string]any{
-					"payload": map[string]any{
-						"type":     "string",
-						"required": false,
-					},
+func TestBuildCallWorkflowJobs_ForwardsHyphenatedInputsFromPayload(t *testing.T) {
+	tmpDir := t.TempDir()
+	workflowsDir := filepath.Join(tmpDir, ".github", "workflows")
+	require.NoError(t, os.MkdirAll(workflowsDir, 0755))
+
+	workerContent := `name: Worker
+on:
+  workflow_call:
+    inputs:
+      task-description:
+        description: Task description
+        type: string
+        required: false
+jobs:
+  work:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "Working"
+`
+	require.NoError(t, os.WriteFile(filepath.Join(workflowsDir, "worker-a.lock.yml"), []byte(workerContent), 0644))
+
+	gatewayFile := filepath.Join(workflowsDir, "gateway.md")
+	require.NoError(t, os.WriteFile(gatewayFile, []byte("# Gateway"), 0644))
+
+	compiler := NewCompiler(WithVersion("1.0.0"))
+	workflowData := &WorkflowData{
+		SafeOutputs: &SafeOutputsConfig{
+			CallWorkflow: &CallWorkflowConfig{
+				BaseSafeOutputConfig: BaseSafeOutputConfig{Max: strPtr("1")},
+				Workflows:            []string{"worker-a"},
+				WorkflowFiles: map[string]string{
+					"worker-a": "./.github/workflows/worker-a.lock.yml",
 				},
 			},
 		},
 	}
 
-	inputs := extractWorkflowCallInputsFromParsed(workflow)
-	assert.Contains(t, inputs, "payload", "Should extract payload input")
+	jobNames, err := compiler.buildCallWorkflowJobs(workflowData, gatewayFile)
+	require.NoError(t, err, "Should not error building call-workflow jobs")
+	require.Equal(t, []string{"call-worker-a"}, jobNames)
 
-	payloadInput, ok := inputs["payload"].(map[string]any)
-	require.True(t, ok, "payload input should be a map")
-	assert.Equal(t, "string", payloadInput["type"], "payload should be string type")
+	job, exists := compiler.jobManager.GetJob("call-worker-a")
+	require.True(t, exists, "call-worker-a job should exist")
+
+	assert.Equal(t,
+		"${{ fromJSON(needs.safe_outputs.outputs.call_workflow_payload)['task-description'] }}",
+		job.With["task-description"],
+		"Should forward hyphenated input with bracket access")
 }
+
+// TestBuildCallWorkflowJobs_OmitsPayloadWhenNotDeclared verifies that the canonical
+// payload envelope is NOT forwarded in the with: block when the worker does not
+// declare a `payload` workflow_call input. GitHub Actions rejects a `uses:` step
+// that passes an input the called workflow does not declare, so passing payload
+// unconditionally would break workers that omit it (the common case).
+func TestBuildCallWorkflowJobs_OmitsPayloadWhenNotDeclared(t *testing.T) {
+	tmpDir := t.TempDir()
+	workflowsDir := filepath.Join(tmpDir, ".github", "workflows")
+	require.NoError(t, os.MkdirAll(workflowsDir, 0755))
+
+	// Worker declares only sentinel and environment; no payload input.
+	workerContent := `name: Worker
+on:
+  workflow_call:
+    inputs:
+      sentinel:
+        description: Sentinel value
+        type: string
+        required: true
+      environment:
+        description: Target environment
+        type: string
+        required: false
+jobs:
+  work:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "Working"
+`
+	require.NoError(t, os.WriteFile(filepath.Join(workflowsDir, "worker-a.lock.yml"), []byte(workerContent), 0644))
+
+	gatewayFile := filepath.Join(workflowsDir, "gateway.md")
+	require.NoError(t, os.WriteFile(gatewayFile, []byte("# Gateway"), 0644))
+
+	compiler := NewCompiler(WithVersion("1.0.0"))
+	workflowData := &WorkflowData{
+		SafeOutputs: &SafeOutputsConfig{
+			CallWorkflow: &CallWorkflowConfig{
+				BaseSafeOutputConfig: BaseSafeOutputConfig{Max: strPtr("1")},
+				Workflows:            []string{"worker-a"},
+				WorkflowFiles: map[string]string{
+					"worker-a": "./.github/workflows/worker-a.lock.yml",
+				},
+			},
+		},
+	}
+
+	jobNames, err := compiler.buildCallWorkflowJobs(workflowData, gatewayFile)
+	require.NoError(t, err, "Should not error building call-workflow jobs")
+	require.Equal(t, []string{"call-worker-a"}, jobNames)
+
+	job, exists := compiler.jobManager.GetJob("call-worker-a")
+	require.True(t, exists, "call-worker-a job should exist")
+
+	// payload must NOT be forwarded because the worker does not declare it.
+	_, hasPayload := job.With["payload"]
+	assert.False(t, hasPayload, "Should not forward payload when worker does not declare it")
+
+	// Declared typed inputs should still be forwarded from the payload.
+	assert.Equal(t,
+		"${{ fromJSON(needs.safe_outputs.outputs.call_workflow_payload).sentinel }}",
+		job.With["sentinel"],
+		"Should forward sentinel from payload")
+	assert.Equal(t,
+		"${{ fromJSON(needs.safe_outputs.outputs.call_workflow_payload).environment }}",
+		job.With["environment"],
+		"Should forward environment from payload")
+}
+
+// TestExtractWorkflowCallInputsFromParsed tests the parsing of workflow_call inputs
+// from an already-parsed workflow map
 
 // TestCallWorkflowConfig_WithGeneratedYAML tests that the compiled YAML for a gateway workflow
 // includes the expected call-workflow fan-out jobs structure
 func TestCallWorkflowConfig_WithGeneratedYAML(t *testing.T) {
-	compiler := NewCompilerWithVersion("1.0.0")
+	compiler := NewCompiler(WithVersion("1.0.0"))
 
 	tmpDir := t.TempDir()
 	awDir := filepath.Join(tmpDir, ".github", "aw")
@@ -578,10 +682,6 @@ Analyse the issue and determine which worker to run.
 	assert.Contains(t, yamlOutput, "call_workflow_payload", "Should reference call_workflow_payload")
 
 	// Verify if conditions
-	assert.True(t, strings.Contains(yamlOutput, "call_workflow_name == 'worker-a'") ||
-		strings.Contains(yamlOutput, "call_workflow_name == \"worker-a\""),
-		"Should contain if condition for worker-a")
-	assert.True(t, strings.Contains(yamlOutput, "call_workflow_name == 'worker-b'") ||
-		strings.Contains(yamlOutput, "call_workflow_name == \"worker-b\""),
-		"Should contain if condition for worker-b")
+	assert.Regexp(t, `call_workflow_name == ['"]worker-a['"]`, yamlOutput, "Should contain if condition for worker-a")
+	assert.Regexp(t, `call_workflow_name == ['"]worker-b['"]`, yamlOutput, "Should contain if condition for worker-b")
 }

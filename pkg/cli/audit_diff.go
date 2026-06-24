@@ -1,14 +1,16 @@
 package cli
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"math"
 	"path/filepath"
 	"sort"
-	"strconv"
+	"strings"
 	"time"
 
+	"github.com/github/gh-aw/pkg/constants"
 	"github.com/github/gh-aw/pkg/logger"
 )
 
@@ -81,12 +83,12 @@ func computeFirewallDiff(run1ID, run2ID int64, run1, run2 *FirewallAnalysis) *Fi
 	}
 
 	// Collect all domains
-	allDomains := make(map[string]bool)
+	allDomains := make(map[string]struct{})
 	for domain := range run1Stats {
-		allDomains[domain] = true
+		allDomains[domain] = struct{}{}
 	}
 	for domain := range run2Stats {
-		allDomains[domain] = true
+		allDomains[domain] = struct{}{}
 	}
 
 	// Sorted domain list for deterministic output
@@ -109,7 +111,7 @@ func computeFirewallDiff(run1ID, run2ID int64, run1, run2 *FirewallAnalysis) *Fi
 				Status:      "new",
 				Run2Allowed: stats2.Allowed,
 				Run2Blocked: stats2.Blocked,
-				Run2Status:  domainStatus(stats2),
+				Run2Status:  classifyFirewallDomainStatus(stats2),
 			}
 			// Anomaly: new denied domain
 			if stats2.Blocked > 0 {
@@ -125,13 +127,13 @@ func computeFirewallDiff(run1ID, run2ID int64, run1, run2 *FirewallAnalysis) *Fi
 				Status:      "removed",
 				Run1Allowed: stats1.Allowed,
 				Run1Blocked: stats1.Blocked,
-				Run1Status:  domainStatus(stats1),
+				Run1Status:  classifyFirewallDomainStatus(stats1),
 			}
 			diff.RemovedDomains = append(diff.RemovedDomains, entry)
 		} else {
 			// Domain exists in both runs - check for changes
-			status1 := domainStatus(stats1)
-			status2 := domainStatus(stats2)
+			status1 := classifyFirewallDomainStatus(stats1)
+			status2 := classifyFirewallDomainStatus(stats2)
 
 			if status1 != status2 {
 				// Status changed
@@ -198,8 +200,8 @@ func computeFirewallDiff(run1ID, run2ID int64, run1, run2 *FirewallAnalysis) *Fi
 	return diff
 }
 
-// domainStatus returns "allowed", "denied", or "mixed" based on request stats
-func domainStatus(stats DomainRequestStats) string {
+// classifyFirewallDomainStatus returns "allowed", "denied", or "mixed" based on request stats
+func classifyFirewallDomainStatus(stats DomainRequestStats) string {
 	if stats.Allowed > 0 && stats.Blocked == 0 {
 		return "allowed"
 	}
@@ -210,23 +212,6 @@ func domainStatus(stats DomainRequestStats) string {
 		return "mixed"
 	}
 	return "unknown"
-}
-
-// formatVolumeChange formats the volume change as a human-readable string
-func formatVolumeChange(total1, total2 int) string {
-	if total1 == 0 {
-		return "+∞"
-	}
-	pctChange := (float64(total2-total1) / float64(total1)) * 100
-	if pctChange >= 0 {
-		return "+" + formatPercent(pctChange)
-	}
-	return formatPercent(pctChange)
-}
-
-// formatPercent formats a float percentage with no decimal places
-func formatPercent(pct float64) string {
-	return fmt.Sprintf("%.0f%%", pct)
 }
 
 // MCPToolDiffEntry represents the diff for a single MCP tool between two runs
@@ -275,9 +260,9 @@ type TokenUsageDiff struct {
 	Run1CacheWriteTokens   int     `json:"run1_cache_write_tokens"`
 	Run2CacheWriteTokens   int     `json:"run2_cache_write_tokens"`
 	CacheWriteTokensChange string  `json:"cache_write_tokens_change,omitempty"`
-	Run1EffectiveTokens    int     `json:"run1_effective_tokens"`
-	Run2EffectiveTokens    int     `json:"run2_effective_tokens"`
-	EffectiveTokensChange  string  `json:"effective_tokens_change,omitempty"`
+	Run1AIC                float64 `json:"run1_aic,omitempty"`
+	Run2AIC                float64 `json:"run2_aic,omitempty"`
+	AICChange              string  `json:"aic_change,omitempty"`
 	Run1TotalRequests      int     `json:"run1_total_requests"`
 	Run2TotalRequests      int     `json:"run2_total_requests"`
 	RequestsDelta          string  `json:"requests_delta,omitempty"` // Absolute request-count delta, e.g. "+4"
@@ -286,18 +271,83 @@ type TokenUsageDiff struct {
 	CacheEfficiencyChange  string  `json:"cache_efficiency_change,omitempty"` // Percentage-point delta, e.g. "+1.5pp"
 }
 
+// ToolCallDiffEntry represents the diff for a single engine-level tool between two runs.
+// Tool data comes from RunSummary.Metrics.ToolCalls (LogMetrics.ToolCalls).
+type ToolCallDiffEntry struct {
+	Name              string `json:"name"`
+	Status            string `json:"status"`                         // "new", "removed", "changed", "unchanged"
+	Run1CallCount     int    `json:"run1_call_count"`                // Call count in run 1 (0 if new)
+	Run2CallCount     int    `json:"run2_call_count"`                // Call count in run 2 (0 if removed)
+	CallCountChange   string `json:"call_count_change,omitempty"`    // e.g. "+3", "-1"
+	Run1MaxInputSize  int    `json:"run1_max_input_size,omitempty"`  // Max input size (tokens) seen in run 1
+	Run2MaxInputSize  int    `json:"run2_max_input_size,omitempty"`  // Max input size (tokens) seen in run 2
+	Run1MaxOutputSize int    `json:"run1_max_output_size,omitempty"` // Max output size (tokens) seen in run 1
+	Run2MaxOutputSize int    `json:"run2_max_output_size,omitempty"` // Max output size (tokens) seen in run 2
+}
+
+// BashCommandsDiff tracks bash-specific tool call differences between two runs.
+// It aggregates calls to the generic "bash" / "Bash" tool and per-command "bash_*" entries
+// (the latter are generated by the Codex engine log parser which records each unique shell command).
+type BashCommandsDiff struct {
+	Run1TotalCalls   int                 `json:"run1_total_calls"`
+	Run2TotalCalls   int                 `json:"run2_total_calls"`
+	TotalCallsChange string              `json:"total_calls_change,omitempty"` // e.g. "+5", "-2"
+	Commands         []ToolCallDiffEntry `json:"commands,omitempty"`           // per-command breakdown (from bash_* names)
+}
+
+// ToolCallsDiffSummary provides a quick overview of engine-level tool call changes
+type ToolCallsDiffSummary struct {
+	NewToolCount     int `json:"new_tool_count"`
+	RemovedToolCount int `json:"removed_tool_count"`
+	ChangedToolCount int `json:"changed_tool_count"`
+	Run1TotalCalls   int `json:"run1_total_calls"` // Total across all tools in run 1
+	Run2TotalCalls   int `json:"run2_total_calls"` // Total across all tools in run 2
+}
+
+// ToolCallsDiff represents the diff of engine-level tool invocations between two runs.
+// It uses data from RunSummary.Metrics.ToolCalls (LogMetrics.ToolCalls) which is populated
+// by engine-specific log parsers (Claude, Codex, Copilot).
+type ToolCallsDiff struct {
+	NewTools     []ToolCallDiffEntry  `json:"new_tools,omitempty"`     // Tools only in run 2
+	RemovedTools []ToolCallDiffEntry  `json:"removed_tools,omitempty"` // Tools only in run 1
+	ChangedTools []ToolCallDiffEntry  `json:"changed_tools,omitempty"` // Tools with changed call counts
+	AllTools     []ToolCallDiffEntry  `json:"all_tools,omitempty"`     // Complete view of all tools across both runs
+	BashDiff     *BashCommandsDiff    `json:"bash_diff,omitempty"`     // Bash-specific analysis
+	Summary      ToolCallsDiffSummary `json:"summary"`
+}
+
 // RunMetricsDiff represents the diff of run-level metrics (token usage, duration, turns) between two runs
 type RunMetricsDiff struct {
-	Run1TokenUsage    int             `json:"run1_token_usage"`
-	Run2TokenUsage    int             `json:"run2_token_usage"`
-	TokenUsageChange  string          `json:"token_usage_change,omitempty"` // e.g. "+15%", "-5%"
-	Run1Duration      string          `json:"run1_duration,omitempty"`
-	Run2Duration      string          `json:"run2_duration,omitempty"`
-	DurationChange    string          `json:"duration_change,omitempty"` // e.g. "+2m30s", "-1m"
-	Run1Turns         int             `json:"run1_turns,omitempty"`
-	Run2Turns         int             `json:"run2_turns,omitempty"`
-	TurnsChange       int             `json:"turns_change,omitempty"`
-	TokenUsageDetails *TokenUsageDiff `json:"token_usage_details,omitempty"` // Detailed breakdown from firewall proxy
+	Run1TokenUsage         int                  `json:"run1_token_usage"`
+	Run2TokenUsage         int                  `json:"run2_token_usage"`
+	TokenUsageChange       string               `json:"token_usage_change,omitempty"` // e.g. "+15%", "-5%"
+	Run1Duration           string               `json:"run1_duration,omitempty"`
+	Run2Duration           string               `json:"run2_duration,omitempty"`
+	DurationChange         string               `json:"duration_change,omitempty"` // e.g. "+2m30s", "-1m"
+	Run1Turns              int                  `json:"run1_turns,omitempty"`
+	Run2Turns              int                  `json:"run2_turns,omitempty"`
+	TurnsChange            int                  `json:"turns_change,omitempty"`
+	Run1TokensPerTurn      int                  `json:"run1_tokens_per_turn,omitempty"`      // Avg token usage per turn in run 1
+	Run2TokensPerTurn      int                  `json:"run2_tokens_per_turn,omitempty"`      // Avg token usage per turn in run 2
+	TokensPerTurnChange    string               `json:"tokens_per_turn_change,omitempty"`    // e.g. "+20%", "-10%"
+	TokenUsageDetails      *TokenUsageDiff      `json:"token_usage_details,omitempty"`       // Detailed breakdown from firewall proxy
+	GitHubRateLimitDetails *GitHubRateLimitDiff `json:"github_rate_limit_details,omitempty"` // GitHub API quota consumption diff
+	ToolCallsDiff          *ToolCallsDiff       `json:"tool_calls_diff,omitempty"`           // Engine-level tool call diff
+}
+
+// GitHubRateLimitDiff represents the diff of GitHub API quota consumption between two runs.
+// It is populated from the github_rate_limits.jsonl artifact (GitHubRateLimitUsage).
+type GitHubRateLimitDiff struct {
+	Run1TotalAPICalls  int    `json:"run1_total_api_calls"`
+	Run2TotalAPICalls  int    `json:"run2_total_api_calls"`
+	APICallsChange     string `json:"api_calls_change,omitempty"` // e.g. "+20%", "-5%"
+	Run1CoreConsumed   int    `json:"run1_core_consumed,omitempty"`
+	Run2CoreConsumed   int    `json:"run2_core_consumed,omitempty"`
+	CoreConsumedChange string `json:"core_consumed_change,omitempty"` // e.g. "+10%", "-3%"
+	Run1CoreRemaining  int    `json:"run1_core_remaining,omitempty"`
+	Run2CoreRemaining  int    `json:"run2_core_remaining,omitempty"`
+	Run1CoreLimit      int    `json:"run1_core_limit,omitempty"`
+	Run2CoreLimit      int    `json:"run2_core_limit,omitempty"`
 }
 
 // AuditDiff is the top-level diff combining firewall behavior, MCP tool invocations,
@@ -376,12 +426,12 @@ func computeMCPToolsDiff(run1, run2 *MCPToolUsageData) *MCPToolsDiff {
 		}
 	}
 
-	allKeys := make(map[string]bool)
+	allKeys := make(map[string]struct{})
 	for k := range run1Tools {
-		allKeys[k] = true
+		allKeys[k] = struct{}{}
 	}
 	for k := range run2Tools {
-		allKeys[k] = true
+		allKeys[k] = struct{}{}
 	}
 
 	sortedKeys := make([]string, 0, len(allKeys))
@@ -457,23 +507,30 @@ func computeRunMetricsDiff(summary1, summary2 *RunSummary) *RunMetricsDiff {
 	var run1Duration, run2Duration time.Duration
 	var run1Turns, run2Turns int
 	var tu1, tu2 *TokenUsageSummary
+	var rl1, rl2 *GitHubRateLimitUsage
+	var m1, m2 *LogMetrics
 
 	if summary1 != nil {
 		run1Tokens = summary1.Run.TokenUsage
 		run1Duration = summary1.Run.Duration
 		run1Turns = summary1.Run.Turns
 		tu1 = summary1.TokenUsage
+		rl1 = summary1.GitHubRateLimitUsage
+		m1 = &summary1.Metrics
 	}
 	if summary2 != nil {
 		run2Tokens = summary2.Run.TokenUsage
 		run2Duration = summary2.Run.Duration
 		run2Turns = summary2.Run.Turns
 		tu2 = summary2.TokenUsage
+		rl2 = summary2.GitHubRateLimitUsage
+		m2 = &summary2.Metrics
 	}
 
 	// Skip if there is no meaningful data
 	hasTokenDetails := tu1 != nil || tu2 != nil
-	if run1Tokens == 0 && run2Tokens == 0 && run1Duration == 0 && run2Duration == 0 && run1Turns == 0 && run2Turns == 0 && !hasTokenDetails {
+	hasRateLimitDetails := rl1 != nil || rl2 != nil
+	if run1Tokens == 0 && run2Tokens == 0 && run1Duration == 0 && run2Duration == 0 && run1Turns == 0 && run2Turns == 0 && !hasTokenDetails && !hasRateLimitDetails {
 		return nil
 	}
 
@@ -504,7 +561,282 @@ func computeRunMetricsDiff(summary1, summary2 *RunSummary) *RunMetricsDiff {
 		}
 	}
 
+	// Compute tokens per turn using engine-level token usage.
+	run1PerTurn := run1Tokens
+	run2PerTurn := run2Tokens
+	if run1Turns > 0 {
+		diff.Run1TokensPerTurn = run1PerTurn / run1Turns
+	}
+	if run2Turns > 0 {
+		diff.Run2TokensPerTurn = run2PerTurn / run2Turns
+	}
+	if diff.Run1TokensPerTurn > 0 || diff.Run2TokensPerTurn > 0 {
+		diff.TokensPerTurnChange = formatVolumeChange(diff.Run1TokensPerTurn, diff.Run2TokensPerTurn)
+	}
+
 	diff.TokenUsageDetails = computeTokenUsageDiff(tu1, tu2)
+	diff.GitHubRateLimitDetails = computeGitHubRateLimitDiff(rl1, rl2)
+	diff.ToolCallsDiff = computeToolCallsDiff(m1, m2)
+
+	auditDiffLog.Printf("Run metrics diff: tokens %d->%d, turns %d->%d, has_token_details=%t, has_rate_limit_details=%t", run1Tokens, run2Tokens, run1Turns, run2Turns, hasTokenDetails, hasRateLimitDetails)
+	return diff
+}
+
+// isBashTool returns true if the tool name represents a bash/shell invocation.
+// It matches the generic "bash" / "Bash" tool names used by most engines and the
+// per-command "bash_*" entries generated by the Codex log parser.
+func isBashTool(name string) bool {
+	lower := strings.ToLower(name)
+	return lower == "bash" || strings.HasPrefix(lower, "bash_") //nolint:tolowerequalfold
+}
+
+// computeToolCallsDiff diffs engine-level tool calls from two LogMetrics values.
+// Returns nil when both metrics have no tool call data.
+func computeToolCallsDiff(m1, m2 *LogMetrics) *ToolCallsDiff {
+	run1Tools := make(map[string]ToolCallInfo)
+	run2Tools := make(map[string]ToolCallInfo)
+
+	// aggregateToolCall merges a tool call entry into the map, summing call counts and
+	// taking the max of size fields to handle duplicate entries across log files.
+	aggregateToolCall := func(tools map[string]ToolCallInfo, tc ToolCallInfo) {
+		if existing, ok := tools[tc.Name]; ok {
+			existing.CallCount += tc.CallCount
+			if tc.MaxInputSize > existing.MaxInputSize {
+				existing.MaxInputSize = tc.MaxInputSize
+			}
+			if tc.MaxOutputSize > existing.MaxOutputSize {
+				existing.MaxOutputSize = tc.MaxOutputSize
+			}
+			if tc.MaxDuration > existing.MaxDuration {
+				existing.MaxDuration = tc.MaxDuration
+			}
+			tools[tc.Name] = existing
+			return
+		}
+		tools[tc.Name] = tc
+	}
+
+	if m1 != nil {
+		for _, tc := range m1.ToolCalls {
+			aggregateToolCall(run1Tools, tc)
+		}
+	}
+	if m2 != nil {
+		for _, tc := range m2.ToolCalls {
+			aggregateToolCall(run2Tools, tc)
+		}
+	}
+
+	if len(run1Tools) == 0 && len(run2Tools) == 0 {
+		return nil
+	}
+
+	allNames := make(map[string]struct{})
+	for k := range run1Tools {
+		allNames[k] = struct{}{}
+	}
+	for k := range run2Tools {
+		allNames[k] = struct{}{}
+	}
+
+	sortedNames := make([]string, 0, len(allNames))
+	for k := range allNames {
+		sortedNames = append(sortedNames, k)
+	}
+	sort.Strings(sortedNames)
+
+	diff := &ToolCallsDiff{}
+	var run1Total, run2Total int
+	// Collect bash tools during the main iteration to avoid a second traversal in computeBashCommandsDiff.
+	bashRun1 := make(map[string]ToolCallInfo)
+	bashRun2 := make(map[string]ToolCallInfo)
+
+	for _, name := range sortedNames {
+		tc1, inRun1 := run1Tools[name]
+		tc2, inRun2 := run2Tools[name]
+
+		if inRun1 {
+			run1Total += tc1.CallCount
+			if isBashTool(name) {
+				bashRun1[name] = tc1
+			}
+		}
+		if inRun2 {
+			run2Total += tc2.CallCount
+			if isBashTool(name) {
+				bashRun2[name] = tc2
+			}
+		}
+
+		var entry ToolCallDiffEntry
+		switch {
+		case !inRun1 && inRun2:
+			entry = ToolCallDiffEntry{
+				Name:              name,
+				Status:            "new",
+				Run2CallCount:     tc2.CallCount,
+				Run2MaxInputSize:  tc2.MaxInputSize,
+				Run2MaxOutputSize: tc2.MaxOutputSize,
+			}
+			diff.NewTools = append(diff.NewTools, entry)
+		case inRun1 && !inRun2:
+			entry = ToolCallDiffEntry{
+				Name:              name,
+				Status:            "removed",
+				Run1CallCount:     tc1.CallCount,
+				Run1MaxInputSize:  tc1.MaxInputSize,
+				Run1MaxOutputSize: tc1.MaxOutputSize,
+			}
+			diff.RemovedTools = append(diff.RemovedTools, entry)
+		case tc1.CallCount != tc2.CallCount:
+			entry = ToolCallDiffEntry{
+				Name:              name,
+				Status:            "changed",
+				Run1CallCount:     tc1.CallCount,
+				Run2CallCount:     tc2.CallCount,
+				CallCountChange:   formatCountChange(tc1.CallCount, tc2.CallCount),
+				Run1MaxInputSize:  tc1.MaxInputSize,
+				Run2MaxInputSize:  tc2.MaxInputSize,
+				Run1MaxOutputSize: tc1.MaxOutputSize,
+				Run2MaxOutputSize: tc2.MaxOutputSize,
+			}
+			diff.ChangedTools = append(diff.ChangedTools, entry)
+		default:
+			entry = ToolCallDiffEntry{
+				Name:              name,
+				Status:            "unchanged",
+				Run1CallCount:     tc1.CallCount,
+				Run2CallCount:     tc2.CallCount,
+				Run1MaxInputSize:  tc1.MaxInputSize,
+				Run2MaxInputSize:  tc2.MaxInputSize,
+				Run1MaxOutputSize: tc1.MaxOutputSize,
+				Run2MaxOutputSize: tc2.MaxOutputSize,
+			}
+		}
+		diff.AllTools = append(diff.AllTools, entry)
+	}
+
+	diff.BashDiff = computeBashCommandsDiff(bashRun1, bashRun2)
+	diff.Summary = ToolCallsDiffSummary{
+		NewToolCount:     len(diff.NewTools),
+		RemovedToolCount: len(diff.RemovedTools),
+		ChangedToolCount: len(diff.ChangedTools),
+		Run1TotalCalls:   run1Total,
+		Run2TotalCalls:   run2Total,
+	}
+
+	auditDiffLog.Printf("Tool calls diff: new=%d, removed=%d, changed=%d, run1_total=%d, run2_total=%d",
+		len(diff.NewTools), len(diff.RemovedTools), len(diff.ChangedTools), run1Total, run2Total)
+	return diff
+}
+
+// computeBashCommandsDiff builds bash-specific analysis from pre-filtered bash tool call maps.
+// The maps should contain only bash-related entries (generic "bash"/"Bash" and per-command "bash_*").
+// Returns nil when no bash tool calls are present in either map.
+func computeBashCommandsDiff(run1Tools, run2Tools map[string]ToolCallInfo) *BashCommandsDiff {
+	allNames := make(map[string]struct{})
+	for k := range run1Tools {
+		allNames[k] = struct{}{}
+	}
+	for k := range run2Tools {
+		allNames[k] = struct{}{}
+	}
+
+	if len(allNames) == 0 {
+		return nil
+	}
+
+	sortedNames := make([]string, 0, len(allNames))
+	for k := range allNames {
+		sortedNames = append(sortedNames, k)
+	}
+	sort.Strings(sortedNames)
+
+	bashDiff := &BashCommandsDiff{}
+	for _, name := range sortedNames {
+		tc1 := run1Tools[name]
+		tc2 := run2Tools[name]
+		bashDiff.Run1TotalCalls += tc1.CallCount
+		bashDiff.Run2TotalCalls += tc2.CallCount
+
+		var status string
+		switch {
+		case tc1.CallCount == 0 && tc2.CallCount > 0:
+			status = "new"
+		case tc1.CallCount > 0 && tc2.CallCount == 0:
+			status = "removed"
+		case tc1.CallCount != tc2.CallCount:
+			status = "changed"
+		default:
+			status = "unchanged"
+		}
+
+		cmd := ToolCallDiffEntry{
+			Name:              name,
+			Status:            status,
+			Run1CallCount:     tc1.CallCount,
+			Run2CallCount:     tc2.CallCount,
+			Run1MaxInputSize:  tc1.MaxInputSize,
+			Run2MaxInputSize:  tc2.MaxInputSize,
+			Run1MaxOutputSize: tc1.MaxOutputSize,
+			Run2MaxOutputSize: tc2.MaxOutputSize,
+		}
+		if tc1.CallCount != tc2.CallCount {
+			cmd.CallCountChange = formatCountChange(tc1.CallCount, tc2.CallCount)
+		}
+		bashDiff.Commands = append(bashDiff.Commands, cmd)
+	}
+
+	if bashDiff.Run1TotalCalls > 0 || bashDiff.Run2TotalCalls > 0 {
+		bashDiff.TotalCallsChange = formatCountChange(bashDiff.Run1TotalCalls, bashDiff.Run2TotalCalls)
+	}
+
+	return bashDiff
+}
+
+// computeGitHubRateLimitDiff computes the diff of GitHub API quota consumption between two
+// runs using the GitHubRateLimitUsage data from RunSummary.GitHubRateLimitUsage.
+// Returns nil when both summaries are nil.
+func computeGitHubRateLimitDiff(rl1, rl2 *GitHubRateLimitUsage) *GitHubRateLimitDiff {
+	if rl1 == nil && rl2 == nil {
+		return nil
+	}
+
+	var run1Calls, run2Calls int
+	var run1CoreConsumed, run2CoreConsumed int
+	var run1CoreRemaining, run2CoreRemaining int
+	var run1CoreLimit, run2CoreLimit int
+
+	if rl1 != nil {
+		run1Calls = rl1.TotalRequestsMade
+		run1CoreConsumed = rl1.CoreConsumed
+		run1CoreRemaining = rl1.CoreRemaining
+		run1CoreLimit = rl1.CoreLimit
+	}
+	if rl2 != nil {
+		run2Calls = rl2.TotalRequestsMade
+		run2CoreConsumed = rl2.CoreConsumed
+		run2CoreRemaining = rl2.CoreRemaining
+		run2CoreLimit = rl2.CoreLimit
+	}
+
+	diff := &GitHubRateLimitDiff{
+		Run1TotalAPICalls: run1Calls,
+		Run2TotalAPICalls: run2Calls,
+		Run1CoreConsumed:  run1CoreConsumed,
+		Run2CoreConsumed:  run2CoreConsumed,
+		Run1CoreRemaining: run1CoreRemaining,
+		Run2CoreRemaining: run2CoreRemaining,
+		Run1CoreLimit:     run1CoreLimit,
+		Run2CoreLimit:     run2CoreLimit,
+	}
+
+	if run1Calls > 0 || run2Calls > 0 {
+		diff.APICallsChange = formatVolumeChange(run1Calls, run2Calls)
+	}
+	if run1CoreConsumed > 0 || run2CoreConsumed > 0 {
+		diff.CoreConsumedChange = formatVolumeChange(run1CoreConsumed, run2CoreConsumed)
+	}
 
 	return diff
 }
@@ -522,7 +854,7 @@ func computeTokenUsageDiff(tu1, tu2 *TokenUsageSummary) *TokenUsageDiff {
 		run1Output, run2Output         int
 		run1CacheRead, run2CacheRead   int
 		run1CacheWrite, run2CacheWrite int
-		run1Effective, run2Effective   int
+		run1AIC, run2AIC               float64
 		run1Requests, run2Requests     int
 		run1CacheEff, run2CacheEff     float64
 	)
@@ -532,7 +864,7 @@ func computeTokenUsageDiff(tu1, tu2 *TokenUsageSummary) *TokenUsageDiff {
 		run1Output = tu1.TotalOutputTokens
 		run1CacheRead = tu1.TotalCacheReadTokens
 		run1CacheWrite = tu1.TotalCacheWriteTokens
-		run1Effective = tu1.TotalEffectiveTokens
+		run1AIC = tu1.TotalAIC
 		run1Requests = tu1.TotalRequests
 		run1CacheEff = tu1.CacheEfficiency
 	}
@@ -541,7 +873,7 @@ func computeTokenUsageDiff(tu1, tu2 *TokenUsageSummary) *TokenUsageDiff {
 		run2Output = tu2.TotalOutputTokens
 		run2CacheRead = tu2.TotalCacheReadTokens
 		run2CacheWrite = tu2.TotalCacheWriteTokens
-		run2Effective = tu2.TotalEffectiveTokens
+		run2AIC = tu2.TotalAIC
 		run2Requests = tu2.TotalRequests
 		run2CacheEff = tu2.CacheEfficiency
 	}
@@ -555,8 +887,8 @@ func computeTokenUsageDiff(tu1, tu2 *TokenUsageSummary) *TokenUsageDiff {
 		Run2CacheReadTokens:  run2CacheRead,
 		Run1CacheWriteTokens: run1CacheWrite,
 		Run2CacheWriteTokens: run2CacheWrite,
-		Run1EffectiveTokens:  run1Effective,
-		Run2EffectiveTokens:  run2Effective,
+		Run1AIC:              run1AIC,
+		Run2AIC:              run2AIC,
 		Run1TotalRequests:    run1Requests,
 		Run2TotalRequests:    run2Requests,
 		Run1CacheEfficiency:  run1CacheEff,
@@ -575,8 +907,8 @@ func computeTokenUsageDiff(tu1, tu2 *TokenUsageSummary) *TokenUsageDiff {
 	if run1CacheWrite > 0 || run2CacheWrite > 0 {
 		diff.CacheWriteTokensChange = formatVolumeChange(run1CacheWrite, run2CacheWrite)
 	}
-	if run1Effective > 0 || run2Effective > 0 {
-		diff.EffectiveTokensChange = formatVolumeChange(run1Effective, run2Effective)
+	if run1AIC > 0 || run2AIC > 0 {
+		diff.AICChange = formatFloatDelta(run1AIC, run2AIC)
 	}
 	if run1Requests > 0 || run2Requests > 0 {
 		diff.RequestsDelta = formatCountChange(run1Requests, run2Requests)
@@ -588,30 +920,13 @@ func computeTokenUsageDiff(tu1, tu2 *TokenUsageSummary) *TokenUsageDiff {
 	return diff
 }
 
-// formatPercentagePointChange formats the change between two ratio values (0.0-1.0) as a
-// percentage-point delta (e.g. "+1.5pp", "-2.3pp")
-func formatPercentagePointChange(ratio1, ratio2 float64) string {
-	delta := (ratio2 - ratio1) * 100
-	if delta >= 0 {
-		return fmt.Sprintf("+%.1fpp", delta)
-	}
-	return fmt.Sprintf("%.1fpp", delta)
-}
-
-// formatCountChange formats the absolute change in a count value (e.g. "+3", "-1")
-func formatCountChange(count1, count2 int) string {
-	delta := count2 - count1
-	if delta >= 0 {
-		return fmt.Sprintf("+%d", delta)
-	}
-	return strconv.Itoa(delta)
-}
-
 // loadRunSummaryForDiff loads or builds a RunSummary for a given run for use in diffing.
 // It first tries to load from a cached RunSummary (which includes MCP tool usage and run
 // metrics); otherwise it downloads artifacts and analyzes firewall logs, returning a partial
 // summary with only FirewallAnalysis populated.
-func loadRunSummaryForDiff(runID int64, outputDir string, owner, repo, hostname string, verbose bool) (*RunSummary, error) {
+// artifactFilter restricts which artifacts are downloaded; nil means download all.
+func loadRunSummaryForDiff(ctx context.Context, runID int64, outputDir string, owner, repo, hostname string, verbose bool, artifactFilter []string) (*RunSummary, error) {
+	auditDiffLog.Printf("Loading run summary for diff: run_id=%d, owner=%q, repo=%q, artifact_filter=%v", runID, owner, repo, artifactFilter)
 	runOutputDir := filepath.Join(outputDir, fmt.Sprintf("run-%d", runID))
 	if absDir, err := filepath.Abs(runOutputDir); err == nil {
 		runOutputDir = absDir
@@ -624,20 +939,36 @@ func loadRunSummaryForDiff(runID int64, outputDir string, owner, repo, hostname 
 	}
 
 	// Download artifacts if needed
-	if err := downloadRunArtifacts(runID, runOutputDir, verbose, owner, repo, hostname); err != nil {
+	if err := downloadRunArtifacts(ctx, runID, runOutputDir, verbose, owner, repo, hostname, artifactFilter); err != nil {
 		if !errors.Is(err, ErrNoArtifacts) {
+			auditDiffLog.Printf("Failed to download artifacts for run %d: %v", runID, err)
 			return nil, fmt.Errorf("failed to download artifacts for run %d: %w", runID, err)
+		}
+		auditDiffLog.Printf("No artifacts found for run %d, proceeding with partial summary", runID)
+	}
+
+	// Analyze firewall logs only when the agent artifact was included in the filter.
+	// Firewall audit logs are now included in the unified agent artifact.
+	// Skip silently when the artifact was intentionally excluded to avoid spurious warnings.
+	var analysis *FirewallAnalysis
+	if artifactMatchesFilter(constants.AgentArtifactName, artifactFilter) {
+		var err error
+		analysis, err = analyzeFirewallLogs(runOutputDir, verbose)
+		if err != nil {
+			return nil, fmt.Errorf("failed to analyze firewall logs for run %d: %w", runID, err)
 		}
 	}
 
-	// Analyze firewall logs and return a partial summary
-	analysis, err := analyzeFirewallLogs(runOutputDir, verbose)
+	// Analyze GitHub API rate limit consumption
+	rateLimitUsage, err := analyzeGitHubRateLimits(runOutputDir, verbose)
 	if err != nil {
-		return nil, fmt.Errorf("failed to analyze firewall logs for run %d: %w", runID, err)
+		auditDiffLog.Printf("Failed to analyze GitHub rate limits for run %d: %v", runID, err)
+		// Non-fatal: proceed without rate limit data
 	}
 
 	return &RunSummary{
-		RunID:            runID,
-		FirewallAnalysis: analysis,
+		RunID:                runID,
+		FirewallAnalysis:     analysis,
+		GitHubRateLimitUsage: rateLimitUsage,
 	}, nil
 }

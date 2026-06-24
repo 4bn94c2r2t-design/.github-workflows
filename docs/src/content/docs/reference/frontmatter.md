@@ -24,27 +24,6 @@ tools:
 
 Below is a comprehensive reference to all available frontmatter fields for GitHub Agentic Workflows.
 
-### Trigger Events (`on:`)
-
-The `on:` section uses standard GitHub Actions syntax to define workflow triggers, with additional fields for security and approval controls:
-
-- Standard GitHub Actions triggers (push, pull_request, issues, schedule, etc.)
-- `reaction:` - Add emoji reactions to triggering items
-- `status-comment:` - Post a started/completed comment with a workflow run link (must be explicitly set to `true`; not automatically enabled by `reaction:`)
-- `stop-after:` - Automatically disable triggers after a deadline
-- `manual-approval:` - Require manual approval using environment protection rules
-- `forks:` - Configure fork filtering for pull_request triggers
-- `skip-roles:` - Skip workflow execution for specific repository roles
-- `skip-bots:` - Skip workflow execution for specific GitHub actors
-- `skip-if-match:` - Skip execution when a search query has matches (supports `scope: none`; use top-level `on.github-token` / `on.github-app` for custom auth)
-- `skip-if-no-match:` - Skip execution when a search query has no matches (supports `scope: none`; use top-level `on.github-token` / `on.github-app` for custom auth)
-- `steps:` - Inject custom deterministic steps into the pre-activation job (saves one workflow job vs. multi-job pattern)
-- `permissions:` - Grant additional GitHub token scopes to the pre-activation job (for use with `on.steps:` API calls)
-- `github-token:` - Custom token for activation job reactions, status comments, and skip-if search queries
-- `github-app:` - GitHub App for minting a short-lived token used by the activation job and all skip-if search steps
-
-See [Trigger Events](/gh-aw/reference/triggers/) for complete documentation.
-
 ### Description (`description:`)
 
 Provides a human-readable description of the workflow rendered as a comment in the generated lock file.
@@ -53,59 +32,21 @@ Provides a human-readable description of the workflow rendered as a comment in t
 description: "Workflow that analyzes pull requests and provides feedback"
 ```
 
-### Source Tracking (`source:`)
+### Emoji (`emoji:`)
 
-Tracks workflow origin in format `owner/repo/path@ref`. Automatically populated when using `gh aw add` to install workflows from external repositories. Optional for manually created workflows.
-
-```yaml wrap
-source: "githubnext/agentics/workflows/ci-doctor.md@v1.0.0"
-```
-
-### Private Workflows (`private:`)
-
-Mark a workflow as private to prevent it from being installed into other repositories via `gh aw add`.
+An optional emoji to represent the workflow visually, for example in listings and UI surfaces.
 
 ```yaml wrap
-private: true
+emoji: "🤖"
 ```
-
-When `private: true` is set, attempting to add the workflow from another repository will fail with an error:
-
-```
-workflow 'owner/repo/internal-tooling' is private and cannot be added to other repositories
-```
-
-Use this field for internal tooling, sensitive automation, or workflows that depend on repository-specific context and are not intended for external reuse.
-
-> [!NOTE]
-> The `private:` field only blocks installation via `gh aw add`. It does not affect the visibility of the workflow file itself — that is controlled by your repository's access settings.
-
-### Resources (`resources:`)
-
-Declares additional workflow or action files to fetch alongside this workflow when running `gh aw add`. Use this field when the workflow depends on companion workflows or custom actions stored in the same directory.
-
-```yaml wrap
-resources:
-  - triage-issue.md          # companion workflow
-  - label-issue.md           # companion workflow
-  - shared/helper-action.yml # supporting GitHub Action
-```
-
-Entries are relative paths from the workflow's location in the source repository. GitHub Actions expression syntax (`${{`) is not allowed in resource paths.
-
-When a user runs `gh aw add` to install this workflow, each listed file is also downloaded and placed alongside the main workflow in the target repository. This ensures companion workflows and custom actions the main workflow depends on are available after installation.
-
-In addition to files explicitly listed in `resources:`, `gh aw add` automatically fetches workflows referenced in the [`dispatch-workflow`](/gh-aw/reference/safe-outputs/#workflow-dispatch-dispatch-workflow) safe output.
 
 ### Labels (`labels:`)
 
-Optional array of strings for categorizing and organizing workflows. Labels are displayed in `gh aw status` command output and can be filtered using the `--label` flag.
+Optional array of strings for categorizing workflows by purpose, team, or functionality. Labels appear in `gh aw status` output as `[automation ci diagnostics]` (or a JSON array in `--json` mode) and can be filtered with `gh aw status --label automation`.
 
 ```yaml wrap
 labels: ["automation", "ci", "diagnostics"]
 ```
-
-Labels help organize workflows by purpose, team, or functionality. They appear in status command table output as `[automation ci diagnostics]` and as a JSON array in `--json` mode. Filter workflows by label using `gh aw status --label automation`.
 
 ### Metadata (`metadata:`)
 
@@ -118,323 +59,88 @@ metadata:
   category: automation
 ```
 
-**Constraints:**
+Keys must be 1–64 characters; values are string-only, up to 1024 characters.
 
-- Keys: 1-64 characters
-- Values: Maximum 1024 characters
-- Only string values are supported
+### Trigger Events (`on:`)
 
-Metadata provides a flexible way to add descriptive information to workflows without affecting execution.
+The `on:` section uses standard GitHub Actions syntax to define workflow triggers, with additional fields for security and approval controls:
 
-### APM Dependencies (`shared/apm.md` import)
+- Standard GitHub Actions triggers (push, pull_request, issues, schedule, etc.)
+- `reaction:` - Add emoji reactions to triggering items
+- `status-comment:` - Post a started/completed comment with a workflow run link (automatically enabled for `slash_command` and `label_command` triggers; must be explicitly set to `true` for other trigger types). Accepts a boolean or an object with optional `issues`, `pull-requests`, and `discussions` toggle fields to selectively disable status comments for specific target types.
+- `stop-after:` - Automatically disable triggers after a deadline
+- `manual-approval:` - Require manual approval using environment protection rules
+- `forks:` - Configure fork filtering for pull_request triggers
+- `skip-roles:` - Skip workflow execution for specific repository roles
+- `skip-bots:` - Skip workflow execution for specific GitHub actors
+- `skip-author-associations:` - Skip execution for configured event + `author_association` combinations
+- `roles:` - Restrict which repository roles can trigger the workflow (default: `[admin, maintainer, write]`)
+- `bots:` - Allow specific bot accounts to trigger the workflow
+- `skip-if-match:` - Skip execution when a search query has matches (supports `scope: none`; use top-level `on.github-token` / `on.github-app` for custom auth)
+- `skip-if-no-match:` - Skip execution when a search query has no matches (supports `scope: none`; use top-level `on.github-token` / `on.github-app` for custom auth)
+- `steps:` - Inject custom deterministic steps into the pre-activation job (saves one workflow job vs. multi-job pattern)
+- `permissions:` - Grant additional GitHub token scopes to the pre-activation job (for use with `on.steps:` API calls)
+- `needs:` - Add custom job dependencies that both `pre_activation` and `activation` must wait for
+- `github-token:` - Custom token for activation job reactions, status comments, and skip-if search queries
+- `github-app:` - GitHub App for minting a short-lived token used by the activation job and all skip-if search steps
 
-Import `shared/apm.md` to install [APM (Agent Package Manager)](https://microsoft.github.io/apm/) packages before workflow execution. APM manages AI agent primitives such as skills, prompts, instructions, agents, hooks, and plugins (including the Claude `plugin.json` format).
+See [Trigger Events](/gh-aw/reference/triggers/) for complete documentation.
 
-```aw wrap
+### Conditional Execution (`if:`)
+
+Standard GitHub Actions `if:` syntax:
+
+```yaml wrap
+if: github.event_name == 'push'
+```
+
+### Imports (`imports:`)
+
+Share and reuse workflow components across multiple workflows. The `imports:` field in frontmatter (or `{{#import ...}}` in markdown) composes shared tools, steps, MCP servers, and prompts from other workflow files.
+
+```yaml wrap
 imports:
-  - uses: shared/apm.md
-    with:
-      packages:
-        - microsoft/apm-sample-package
-        - github/awesome-copilot/skills/review-and-refactor
-        - microsoft/apm-sample-package#v2.0   # version-pinned
+  - shared/common-tools.md
+  - shared/mcp/tavily.md
 ```
 
-> [!NOTE]
-> The `dependencies:` frontmatter field is deprecated and no longer supported. Migrate to the `imports: - uses: shared/apm.md` approach shown above.
+See [Imports](/gh-aw/reference/imports/) for complete documentation on syntax, shared components, APM package dependencies, and composition patterns.
 
-See **[APM Dependencies Reference](/gh-aw/reference/dependencies/)** for the full format specification, version pinning syntax, package reference formats, reproducibility and governance details, and local debugging instructions.
+### Custom Steps and Jobs (`steps:`, `pre-agent-steps:`, `post-steps:`, `jobs:`)
 
-### Runtimes (`runtimes:`)
+Add deterministic steps before or after agentic execution, or define full custom GitHub Actions jobs that run before the agent. See [Custom Steps and Jobs](/gh-aw/reference/steps-jobs/) for complete documentation.
 
-Override default runtime versions for languages and tools used in workflows. The compiler automatically detects runtime requirements from tool configurations and workflow steps, then installs the specified versions.
+### Cache Configuration (`cache:`)
 
-**Format**: Object with runtime name as key and configuration as value
+Cache configuration using standard GitHub Actions `actions/cache` syntax:
 
-**Fields per runtime**:
-
-- `version`: Runtime version string (required)
-- `action-repo`: Custom GitHub Actions setup action (optional, overrides default)
-- `action-version`: Version of the setup action (optional, overrides default)
-
-**Supported runtimes**:
-
-| Runtime | Default Version | Default Setup Action |
-|---------|----------------|---------------------|
-| `node` | 24 | `actions/setup-node@v6` |
-| `python` | 3.12 | `actions/setup-python@v5` |
-| `go` | 1.25 | `actions/setup-go@v5` |
-| `uv` | latest | `astral-sh/setup-uv@v5` |
-| `bun` | 1.1 | `oven-sh/setup-bun@v2` |
-| `deno` | 2.x | `denoland/setup-deno@v2` |
-| `ruby` | 3.3 | `ruby/setup-ruby@v1` |
-| `java` | 21 | `actions/setup-java@v4` |
-| `dotnet` | 8.0 | `actions/setup-dotnet@v4` |
-| `elixir` | 1.17 | `erlef/setup-beam@v1` |
-| `haskell` | 9.10 | `haskell-actions/setup@v2` |
-
-**Examples**:
-
-Override Node.js version:
+Single cache:
 
 ```yaml wrap
-runtimes:
-  node:
-    version: "22"
+cache:
+  key: node-modules-${{ hashFiles('package-lock.json') }}
+  path: node_modules
+  restore-keys: |
+    node-modules-
 ```
 
-Use specific Python version with custom setup action:
+For secure Go-specific cache guidance, see [FAQ: How should I configure Go caches safely in agentic workflows?](/gh-aw/reference/faq/#how-should-i-configure-go-caches-safely-in-agentic-workflows).
+
+### Repository Checkout (`checkout:`)
+
+Configure how `actions/checkout` is invoked in the agent job. Override default checkout settings or check out multiple repositories for cross-repository workflows.
+
+Set `checkout: false` to disable the default repository checkout entirely — useful for workflows that access repositories through MCP servers or other mechanisms that do not require a local clone:
 
 ```yaml wrap
-runtimes:
-  python:
-    version: "3.12"
-    action-repo: "actions/setup-python"
-    action-version: "v5"
+checkout: false
 ```
 
-Multiple runtime overrides:
-
-```yaml wrap
-runtimes:
-  node:
-    version: "20"
-  python:
-    version: "3.11"
-  go:
-    version: "1.22"
-```
-
-**Default Behavior**: If not specified, workflows use default runtime versions as defined in the system. The compiler automatically detects which runtimes are needed based on tool configurations (e.g., `bash: ["node"]`, `bash: ["python"]`) and workflow steps.
-
-**Use Cases**:
-
-- Pin specific runtime versions for reproducibility
-- Use preview/beta runtime versions for testing
-- Use custom setup actions (forks, enterprise mirrors)
-- Override system defaults for compatibility requirements
-
-**Note**: Runtimes from imported shared workflows are automatically merged with your workflow's runtime configuration.
+See [Cross-Repository Operations](/gh-aw/reference/cross-repository/) for complete documentation on checkout configuration options (including `fetch:`, `checkout: false`), merging behavior, and cross-repo examples.
 
 ### Permissions (`permissions:`)
 
 The `permissions:` section uses a syntax similar to standard GitHub Actions permissions syntax to specify the GitHub read permissions relevant to the agentic (natural language) part of the execution of the workflow. See [GitHub Tools Read Permissions](/gh-aw/reference/permissions/).
-
-### Repository Access Roles (`on.roles:`)
-
-Controls who can trigger agentic workflows based on repository permission level. Defaults to `[admin, maintainer, write]`.
-
-```yaml wrap
-on:
-  issues:
-    types: [opened]
-  roles: [admin, maintainer, write]  # Default
-```
-
-```yaml wrap
-on:
-  workflow_dispatch:
-  roles: all                         # Allow any user (⚠️ use with caution)
-```
-
-Available roles: `admin`, `maintainer`/`maintain`, `write`, `triage`, `read`, `all`. Workflows with unsafe triggers (`push`, `issues`, `pull_request`) automatically enforce permission checks. Failed checks cancel the workflow with a warning.
-
-> [!TIP]
-> Run `gh aw fix workflow.md --write` to automatically migrate top-level `roles:` to `on.roles:` using the built-in codemod.
-
-### Bot Filtering (`on.bots:`)
-
-Configure which GitHub bot accounts can trigger workflows. Useful for allowing specific automation bots while maintaining security controls.
-
-```yaml wrap
-on:
-  issues:
-    types: [opened]
-  bots:
-    - "dependabot[bot]"
-    - "renovate[bot]"
-    - "agentic-workflows-dev[bot]"
-```
-
-**Behavior**:
-
-- When specified, only the listed bot accounts can trigger the workflow
-- The bot must be active (installed) on the repository to trigger the workflow
-- Combine with `on.roles:` for comprehensive access control
-- Applies to all workflow triggers (`pull_request`, `issues`, etc.)
-- When `on.roles: all` is set, bot filtering is not enforced
-
-**Common bot names**:
-
-- `dependabot[bot]` - GitHub Dependabot for dependency updates
-- `renovate[bot]` - Renovate bot for automated dependency management
-- `github-actions[bot]` - GitHub Actions bot
-- `agentic-workflows-dev[bot]` - Development bot for testing workflows
-
-> [!TIP]
-> Run `gh aw fix workflow.md --write` to automatically migrate top-level `bots:` to `on.bots:` using the built-in codemod.
-
-### Skip Roles (`on.skip-roles`)
-
-Skip workflow execution for users with specific repository permission levels. Useful for exempting team members from automated checks that should only apply to external contributors.
-
-```yaml wrap
-on:
-  issues:
-    types: [opened]
-  skip-roles: [admin, maintainer, write]
-```
-
-**Available roles**: `admin`, `maintainer`/`maintain`, `write`, `triage`, `read`
-
-**Behavior**:
-
-- Workflow is cancelled during pre-activation when triggered by users with listed roles
-- Check runs before agent execution to avoid unnecessary compute costs
-- Merged as union when importing workflows (all skip-roles from imported workflows are combined)
-- Useful for AI moderation workflows that should only check external user content
-
-**Example use case**: An AI content moderation workflow that checks issues for policy violations but exempts trusted team members with write access or higher.
-
-### Skip Bots (`on.skip-bots`)
-
-Skip workflow execution when triggered by specific GitHub actors (users or bots). Complements `skip-roles` by filtering based on actor identity rather than permission level.
-
-```yaml wrap
-on:
-  issues:
-    types: [opened]
-  skip-bots: [github-actions, copilot, dependabot]
-```
-
-**Bot name matching**: Automatic flexible matching handles bot names with or without the `[bot]` suffix. For example, specifying `github-actions` matches both `github-actions` and `github-actions[bot]` actors automatically.
-
-**Behavior**:
-
-- Workflow is cancelled during pre-activation when `github.actor` matches any listed actor
-- Check runs before agent execution to avoid unnecessary compute costs
-- Merged as union when importing workflows (all skip-bots from imported workflows are combined)
-- Accepts both user accounts and bot accounts
-
-**String or array format**:
-
-```yaml wrap
-# Single bot
-skip-bots: github-actions
-
-# Multiple bots
-skip-bots: [github-actions, copilot, renovate]
-```
-
-**Example use cases**:
-
-- Skip AI workflows when triggered by automation bots to avoid bot-to-bot interactions
-- Prevent workflow loops where one workflow's output triggers another
-- Exempt specific known bots from content checks or policy enforcement
-
-### Strict Mode (`strict:`)
-
-Enables enhanced security validation for production workflows. **Enabled by default**.
-
-```yaml wrap
-strict: true   # Enable (default)
-strict: false  # Disable for development/testing
-```
-
-**Enforcement areas:**
-
-1. Refuses write permissions (`contents:write`, `issues:write`, `pull-requests:write`) - use [safe-outputs](/gh-aw/reference/safe-outputs/) instead
-2. Requires explicit [network configuration](/gh-aw/reference/network/)
-3. Refuses wildcard `*` in `network.allowed` domains
-4. Requires ecosystem identifiers (e.g., `python`, `node`) instead of individual ecosystem domains (e.g., `pypi.org`, `npmjs.org`) for all engines
-5. Requires network config for custom MCP servers with containers
-6. Enforces GitHub Actions pinned to commit SHAs
-7. Refuses deprecated frontmatter fields
-
-When strict mode rejects individual ecosystem domains, helpful error messages suggest the appropriate ecosystem identifier (e.g., "Did you mean: 'pypi.org' belongs to ecosystem 'python'?").
-
-**Configuration:**
-
-- **Frontmatter**: `strict: true/false` (per-workflow)
-- **CLI flag**: `gh aw compile --strict` (all workflows, overrides frontmatter)
-
-> [!IMPORTANT]
-> Workflows compiled with `strict: false` cannot run on public repositories. The workflow fails at runtime with an error message prompting recompilation with strict mode.
-
-See [Network Permissions - Strict Mode Validation](/gh-aw/reference/network/#strict-mode-validation) for details on network validation and [CLI Commands](/gh-aw/setup/cli/#compile) for compilation options.
-
-### Feature Flags (`features:`)
-
-Enable experimental or optional features as key-value pairs.
-
-```yaml wrap
-features:
-  my-experimental-feature: true
-  action-mode: "script"
-```
-
-#### Action Mode (`features.action-mode`)
-
-Controls how the workflow compiler generates custom action references in compiled workflows. Can be set to `"dev"`, `"release"`, `"action"`, or `"script"`.
-
-```yaml wrap
-features:
-  action-mode: "script"
-```
-
-**Available modes:**
-
-- **`dev`** (default): References custom actions using local paths (e.g., `uses: ./actions/setup`). Best for development and testing workflows in the gh-aw repository.
-
-- **`release`**: References custom actions using SHA-pinned remote paths within `github/gh-aw` (e.g., `uses: github/gh-aw/actions/setup@sha`). Used for production workflows with version pinning.
-
-- **`action`**: References custom actions from the `github/gh-aw-actions` external repository at the same release version (e.g., `uses: github/gh-aw-actions/setup@sha`). Uses SHA pinning when available, with a version-tag fallback. Use this when deploying workflows from the `github/gh-aw-actions` distribution repository.
-
-- **`script`**: Generates direct shell script calls instead of using GitHub Actions `uses:` syntax. The compiler:
-  1. Checks out the `github/gh-aw` repository's `actions` folder to `/tmp/gh-aw/actions-source`
-  2. Runs the setup script directly: `bash /tmp/gh-aw/actions-source/actions/setup/setup.sh`
-  3. Uses shallow clone (`depth: 1`) for efficiency
-
-**When to use script mode:**
-
-- Testing custom action scripts during development
-- Debugging action installation issues
-- Environments where local action references are not available
-- Advanced debugging scenarios requiring direct script execution
-
-**Example:**
-
-```yaml wrap
----
-name: Debug Workflow
-on: workflow_dispatch
-features:
-  action-mode: "script"
-permissions:
-  contents: read
----
-
-Debug workflow using script mode for custom actions.
-```
-
-**Note:** The `action-mode` can also be overridden via the CLI flag `--action-mode` or the environment variable `GH_AW_ACTION_MODE`. The precedence is: CLI flag > feature flag > environment variable > auto-detection.
-
-#### DIFC Proxy (`tools.github.integrity-proxy`)
-
-Controls DIFC (Data Integrity and Flow Control) proxy injection. When `tools.github.min-integrity` is configured, the compiler inserts proxy steps around the agent that enforce integrity-level isolation at the network boundary. The proxy is **enabled by default** — set `integrity-proxy: false` to opt out.
-
-```yaml wrap
-tools:
-  github:
-    min-integrity: approved
-    # integrity-proxy: false  # uncomment to disable proxy injection
-```
-
-Without `min-integrity`, `integrity-proxy` has no effect. When both are configured, the proxy enforces network-boundary integrity filtering in addition to the MCP gateway-level filtering. Set `integrity-proxy: false` when you only need gateway-level filtering.
-
-:::note[Migration]
-The deprecated `features.difc-proxy: true` flag is replaced by this field. Run `gh aw fix` to automatically migrate existing workflows.
-:::
 
 ### AI Engine (`engine:`)
 
@@ -456,6 +162,20 @@ network:
     - "api.example.com"    # Custom domain
 ```
 
+### Tools (`tools:`)
+
+Specifies which GitHub API calls, bash commands, browser automation, and MCP servers are available to the AI agent.
+
+```yaml wrap
+tools:
+  edit:
+  bash: ["gh issue comment"]
+  github:
+    toolsets: [default]
+```
+
+See [Tools](/gh-aw/reference/tools/) for complete documentation on built-in tools, GitHub toolsets, and MCP server configuration.
+
 ### MCP Scripts (`mcp-scripts:`)
 
 Enables defining custom MCP tools inline using JavaScript or shell scripts. See [MCP Scripts](/gh-aw/reference/mcp-scripts/) for complete documentation on creating custom tools with controlled secret access.
@@ -475,17 +195,9 @@ runs-on-slim: ubuntu-slim            # Defaults to ubuntu-slim (framework jobs o
 timeout-minutes: 30                  # Defaults to 20 minutes
 ```
 
-`runs-on` applies to the main agent job only. `runs-on-slim` applies to all framework/generated jobs (activation, safe-outputs, unlock, etc.) and defaults to `ubuntu-slim`. `safe-outputs.runs-on` takes precedence over `runs-on-slim` for safe-output jobs specifically.
+`runs-on` applies to the main agent job only. `runs-on-slim` applies to all framework/generated jobs (activation, safe-outputs, unlock, etc.), accepts the same string, array, or runner-group object forms as `runs-on`, and defaults to `ubuntu-slim`. `safe-outputs.runs-on` and `safe-outputs.threat-detection.runs-on` also accept the same runner forms and take precedence where applicable.
 
-`timeout-minutes` accepts either an integer or a GitHub Actions expression string. This allows `workflow_call` reusable workflows to parameterize the timeout via caller inputs:
-
-```yaml wrap
-# Literal integer
-timeout-minutes: 30
-
-# Expression — useful in reusable (workflow_call) workflows
-timeout-minutes: ${{ inputs.timeout }}
-```
+`timeout-minutes` accepts an integer or a GitHub Actions expression string (e.g. `${{ inputs.timeout }}`), letting a reusable `workflow_call` workflow parameterize its own timeout from caller inputs. It applies to the workflow being compiled, **not** to plain caller jobs that invoke a reusable workflow with job-level `uses:` — GitHub rejects `timeout-minutes` there.
 
 **Supported runners for `runs-on:`**
 
@@ -501,7 +213,7 @@ timeout-minutes: ${{ inputs.timeout }}
 
 Automatically generates concurrency policies for the agent job. See [Concurrency Control](/gh-aw/reference/concurrency/).
 
-## Environment Variables (`env:`)
+### Environment Variables (`env:`)
 
 Standard GitHub Actions `env:` syntax for workflow-level environment variables:
 
@@ -517,7 +229,35 @@ Environment variables can be defined at multiple scopes (workflow, job, step, en
 >
 > Use engine-specific secret configuration instead of the `env:` section to pass secrets securely.
 
-## Secrets (`secrets:`)
+### AI Credits Guardrail (`max-ai-credits:`)
+
+Sets the AWF AI Credits budget used for cost enforcement. It is enabled by default and defaults to `1000` (`1k`) when omitted. Steering (budget-warning messages at 80%, 90%, 95%, and 99% of the budget) is enabled by default. Use plain integers or `K`/`M` suffixes such as `100000K` or `100M`. Set to a negative value to disable both budget enforcement and steering.
+
+```yaml wrap
+max-ai-credits: 500
+```
+
+```yaml wrap
+# Disable budget enforcement and steering
+max-ai-credits: -1
+```
+
+### Daily Per-Workflow AI Credits Guardrail (`max-daily-ai-credits:`)
+
+Sets a 24-hour AI Credits cap for a single workflow, aggregated across recent runs of the same workflow in the repository. When the activation job detects that the previous 24 hours already exceed this threshold, it warns, creates an issue, skips the agent job, and lets the conclusion job report the specialized failure context. Use plain integers or `K`/`M` suffixes such as `100000K` or `100M`.
+
+This guardrail is disabled by default when omitted, and `-1` explicitly disables it. This guardrail is skipped for `workflow_call`, `repository_dispatch`, and `workflow_dispatch` runs that carry internal `aw_context` dispatch metadata.
+
+```yaml wrap
+max-daily-ai-credits: 10000
+```
+
+```yaml wrap
+# Disable the guardrail explicitly
+max-daily-ai-credits: -1
+```
+
+### Secrets (`secrets:`)
 
 Defines secret values passed to workflow execution. Secrets are typically used to provide sensitive configuration to MCP servers or workflow components. Values must be GitHub Actions expressions that reference secrets (e.g., `${{ secrets.API_KEY }}`).
 
@@ -539,16 +279,11 @@ secrets:
     description: "Production database connection string"
 ```
 
-**Security best practices:**
-
-- Always use GitHub Actions secret expressions (`${{ secrets.NAME }}`)
-- Never commit plaintext secrets to workflow files
-- Use environment-specific secrets when possible (via `environment:` field)
-- Limit secret access to only the components that need them
+Always reference secrets through `${{ secrets.NAME }}` expressions, never plaintext; prefer environment-specific secrets (via the `environment:` field) and limit access to the components that need them.
 
 **Note:** For passing secrets to reusable workflows, use the `jobs.<job_id>.secrets` field instead. The top-level `secrets:` field is for workflow-level secret configuration.
 
-## Environment Protection (`environment:`)
+### Environment Protection (`environment:`)
 
 Specifies the environment for deployment protection rules and environment-specific secrets. Standard GitHub Actions syntax.
 
@@ -558,7 +293,7 @@ environment: production
 
 See [GitHub Actions environment docs](https://docs.github.com/en/actions/deployment/targeting-different-environments/using-environments-for-deployment).
 
-## Container Configuration (`container:`)
+### Container Configuration (`container:`)
 
 Specifies a container to run job steps in.
 
@@ -568,7 +303,7 @@ container: node:18
 
 See [GitHub Actions container docs](https://docs.github.com/en/actions/how-tos/write-workflows/choose-where-workflows-run/run-jobs-in-a-container).
 
-## Service Containers (`services:`)
+### Service Containers (`services:`)
 
 Defines service containers that run alongside your job (databases, caches, etc.).
 
@@ -587,164 +322,157 @@ services:
 
 See [GitHub Actions service docs](https://docs.github.com/en/actions/using-containerized-services).
 
-## Conditional Execution (`if:`)
+### Observability (`observability:`)
 
-Standard GitHub Actions `if:` syntax:
-
-```yaml wrap
-if: github.event_name == 'push'
-```
-
-## Repository Checkout (`checkout:`)
-
-Configure how `actions/checkout` is invoked in the agent job. Override default checkout settings or check out multiple repositories for cross-repository workflows.
-
-Set `checkout: false` to disable the default repository checkout entirely — useful for workflows that access repositories through MCP servers or other mechanisms that do not require a local clone:
+Use `observability.otlp` to export distributed traces from workflow runs to an OpenTelemetry Protocol (OTLP) compatible backend.
 
 ```yaml wrap
-checkout: false
+observability:
+  otlp:
+    endpoint: ${{ secrets.OTLP_ENDPOINT }}
+    headers:
+      Authorization: ${{ secrets.OTLP_TOKEN }}
+      X-Tenant: my-org
 ```
 
-See [Cross-Repository Operations](/gh-aw/reference/cross-repository/) for complete documentation on checkout configuration options (including `fetch:`, `checkout: false`), merging behavior, and cross-repo examples.
+`endpoint` accepts a string, a `{url, headers}` object, or an array of endpoint objects for fan-out; `headers` accepts a map or comma-separated `key=value` string; `if-missing` supports `error` (default), `warn`, and `ignore`; `attributes` is an optional map of custom span attributes (values support GitHub Actions expressions); and `resource-attributes` appends custom OTel resource attributes to the built-in gh-aw/GitHub set. Use static strings or GitHub Actions expressions for `resource-attributes`, but do not use `secrets.*` or `vars.*` values because resource attributes are exported to external observability backends and are not treated as secret values. See the [OpenTelemetry guide](/gh-aw/guides/open-telemetry/) for setup and the [OpenTelemetry attribute reference](/gh-aw/reference/open-telemetry/) for emitted fields.
 
-## Custom Steps (`steps:`)
+### Resources (`resources:`)
 
-Add custom steps before agentic execution. If unspecified, a default checkout step is added automatically.
+Declares additional workflow or action files to fetch alongside this workflow when running `gh aw add`. Use this field when the workflow depends on companion workflows or custom actions stored in the same directory.
 
 ```yaml wrap
-steps:
-  - name: Install dependencies
-    run: npm ci
+resources:
+  - triage-issue.md          # companion workflow
+  - label-issue.md           # companion workflow
+  - shared/helper-action.yml # supporting GitHub Action
 ```
 
-Use custom steps to precompute data, filter triggers, or prepare context for AI agents. See [Deterministic & Agentic Patterns](/gh-aw/guides/deterministic-agentic-patterns/) for combining computation with AI reasoning.
+Entries are relative paths from the workflow's location in the source repository (GitHub Actions expression syntax `${{` is not allowed). When `gh aw add` installs this workflow, each listed file is downloaded alongside it so dependencies are available after installation. `gh aw add` also automatically fetches workflows referenced in the [`dispatch-workflow`](/gh-aw/reference/safe-outputs/#workflow-dispatch-dispatch-workflow) safe output, even when not listed here.
 
-Custom steps run outside the firewall sandbox. These steps execute with standard GitHub Actions security.
+### Runtimes (`runtimes:`)
 
-## Post-Execution Steps (`post-steps:`)
+Override default runtime versions for languages and tools used in workflows. The compiler detects which runtimes are needed from tool configurations (e.g. `bash: ["node"]`) and workflow steps, then installs the specified versions. Pin versions for reproducibility, opt into preview releases, or point at custom setup actions (forks, enterprise mirrors).
 
-Add custom steps after agentic execution. Run after AI engine completes regardless of success/failure (unless conditional expressions are used).
+Each runtime takes a required `version` string, plus optional `action-repo` and `action-version` to override the default setup action:
+
+| Runtime | Default Version | Default Setup Action |
+|---------|----------------|---------------------|
+| `node` | 24 | `actions/setup-node@v6` |
+| `python` | 3.12 | `actions/setup-python@v5` |
+| `go` | 1.25 | `actions/setup-go@v5` |
+| `uv` | latest | `astral-sh/setup-uv@v5` |
+| `bun` | 1.1 | `oven-sh/setup-bun@v2` |
+| `deno` | 2.x | `denoland/setup-deno@v2` |
+| `ruby` | 3.3 | `ruby/setup-ruby@v1` |
+| `java` | 21 | `actions/setup-java@v4` |
+| `dotnet` | 8.0 | `actions/setup-dotnet@v4` |
+| `elixir` | 1.17 | `erlef/setup-beam@v1` |
+| `haskell` | 9.10 | `haskell-actions/setup@v2` |
+
+Override one or more runtimes, optionally with a custom setup action:
 
 ```yaml wrap
-post-steps:
-  - name: Upload Results
-    if: always()
-    uses: actions/upload-artifact@v4
-    with:
-      name: workflow-results
-      path: /tmp/gh-aw/
-      retention-days: 7
+runtimes:
+  node:
+    version: "20"
+  python:
+    version: "3.12"
+    action-repo: "actions/setup-python"
+    action-version: "v5"
 ```
 
-Useful for artifact uploads, summaries, cleanup, or triggering downstream workflows.
+Omitted runtimes use the defaults above. Runtimes from imported shared workflows are merged with your workflow's configuration.
 
-Post-execution steps run OUTSIDE the firewall sandbox. These steps execute with standard GitHub Actions security.
+### `run-install-scripts`
 
-## Custom Jobs (`jobs:`)
-
-Define custom jobs that run before agentic execution.
+Controls whether npm pre/post-install scripts are allowed during package installation. Configure this under `runtimes.node.run-install-scripts`. The default is `false`.
 
 ```yaml wrap
-jobs:
-  super_linter:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v6
-      - name: Run Super-Linter
-        uses: super-linter/super-linter@v7
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+runtimes:
+  node:
+    run-install-scripts: true
 ```
 
-The agentic execution job waits for all custom jobs to complete. Custom jobs can share data through artifacts or job outputs. See [Deterministic & Agentic Patterns](/gh-aw/guides/deterministic-agentic-patterns/) for multi-job workflows.
+Enabling this increases supply chain risk because install hooks from dependencies can execute arbitrary code. In strict mode, `run-install-scripts: true` is rejected.
 
-Custom jobs run outside the firewall sandbox. These jobs execute with standard GitHub Actions security.
+### Source Tracking (`source:`)
 
-### Supported Job-Level Fields
-
-The following job-level fields are supported in custom jobs:
-
-| Field | Description |
-|---|---|
-| `name` | Display name for the job |
-| `needs` | Jobs that must complete before this job runs |
-| `runs-on` | Runner label — string, array, or object form |
-| `if` | Conditional expression to control job execution |
-| `permissions` | GitHub token permissions for this job |
-| `outputs` | Values exposed to downstream jobs |
-| `env` | Environment variables available to all steps |
-| `timeout-minutes` | Maximum job duration (GitHub Actions default: 360) |
-| `concurrency` | Concurrency group to prevent parallel runs |
-| `continue-on-error` | Allow the workflow to continue if this job fails |
-| `container` | Docker container to run steps in |
-| `services` | Service containers (e.g. databases) |
-| `steps` | List of steps — supports complete GitHub Actions step specification |
-| `uses` | Reusable workflow to call |
-| `with` | Input parameters for a reusable workflow |
-| `secrets` | Secrets passed to a reusable workflow |
-
-The `strategy` field (matrix builds) is not supported.
-
-`runs-on` accepts a string, an array of runner labels, or the object form:
+Tracks workflow origin in format `owner/repo/path@ref`. Automatically populated when using `gh aw add` to install workflows from external repositories. Optional for manually created workflows.
 
 ```yaml wrap
-jobs:
-  build:
-    runs-on:
-      group: my-runner-group
-      labels: [self-hosted, linux]
-    steps:
-      - uses: actions/checkout@v6
+source: "githubnext/agentics/workflows/ci-doctor.md@v1.0.0"
 ```
 
-The following example uses `timeout-minutes` and `env`:
+### Redirect (`redirect:`)
+
+Specifies a new canonical location, using the same `owner/repo/path@ref` format as `source:`, when a workflow has been moved or renamed. `gh aw add`, `gh aw add-wizard`, and `gh aw update` follow redirect chains transitively (up to a depth limit) to the resolved location, rewrite the local `source` field accordingly, and report redirect loops as errors. `gh aw compile` emits an informational message when a `redirect` is configured.
 
 ```yaml wrap
-jobs:
-  build:
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    env:
-      NODE_ENV: production
-    steps:
-      - uses: actions/checkout@v6
-      - run: npm ci && npm run build
+redirect: "githubnext/agentics/workflows/new-workflow-name.md@main"
 ```
 
-### Job Outputs
+Use `gh aw update --no-redirect` to fail the update instead of following the redirect — useful for auditing or controlling exactly when redirects are applied.
 
-Custom jobs can expose outputs accessible in the agentic execution prompt via `${{ needs.job-name.outputs.output-name }}`:
+> [!NOTE]
+> The `redirect` field is set by workflow *authors* to signal that a workflow has moved. It is not typically set by end-users. If you see a redirect when running `gh aw update`, it means the upstream workflow has been relocated.
+
+### Tracker ID (`tracker-id:`)
+
+Tags every asset (issues, pull requests, discussions, comments) the workflow creates with a hidden HTML comment — `<!-- gh-aw-tracker-id: … -->` — enabling GitHub search to find all items associated with this workflow.
 
 ```yaml wrap
-jobs:
-  release:
-    outputs:
-      release_id: ${{ steps.get_release.outputs.release_id }}
-      version: ${{ steps.get_release.outputs.version }}
-    steps:
-      - id: get_release
-        run: echo "version=${{ github.event.release.tag_name }}" >> $GITHUB_OUTPUT
----
-
-Generate highlights for release ${{ needs.release.outputs.version }}.
+tracker-id: code-simplifier
 ```
 
-Job outputs must be string values.
+Accepts 8–128 alphanumeric characters, hyphens, and underscores. Most workflows use their filename as the tracker ID.
 
-## Cache Configuration (`cache:`)
+Search for all assets created by a specific workflow:
 
-Cache configuration using standard GitHub Actions `actions/cache` syntax:
+```
+repo:owner/repo "gh-aw-tracker-id: code-simplifier" in:body
+```
 
-Single cache:
+See [Footers](/gh-aw/reference/footers/) for marker details and footer visibility control.
+
+### Private Workflows (`private:`)
+
+Mark a workflow as private to prevent it from being installed into other repositories via `gh aw add`.
 
 ```yaml wrap
-cache:
-  key: node-modules-${{ hashFiles('package-lock.json') }}
-  path: node_modules
-  restore-keys: |
-    node-modules-
+private: true
 ```
+
+Adding the workflow from another repository then fails with `workflow 'owner/repo/internal-tooling' is private and cannot be added to other repositories`. Use this for internal tooling, sensitive automation, or repository-specific workflows not intended for reuse.
+
+This only blocks installation via `gh aw add`; the visibility of the workflow file itself is controlled by your repository's access settings.
+
+### `check-for-updates`
+
+Controls whether the compile-agentic version update check runs in the activation job.
+
+```yaml wrap
+check-for-updates: true
+```
+
+When `true` (default), the activation job verifies the compiled version is not blocked and meets the minimum supported version. Set to `false` to disable this check (not allowed in strict mode).
+
+### Feature Flags (`features:`)
+
+Enable experimental or optional compiler and runtime behaviors as key-value pairs. See [Feature Flags](/gh-aw/reference/feature-flags/) for complete documentation.
+
+### Strict Mode (`strict:`)
+
+Disables enhanced security validation for production workflows.
+
+```yaml wrap
+strict: false  # Disable for development/testing
+```
+
+Workflows compiled with `strict: false` cannot run on public repositories. The workflow fails at runtime with an error message prompting recompilation with strict mode.
+
+See [Network Permissions - Strict Mode Validation](/gh-aw/reference/network/#strict-mode-validation) for details on network validation and [CLI Commands](/gh-aw/setup/cli/#compile) for compilation options.
 
 ## Related Documentation
 
-See also: [Trigger Events](/gh-aw/reference/triggers/), [AI Engines](/gh-aw/reference/engines/), [CLI Commands](/gh-aw/setup/cli/), [Workflow Structure](/gh-aw/reference/workflow-structure/), [Network Permissions](/gh-aw/reference/network/), [Command Triggers](/gh-aw/reference/command-triggers/), [MCPs](/gh-aw/guides/mcps/), [Tools](/gh-aw/reference/tools/), [Imports](/gh-aw/reference/imports/)
+See also: [Trigger Events](/gh-aw/reference/triggers/), [AI Engines](/gh-aw/reference/engines/), [CLI Commands](/gh-aw/setup/cli/), [Workflow Structure](/gh-aw/reference/workflow-structure/), [Network Permissions](/gh-aw/reference/network/), [Feature Flags](/gh-aw/reference/feature-flags/), [Custom Steps and Jobs](/gh-aw/reference/steps-jobs/), [OpenTelemetry Guide](/gh-aw/guides/open-telemetry/), [Command Triggers](/gh-aw/reference/command-triggers/), [MCPs](/gh-aw/guides/mcps/), [Tools](/gh-aw/reference/tools/), [Imports](/gh-aw/reference/imports/)

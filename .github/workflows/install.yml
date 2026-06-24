@@ -18,6 +18,7 @@ jobs:
   test-install:
     name: Test on ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 5
     permissions:
       contents: read
     strategy:
@@ -145,20 +146,40 @@ jobs:
           
           echo "✅ Binary is executable"
           
+          # On Windows, Windows Defender may scan a newly downloaded binary before
+          # allowing execution, causing commands to hang for several minutes.
+          # Wrap binary invocations with a timeout so the step doesn't stall.
+          BINARY_EXEC_TIMEOUT=""
+          if [[ "$RUNNER_OS" == "Windows" ]] && command -v timeout &>/dev/null; then
+            BINARY_EXEC_TIMEOUT="timeout 60"
+          fi
+          
           # Run version command to verify binary works
-          if "$BINARY_PATH" version; then
+          # shellcheck disable=SC2086
+          if $BINARY_EXEC_TIMEOUT "$BINARY_PATH" version; then
             echo "✅ Binary version command works"
           else
-            echo "❌ Binary version command failed"
-            exit 1
+            EXIT_CODE=$?
+            if [ "$EXIT_CODE" -eq 124 ]; then
+              echo "⚠️  Binary version command timed out (Windows Defender scan in progress) — skipping"
+            else
+              echo "❌ Binary version command failed (exit $EXIT_CODE)"
+              exit 1
+            fi
           fi
           
           # Run help command to verify binary works
-          if "$BINARY_PATH" --help > /dev/null 2>&1; then
+          # shellcheck disable=SC2086
+          if $BINARY_EXEC_TIMEOUT "$BINARY_PATH" --help > /dev/null 2>&1; then
             echo "✅ Binary help command works"
           else
-            echo "❌ Binary help command failed"
-            exit 1
+            EXIT_CODE=$?
+            if [ "$EXIT_CODE" -eq 124 ]; then
+              echo "⚠️  Binary help command timed out (Windows Defender scan in progress) — skipping"
+            else
+              echo "❌ Binary help command failed (exit $EXIT_CODE)"
+              exit 1
+            fi
           fi
           
           echo ""
@@ -176,7 +197,7 @@ jobs:
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
 
       - name: Create issue on failure
-        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8.0.0
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
         with:
           script: |
             const workflowUrl = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;

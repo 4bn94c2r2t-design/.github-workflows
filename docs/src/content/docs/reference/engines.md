@@ -1,6 +1,6 @@
 ---
 title: AI Engines (aka Coding Agents)
-description: Complete guide to AI engines (coding agents) usable with GitHub Agentic Workflows, including Copilot, Claude, Codex, and Gemini with their specific configuration options.
+description: Complete guide to AI engines (coding agents) usable with GitHub Agentic Workflows, including Copilot, Claude, Codex, Gemini, Crush, OpenCode, and Pi with their specific configuration options.
 sidebar:
   order: 600
 ---
@@ -13,32 +13,38 @@ Set `engine:` in your workflow frontmatter and configure the corresponding secre
 
 | Engine | `engine:` value | Required Secret |
 |--------|-----------------|-----------------|
-| [GitHub Copilot CLI](https://docs.github.com/en/copilot/how-tos/use-copilot-agents/use-copilot-cli) (default) | `copilot` | [COPILOT_GITHUB_TOKEN](/gh-aw/reference/auth/#copilot_github_token) |
-| [Claude by Anthropic (Claude Code)](https://www.anthropic.com/index/claude) | `claude` | [ANTHROPIC_API_KEY](/gh-aw/reference/auth/#anthropic_api_key) |
+| [GitHub Copilot CLI](https://docs.github.com/en/copilot/how-tos/use-copilot-agents/use-copilot-cli) (default) | `copilot` | [`copilot-requests: write`](/gh-aw/reference/auth/#copilot-requests-write-permission) (recommended) or [`COPILOT_GITHUB_TOKEN`](/gh-aw/reference/auth/#copilot_github_token) |
+| [Claude by Anthropic (Claude Code)](https://www.anthropic.com/index/claude) | `claude` | [`ANTHROPIC_API_KEY`](/gh-aw/reference/auth/#anthropic_api_key) (standard) or [`engine.auth` Anthropic WIF](/gh-aw/reference/auth/#anthropic-workload-identity-federation-wif) (keyless) |
 | [OpenAI Codex](https://openai.com/blog/openai-codex) | `codex` | [OPENAI_API_KEY](/gh-aw/reference/auth/#openai_api_key) |
 | [Google Gemini CLI](https://github.com/google-gemini/gemini-cli) | `gemini` | [GEMINI_API_KEY](/gh-aw/reference/auth/#gemini_api_key) |
+| [Crush](https://github.com/charmbracelet/crush) (experimental) | `crush` | [COPILOT_GITHUB_TOKEN](/gh-aw/reference/auth/#copilot_github_token) |
+| [OpenCode](https://opencode.ai) (experimental) | `opencode` | [COPILOT_GITHUB_TOKEN](/gh-aw/reference/auth/#copilot_github_token) |
+| [Pi](https://www.npmjs.com/package/@earendil-works/pi-coding-agent) (experimental) | `pi` | [COPILOT_GITHUB_TOKEN](/gh-aw/reference/auth/#copilot_github_token) (default); switches to provider-specific secret when `model:` uses `provider/model` format |
 
 Copilot CLI is the default — `engine:` can be omitted when using Copilot. See the linked authentication docs for secret setup instructions.
+
+## Which engine should I choose?
+
+Choose the engine that best matches your needs and existing AI account: Copilot supports the broadest gh-aw feature set, including custom agents and autopilot-style continuations; Claude offers stronger control over turn limits (`max-turns`) for long reasoning sessions; and Gemini or Codex fit well when those models are already part of existing tooling or budget decisions. You can switch later by changing only `engine:` and the corresponding secret.
 
 ## Engine Feature Comparison
 
 Not all features are available across all engines. The table below summarizes per-engine support for commonly used workflow options:
 
-| Feature | Copilot | Claude | Codex | Gemini |
-|---------|:-------:|:------:|:-----:|:------:|
-| `max-turns` | ❌ | ✅ | ❌ | ❌ |
-| `max-continuations` | ✅ | ❌ | ❌ | ❌ |
-| `tools.web-fetch` | ✅ | ✅ | ✅ | ✅ |
-| `tools.web-search` | via MCP | via MCP | ✅ (opt-in) | via MCP |
-| `engine.agent` (custom agent file) | ✅ | ❌ | ❌ | ❌ |
-| `engine.api-target` (custom endpoint) | ✅ | ✅ | ✅ | ✅ |
-| Tools allowlist | ✅ | ✅ | ✅ | ✅ |
+| Feature | Copilot | Claude | Codex | Gemini | Crush | OpenCode | Pi |
+|---------|:-------:|:------:|:-----:|:------:|:-----:|:--------:|:--:|
+| `max-turns` (AWF invocation cap; `max-runs` deprecated) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| `max-turns` | ❌ | ✅ | ❌ | ❌ | ❌ | ❌ | ❌ |
+| `max-continuations` | ✅ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
+| `tools.web-fetch` | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| `tools.web-search` | via MCP | via MCP | ✅ (opt-in) | via MCP | via MCP | via MCP | via MCP |
+| `engine.agent` (custom agent file) | ✅ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
+| `engine.api-target` (custom endpoint) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| `engine.bare` (disable context loading) | ✅ | ✅ | ✅ | ✅ | ❌ | ❌ | ❌ |
+| `engine.harness` (custom harness script) | ✅ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
+| Tools allowlist | ✅ | ✅ | ✅ | ✅ | ❌ | ❌ | ✅ |
 
-**Notes:**
-- `max-turns` limits the number of AI chat iterations per run (Claude only).
-- `max-continuations` enables autopilot mode with multiple consecutive runs (Copilot only).
-- `web-search` for Codex is disabled by default; add `tools: web-search:` to enable it. Other engines use a third-party MCP server — see [Using Web Search](/gh-aw/guides/web-search/).
-- `engine.agent` references a `.github/agents/` file for custom Copilot agent behavior. See [Copilot Custom Configuration](#copilot-custom-configuration).
+`max-turns` (default `500`, legacy alias `max-runs`) and `max-ai-credits` (default `1000`) are top-level frontmatter fields supported by all engines. `engine.max-turns` is a deprecated nested alias that still limits Claude iterations when present; `max-continuations` enables Copilot autopilot mode. Codex `web-search` is opt-in via `tools: web-search:`; other engines use a third-party MCP server — see [Using Web Search](/gh-aw/reference/web-search/). `engine.agent`, `engine.bare`, and `engine.harness` are described below.
 
 ## Extended Coding Agent Configuration
 
@@ -59,26 +65,20 @@ engine:
 
 By default, workflows install the latest available version of each engine CLI. To pin to a specific version, set `version` to the desired release:
 
+| Engine | `id` | Example `version` |
+|--------|------|-------------------|
+| GitHub Copilot CLI | `copilot` | `"0.0.422"` |
+| Claude Code | `claude` | `"2.1.70"` |
+| Codex | `codex` | `"0.111.0"` |
+| Gemini CLI | `gemini` | `"0.31.0"` |
+| Crush | `crush` | `"1.2.14"` |
+| OpenCode | `opencode` | `"0.1.0"` |
+| Pi | `pi` | `"0.72.1"` |
+
 ```yaml wrap
-# Pin Copilot CLI to a specific release
 engine:
   id: copilot
   version: "0.0.422"
-
-# Pin Claude Code to a specific release
-engine:
-  id: claude
-  version: "2.1.70"
-
-# Pin Codex to a specific release
-engine:
-  id: codex
-  version: "0.111.0"
-
-# Pin Gemini CLI to a specific release
-engine:
-  id: gemini
-  version: "0.31.0"
 ```
 
 Pinning is useful when you need reproducible builds or want to avoid breakage from a new CLI release while testing. Remember to update the pinned version periodically to pick up bug fixes and new features.
@@ -102,17 +102,15 @@ engine:
 
 ### Copilot Custom Configuration
 
-For the Copilot engine, you can specify a specialized prompt to be used whenever the coding agent is invoked. This is called a "custom agent" in Copilot vocabulary. You specify this using the `agent` field. This references a file located in the `.github/agents/` directory:
+Use `agent` to reference a custom agent file in `.github/agents/` (omit the `.agent.md` extension):
 
 ```yaml wrap
 engine:
   id: copilot
-  agent: technical-doc-writer
+  agent: technical-doc-writer  # .github/agents/technical-doc-writer.agent.md
 ```
 
-The `agent` field value should match the agent file name without the `.agent.md` extension. For example, `agent: technical-doc-writer` references `.github/agents/technical-doc-writer.agent.md`.
-
-See [Copilot Agent Files](/gh-aw/reference/copilot-custom-agents/) for details on creating and configuring custom agents.
+See [Copilot Agent Files](/gh-aw/reference/copilot-custom-agents/) for details.
 
 ### Engine Environment Variables
 
@@ -135,20 +133,9 @@ The `api-target` field specifies a custom API endpoint hostname for the agentic 
 
 For a complete setup and debugging walkthrough for GHE Cloud with data residency, see [Debugging GHE Cloud with Data Residency](/gh-aw/troubleshooting/debug-ghe/).
 
-```yaml wrap
-engine:
-  id: copilot
-  api-target: api.acme.ghe.com
-network:
-  allowed:
-    - defaults
-    - acme.ghe.com
-    - api.acme.ghe.com
-```
-
 The value must be a hostname only — no protocol or path (e.g., `api.acme.ghe.com`, not `https://api.acme.ghe.com/v1`). The field works with any engine.
 
-**GHEC example** — specify your tenant-specific Copilot endpoint:
+**Example** — specify a GHEC or GHES Copilot endpoint (use `api.enterprise.githubcopilot.com` for GHES):
 
 ```yaml wrap
 engine:
@@ -159,28 +146,20 @@ network:
     - defaults
     - acme.ghe.com
     - api.acme.ghe.com
-```
-
-**GHES example** — use the enterprise Copilot endpoint:
-
-```yaml wrap
-engine:
-  id: copilot
-  api-target: api.enterprise.githubcopilot.com
-network:
-  allowed:
-    - defaults
-    - github.company.com
-    - api.enterprise.githubcopilot.com
 ```
 
 The specified hostname must also be listed in `network.allowed` for the firewall to permit outbound requests.
 
 #### Custom API Endpoints via Environment Variables
 
-Three environment variables receive special treatment when set in `engine.env`: `OPENAI_BASE_URL` (for `codex`), `ANTHROPIC_BASE_URL` (for `claude`), and `GITHUB_COPILOT_BASE_URL` (for `copilot`). When any of these is present, the API proxy automatically routes API calls to the specified host instead of the default endpoint. Firewall enforcement remains active, but this routing layer is not a separate authentication boundary for arbitrary code already running inside the agent container.
+Set a base URL environment variable in `engine.env` to route API calls to an internal LLM router, Azure OpenAI deployment, or corporate proxy. AWF automatically extracts the hostname and applies it to the API proxy. The target domain must also appear in `network.allowed`.
 
-This enables workflows to use internal LLM routers, Azure OpenAI deployments, corporate Copilot proxies, or other compatible endpoints without bypassing AWF's security model.
+| Engine | Environment variable |
+|--------|---------------------|
+| `codex`, `crush` | `OPENAI_BASE_URL` |
+| `claude` | `ANTHROPIC_BASE_URL` |
+| `copilot` | `GITHUB_COPILOT_BASE_URL` |
+| `gemini` | `GEMINI_API_BASE_URL` |
 
 ```yaml wrap
 engine:
@@ -193,41 +172,91 @@ engine:
 network:
   allowed:
     - github.com
-    - llm-router.internal.example.com   # must be listed here for the firewall to permit outbound requests
+    - llm-router.internal.example.com
 ```
 
-For Claude workflows routed through a custom Anthropic-compatible endpoint:
+`GITHUB_COPILOT_BASE_URL` is a fallback — if both it and `engine.api-target` are set, `engine.api-target` takes precedence. Crush uses OpenAI-compatible API format; its `model` field uses `provider/model` format (e.g., `openai/gpt-4o`).
 
-```yaml wrap
-engine:
-  id: claude
-  env:
-    ANTHROPIC_BASE_URL: "https://anthropic-proxy.internal.example.com"
-    ANTHROPIC_API_KEY: ${{ secrets.PROXY_API_KEY }}
+### Copilot Bring Your Own Key (BYOK) Mode
 
-network:
-  allowed:
-    - github.com
-    - anthropic-proxy.internal.example.com
-```
+The Copilot engine supports routing requests to an external LLM provider instead of GitHub's default routing. This is useful when you want to use a different model or provider (e.g., OpenAI, Anthropic, Azure OpenAI, or a local Ollama/vLLM instance) while still using the Copilot CLI tooling.
 
-For Copilot workflows routed through a custom Copilot-compatible endpoint (e.g., a corporate proxy or a GHE Cloud data residency instance):
+Set `COPILOT_PROVIDER_BASE_URL` in `engine.env` to activate BYOK mode. The credential variables `COPILOT_PROVIDER_BASE_URL`, `COPILOT_PROVIDER_API_KEY`, and `COPILOT_PROVIDER_BEARER_TOKEN` are explicitly allowed to carry `${{ secrets.* }}` references in `engine.env` under strict mode — they are not leaked to the agent container. Other `COPILOT_PROVIDER_*` variables hold non-sensitive configuration and can be set as plain strings. When `COPILOT_PROVIDER_BASE_URL` is a literal URL, gh-aw automatically adds its provider hostname to the AWF allow-list for both the main agent run and the threat-detection Copilot step. When it is supplied via a secret or variable expression, add the provider hostname explicitly to `network.allowed` so the threat-detection step can reuse that concrete host safely.
+
+| Variable | Required | Description |
+|---|---|---|
+| `COPILOT_PROVIDER_BASE_URL` | ✅ for BYOK | Base URL of the external provider (e.g. `https://api.openai.com/v1` or `https://RESOURCE.openai.azure.com/openai/v1` for Azure Foundry OpenAI) |
+| `COPILOT_MODEL` | ✅ for BYOK | Model to use (e.g. `claude-sonnet-4`, `gpt-4o`); required by most providers |
+| `COPILOT_PROVIDER_API_KEY` | Optional | API key for cloud providers (OpenAI, Anthropic, etc.); not needed for local providers |
+| `COPILOT_PROVIDER_BEARER_TOKEN` | Optional | Bearer token alternative to `COPILOT_PROVIDER_API_KEY`; takes precedence when set |
+| `COPILOT_PROVIDER_TYPE` | Optional | Provider format: `openai` (default), `azure`, or `anthropic` |
+| `COPILOT_PROVIDER_WIRE_API` | Optional | Wire API variant: `completions` (default) or `responses` (for GPT-5 series) |
+| `COPILOT_PROVIDER_MODEL_ID` | Optional | Model ID sent on the wire when it differs from `COPILOT_MODEL` (e.g. an Azure deployment name) |
+| `COPILOT_PROVIDER_WIRE_MODEL` | Optional | Alternative to `COPILOT_PROVIDER_MODEL_ID` for overriding the wire model |
+| `COPILOT_PROVIDER_MAX_PROMPT_TOKENS` | Optional | Override the maximum prompt token limit (otherwise resolved from model catalog) |
+| `COPILOT_PROVIDER_MAX_OUTPUT_TOKENS` | Optional | Override the maximum output token limit |
+
+**Example:**
 
 ```yaml wrap
 engine:
   id: copilot
   env:
-    GITHUB_COPILOT_BASE_URL: "https://copilot-proxy.corp.example.com"
+    COPILOT_PROVIDER_BASE_URL: ${{ secrets.PROVIDER_BASE_URL }}   # REQUIRED — activates BYOK
+    COPILOT_MODEL: claude-sonnet-4                                # REQUIRED for most providers
+    COPILOT_PROVIDER_API_KEY: ${{ secrets.PROVIDER_API_KEY }}     # OPTIONAL for local providers
+    COPILOT_PROVIDER_TYPE: anthropic                              # OPTIONAL — default: openai
 
 network:
   allowed:
-    - github.com
-    - copilot-proxy.corp.example.com
+    - defaults
+    - your-provider-domain.example.com
 ```
 
-`GITHUB_COPILOT_BASE_URL` is used as a fallback when `engine.api-target` is not explicitly set. If both are configured, `engine.api-target` takes precedence.
+> [!NOTE]
+> Credentials are kept out of the agent container — only a dummy API key activating the AWF BYOK detection path is visible to the agent process; the real credential is isolated in the AWF API proxy sidecar. See [AWF sandbox architecture](/gh-aw/reference/sandbox/).
 
-The custom hostname is extracted from the URL and passed to the AWF `--openai-api-target`, `--anthropic-api-target`, or `--copilot-api-target` flag automatically at compile time. No additional configuration is required.
+#### Azure Foundry OpenAI
+
+Azure Foundry OpenAI supports the newer OpenAI v1 URL style. Set
+`COPILOT_PROVIDER_BASE_URL` to the resource endpoint with the `/openai/v1`
+path, then choose one authentication method:
+
+```yaml wrap
+engine:
+  id: copilot
+  model: o4-mini-aw
+  env:
+    COPILOT_PROVIDER_BASE_URL: https://RESOURCE.openai.azure.com/openai/v1
+    COPILOT_PROVIDER_API_KEY: ${{ secrets.FOUNDRY_API_KEY }}
+    COPILOT_PROVIDER_WIRE_API: responses
+
+network:
+  allowed:
+    - defaults
+    - RESOURCE.openai.azure.com
+```
+
+For Entra authentication, omit `COPILOT_PROVIDER_API_KEY` and configure
+GitHub OIDC in `engine.auth`:
+
+```yaml wrap
+permissions:
+  id-token: write
+
+engine:
+  id: copilot
+  model: o4-mini-aw
+  auth:
+    type: github-oidc
+  env:
+    COPILOT_PROVIDER_BASE_URL: https://RESOURCE.openai.azure.com/openai/v1
+    COPILOT_PROVIDER_WIRE_API: responses
+
+network:
+  allowed:
+    - defaults
+    - RESOURCE.openai.azure.com
 
 ### Engine Command-Line Arguments
 
@@ -252,9 +281,127 @@ engine:
   args: ["--verbose"]
 ```
 
+### Custom Harness Script (`harness`)
+
+The `harness` field lets you replace the built-in Node.js harness wrapper that the Copilot engine uses to launch the CLI. Use this when you need to customize startup behavior, inject pre/post hooks, or test an alternative harness implementation.
+
+```yaml wrap
+engine:
+  id: copilot
+  harness: custom_copilot_harness.cjs
+```
+
+The value must be a bare filename — no directory separators, no `..`, and no shell metacharacters. It must end with `.js`, `.cjs`, or `.mjs`. When `harness` is set, AWF automatically ensures Node 24 is available in the runner environment.
+
+> [!NOTE]
+> `engine.harness` is currently only applied during Copilot engine execution. Setting it on other engines has no effect.
+
+**Validation rules:**
+
+| Rule | Valid example | Invalid example |
+|------|--------------|-----------------|
+| Bare filename only | `my_harness.cjs` | `subdir/harness.cjs` |
+| No path traversal | `harness.mjs` | `../harness.cjs` |
+| Must start with `[A-Za-z0-9_]` | `harness.js` | `-harness.cjs` |
+| Must end with `.js`, `.cjs`, or `.mjs` | `wrapper.cjs` | `harness.sh` |
+
+### Copilot SDK Support
+
+Enable `engine.copilot-sdk: true` to run Copilot in SDK mode.
+In this mode, the harness starts a local sidecar and runs the
+SDK driver process instead of the default CLI-only flow.
+
+Use top-level `max-tool-denials` to stop SDK inference when
+tool requests are repeatedly denied. The default is `5`.
+This field is only supported when `engine.id: copilot` and
+`engine.copilot-sdk: true`.
+
+Use `engine.copilot-sdk-driver` to replace the built-in
+`copilot_sdk_driver.cjs` implementation:
+
+```yaml wrap
+engine:
+  id: copilot
+  copilot-sdk: true
+  copilot-sdk-driver: .github/drivers/custom-copilot-driver.js
+max-tool-denials: 8
+```
+
+`copilot-sdk-driver` must be a **relative path from the workspace root**
+(no absolute paths, `..`, backslashes, or shell metacharacters). It supports:
+
+- script filenames ending with `.js`, `.cjs`, `.mjs`,
+  `.py`, `.ts`, `.mts`, or `.rb`
+- bare command names without an extension (resolved from
+  `PATH`)
+
+See [Copilot SDK Driver Specification](/gh-aw/specs/copilot-sdk-driver-specification/)
+for the full driver contract.
+
+#### SDK driver environment variables
+
+The specification defines the driver environment contract.
+In SDK mode, gh-aw injects required runtime values:
+
+- `GH_AW_PROMPT`
+- `COPILOT_SDK_URI`
+- `COPILOT_CONNECTION_TOKEN`
+
+`COPILOT_MODEL` is required and must be set to the model to use
+(e.g. `gpt-4o`, `claude-sonnet-4`). Drivers MUST fail fast when
+it is not set.
+
+For runtime controls, the driver should consume:
+
+- `COPILOT_SDK_SEND_TIMEOUT_MS`
+- `COPILOT_SDK_LOG_LEVEL`
+
+In gh-aw, `COPILOT_SDK_SEND_TIMEOUT_MS` is usually injected
+automatically from workflow `timeout-minutes` (via
+`GH_AW_TIMEOUT_MINUTES`) with safety headroom. Override it in
+`engine.env` only when you need a custom SDK send timeout.
+`COPILOT_SDK_LOG_LEVEL` is a host-provided driver control and
+should be honored when gh-aw passes it to the driver process.
+
+Do not set `COPILOT_CONNECTION_TOKEN` manually. The harness
+generates it per run and passes the same token to both the
+sidecar and driver process.
+
+```yaml wrap
+engine:
+  id: copilot
+  copilot-sdk: true
+  copilot-sdk-driver: .github/drivers/my_driver.ts
+  model: gpt-5
+  env:
+    COPILOT_SDK_SEND_TIMEOUT_MS: "900000"
+    COPILOT_SDK_LOG_LEVEL: info
+```
+
+### Bare Mode (`bare`)
+
+Set `engine.bare: true` to disable automatic loading of context and custom instructions by the engine. Use this when the workflow prompt is fully self-contained and you want to prevent the engine from reading memory files, AGENTS.md, or built-in system prompts that would otherwise be loaded automatically.
+
+```yaml wrap
+engine:
+  id: claude
+  bare: true
+```
+
+The underlying mechanism is engine-specific:
+
+| Engine | Effect |
+|--------|--------|
+| Copilot | Passes `--no-custom-instructions` — suppresses `.github/AGENTS.md` and user-level custom instructions |
+| Claude | Passes `--bare` — suppresses CLAUDE.md memory files |
+| Codex | Passes `--no-system-prompt` — suppresses the default system prompt |
+| Gemini | Sets `GEMINI_SYSTEM_MD=/dev/null` — overrides the built-in system prompt with an empty file |
+
+Defaults to `false`.
+
 ### Custom Token Weights (`token-weights`)
 
-Override the built-in token cost multipliers used when computing [Effective Tokens](/gh-aw/reference/effective-tokens-specification/). Useful when your workflow uses a custom model not in the built-in list, or when you want to adjust the relative cost ratios for your use case.
+Override the built-in token cost multipliers used when computing the AI Credits (AIC) cost for a run. Useful when your workflow uses a custom model not in the built-in list, or when you want to adjust the relative cost ratios for your use case.
 
 ```yaml wrap
 engine:
@@ -272,9 +419,109 @@ engine:
 
 Custom weights are embedded in the compiled workflow YAML and read by `gh aw logs` and `gh aw audit` when analyzing runs.
 
+### Pi Extensions (`extensions`)
+
+The Pi engine supports loading additional plugins via `engine.extensions`. Each entry is an npm package name installed with `pi install <extension>` before the agent runs. Only the Pi engine reads this field; other engines ignore it.
+
+```yaml wrap
+engine:
+  id: pi
+  extensions:
+    - "@pi/web-search"
+    - "@pi/file-browser"
+```
+
+Each listed extension produces one additional install step in the compiled workflow. If `engine.command` is set, the same executable is used to install the extensions.
+
+## Timeout Configuration
+
+Repositories with long build or test cycles require careful timeout tuning at multiple levels. This section documents the timeout knobs available for each engine.
+
+### Job-Level Timeout (`timeout-minutes`)
+
+`timeout-minutes` sets the maximum wall-clock time for the entire agent job. This is the primary knob for repositories with long build times. The default is 20 minutes.
+
+```yaml wrap
+timeout-minutes: 60   # allow up to 60 minutes for the agent job
+```
+
+See [Long Build Times](/gh-aw/reference/sandbox/#long-build-times) in the Sandbox reference for recommended values and concrete examples, including a 30-minute C++ workflow.
+
+### Per-Tool-Call Timeout (`tools.timeout`)
+
+`tools.timeout` limits how long any single tool invocation may run, in seconds. Useful when individual `bash` commands (builds, test suites) take longer than an engine's default:
+
+```yaml wrap
+tools:
+  timeout: 300   # 5 minutes per tool call
+```
+
+Defaults: Claude `60s`, Codex `120s`. Other engines (Copilot, Gemini, Crush) are engine-managed and not enforced by gh-aw. See [Tool Timeout Configuration](/gh-aw/reference/tools/#tool-timeout-configuration) for full documentation including `tools.startup-timeout`.
+
+### Per-Engine Timeout Controls
+
+| Knob | Copilot | Claude | Codex/Gemini/Crush/OpenCode | Purpose |
+|---|:---:|:---:|:---:|---|
+| `timeout-minutes` | ✅ | ✅ | ✅ | Job-level wall clock |
+| `tools.timeout` | ✅ | ✅ | ✅ | Per tool-call limit (seconds) |
+| `tools.startup-timeout` | ✅ | ✅ | ✅ | MCP server startup limit |
+| `max-turns` | ❌ | ✅ | ❌ | Iteration budget |
+| `max-continuations` | ✅ | ❌ | ❌ | Autopilot run budget |
+
+Copilot uses `max-continuations` for autopilot runs; Claude uses `max-turns` to cap iterations. Codex, Gemini, Crush, and OpenCode rely solely on `timeout-minutes` and `tools.timeout`.
+
+```yaml wrap
+# Claude — combine iteration cap with per-tool timeout
+engine:
+  id: claude
+max-turns: 20
+tools:
+  timeout: 600
+timeout-minutes: 60
+```
+
+When `max-turns` is set in frontmatter, gh-aw passes it to Claude automatically — no need to also set the `CLAUDE_CODE_MAX_TURNS` env var.
+
+## Claude Tool Enforcement Security Model
+
+Claude Code accepts a `--permission-mode` flag that determines whether the declared `tools:` allowlist is enforced. Set `engine.permission-mode` to one of `auto`, `acceptEdits`, `plan`, or `bypassPermissions`:
+
+```yaml wrap
+engine:
+  id: claude
+  permission-mode: auto
+```
+
+`engine.permission-mode` takes precedence over any `--permission-mode` flag supplied through `engine.args`. When unset, the default is `acceptEdits` (or `auto` when `tools.edit: false`). gh-aw **does not** derive `bypassPermissions` implicitly from unrestricted bash — set it explicitly.
+
+| `engine.permission-mode` | Effective mode | `--allowed-tools` enforced? | Gateway `allowed:` enforced? |
+|---|---|:---:|:---:|
+| unset (default) | `acceptEdits` | ✅ Yes | ✅ Yes |
+| unset, with `tools.edit: false` | `auto` | ✅ Yes | ✅ Yes |
+| `auto` | `auto` | ✅ Yes | ✅ Yes |
+| `acceptEdits` | `acceptEdits` | ✅ Yes | ✅ Yes |
+| `plan` | `plan` | ✅ Yes | ✅ Yes |
+| `bypassPermissions` | `bypassPermissions` | ❌ No | ✅ Yes |
+
+### Gateway-side enforcement
+
+The MCP gateway's `allowed:` filter is the sole effective tool boundary in `bypassPermissions` mode (and a second layer of enforcement otherwise). Always specify `allowed:` on each `mcp-servers:` entry to restrict which MCP tools are reachable:
+
+```yaml wrap
+mcp-servers:
+  notion:
+    container: "mcp/notion"
+    allowed: ["search_pages", "get_page"]   # enforced at gateway level
+```
+
+> [!WARNING]
+> Do not rely on `tools:` or `mcp-servers: allowed:` for security guarantees in `bypassPermissions` mode. The agent can already run arbitrary shell commands when unrestricted bash is granted, so `--allowed-tools` provides no meaningful additional boundary.
+
 ## Related Documentation
 
 - [Frontmatter](/gh-aw/reference/frontmatter/) - Complete configuration reference
 - [Tools](/gh-aw/reference/tools/) - Available tools and MCP servers
 - [Security Guide](/gh-aw/introduction/architecture/) - Security considerations for AI engines
 - [MCPs](/gh-aw/guides/mcps/) - Model Context Protocol setup and configuration
+- [Long Build Times](/gh-aw/reference/sandbox/#long-build-times) - Timeout tuning for large repositories
+- [Self-Hosted Runners](/gh-aw/reference/self-hosted-runners/) - Fast hardware for long-running workflows

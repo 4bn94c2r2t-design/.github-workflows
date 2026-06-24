@@ -3,10 +3,13 @@ package workflow
 import (
 	"fmt"
 	"maps"
+	"path/filepath"
 	"strconv"
 	"strings"
 
+	"github.com/github/gh-aw/pkg/constants"
 	"github.com/github/gh-aw/pkg/logger"
+	"github.com/github/gh-aw/pkg/typeutil"
 )
 
 var frontmatterMetadataLog = logger.New("workflow:frontmatter_extraction_metadata")
@@ -67,6 +70,21 @@ func (c *Compiler) extractSource(frontmatter map[string]any) string {
 	return ""
 }
 
+// extractRedirect extracts the redirect field from frontmatter
+func (c *Compiler) extractRedirect(frontmatter map[string]any) string {
+	value, exists := frontmatter["redirect"]
+	if !exists {
+		return ""
+	}
+
+	// Convert the value to string
+	if strValue, ok := value.(string); ok {
+		return strings.TrimSpace(strValue)
+	}
+
+	return ""
+}
+
 // extractTrackerID extracts and validates the tracker-id field from frontmatter
 func (c *Compiler) extractTrackerID(frontmatter map[string]any) (string, error) {
 	value, exists := frontmatter["tracker-id"]
@@ -89,6 +107,12 @@ func (c *Compiler) extractTrackerID(frontmatter map[string]any) (string, error) 
 	if len(trackerID) < 8 {
 		frontmatterMetadataLog.Printf("tracker-id too short: %d characters", len(trackerID))
 		return "", fmt.Errorf("tracker-id must be at least 8 characters long (got %d)", len(trackerID))
+	}
+
+	// Validate maximum length
+	if len(trackerID) > 128 {
+		frontmatterMetadataLog.Printf("tracker-id too long: %d characters", len(trackerID))
+		return "", fmt.Errorf("tracker-id exceeds maximum length of 128 characters (got %d)", len(trackerID))
 	}
 
 	// Validate that it's a valid identifier (alphanumeric, hyphens, underscores)
@@ -144,6 +168,41 @@ func buildSourceURL(source string) string {
 	return url
 }
 
+// buildLocalWorkflowSourceURL builds a GitHub URL for a local workflow markdown file.
+// It uses github.server_url, github.repository, and github.ref_name expressions so the URL
+// is resolved correctly at runtime, including on GitHub Enterprise Server.
+// Returns an empty string when the markdown path does not contain a ".github/" directory
+// component (e.g. for temporary test files), since a valid repo-relative URL cannot be derived.
+func buildLocalWorkflowSourceURL(markdownPath string) string {
+	if markdownPath == "" {
+		return ""
+	}
+
+	// Normalise path separators to forward slashes for consistent matching.
+	normalised := filepath.ToSlash(markdownPath)
+
+	// Extract the repo-relative path by finding the ".github/" directory component.
+	// Use LastIndex so paths like "/username.github.io/.github/workflows/x.md" resolve
+	// to ".github/workflows/x.md" rather than the outer username.github.io portion.
+	const githubDirPattern = "/.github/"
+	idx := strings.LastIndex(normalised, githubDirPattern)
+	var relPath string
+	if idx != -1 {
+		// Skip the leading slash to get ".github/workflows/...".
+		relPath = normalised[idx+1:]
+	} else if strings.HasPrefix(normalised, constants.GithubDir) {
+		// Already a relative path starting with ".github/".
+		relPath = normalised
+	} else {
+		// Non-standard path (e.g. /tmp/test.md) — cannot derive a valid URL.
+		return ""
+	}
+
+	url := "${{ github.server_url }}/${{ github.repository }}/blob/${{ github.ref_name }}/" + relPath
+	frontmatterMetadataLog.Printf("Built local workflow source URL for %s", relPath)
+	return url
+}
+
 // extractToolsTimeout extracts the timeout setting from tools
 // Returns "" if not set (engines will use their own defaults)
 // Returns error if timeout is explicitly set but invalid (< 1 for literals, or non-expression string)
@@ -157,7 +216,7 @@ func (c *Compiler) extractToolsTimeout(tools map[string]any) (string, error) {
 		frontmatterMetadataLog.Printf("Extracting tools.timeout value: type=%T", timeoutValue)
 		// Handle GitHub Actions expression strings
 		if strVal, ok := timeoutValue.(string); ok {
-			if isExpressionString(strVal) {
+			if isExpression(strVal) {
 				frontmatterMetadataLog.Printf("Extracted tools.timeout as expression: %s", strVal)
 				return strVal, nil
 			}
@@ -172,9 +231,9 @@ func (c *Compiler) extractToolsTimeout(tools map[string]any) (string, error) {
 		case int64:
 			timeout = int(v)
 		case uint:
-			timeout = safeUintToInt(v) // Safe conversion to prevent overflow (alert #418)
+			timeout = typeutil.SafeUintToInt(v) // Safe conversion to prevent overflow (alert #418)
 		case uint64:
-			timeout = safeUint64ToInt(v) // Safe conversion to prevent overflow (alert #416)
+			timeout = typeutil.SafeUint64ToInt(v) // Safe conversion to prevent overflow (alert #416)
 		case float64:
 			timeout = int(v)
 		default:
@@ -208,7 +267,7 @@ func (c *Compiler) extractToolsStartupTimeout(tools map[string]any) (string, err
 	if timeoutValue, exists := tools["startup-timeout"]; exists {
 		// Handle GitHub Actions expression strings
 		if strVal, ok := timeoutValue.(string); ok {
-			if isExpressionString(strVal) {
+			if isExpression(strVal) {
 				return strVal, nil
 			}
 			return "", fmt.Errorf("tools.startup-timeout must be an integer or a GitHub Actions expression (e.g. '${{ inputs.startup-timeout }}'), got string %q", strVal)
@@ -221,9 +280,9 @@ func (c *Compiler) extractToolsStartupTimeout(tools map[string]any) (string, err
 		case int64:
 			timeout = int(v)
 		case uint:
-			timeout = safeUintToInt(v) // Safe conversion to prevent overflow (alert #417)
+			timeout = typeutil.SafeUintToInt(v) // Safe conversion to prevent overflow (alert #417)
 		case uint64:
-			timeout = safeUint64ToInt(v) // Safe conversion to prevent overflow (alert #415)
+			timeout = typeutil.SafeUint64ToInt(v) // Safe conversion to prevent overflow (alert #415)
 		case float64:
 			timeout = int(v)
 		default:

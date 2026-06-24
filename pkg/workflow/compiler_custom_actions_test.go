@@ -3,6 +3,7 @@
 package workflow
 
 import (
+	"context"
 	"os"
 	"strings"
 	"testing"
@@ -56,7 +57,7 @@ func TestActionModeString(t *testing.T) {
 
 // TestCompilerActionModeDefault tests that the compiler defaults to dev mode
 func TestCompilerActionModeDefault(t *testing.T) {
-	compiler := NewCompilerWithVersion("1.0.0")
+	compiler := NewCompiler(WithVersion("1.0.0"))
 	if compiler.GetActionMode() != ActionModeDev {
 		t.Errorf("Default action mode should be dev, got %s", compiler.GetActionMode())
 	}
@@ -64,7 +65,7 @@ func TestCompilerActionModeDefault(t *testing.T) {
 
 // TestCompilerSetActionMode tests setting the action mode
 func TestCompilerSetActionMode(t *testing.T) {
-	compiler := NewCompilerWithVersion("1.0.0")
+	compiler := NewCompiler(WithVersion("1.0.0"))
 
 	compiler.SetActionMode(ActionModeRelease)
 	if compiler.GetActionMode() != ActionModeRelease {
@@ -152,7 +153,7 @@ Test workflow with dev mode.
 	}
 
 	// Compile with dev mode (default)
-	compiler := NewCompilerWithVersion("1.0.0")
+	compiler := NewCompiler(WithVersion("1.0.0"))
 	compiler.SetActionMode(ActionModeDev)
 	compiler.SetNoEmit(false)
 
@@ -209,7 +210,7 @@ Test workflow with script mode.
 	}
 
 	// Compile with script mode (will be overridden by feature flag)
-	compiler := NewCompilerWithVersion("1.0.0")
+	compiler := NewCompiler(WithVersion("1.0.0"))
 	compiler.SetNoEmit(false)
 
 	if err := compiler.CompileWorkflow(workflowPath); err != nil {
@@ -347,7 +348,7 @@ func TestVersionToGitRef(t *testing.T) {
 // event-driven relays) can find the actions/ directory instead of defaulting to the
 // caller's repo which has no actions/ directory.
 func TestCheckoutActionsFolderDevModeHasRepository(t *testing.T) {
-	compiler := NewCompilerWithVersion("dev")
+	compiler := NewCompiler(WithVersion("dev"))
 	compiler.SetActionMode(ActionModeDev)
 
 	lines := compiler.generateCheckoutActionsFolder(nil)
@@ -365,7 +366,7 @@ func TestCheckoutActionsFolderDevModeAlwaysEmitsCheckout(t *testing.T) {
 	versions := []string{"dev", "e284d1e", "v0.57.2-60-ge284d1e", "v1.2.3"}
 	for _, version := range versions {
 		t.Run(version, func(t *testing.T) {
-			compiler := NewCompilerWithVersion(version)
+			compiler := NewCompiler(WithVersion(version))
 			compiler.SetActionMode(ActionModeDev)
 
 			lines := compiler.generateCheckoutActionsFolder(nil)
@@ -378,7 +379,7 @@ func TestCheckoutActionsFolderDevModeAlwaysEmitsCheckout(t *testing.T) {
 
 // TestResolveSetupActionReferenceActionMode tests that action mode resolves to the external gh-aw-actions repo
 func TestResolveSetupActionReferenceActionMode(t *testing.T) {
-	ref := ResolveSetupActionReference(ActionModeAction, "v1.2.3", "", nil)
+	ref := ResolveSetupActionReference(context.Background(), ActionModeAction, "v1.2.3", "", nil)
 	if ref != "github/gh-aw-actions/setup@v1.2.3" {
 		t.Errorf("Action mode should resolve to 'github/gh-aw-actions/setup@v1.2.3', got %q", ref)
 	}
@@ -386,7 +387,7 @@ func TestResolveSetupActionReferenceActionMode(t *testing.T) {
 
 // TestResolveSetupActionReferenceActionModeWithTag tests action mode with an explicit action tag
 func TestResolveSetupActionReferenceActionModeWithTag(t *testing.T) {
-	ref := ResolveSetupActionReference(ActionModeAction, "v1.0.0", "v2.0.0", nil)
+	ref := ResolveSetupActionReference(context.Background(), ActionModeAction, "v1.0.0", "v2.0.0", nil)
 	if ref != "github/gh-aw-actions/setup@v2.0.0" {
 		t.Errorf("Action mode with tag should resolve to 'github/gh-aw-actions/setup@v2.0.0', got %q", ref)
 	}
@@ -394,7 +395,7 @@ func TestResolveSetupActionReferenceActionModeWithTag(t *testing.T) {
 
 // TestResolveSetupActionReferenceActionModeDevVersion tests action mode falls back to local path for dev version
 func TestResolveSetupActionReferenceActionModeDevVersion(t *testing.T) {
-	ref := ResolveSetupActionReference(ActionModeAction, "dev", "", nil)
+	ref := ResolveSetupActionReference(context.Background(), ActionModeAction, "dev", "", nil)
 	if ref != "./actions/setup" {
 		t.Errorf("Action mode with dev version should fall back to './actions/setup', got %q", ref)
 	}
@@ -402,7 +403,7 @@ func TestResolveSetupActionReferenceActionModeDevVersion(t *testing.T) {
 
 // TestCheckoutActionsFolderActionModeNoCheckout verifies that action mode does not generate a checkout step
 func TestCheckoutActionsFolderActionModeNoCheckout(t *testing.T) {
-	compiler := NewCompilerWithVersion("v1.2.3")
+	compiler := NewCompiler(WithVersion("v1.2.3"))
 	compiler.SetActionMode(ActionModeAction)
 
 	lines := compiler.generateCheckoutActionsFolder(nil)
@@ -431,7 +432,7 @@ Test workflow with action mode.
 		t.Fatalf("Failed to write test workflow: %v", err)
 	}
 
-	compiler := NewCompilerWithVersion("v1.2.3")
+	compiler := NewCompiler(WithVersion("v1.2.3"))
 	compiler.SetActionMode(ActionModeAction)
 	compiler.SetNoEmit(false)
 
@@ -472,7 +473,7 @@ func TestResolveSetupActionReferenceActionModeWithResolver(t *testing.T) {
 
 		// The resolver will fail to resolve github/gh-aw-actions/setup@v1.0.0
 		// since it's not a real tag, but it should fall back gracefully to tag-based reference
-		ref := ResolveSetupActionReference(ActionModeAction, "v1.0.0", "", resolver)
+		ref := ResolveSetupActionReference(context.Background(), ActionModeAction, "v1.0.0", "", resolver)
 
 		// Without a valid pin or successful resolution, should return tag-based reference
 		if ref != "github/gh-aw-actions/setup@v1.0.0" {
@@ -481,7 +482,7 @@ func TestResolveSetupActionReferenceActionModeWithResolver(t *testing.T) {
 	})
 
 	t.Run("action mode with nil resolver returns tag-based reference", func(t *testing.T) {
-		ref := ResolveSetupActionReference(ActionModeAction, "v1.0.0", "", nil)
+		ref := ResolveSetupActionReference(context.Background(), ActionModeAction, "v1.0.0", "", nil)
 		if ref != "github/gh-aw-actions/setup@v1.0.0" {
 			t.Errorf("expected 'github/gh-aw-actions/setup@v1.0.0', got %q", ref)
 		}

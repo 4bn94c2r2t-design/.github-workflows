@@ -2,10 +2,8 @@ package workflow
 
 import (
 	"fmt"
-	"sort"
 
 	"github.com/github/gh-aw/pkg/logger"
-	"github.com/github/gh-aw/pkg/stringutil"
 )
 
 var safeOutputsCallWorkflowLog = logger.New("workflow:safe_outputs_call_workflow")
@@ -47,15 +45,8 @@ func populateCallWorkflowFiles(data *WorkflowData, markdownPath string) {
 		}
 
 		// Determine which file to use - priority: .lock.yml > .yml > .md (batch target)
-		var extension string
-		if fileResult.lockExists {
-			extension = ".lock.yml"
-		} else if fileResult.ymlExists {
-			extension = ".yml"
-		} else if fileResult.mdExists {
-			// .md-only: the workflow is a same-batch compilation target that will produce a .lock.yml
-			extension = ".lock.yml"
-		} else {
+		extension, found := resolveWorkflowExtension(fileResult)
+		if !found {
 			callWorkflowLog.Printf("Warning: no workflow file found for %s (checked .lock.yml, .yml, .md)", workflowName)
 			continue
 		}
@@ -74,95 +65,19 @@ func populateCallWorkflowFiles(data *WorkflowData, markdownPath string) {
 // call_workflow_name and call_workflow_payload outputs for the conditional `uses:` jobs.
 func generateCallWorkflowTool(workflowName string, workflowInputs map[string]any) map[string]any {
 	safeOutputsCallWorkflowLog.Printf("Generating call-workflow tool: workflow=%s, inputs=%d", workflowName, len(workflowInputs))
+	tool := generateWorkflowToolDefinition(workflowToolDefinitionOptions{
+		workflowName:      workflowName,
+		workflowInputs:    workflowInputs,
+		descriptionFormat: "Call the '%s' reusable workflow via workflow_call. This workflow must support workflow_call and be in .github/workflows/ directory in the same repository.",
+		metadataKey:       "_call_workflow_name",
+	})
 
-	// Normalize workflow name to use underscores for tool name
-	toolName := stringutil.NormalizeSafeOutputIdentifier(workflowName)
-
-	// Build the description
-	description := fmt.Sprintf("Call the '%s' reusable workflow via workflow_call. This workflow must support workflow_call and be in .github/workflows/ directory in the same repository.", workflowName)
-
-	// Build input schema properties
-	properties := make(map[string]any)
-	required := []string{}
-
-	// Convert GitHub Actions workflow_call inputs to MCP tool schema
-	for inputName, inputDef := range workflowInputs {
-		inputDefMap, ok := inputDef.(map[string]any)
-		if !ok {
-			continue
-		}
-
-		// Extract input properties
-		inputType := "string" // Default type
-		inputDescription := fmt.Sprintf("Input parameter '%s' for workflow %s", inputName, workflowName)
-		inputRequired := false
-
-		if desc, ok := inputDefMap["description"].(string); ok && desc != "" {
-			inputDescription = desc
-		}
-
-		if req, ok := inputDefMap["required"].(bool); ok {
-			inputRequired = req
-		}
-
-		// GitHub Actions workflow_call supports: string, number, boolean, choice, environment
-		if typeStr, ok := inputDefMap["type"].(string); ok {
-			switch typeStr {
-			case "number":
-				inputType = "number"
-			case "boolean":
-				inputType = "boolean"
-			case "choice":
-				inputType = "string"
-				if options, ok := inputDefMap["options"].([]any); ok && len(options) > 0 {
-					properties[inputName] = map[string]any{
-						"type":        inputType,
-						"description": inputDescription,
-						"enum":        options,
-					}
-					if inputRequired {
-						required = append(required, inputName)
-					}
-					continue
-				}
-			case "environment":
-				inputType = "string"
-			}
-		}
-
-		prop := map[string]any{
-			"type":        inputType,
-			"description": inputDescription,
-		}
-
-		if defaultVal, ok := inputDefMap["default"]; ok {
-			prop["default"] = defaultVal
-		}
-
-		properties[inputName] = prop
-
-		if inputRequired {
-			required = append(required, inputName)
-		}
+	inputSchema, _ := tool["inputSchema"].(map[string]any)
+	properties, _ := inputSchema["properties"].(map[string]any)
+	requiredCount := 0
+	if required, ok := inputSchema["required"].([]string); ok {
+		requiredCount = len(required)
 	}
-
-	// Build the complete tool definition
-	tool := map[string]any{
-		"name":                toolName,
-		"description":         description,
-		"_call_workflow_name": workflowName, // Internal metadata for handler routing
-		"inputSchema": map[string]any{
-			"type":                 "object",
-			"properties":           properties,
-			"additionalProperties": false,
-		},
-	}
-
-	if len(required) > 0 {
-		sort.Strings(required)
-		tool["inputSchema"].(map[string]any)["required"] = required
-	}
-
-	safeOutputsCallWorkflowLog.Printf("Generated call-workflow tool: name=%s, properties=%d, required=%d", toolName, len(properties), len(required))
+	safeOutputsCallWorkflowLog.Printf("Generated call-workflow tool: name=%s, properties=%d, required=%d", tool["name"], len(properties), requiredCount)
 	return tool
 }

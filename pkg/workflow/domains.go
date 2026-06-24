@@ -4,6 +4,8 @@ import (
 	_ "embed"
 	"encoding/json"
 	"fmt"
+	"maps"
+	"slices"
 	"sort"
 	"strings"
 
@@ -38,6 +40,7 @@ var CopilotDefaultDomains = []string{
 var CodexDefaultDomains = []string{
 	"172.30.0.1", // AWF gateway IP - Codex resolves host.docker.internal to this IP for Rust DNS compatibility
 	"api.openai.com",
+	"chatgpt.com", // Codex CLI connects to chatgpt.com (and subdomains e.g. ab.chatgpt.com) for auth/telemetry
 	"host.docker.internal",
 	"openai.com",
 }
@@ -100,14 +103,211 @@ var ClaudeDefaultDomains = []string{
 	"ts-ocsp.ws.symantec.com",
 }
 
-// GeminiDefaultDomains are the default domains required for Google Gemini CLI authentication and operation
-var GeminiDefaultDomains = []string{
+// AntigravityDefaultDomains are the default domains required for Antigravity CLI authentication and operation
+var AntigravityDefaultDomains = []string{
 	"*.googleapis.com",
 	"generativelanguage.googleapis.com",
 	"github.com",
 	"host.docker.internal",
 	"raw.githubusercontent.com",
 	"registry.npmjs.org",
+}
+
+// GeminiDefaultDomains are the default domains required for Google Gemini CLI authentication and operation.
+// Deprecated: Use AntigravityDefaultDomains. Kept for backward compatibility.
+var GeminiDefaultDomains = AntigravityDefaultDomains
+
+// PiBaseDefaultDomains are the base domains required for the Pi CLI to operate,
+// independent of the chosen LLM provider. When a model uses provider/model format,
+// provider-specific API domains are added on top via GetDefaultDomainsForEngine.
+var PiBaseDefaultDomains = []string{
+	"api.pi.ai",            // Pi CLI telemetry / update checks
+	"host.docker.internal", // MCP gateway / API proxy access
+	"github.com",
+	"raw.githubusercontent.com",
+	"registry.npmjs.org", // npm package downloads
+}
+
+// piProviderDomains maps provider prefixes to their API domains.
+// Mirrors crushProviderDomains / openCodeProviderDomains for the same set of
+// providers that Pi can route through via the AWF LLM gateway.
+// Note: "google" is intentionally omitted — Pi backend resolution only supports
+// copilot, anthropic, openai, and codex; adding google here without backend
+// support would produce an inconsistent routing configuration.
+var piProviderDomains = map[string]string{
+	"copilot":        "api.githubcopilot.com",
+	"github-copilot": "api.githubcopilot.com",
+	"anthropic":      "api.anthropic.com",
+	"openai":         "api.openai.com",
+	"codex":          "api.openai.com",
+}
+
+// PiDefaultDomains are the static default domains for backward compatibility when
+// no model provider prefix is given. When a provider/model format is used, the
+// dynamic path (GetDefaultDomainsForEngine) resolves provider-specific domains instead.
+var PiDefaultDomains = []string{
+	"api.githubcopilot.com", // Default provider (Copilot routing)
+	"api.pi.ai",
+	"host.docker.internal",
+	"github.com",
+	"raw.githubusercontent.com",
+	"registry.npmjs.org",
+}
+
+// CrushBaseDefaultDomains are the default domains required for Crush CLI operation.
+// Crush is BYOK (any provider), so provider-specific domains are added dynamically
+// based on the model prefix via GetDefaultDomainsForEngine.
+var CrushBaseDefaultDomains = []string{
+	"host.docker.internal", // MCP gateway / API proxy access
+	"charm.land",           // Crush telemetry/docs endpoints
+	"github.com",           // Crush provider updates (Catwalk) and metadata
+	"raw.githubusercontent.com",
+	"registry.npmjs.org", // npm package downloads
+}
+
+// crushProviderDomains maps provider prefixes to their API domains.
+// Used by extractProviderFromModel() and getCrushDefaultDomains().
+var crushProviderDomains = map[string]string{
+	"copilot":   "api.githubcopilot.com",
+	"anthropic": "api.anthropic.com",
+	"openai":    "api.openai.com",
+	"google":    "generativelanguage.googleapis.com",
+	"groq":      "api.groq.com",
+	"mistral":   "api.mistral.ai",
+	"deepseek":  "api.deepseek.com",
+	"xai":       "api.x.ai",
+}
+
+// CrushDefaultDomains are the static default domains for backward compatibility.
+// The dynamic path (GetDefaultDomainsForEngine) resolves provider-specific domains
+// based on the model prefix and uses CrushBaseDefaultDomains as the base.
+var CrushDefaultDomains = []string{
+	"api.githubcopilot.com",             // Default provider (Copilot routing)
+	"api.openai.com",                    // Direct OpenAI provider access
+	"generativelanguage.googleapis.com", // Google/Antigravity provider
+	"host.docker.internal",              // MCP gateway / API proxy access
+	"charm.land",                        // Crush telemetry/docs endpoints
+	"github.com",                        // Crush provider updates (Catwalk) and metadata
+	"raw.githubusercontent.com",
+	"registry.npmjs.org", // npm package downloads
+}
+
+// OpenCodeBaseDefaultDomains are the default domains required for OpenCode CLI operation.
+// OpenCode is BYOK (any provider), so provider-specific domains are added dynamically
+// based on the model prefix via GetDefaultDomainsForEngine.
+var OpenCodeBaseDefaultDomains = []string{
+	"host.docker.internal", // MCP gateway / API proxy access
+	"github.com",           // provider updates and metadata
+	"raw.githubusercontent.com",
+	"registry.npmjs.org", // npm package downloads
+}
+
+// openCodeProviderDomains maps provider prefixes to their API domains.
+// Used by extractProviderFromModel() and getOpenCodeDefaultDomains().
+var openCodeProviderDomains = map[string]string{
+	"copilot":   "api.githubcopilot.com",
+	"anthropic": "api.anthropic.com",
+	"openai":    "api.openai.com",
+	"google":    "generativelanguage.googleapis.com",
+	"groq":      "api.groq.com",
+	"mistral":   "api.mistral.ai",
+	"deepseek":  "api.deepseek.com",
+	"xai":       "api.x.ai",
+}
+
+// OpenCodeDefaultDomains are the static default domains for backward compatibility.
+// The dynamic path (GetDefaultDomainsForEngine) resolves provider-specific domains
+// based on the model prefix and uses OpenCodeBaseDefaultDomains as the base.
+var OpenCodeDefaultDomains = []string{
+	"api.githubcopilot.com",             // Default provider (Copilot routing)
+	"api.openai.com",                    // Direct OpenAI provider access
+	"generativelanguage.googleapis.com", // Google/Antigravity provider
+	"host.docker.internal",              // MCP gateway / API proxy access
+	"github.com",
+	"raw.githubusercontent.com",
+	"registry.npmjs.org", // npm package downloads
+}
+
+// extractProviderFromModel parses "provider/model" format and returns the
+// lowercase provider prefix. Returns ("", nil) when no model is given or the
+// format contains no slash (no provider prefix detected). Returns an error when
+// the format is explicitly malformed – a leading slash like "/gpt-4.1" means
+// the provider prefix is intentionally empty, which is always invalid.
+// Both OpenCode and Crush use this same "provider/model" convention.
+func extractProviderFromModel(model string) (string, error) {
+	if model == "" {
+		return "", nil
+	}
+	parts := strings.SplitN(model, "/", 2)
+	if len(parts) < 2 {
+		// No slash: no "provider/model" format; no provider to extract.
+		return "", nil
+	}
+	provider := strings.ToLower(parts[0])
+	if provider == "" { //nolint:tolowerequalfold
+		return "", fmt.Errorf("invalid engine.model %q: provider prefix is empty; use provider/model format (for example: openai/gpt-4.1, anthropic/claude-sonnet-4)", model)
+	}
+	return provider, nil
+}
+
+// getOpenCodeDefaultDomains returns the default domains for OpenCode based on the model provider.
+// It starts with OpenCodeBaseDefaultDomains and adds the provider-specific API domain.
+// Returns an error if the model string is malformed (e.g. a leading slash).
+func getOpenCodeDefaultDomains(model string) ([]string, error) {
+	provider, err := extractProviderFromModel(model)
+	if err != nil {
+		return nil, err
+	}
+	domains := make([]string, 0, safeAllocationCapacity(len(OpenCodeBaseDefaultDomains), 1))
+	domains = append(domains, OpenCodeBaseDefaultDomains...)
+
+	if domain, ok := openCodeProviderDomains[provider]; ok {
+		domains = append(domains, domain)
+	}
+
+	return domains, nil
+}
+
+// getCrushDefaultDomains returns the default domains for Crush based on the model provider.
+// It starts with CrushBaseDefaultDomains and adds the provider-specific API domain.
+// Returns an error if the model string is malformed (e.g. a leading slash).
+func getCrushDefaultDomains(model string) ([]string, error) {
+	provider, err := extractProviderFromModel(model)
+	if err != nil {
+		return nil, err
+	}
+	domains := make([]string, 0, safeAllocationCapacity(len(CrushBaseDefaultDomains), 1))
+	domains = append(domains, CrushBaseDefaultDomains...)
+
+	if domain, ok := crushProviderDomains[provider]; ok {
+		domains = append(domains, domain)
+	}
+
+	return domains, nil
+}
+
+// getPiDefaultDomains returns the default domains for Pi based on the model provider.
+// It starts with PiBaseDefaultDomains and adds the provider-specific API domain when
+// the model uses provider/model format (e.g. "copilot/claude-sonnet-4-20250514").
+// When no provider prefix is present the default Copilot API domain is included for
+// backward compatibility.
+// Returns an error if the model string is malformed (e.g. a leading slash).
+func getPiDefaultDomains(model string) ([]string, error) {
+	provider, err := extractProviderFromModel(model)
+	if err != nil {
+		return nil, err
+	}
+	domains := make([]string, 0, safeAllocationCapacity(len(PiBaseDefaultDomains), 1))
+	domains = append(domains, PiBaseDefaultDomains...)
+
+	if domain, ok := piProviderDomains[provider]; ok {
+		domains = append(domains, domain)
+	} else if provider == "" {
+		// No provider prefix → default to Copilot routing for backward compatibility.
+		domains = append(domains, piProviderDomains["copilot"])
+	}
+
+	return domains, nil
 }
 
 // PlaywrightDomains are the domains required for Playwright browser downloads
@@ -117,12 +317,20 @@ var PlaywrightDomains = []string{
 	"playwright.download.prss.microsoft.com",
 }
 
-// init loads the ecosystem domains from the embedded JSON
+// init loads the ecosystem domains from the embedded JSON and pre-sorts each list.
+// Pre-sorting at startup avoids the per-call sort.Strings in getEcosystemDomains,
+// which is called on every compilation and previously allocated + sorted each list
+// on every invocation.
 func init() {
 	domainsLog.Print("Loading ecosystem domains from embedded JSON")
 
 	if err := json.Unmarshal(ecosystemDomainsJSON, &ecosystemDomains); err != nil {
 		panic(fmt.Sprintf("failed to load ecosystem domains from JSON: %v", err))
+	}
+
+	// Pre-sort all domain lists once so getEcosystemDomains only needs to copy, not sort.
+	for key := range ecosystemDomains {
+		sort.Strings(ecosystemDomains[key])
 	}
 
 	domainsLog.Printf("Loaded %d ecosystem categories", len(ecosystemDomains))
@@ -145,17 +353,13 @@ var compoundEcosystems = map[string][]string{
 func getEcosystemDomains(category string) []string {
 	// Check for compound ecosystem first
 	if components, ok := compoundEcosystems[category]; ok {
-		domainMap := make(map[string]bool)
+		domainMap := make(map[string]struct{})
 		for _, component := range components {
 			for _, d := range getEcosystemDomains(component) {
-				domainMap[d] = true
+				domainMap[d] = struct{}{}
 			}
 		}
-		result := make([]string, 0, len(domainMap))
-		for d := range domainMap {
-			result = append(result, d)
-		}
-		sort.Strings(result)
+		result := slices.Sorted(maps.Keys(domainMap))
 		return result
 	}
 
@@ -163,10 +367,10 @@ func getEcosystemDomains(category string) []string {
 	if !exists {
 		return []string{}
 	}
-	// Return a sorted copy to avoid external modification
+	// Return a copy to avoid external modification. The underlying list is already
+	// sorted once at init() time so no per-call sort.Strings is needed.
 	result := make([]string, len(domains))
 	copy(result, domains)
-	sort.Strings(result)
 	return result
 }
 
@@ -180,6 +384,7 @@ var runtimeToEcosystem = map[string]string{
 	"ruby":    "ruby",
 	"dotnet":  "dotnet",
 	"haskell": "haskell",
+	"gh-aw":   "gh-aw",
 	"bun":     "node",   // bun.sh is in the node ecosystem
 	"deno":    "node",   // deno.land is in the node ecosystem
 	"uv":      "python", // uv is a Python package manager
@@ -200,7 +405,7 @@ func getDomainsFromRuntimes(runtimes map[string]any) []string {
 		return []string{}
 	}
 
-	domainMap := make(map[string]bool)
+	domainMap := make(map[string]struct{})
 
 	for runtimeID := range runtimes {
 		// Look up the ecosystem for this runtime
@@ -215,19 +420,12 @@ func getDomainsFromRuntimes(runtimes map[string]any) []string {
 		if len(domains) > 0 {
 			domainsLog.Printf("Runtime '%s' mapped to ecosystem '%s' with %d domains", runtimeID, ecosystem, len(domains))
 			for _, d := range domains {
-				domainMap[d] = true
+				domainMap[d] = struct{}{}
 			}
 		}
 	}
 
-	// Convert map to sorted slice
-	result := make([]string, 0, len(domainMap))
-	for domain := range domainMap {
-		result = append(result, domain)
-	}
-	sort.Strings(result)
-
-	return result
+	return slices.Sorted(maps.Keys(domainMap))
 }
 
 // GetAllowedDomains returns the allowed domains from network permissions.
@@ -276,12 +474,14 @@ func getDomainsFromRuntimes(runtimes map[string]any) []string {
 //   - "haskell": Haskell ecosystem
 //   - "java": Java/Maven/Gradle
 //   - "kotlin": Kotlin/JetBrains
+//   - "lean": Lean 4/Lake/Reservoir
 //   - "linux-distros": Linux distribution package repositories
 //   - "node": Node.js/NPM/Yarn
 //   - "perl": Perl/CPAN
 //   - "php": PHP/Composer
 //   - "playwright": Playwright testing framework
 //   - "python": Python/PyPI/Conda
+//   - "python-native": Python/PyPI/Conda + Rust crates (for packages with native extensions built with pyo3/maturin)
 //   - "ruby": Ruby/RubyGems
 //   - "rust": Rust/Cargo/Crates
 //   - "scala": Scala/SBT
@@ -304,7 +504,7 @@ func GetAllowedDomains(network *NetworkPermissions) []string {
 
 	// Process the allowed list, expanding ecosystem identifiers if present
 	// Use a map to deduplicate domains
-	domainMap := make(map[string]bool)
+	domainMap := make(map[string]struct{})
 	for _, domain := range network.Allowed {
 		// Try to get domains for this ecosystem category
 		ecosystemDomains := getEcosystemDomains(domain)
@@ -312,22 +512,15 @@ func GetAllowedDomains(network *NetworkPermissions) []string {
 			// This was an ecosystem identifier, expand it
 			domainsLog.Printf("Expanded ecosystem '%s' to %d domains", domain, len(ecosystemDomains))
 			for _, d := range ecosystemDomains {
-				domainMap[d] = true
+				domainMap[d] = struct{}{}
 			}
 		} else {
 			// Add the domain as-is (regular domain name)
-			domainMap[domain] = true
+			domainMap[domain] = struct{}{}
 		}
 	}
 
-	// Convert map to sorted slice
-	expandedDomains := make([]string, 0, len(domainMap))
-	for domain := range domainMap {
-		expandedDomains = append(expandedDomains, domain)
-	}
-	sort.Strings(expandedDomains)
-
-	return expandedDomains
+	return slices.Sorted(maps.Keys(domainMap))
 }
 
 // ecosystemPriority defines the order in which ecosystems are checked by GetDomainEcosystem.
@@ -355,6 +548,8 @@ var ecosystemPriority = []string{
 	"java", // before "chrome" — maven.google.com and dl.google.com are Java domains, not chrome domains
 	"chrome",
 	"kotlin",
+	"latex",
+	"lean",
 	"linux-distros",
 	"local",
 	"node",
@@ -362,6 +557,7 @@ var ecosystemPriority = []string{
 	"php",
 	"playwright",
 	"python",
+	"python-native", // superset of "python" — adds crates.io for pyo3/maturin native extensions
 	"ruby",
 	"scala",
 	"swift",
@@ -374,11 +570,11 @@ var ecosystemPriority = []string{
 // Ecosystems are checked in ecosystemPriority order so that the result is deterministic even when
 // a domain appears in multiple ecosystems (e.g. cdn.jsdelivr.net is in both "node" and "node-cdns").
 func GetDomainEcosystem(domain string) string {
-	checked := make(map[string]bool, len(ecosystemPriority))
+	checked := make(map[string]struct{}, len(ecosystemPriority))
 
 	// Check ecosystems in priority order first
 	for _, ecosystem := range ecosystemPriority {
-		checked[ecosystem] = true
+		checked[ecosystem] = struct{}{}
 		domains := getEcosystemDomains(ecosystem)
 		for _, ecosystemDomain := range domains {
 			if matchesDomain(domain, ecosystemDomain) {
@@ -390,7 +586,7 @@ func GetDomainEcosystem(domain string) string {
 	// Fall back to any ecosystems not in the priority list, sorted for determinism
 	remaining := make([]string, 0)
 	for ecosystem := range ecosystemDomains {
-		if !checked[ecosystem] {
+		if _, ok := checked[ecosystem]; !ok {
 			remaining = append(remaining, ecosystem)
 		}
 	}
@@ -492,11 +688,11 @@ func extractPlaywrightDomains(tools map[string]any) []string {
 // mergeDomainsWithNetworkToolsAndRuntimes combines default domains with NetworkPermissions, HTTP MCP server domains, and runtime ecosystem domains
 // Returns a deduplicated, sorted, comma-separated string suitable for AWF's --allow-domains flag
 func mergeDomainsWithNetworkToolsAndRuntimes(defaultDomains []string, network *NetworkPermissions, tools map[string]any, runtimes map[string]any) string {
-	domainMap := make(map[string]bool)
+	domainMap := make(map[string]struct{})
 
 	// Add default domains
 	for _, domain := range defaultDomains {
-		domainMap[domain] = true
+		domainMap[domain] = struct{}{}
 	}
 
 	// Add NetworkPermissions domains (if specified)
@@ -504,7 +700,7 @@ func mergeDomainsWithNetworkToolsAndRuntimes(defaultDomains []string, network *N
 		// Expand ecosystem identifiers and add individual domains
 		expandedDomains := GetAllowedDomains(network)
 		for _, domain := range expandedDomains {
-			domainMap[domain] = true
+			domainMap[domain] = struct{}{}
 		}
 	}
 
@@ -512,7 +708,7 @@ func mergeDomainsWithNetworkToolsAndRuntimes(defaultDomains []string, network *N
 	if tools != nil {
 		mcpDomains := extractHTTPMCPDomains(tools)
 		for _, domain := range mcpDomains {
-			domainMap[domain] = true
+			domainMap[domain] = struct{}{}
 		}
 	}
 
@@ -521,7 +717,7 @@ func mergeDomainsWithNetworkToolsAndRuntimes(defaultDomains []string, network *N
 	if tools != nil {
 		playwrightDomains := extractPlaywrightDomains(tools)
 		for _, domain := range playwrightDomains {
-			domainMap[domain] = true
+			domainMap[domain] = struct{}{}
 		}
 	}
 
@@ -529,49 +725,92 @@ func mergeDomainsWithNetworkToolsAndRuntimes(defaultDomains []string, network *N
 	if runtimes != nil {
 		runtimeDomains := getDomainsFromRuntimes(runtimes)
 		for _, domain := range runtimeDomains {
-			domainMap[domain] = true
+			domainMap[domain] = struct{}{}
 		}
 	}
 
-	// Convert to sorted slice for consistent output
-	domains := make([]string, 0, len(domainMap))
-	for domain := range domainMap {
-		domains = append(domains, domain)
-	}
-	sort.Strings(domains)
+	domains := slices.Sorted(maps.Keys(domainMap))
 
 	// Join with commas for AWF --allow-domains flag
 	return strings.Join(domains, ",")
 }
 
-// engineDefaultDomains maps each engine to its default required domains.
-// Add new engines here to avoid adding new engine-specific domain functions.
+// engineDefaultDomains maps each engine to its static default required domains.
+// Engines with model-specific defaults (for example, Crush, OpenCode, Pi) are resolved in
+// getDefaultDomainsForEngine instead of being stored directly in this map.
 var engineDefaultDomains = map[constants.EngineName][]string{
-	constants.CopilotEngine: CopilotDefaultDomains,
-	constants.ClaudeEngine:  ClaudeDefaultDomains,
-	constants.CodexEngine:   CodexDefaultDomains,
-	constants.GeminiEngine:  GeminiDefaultDomains,
+	constants.CopilotEngine:     CopilotDefaultDomains,
+	constants.ClaudeEngine:      ClaudeDefaultDomains,
+	constants.CodexEngine:       CodexDefaultDomains,
+	constants.GeminiEngine:      GeminiDefaultDomains,
+	constants.AntigravityEngine: AntigravityDefaultDomains,
+}
+
+// GetDefaultDomainsForEngine returns the engine's default required domains.
+// OpenCode, Crush, and Pi domains are model/provider-specific, so they are
+// resolved dynamically from the model's provider prefix rather than the static
+// engineDefaultDomains map.
+// Falls back to an empty default domain list for unknown engines.
+// Returns an error if the model string is malformed (e.g. a leading slash).
+func GetDefaultDomainsForEngine(engine constants.EngineName, model string) ([]string, error) {
+	if engine == constants.OpenCodeEngine {
+		return getOpenCodeDefaultDomains(model)
+	}
+	if engine == constants.CrushEngine {
+		return getCrushDefaultDomains(model)
+	}
+	if engine == constants.PiEngine {
+		return getPiDefaultDomains(model)
+	}
+
+	return engineDefaultDomains[engine], nil
+}
+
+// GetAllowedDomainsForEngineWithModel merges the engine's default domains with
+// NetworkPermissions, HTTP MCP server domains, and runtime ecosystem domains.
+// For engines with model/provider-specific defaults (such as Crush), pass the
+// selected model so the correct default domains are included.
+// Returns a deduplicated, sorted, comma-separated string suitable for AWF's
+// --allow-domains flag.
+// Returns an error if the model string is malformed (e.g. a leading slash).
+func GetAllowedDomainsForEngineWithModel(engine constants.EngineName, model string, network *NetworkPermissions, tools map[string]any, runtimes map[string]any) (string, error) {
+	defaults, err := GetDefaultDomainsForEngine(engine, model)
+	if err != nil {
+		return "", err
+	}
+	return mergeDomainsWithNetworkToolsAndRuntimes(defaults, network, tools, runtimes), nil
+}
+
+// mustGetAllowedDomainsForEngineWithModel is like GetAllowedDomainsForEngineWithModel but
+// panics if the model is malformed. It is intended for call sites where the model has
+// already been validated and an error represents an internal invariant violation (BUG).
+func mustGetAllowedDomainsForEngineWithModel(engine constants.EngineName, model string, network *NetworkPermissions, tools map[string]any, runtimes map[string]any) string {
+	result, err := GetAllowedDomainsForEngineWithModel(engine, model, network, tools, runtimes)
+	if err != nil {
+		panic(fmt.Sprintf("BUG: invalid model %q reached domain computation (should have been caught by validation): %v", model, err))
+	}
+	return result
 }
 
 // GetAllowedDomainsForEngine merges the engine's default domains with NetworkPermissions,
 // HTTP MCP server domains, and runtime ecosystem domains.
 // Returns a deduplicated, sorted, comma-separated string suitable for AWF's --allow-domains flag.
 // Falls back to an empty default domain list for unknown engines.
+// For model/provider-specific engines such as Crush, prefer
+// GetAllowedDomainsForEngineWithModel so provider domains are included.
 func GetAllowedDomainsForEngine(engine constants.EngineName, network *NetworkPermissions, tools map[string]any, runtimes map[string]any) string {
-	return mergeDomainsWithNetworkToolsAndRuntimes(engineDefaultDomains[engine], network, tools, runtimes)
-}
-
-// GetCopilotAllowedDomainsWithToolsAndRuntimes merges Copilot default domains with NetworkPermissions, HTTP MCP server domains, and runtime ecosystem domains
-// Returns a deduplicated, sorted, comma-separated string suitable for AWF's --allow-domains flag
-func GetCopilotAllowedDomainsWithToolsAndRuntimes(network *NetworkPermissions, tools map[string]any, runtimes map[string]any) string {
-	return GetAllowedDomainsForEngine(constants.CopilotEngine, network, tools, runtimes)
+	// Empty model never triggers provider-format validation, so no error is possible here.
+	result, _ := GetAllowedDomainsForEngineWithModel(engine, "", network, tools, runtimes)
+	return result
 }
 
 // GetThreatDetectionAllowedDomains returns the minimal set of domains allowed for a Copilot
 // detection run. It loads the "threat-detection" ecosystem from ecosystem_domains.json, which
-// includes only the Copilot API endpoints needed for read-only threat analysis. It intentionally
-// excludes registry.npmjs.org and raw.githubusercontent.com (not needed when MCP servers are
-// disabled and the CLI binary is pre-installed).
+// includes the Copilot API endpoints needed for read-only threat analysis plus registry.npmjs.org
+// for read-only npm package validation (e.g. verifying lockfile integrity hashes). It intentionally
+// excludes raw.githubusercontent.com (not needed when MCP servers are disabled and the CLI binary
+// is pre-installed). npm registry access is read-only metadata lookup only — installs are not
+// permitted during detection runs.
 // Any additional user-specified network.allowed entries are merged in (typically empty for detection).
 // Returns a deduplicated, sorted, comma-separated string suitable for AWF's --allow-domains flag.
 func GetThreatDetectionAllowedDomains(network *NetworkPermissions) string {
@@ -579,24 +818,6 @@ func GetThreatDetectionAllowedDomains(network *NetworkPermissions) string {
 	// Pass nil tools and runtimes: detection runs with no npm/runtime ecosystem, so
 	// ecosystem domain expansion is intentionally skipped.
 	return mergeDomainsWithNetworkToolsAndRuntimes(detectionDomains, network, nil, nil)
-}
-
-// GetCodexAllowedDomainsWithToolsAndRuntimes merges Codex default domains with NetworkPermissions, HTTP MCP server domains, and runtime ecosystem domains
-// Returns a deduplicated, sorted, comma-separated string suitable for AWF's --allow-domains flag
-func GetCodexAllowedDomainsWithToolsAndRuntimes(network *NetworkPermissions, tools map[string]any, runtimes map[string]any) string {
-	return GetAllowedDomainsForEngine(constants.CodexEngine, network, tools, runtimes)
-}
-
-// GetClaudeAllowedDomainsWithToolsAndRuntimes merges Claude default domains with NetworkPermissions, HTTP MCP server domains, and runtime ecosystem domains
-// Returns a deduplicated, sorted, comma-separated string suitable for AWF's --allow-domains flag
-func GetClaudeAllowedDomainsWithToolsAndRuntimes(network *NetworkPermissions, tools map[string]any, runtimes map[string]any) string {
-	return GetAllowedDomainsForEngine(constants.ClaudeEngine, network, tools, runtimes)
-}
-
-// GetGeminiAllowedDomainsWithToolsAndRuntimes merges Gemini default domains with NetworkPermissions, HTTP MCP server domains, and runtime ecosystem domains
-// Returns a deduplicated, sorted, comma-separated string suitable for AWF's --allow-domains flag
-func GetGeminiAllowedDomainsWithToolsAndRuntimes(network *NetworkPermissions, tools map[string]any, runtimes map[string]any) string {
-	return GetAllowedDomainsForEngine(constants.GeminiEngine, network, tools, runtimes)
 }
 
 // GetBlockedDomains returns the blocked domains from network permissions
@@ -619,7 +840,7 @@ func GetBlockedDomains(network *NetworkPermissions) []string {
 
 	// Process the blocked list, expanding ecosystem identifiers if present
 	// Use a map to deduplicate domains
-	domainMap := make(map[string]bool)
+	domainMap := make(map[string]struct{})
 	for _, domain := range network.Blocked {
 		// Try to get domains for this ecosystem category
 		ecosystemDomains := getEcosystemDomains(domain)
@@ -627,22 +848,15 @@ func GetBlockedDomains(network *NetworkPermissions) []string {
 			// This was an ecosystem identifier, expand it
 			domainsLog.Printf("Expanded ecosystem '%s' to %d domains", domain, len(ecosystemDomains))
 			for _, d := range ecosystemDomains {
-				domainMap[d] = true
+				domainMap[d] = struct{}{}
 			}
 		} else {
 			// Add the domain as-is (regular domain name)
-			domainMap[domain] = true
+			domainMap[domain] = struct{}{}
 		}
 	}
 
-	// Convert map to sorted slice
-	expandedDomains := make([]string, 0, len(domainMap))
-	for domain := range domainMap {
-		expandedDomains = append(expandedDomains, domain)
-	}
-	sort.Strings(expandedDomains)
-
-	return expandedDomains
+	return slices.Sorted(maps.Keys(domainMap))
 }
 
 // formatBlockedDomains formats blocked domains as a comma-separated string suitable for AWF's --block-domains flag
@@ -697,28 +911,34 @@ func mergeAPITargetDomains(domainsStr string, apiTarget string) string {
 		return domainsStr
 	}
 
-	domainMap := make(map[string]bool)
+	domainMap := make(map[string]struct{})
 	for d := range strings.SplitSeq(domainsStr, ",") {
 		d = strings.TrimSpace(d)
 		if d != "" {
-			domainMap[d] = true
+			domainMap[d] = struct{}{}
 		}
 	}
 	for _, d := range extraDomains {
-		domainMap[d] = true
+		domainMap[d] = struct{}{}
 	}
 
-	result := make([]string, 0, len(domainMap))
-	for d := range domainMap {
-		result = append(result, d)
-	}
-	sort.Strings(result)
-	return strings.Join(result, ",")
+	return strings.Join(slices.Sorted(maps.Keys(domainMap)), ",")
 }
 
 // computeAllowedDomainsForSanitization computes the allowed domains for sanitization
-// based on the engine and network configuration, matching what's provided to the firewall
-func (c *Compiler) computeAllowedDomainsForSanitization(data *WorkflowData) string {
+// based on the engine and network configuration, matching what's provided to the firewall.
+// The result is cached in data.CachedAllowedDomainsStr after the first call so that
+// repeated calls (e.g. from the activation job, safe-outputs steps, and agent run step)
+// do not recompute the same domain list.
+// Returns an error if the engine's model is malformed (e.g. a leading slash).
+func (c *Compiler) computeAllowedDomainsForSanitization(data *WorkflowData) (string, error) {
+	// Return cached result if available (engine/network/tools/runtimes do not change during compilation).
+	// CachedAllowedDomainsComputed is used as the sentinel so that a legitimately empty domain
+	// list is not confused with "not yet computed".
+	if data.CachedAllowedDomainsComputed {
+		return data.CachedAllowedDomainsStr, nil
+	}
+
 	// Determine which engine is being used
 	var engineID string
 	if data.EngineConfig != nil {
@@ -730,69 +950,88 @@ func (c *Compiler) computeAllowedDomainsForSanitization(data *WorkflowData) stri
 	// Compute domains based on engine type, including tools and runtimes to match
 	// what's provided to the actual firewall at runtime
 	var base string
-	switch engineID {
-	case "copilot":
-		base = GetCopilotAllowedDomainsWithToolsAndRuntimes(data.NetworkPermissions, data.Tools, data.Runtimes)
-	case "codex":
-		base = GetCodexAllowedDomainsWithToolsAndRuntimes(data.NetworkPermissions, data.Tools, data.Runtimes)
-	case "claude":
-		base = GetClaudeAllowedDomainsWithToolsAndRuntimes(data.NetworkPermissions, data.Tools, data.Runtimes)
-	case "gemini":
-		base = GetGeminiAllowedDomainsWithToolsAndRuntimes(data.NetworkPermissions, data.Tools, data.Runtimes)
+	engine := constants.EngineName(engineID)
+	switch engine {
+	case constants.CopilotEngine, constants.CodexEngine, constants.ClaudeEngine, constants.GeminiEngine, constants.AntigravityEngine,
+		constants.PiEngine, constants.OpenCodeEngine, constants.CrushEngine:
+		model := ""
+		if data.EngineConfig != nil {
+			model = data.EngineConfig.Model
+		}
+		var err error
+		base, err = GetAllowedDomainsForEngineWithModel(engine, model, data.NetworkPermissions, data.Tools, data.Runtimes)
+		if err != nil {
+			return "", err
+		}
 	default:
-		// For other engines, use network permissions only
+		// For other engines (e.g. custom), use network permissions only
 		domains := GetAllowedDomains(data.NetworkPermissions)
 		base = strings.Join(domains, ",")
 	}
 
-	// Add Copilot API target domains so GH_AW_ALLOWED_DOMAINS stays in sync with --allow-domains.
-	// Resolved from engine.api-target or GITHUB_COPILOT_BASE_URL in engine.env.
-	if copilotAPITarget := GetCopilotAPITarget(data); copilotAPITarget != "" {
-		base = mergeAPITargetDomains(base, copilotAPITarget)
+	// Add Copilot BYOK/API target domains so GH_AW_ALLOWED_DOMAINS stays in sync with
+	// the runtime firewall allow-list for both standard and BYOK Copilot runs.
+	for _, copilotTarget := range GetCopilotAllowlistTargets(data) {
+		base = mergeAPITargetDomains(base, copilotTarget)
 	}
 
-	return base
+	// Add Antigravity API target domains so GH_AW_ALLOWED_DOMAINS stays in sync with --allow-domains.
+	// Resolved from ANTIGRAVITY_API_BASE_URL in engine.env or default generativelanguage.googleapis.com.
+	if antigravityAPITarget := GetAntigravityAPITarget(data, engineID); antigravityAPITarget != "" {
+		base = mergeAPITargetDomains(base, antigravityAPITarget)
+	}
+
+	// Add Gemini API target domains for backward compat with deprecated Gemini engine workflows.
+	// Resolved from GEMINI_API_BASE_URL in engine.env or default generativelanguage.googleapis.com.
+	if geminiAPITarget := GetGeminiAPITarget(data, engineID); geminiAPITarget != "" {
+		base = mergeAPITargetDomains(base, geminiAPITarget)
+	}
+
+	// Cache the result for subsequent calls during the same compilation.
+	// Set the boolean sentinel first so that an empty result is also treated as cached.
+	data.CachedAllowedDomainsComputed = true
+	data.CachedAllowedDomainsStr = base
+	return base, nil
 }
 
 // expandAllowedDomains expands a list of domain entries (which may include ecosystem
 // identifiers like "python", "node", "dev-tools") into a deduplicated, sorted list of
 // concrete domain strings. This uses the same expansion logic as network.allowed.
 func expandAllowedDomains(entries []string) []string {
-	domainMap := make(map[string]bool)
+	domainMap := make(map[string]struct{})
 	for _, entry := range entries {
 		ecosystemDomains := getEcosystemDomains(entry)
 		if len(ecosystemDomains) > 0 {
 			for _, d := range ecosystemDomains {
-				domainMap[d] = true
+				domainMap[d] = struct{}{}
 			}
 		} else {
-			domainMap[entry] = true
+			domainMap[entry] = struct{}{}
 		}
 	}
-	result := make([]string, 0, len(domainMap))
-	for d := range domainMap {
-		result = append(result, d)
-	}
-	sort.Strings(result)
-	return result
+	return slices.Sorted(maps.Keys(domainMap))
 }
 
 // computeExpandedAllowedDomainsForSanitization computes the allowed domains for URL sanitization,
 // unioning the engine/network base set with the safe-outputs.allowed-domains entries.
 // It always includes "localhost" and "github.com" in the result.
 // The allowed-domains entries support ecosystem identifiers (same syntax as network.allowed).
-func (c *Compiler) computeExpandedAllowedDomainsForSanitization(data *WorkflowData) string {
+// Returns an error if the engine's model is malformed (e.g. a leading slash).
+func (c *Compiler) computeExpandedAllowedDomainsForSanitization(data *WorkflowData) (string, error) {
 	// Start from the base set (engine defaults + network.allowed + tools + runtimes)
-	base := c.computeAllowedDomainsForSanitization(data)
+	base, err := c.computeAllowedDomainsForSanitization(data)
+	if err != nil {
+		return "", err
+	}
 
-	domainMap := make(map[string]bool)
+	domainMap := make(map[string]struct{})
 
 	// Seed from the base computation
 	if base != "" {
 		for d := range strings.SplitSeq(base, ",") {
 			d = strings.TrimSpace(d)
 			if d != "" {
-				domainMap[d] = true
+				domainMap[d] = struct{}{}
 			}
 		}
 	}
@@ -800,21 +1039,16 @@ func (c *Compiler) computeExpandedAllowedDomainsForSanitization(data *WorkflowDa
 	// Union with allowed-domains (expanded)
 	if data.SafeOutputs != nil && len(data.SafeOutputs.AllowedDomains) > 0 {
 		for _, d := range expandAllowedDomains(data.SafeOutputs.AllowedDomains) {
-			domainMap[d] = true
+			domainMap[d] = struct{}{}
 		}
 	}
 
 	// Always allow localhost (for local development URL references)
-	domainMap["localhost"] = true
+	domainMap["localhost"] = struct{}{}
 
 	// Always allow github.com (GitHub page of the current repo)
-	domainMap["github.com"] = true
+	domainMap["github.com"] = struct{}{}
 
 	// Produce a sorted, comma-separated result
-	result := make([]string, 0, len(domainMap))
-	for d := range domainMap {
-		result = append(result, d)
-	}
-	sort.Strings(result)
-	return strings.Join(result, ",")
+	return strings.Join(slices.Sorted(maps.Keys(domainMap)), ","), nil
 }

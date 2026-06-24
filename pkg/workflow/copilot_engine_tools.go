@@ -23,14 +23,36 @@ package workflow
 
 import (
 	"fmt"
+	"os"
 	"sort"
 	"strings"
 
+	"github.com/github/gh-aw/pkg/console"
 	"github.com/github/gh-aw/pkg/constants"
 	"github.com/github/gh-aw/pkg/logger"
+	"github.com/github/gh-aw/pkg/setutil"
 )
 
 var copilotEngineToolsLog = logger.New("workflow:copilot_engine_tools")
+
+// sanitizeCopilotShellCommand truncates a bash tool command at the first single
+// quote to produce a safe prefix for the Copilot CLI --allow-tool shell() argument.
+//
+// Copilot CLI uses prefix matching for shell() arguments, so shell(jq) matches any
+// jq invocation including "jq '.filter' ...". Single quotes in the allow-tool argument
+// cause the Copilot CLI to crash at startup because of quoting conflicts in the
+// multi-level shell escaping required by the AWF entrypoint.
+//
+// Returns the sanitized command and whether sanitization was needed.
+func sanitizeCopilotShellCommand(cmdStr string) (string, bool) {
+	prefix, _, found := strings.Cut(cmdStr, "'")
+	if !found {
+		return cmdStr, false
+	}
+	// Trim trailing whitespace from the prefix.
+	// shell(jq) prefix-matches any jq invocation, preserving full tool access.
+	return strings.TrimRight(prefix, " "), true
+}
 
 // computeCopilotToolArguments computes the --allow-tool arguments for Copilot CLI based on tool configurations.
 // It handles bash/shell tools, edit tools, safe outputs, mcp-scripts, and MCP server tools.
@@ -42,6 +64,7 @@ func (e *CopilotEngine) computeCopilotToolArguments(tools map[string]any, safeOu
 	}
 
 	var args []string
+	hasRestrictedBashAllowlist := false
 
 	// Check if bash has wildcard - if so, use --allow-all-tools instead
 	if bashConfig, hasBash := tools["bash"]; hasBash {
@@ -62,9 +85,14 @@ func (e *CopilotEngine) computeCopilotToolArguments(tools map[string]any, safeOu
 	// Handle bash/shell tools (when no wildcard)
 	if bashConfig, hasBash := tools["bash"]; hasBash {
 		if bashCommands, ok := bashConfig.([]any); ok {
+			hasRestrictedBashAllowlist = true
 			// Add specific shell commands
 			for _, cmd := range bashCommands {
 				if cmdStr, ok := cmd.(string); ok {
+					// Normalize trailing " *" wildcard (e.g. "jq *" → "jq") so that
+					// all engines emit the canonical prefix form (shell(jq)) regardless
+					// of whether the command was written with or without the wildcard.
+					cmdStr, _ = normalizeBashCommand(cmdStr)
 					// For stem commands (like dotnet, npm, cargo), Copilot CLI uses
 					// subcommand matching. When the user specifies just the base command
 					// (e.g., "dotnet"), append :* so "dotnet build", "dotnet test", etc.
@@ -73,13 +101,42 @@ func (e *CopilotEngine) computeCopilotToolArguments(tools map[string]any, safeOu
 					if !strings.Contains(cmdStr, ":") && !strings.Contains(cmdStr, " ") && constants.CopilotStemCommands[cmdStr] {
 						args = append(args, "--allow-tool", fmt.Sprintf("shell(%s:*)", cmdStr))
 					} else {
-						args = append(args, "--allow-tool", fmt.Sprintf("shell(%s)", cmdStr))
+						sanitized, wasSanitized := sanitizeCopilotShellCommand(cmdStr)
+						if wasSanitized {
+							fmt.Fprintln(os.Stderr, console.FormatWarningMessage(
+								fmt.Sprintf("bash tool %q contains single quotes that crash Copilot CLI; "+
+									"truncated to safe prefix %q for shell() prefix-matching. "+
+									"Use %q in your workflow to silence this warning.",
+									cmdStr, sanitized, sanitized)))
+						}
+						args = append(args, "--allow-tool", fmt.Sprintf("shell(%s)", sanitized))
 					}
 				}
 			}
 		} else {
 			// Bash with no specific commands or null value - allow all shell
 			args = append(args, "--allow-tool", "shell")
+		}
+	}
+
+	// When MCP tools are mounted as CLI commands and bash uses a restricted allowlist,
+	// ensure mounted MCP CLI commands are executable via shell(<server>:*).
+	// This avoids Copilot CLI permission blocks for mounted commands such as safeoutputs.
+	if hasRestrictedBashAllowlist {
+		effectiveWorkflowData := buildCLIWorkflowDataForMounts(workflowData, tools, safeOutputs, mcpScripts)
+
+		for _, serverName := range getMountedCLIServerNamesIfBashRestricted(effectiveWorkflowData, tools, safeOutputs, mcpScripts) {
+			args = append(args, "--allow-tool", fmt.Sprintf("shell(%s:*)", serverName))
+		}
+		// When playwright is configured in CLI mode, playwright-cli must be executable.
+		// Automatically add shell(playwright-cli:*) to the restricted bash allowlist.
+		if workflowData != nil && isPlaywrightCLIMode(workflowData.Tools) {
+			args = append(args, "--allow-tool", "shell(playwright-cli:*)")
+		}
+		// When GitHub CLI mode is enabled (tools.github.mode: gh-proxy), GitHub access
+		// goes through the gh CLI, so allow shell(gh:*).
+		if isGitHubCLIModeEnabled(effectiveWorkflowData) {
+			args = append(args, "--allow-tool", "shell(gh:*)")
 		}
 	}
 
@@ -98,7 +155,7 @@ func (e *CopilotEngine) computeCopilotToolArguments(tools map[string]any, safeOu
 	}
 
 	// Handle mcp_scripts MCP server - allow the server if mcp-scripts are configured and feature flag is enabled
-	if IsMCPScriptsEnabled(mcpScripts, workflowData) {
+	if IsMCPScriptsEnabled(mcpScripts) {
 		args = append(args, "--allow-tool", constants.MCPScriptsMCPServerID.String())
 	}
 
@@ -112,17 +169,18 @@ func (e *CopilotEngine) computeCopilotToolArguments(tools map[string]any, safeOu
 	// Built-in tool names that should be skipped when processing MCP servers
 	// Note: GitHub is NOT included here because it needs MCP configuration in CLI mode
 	// Note: web-fetch is NOT included here because it needs explicit --allow-tool argument
-	builtInTools := map[string]bool{
-		"bash":       true,
-		"edit":       true,
-		"web-search": true,
-		"playwright": true,
+	builtInTools := map[string]struct {
+	}{
+		"bash":       {},
+		"edit":       {},
+		"web-search": {},
+		"playwright": {},
 	}
 
 	// Handle MCP server tools
 	for toolName, toolConfig := range tools {
 		// Skip built-in tools we've already handled
-		if builtInTools[toolName] {
+		if setutil.Contains(builtInTools, toolName) {
 			continue
 		}
 
@@ -183,7 +241,10 @@ func (e *CopilotEngine) computeCopilotToolArguments(tools map[string]any, safeOu
 		}
 	}
 
-	// Simple sort - extract values, sort them, and rebuild args
+	// Sort and deduplicate values, then rebuild args.
+	// Deduplication is needed because sanitizeCopilotShellCommand can truncate
+	// multiple different commands to the same safe prefix (e.g. several jq filters
+	// all become "jq"), producing duplicate --allow-tool shell(jq) entries.
 	if len(args) > 0 {
 		var values []string
 		for i := 1; i < len(args); i += 2 {
@@ -191,10 +252,15 @@ func (e *CopilotEngine) computeCopilotToolArguments(tools map[string]any, safeOu
 		}
 		sort.Strings(values)
 
-		// Rebuild args with sorted values
+		// Rebuild args with sorted, deduplicated values
 		newArgs := make([]string, 0, len(args))
+		prev := ""
 		for _, value := range values {
+			if value == prev {
+				continue
+			}
 			newArgs = append(newArgs, "--allow-tool", value)
+			prev = value
 		}
 		args = newArgs
 	}

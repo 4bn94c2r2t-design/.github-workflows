@@ -2,13 +2,18 @@ package workflow
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"slices"
 	"sort"
 	"strings"
 
+	"github.com/goccy/go-yaml"
+
 	"github.com/github/gh-aw/pkg/constants"
+	"github.com/github/gh-aw/pkg/setutil"
+	"github.com/github/gh-aw/pkg/stringutil"
 )
 
 // PermissionsValidationResult contains the result of permissions validation
@@ -26,63 +31,91 @@ type PermissionsValidationResult struct {
 // Parameters:
 //   - permissions: The workflow's declared permissions
 //   - githubTool: The GitHub tool configuration implementing ValidatableTool interface
+//   - parsedToolsets: optional pre-parsed toolsets slice; when provided it is used directly
+//     instead of calling ParseGitHubToolsets(githubTool.GetToolsets()). Pass nil or omit to
+//     let ValidatePermissions derive the toolsets from the tool configuration.
 //
 // Returns:
 //   - A validation result indicating any missing permissions and which toolsets require them
 //
 // Use ValidatePermissions (this function) for general permission validation against GitHub MCP toolsets.
 // Use ValidateIncludedPermissions (in imports.go) when validating permissions from included/imported workflow files.
-func ValidatePermissions(permissions *Permissions, githubTool ValidatableTool) *PermissionsValidationResult {
-	permissionsValidationLog.Print("Starting permissions validation")
-
-	result := &PermissionsValidationResult{
-		MissingPermissions:    make(map[PermissionScope]PermissionLevel),
-		MissingToolsetDetails: make(map[string][]PermissionScope),
+func ValidatePermissions(permissions *Permissions, githubTool ValidatableTool, parsedToolsets ...[]string) *PermissionsValidationResult {
+	if permissionsValidationLog.Enabled() {
+		permissionsValidationLog.Print("Starting permissions validation")
 	}
+
+	// MissingPermissions and MissingToolsetDetails are lazily initialized by
+	// checkMissingPermissions to avoid heap allocations on the happy path
+	// (no missing permissions). Callers that read these fields get nil maps,
+	// which behave like empty maps for reads (len, range, index) but must not
+	// be written to outside of checkMissingPermissions.
+	result := &PermissionsValidationResult{}
 
 	// If GitHub tool is not configured, no validation needed
 	// Check both for nil interface and nil concrete type
 	if githubTool == nil {
-		permissionsValidationLog.Print("No GitHub tool configured (nil interface), skipping validation")
+		if permissionsValidationLog.Enabled() {
+			permissionsValidationLog.Print("No GitHub tool configured (nil interface), skipping validation")
+		}
 		return result
 	}
 
 	// Check if concrete type is nil (interface wrapping nil pointer)
 	if config, ok := githubTool.(*GitHubToolConfig); ok && config == nil {
-		permissionsValidationLog.Print("No GitHub tool configured (nil concrete type), skipping validation")
+		if permissionsValidationLog.Enabled() {
+			permissionsValidationLog.Print("No GitHub tool configured (nil concrete type), skipping validation")
+		}
 		return result
 	}
 
-	// Extract toolsets from GitHub tool configuration
-	toolsetsStr := githubTool.GetToolsets()
 	readOnly := githubTool.IsReadOnly()
 	result.ReadOnlyMode = readOnly
 
-	permissionsValidationLog.Printf("Validating toolsets: %s, read-only: %v", toolsetsStr, readOnly)
+	// Use pre-parsed toolsets when provided (avoids redundant ParseGitHubToolsets calls in hot paths).
+	var toolsets []string
+	if len(parsedToolsets) > 0 && parsedToolsets[0] != nil {
+		toolsets = parsedToolsets[0]
+		if permissionsValidationLog.Enabled() {
+			permissionsValidationLog.Printf("Validating with pre-parsed toolsets: %v, read-only: %v", toolsets, readOnly)
+		}
+	} else {
+		toolsetsStr := githubTool.GetToolsets()
+		if permissionsValidationLog.Enabled() {
+			permissionsValidationLog.Printf("Validating toolsets: %s, read-only: %v", toolsetsStr, readOnly)
+		}
+		toolsets = ParseGitHubToolsets(toolsetsStr)
+	}
 
-	// Parse toolsets
-	toolsets := ParseGitHubToolsets(toolsetsStr)
 	if len(toolsets) == 0 {
-		permissionsValidationLog.Print("No toolsets to validate")
+		if permissionsValidationLog.Enabled() {
+			permissionsValidationLog.Print("No toolsets to validate")
+		}
 		return result
 	}
 
 	// Collect required permissions for all toolsets
 	requiredPermissions := collectRequiredPermissions(toolsets, readOnly)
-	permissionsValidationLog.Printf("Required permissions: %v", requiredPermissions)
+	if permissionsValidationLog.Enabled() {
+		permissionsValidationLog.Printf("Required permissions: %v", requiredPermissions)
+	}
 
 	// Check for missing permissions
 	checkMissingPermissions(permissions, requiredPermissions, toolsets, result)
 
 	result.HasValidationIssues = len(result.MissingPermissions) > 0
-	permissionsValidationLog.Printf("Validation complete: hasIssues=%v, missingCount=%d", result.HasValidationIssues, len(result.MissingPermissions))
+	if permissionsValidationLog.Enabled() {
+		permissionsValidationLog.Printf("Validation complete: hasIssues=%v, missingCount=%d", result.HasValidationIssues, len(result.MissingPermissions))
+	}
 
 	return result
 }
 
 // checkMissingPermissions checks if all required permissions are granted
 func checkMissingPermissions(permissions *Permissions, required map[PermissionScope]PermissionLevel, toolsets []string, result *PermissionsValidationResult) {
-	permissionsValidationLog.Printf("Checking missing permissions: required_count=%d, toolsets=%v", len(required), toolsets)
+	if permissionsValidationLog.Enabled() {
+		permissionsValidationLog.Printf("Checking missing permissions: required_count=%d, toolsets=%v", len(required), toolsets)
+	}
 	for scope, requiredLevel := range required {
 		grantedLevel, granted := permissions.Get(scope)
 
@@ -94,8 +127,16 @@ func checkMissingPermissions(permissions *Permissions, required map[PermissionSc
 		}
 
 		if missing {
+			// Lazily initialize maps on the first missing permission to avoid
+			// heap allocations on the happy path (all permissions granted).
+			if result.MissingPermissions == nil {
+				result.MissingPermissions = make(map[PermissionScope]PermissionLevel)
+			}
 			result.MissingPermissions[scope] = requiredLevel
 
+			if result.MissingToolsetDetails == nil {
+				result.MissingToolsetDetails = make(map[string][]PermissionScope)
+			}
 			// Track which toolsets require this permission
 			for _, toolset := range toolsets {
 				perms, exists := toolsetPermissionsMap[toolset]
@@ -189,9 +230,11 @@ func formatMissingPermissionsMessage(result *PermissionsValidationResult) string
 		lines = append(lines, "Remove or adjust toolsets that require these permissions:")
 
 		// Get unique toolsets from MissingToolsetDetails
-		toolsetsMap := make(map[string]bool)
+		toolsetsMap := make(map[string]struct {
+		})
 		for toolset := range result.MissingToolsetDetails {
-			toolsetsMap[toolset] = true
+			toolsetsMap[toolset] = struct {
+			}{}
 		}
 		var toolsetsList []string
 		for toolset := range toolsetsMap {
@@ -343,9 +386,104 @@ func (c *Compiler) ValidateIncludedPermissions(topPermissionsYAML string, import
 			fmt.Fprintf(&errorMsg, "  %s: %s\n", scope, level)
 		}
 
-		return fmt.Errorf("%s", errorMsg.String())
+		return errors.New(errorMsg.String())
 	}
 
 	permissionsValidationLog.Print("All included workflow permissions are satisfied by main workflow")
+	return nil
+}
+
+// ValidatePermissionScopeNames validates that all permission scope names in the
+// permissions YAML are recognized GitHub Actions permission scopes. When an
+// unrecognized scope that closely resembles a valid scope is found, a "Did you
+// mean?" suggestion is returned so users can quickly fix typos.
+//
+// Example: "contnts: read" → suggests "contents"
+func ValidatePermissionScopeNames(permissionsYAML string) error {
+	if permissionsYAML == "" {
+		return nil
+	}
+
+	permissionsValidationLog.Print("Validating permission scope names")
+
+	// Collect all valid scope names for fuzzy matching
+	ghTokenScopes := GetAllPermissionScopes()
+	appOnlyScopes := GetAllGitHubAppOnlyScopes()
+	// +1 for copilot-requests which is not in GetAllPermissionScopes
+	allScopes := make([]string, 0, safeAllocationCapacity(len(ghTokenScopes), len(appOnlyScopes), 1))
+	for _, scope := range ghTokenScopes {
+		allScopes = append(allScopes, string(scope))
+	}
+	for _, scope := range appOnlyScopes {
+		allScopes = append(allScopes, string(scope))
+	}
+	// copilot-requests is valid even though not in GetAllPermissionScopes
+	allScopes = append(allScopes, string(PermissionCopilotRequests))
+	// "all" is a meta-key that is always valid in shorthand contexts
+	validMeta := map[string]struct {
+	}{
+		"all":       {},
+		"read-all":  {},
+		"write-all": {},
+		"none":      {},
+	}
+
+	// Strip optional "permissions:" prefix so we can parse just the map content
+	content := strings.TrimSpace(permissionsYAML)
+	if strings.HasPrefix(content, "permissions:") {
+		lines := strings.SplitN(content, "\n", 2)
+		if len(lines) == 2 {
+			content = lines[1]
+		} else {
+			// Single-line shorthand like "permissions: read-all" – no scope keys to check
+			return nil
+		}
+	}
+
+	// Try to parse the content as a YAML map of scope → level
+	var permsMap map[string]any
+	if err := yaml.Unmarshal([]byte(content), &permsMap); err != nil {
+		// Not a map (e.g., a shorthand like "read-all"); nothing to validate
+		return nil
+	}
+
+	for scopeKey := range permsMap {
+		if setutil.Contains(validMeta, scopeKey) {
+			continue
+		}
+		if _, ok := validPermissionScopes[scopeKey]; ok {
+			continue
+		}
+
+		// Unknown scope key — check for a case-only difference first (e.g. "Contents" → "contents")
+		lowerScopeKey := strings.ToLower(scopeKey)
+		if lowerScopeKey != scopeKey {
+			if _, ok := validPermissionScopes[lowerScopeKey]; ok {
+				return fmt.Errorf(
+					"unknown permission scope %q.\n\nDid you mean: %s?\n\nValid permission scopes include: %s\n\nSee: %s",
+					scopeKey,
+					lowerScopeKey,
+					strings.Join(allScopes[:min(10, len(allScopes))], ", ")+"...",
+					constants.DocsPermissionsURL,
+				)
+			}
+		}
+
+		// Check for a close fuzzy match
+		permissionsValidationLog.Printf("Unknown permission scope key: %q", scopeKey)
+		suggestions := stringutil.FindClosestMatches(scopeKey, allScopes, 3)
+		if len(suggestions) == 0 {
+			continue // too different to be a typo, ignore silently
+		}
+
+		return fmt.Errorf(
+			"unknown permission scope %q.\n\nDid you mean: %s?\n\nValid permission scopes include: %s\n\nSee: %s",
+			scopeKey,
+			strings.Join(suggestions, ", "),
+			strings.Join(allScopes[:min(10, len(allScopes))], ", ")+"...",
+			constants.DocsPermissionsURL,
+		)
+	}
+
 	return nil
 }

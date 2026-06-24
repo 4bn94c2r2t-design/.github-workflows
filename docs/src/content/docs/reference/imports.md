@@ -12,7 +12,9 @@ Use `imports:` in frontmatter or `{{#import ...}}` in markdown to share workflow
 ```aw wrap
 ---
 on: issues
+
 engine: copilot
+
 imports:
   - shared/common-tools.md
   - shared/mcp/tavily.md
@@ -30,7 +32,9 @@ Shared workflows that declare an `import-schema` accept runtime parameters. Use 
 ```aw wrap
 ---
 on: issues
+
 engine: copilot
+
 imports:
   - uses: shared/mcp/serena.md
     with:
@@ -39,6 +43,8 @@ imports:
 ```
 
 `uses` is an alias for `path`; `with` is an alias for `inputs`.
+
+Conditional frontmatter imports are not supported. If an experiment should vary shared prompt content, keep imports unconditional and gate `{{#runtime-import? ...}}` (optional form) inside your `{{#if experiments.<name> ...}}` block instead. The optional form is not promoted to unconditional lock-file macros, so the content is only injected when the condition is true at runtime.
 
 ### Single-import constraint
 
@@ -51,23 +57,52 @@ An imported workflow can only be imported once per workflow.
   New 'with':      {"languages":["typescript"]}
 ```
 
-In markdown, use the special `{{#import ...}}` directive:
+In markdown, use `{{#runtime-import filepath}}` to inject the content of another file directly into the body at that position. This is useful for sharing reusable prompt snippets, tone instructions, or reference material across workflows.
 
 ```aw wrap
 ---
-...
+on: schedule
+
+engine: copilot
 ---
 
-# Your Workflow
+{{#runtime-import .github/shared/editorial.md}}
 
-Workflow instructions here...
+# Daily Report
 
-{{#import shared/common-tools.md}}
+Generate the daily report.
 ```
+
+Use `{{#runtime-import? filepath}}` to silently skip a missing file instead of failing:
+
+```aw wrap
+{{#runtime-import .github/shared/editorial.md}}    # required — fails if missing
+{{#runtime-import? .github/shared/optional.md}}    # optional — skipped if missing
+```
+
+Paths are resolved within the `.github` folder. You can specify paths with or without the `.github/` prefix — both `.github/shared/editorial.md` and `shared/editorial.md` refer to the same file. See [Runtime Imports](/gh-aw/reference/templating/#runtime-imports) for URLs, line ranges, and security details.
 
 ## Shared Workflow Components
 
-Files without an `on` field are shared workflow components — validated but not compiled into GitHub Actions, only imported by other workflows. The compiler skips them with an informative message.
+Files without an `on` field are shared workflow components — validated but not compiled into GitHub Actions, only imported by other workflows. Shared components may also define import-safe `on` keys (`skip-if-match`, `skip-if-no-match`, `skip-roles`, `skip-bots`, `github-token`, `github-app`) for reuse through imports.
+
+### Common bundles
+
+Use bundled shared components when you regularly import the same pair together:
+
+```aw wrap
+---
+on:
+  schedule: daily
+
+engine: copilot
+
+imports:
+  - shared/reporting-otlp.md
+---
+```
+
+`shared/reporting-otlp.md` combines `shared/reporting.md` and `shared/otlp.md` for telemetry-enabled reporting workflows.
 
 ## Import Schema (`import-schema`)
 
@@ -136,7 +171,9 @@ Use `${{ github.aw.import-inputs.<key> }}` to substitute a top-level value; use 
 ```aw wrap
 ---
 on: issues
+
 engine: copilot
+
 imports:
   - uses: shared/deploy.md
     with:
@@ -163,15 +200,14 @@ Paths that do not start with `.github/`, `/`, or an `owner/repo/` prefix are res
 ```aw wrap
 ---
 on: issues
+
 engine: copilot
+
 imports:
   - shared/common-tools.md        # → .github/workflows/shared/common-tools.md
   - ../agents/helper.md           # → .github/agents/helper.md (.. goes up from .github/workflows/)
 ---
 ```
-
-> [!NOTE]
-> This is the existing, backward-compatible behaviour. Workflows that already use relative paths continue to work without any changes.
 
 ### Repo-root-relative paths
 
@@ -180,7 +216,9 @@ Paths starting with `.github/` or `/` are resolved from the repository root. Abs
 ```aw wrap
 ---
 on: pull_request
+
 engine: copilot
+
 imports:
   - .github/agents/code-reviewer.md   # resolved from repo root
   - .github/workflows/shared/app.md   # resolved from repo root
@@ -191,39 +229,19 @@ This form is required when workflows in different directories need to import the
 
 ### Cross-repo imports
 
-Paths matching the `owner/repo/path@ref` format are fetched from GitHub at compile time and cached locally. The `@ref` suffix pins the import to a tag, branch, or commit SHA.
+Paths matching `owner/repo/path@ref` are fetched from GitHub at compile time. The `@ref` suffix pins to a semantic tag (`@v1.0.0`), branch (`@main`), or commit SHA. Remote imports are cached in `.github/aw/imports/` by commit SHA, enabling offline compilation; local imports are never cached. See [Reusing Workflows](/gh-aw/guides/reusing-workflows/) for installation and update flows.
 
 ```aw wrap
 ---
 on: issues
+
 engine: copilot
+
 imports:
   - acme-org/shared-workflows/shared/reporting.md@v2.1.0   # pinned to a tag
   - acme-org/shared-workflows/shared/tools.md@main         # track a branch
   - acme-org/shared-workflows/shared/helpers.md@abc1234    # locked to a SHA
 ---
-```
-
-Remote imports are cached in `.github/aw/imports/` by commit SHA, enabling offline compilation. See [Remote Repository Imports](#remote-repository-imports) for details.
-
-### Worked example — all three forms
-
-```aw wrap
----
-on: issues
-engine: copilot
-imports:
-  # 1. Relative path – resolved relative to .github/workflows/
-  - shared/mcp/tavily.md
-  # 2. Repo-root-relative – resolved from the repository root
-  - .github/agents/my-expert-agent.md
-  # 3. Cross-repo – fetched from GitHub at compile time
-  - acme-org/shared-workflows/shared/reporting.md@v1.0.0
----
-
-# My Workflow
-
-Use the imported tools, agent, and reporting configuration.
 ```
 
 ### Section references and optional imports
@@ -235,97 +253,59 @@ imports:
   - shared/tools.md#WebSearch
 ```
 
-Use the `{{#import? ...}}` syntax to mark an import as optional, which skips missing files silently instead of failing compilation.
+Use `?` after `import` to mark an import as optional — missing files are skipped silently instead of failing compilation. This applies to both frontmatter imports and body-level directives:
 
-## Remote Repository Imports
-
-Import shared components from external repositories using the `owner/repo/path@ref` format:
-
-```aw wrap
----
-on: issues
-engine: copilot
+```yaml
+# Frontmatter — optional
 imports:
-  - acme-org/shared-workflows/mcp/tavily.md@v1.0.0
-  - acme-org/shared-workflows/tools/github-setup.md@main
----
-
-# Issue Triage Workflow
-
-Analyze incoming issues using imported tools and configurations.
+  - shared/optional-tools.md?
 ```
 
-Supported refs: semantic tags (`@v1.0.0`), branches (`@main`), or commit SHAs. See [Reusing Workflows](/gh-aw/guides/packaging-imports/) for installation and update workflows.
-
-## Import Cache
-
-Remote imports are cached in `.github/aw/imports/` by commit SHA, enabling offline compilation. The cache is git-tracked with `.gitattributes` for conflict-free merges. Local imports are never cached.
+```aw wrap
+# Body — optional content injection
+{{#runtime-import? .github/shared/optional.md}}
+```
 
 ## Agent Files
 
-Agent files are markdown documents in `.github/agents/` that add specialized instructions to the AI engine. Import them from your repository or from external repositories.
-
-### Local Agent Imports
-
-Import agent files from your repository's `.github/agents/` directory:
+Agent files are markdown documents in `.github/agents/` that add specialized instructions to the AI engine. Import them as either local or remote paths — files under `.github/agents/` are automatically recognized as agent files, and only **one agent file** may be imported per workflow.
 
 ```yaml wrap
 ---
 on: pull_request
 engine: copilot
 imports:
-  - .github/agents/code-reviewer.md
+  - .github/agents/code-reviewer.md                                       # local
+  - githubnext/shared-agents/.github/agents/security-reviewer.md@v1.0.0   # remote, pinned
 ---
 ```
 
-### Remote Agent Imports
-
-Import agent files from external repositories using the `owner/repo/path@ref` format:
-
-```yaml wrap
----
-on: pull_request
-engine: copilot
-imports:
-  - githubnext/shared-agents/.github/agents/security-reviewer.md@v1.0.0
----
-
-# PR Security Review
-
-Analyze pull requests for security vulnerabilities using the shared security reviewer agent.
-```
-
-Remote agent imports support the same `@ref` versioning syntax as other remote imports.
-
-### Constraints
-
-- **One agent per workflow**: Only one agent file can be imported per workflow (local or remote)
-- **Agent path detection**: Files in `.github/agents/` directories are automatically recognized as agent files
-- **Caching**: Remote agents are cached in `.github/aw/imports/` by commit SHA, enabling offline compilation
+Remote agent imports support the same `@ref` versioning and SHA-keyed caching as other remote imports.
 
 ## Frontmatter Merging
 
 ### Allowed Import Fields
 
-Shared workflow files (without `on:` field) can define:
+Shared workflow files (without `on:` field) can define the fields below. Other fields generate warnings and are ignored. Agent files (`.github/agents/*.md`) may additionally define `name` and `description`.
 
-- `import-schema:` - Parameter schema for `with` validation and input substitution
-- `tools:` - Tool configurations (bash, web-fetch, github, mcp-*, etc.)
-- `mcp-servers:` - Model Context Protocol server configurations
-- `services:` - Docker services for workflow execution
-- `safe-outputs:` - Safe output handlers and configuration
-- `mcp-scripts:` - MCP Scripts configurations
-- `network:` - Network permission specifications
-- `permissions:` - GitHub Actions permissions (validated, not merged)
-- `runtimes:` - Runtime version overrides (node, python, go, etc.)
-- `secret-masking:` - Secret masking steps
-
-Agent files (`.github/agents/*.md`) can additionally define:
-
-- `name` - Agent name
-- `description` - Agent description
-
-Other fields in imported files generate warnings and are ignored.
+| Field | Purpose |
+|-------|---------|
+| `import-schema` | Parameter schema for `with` validation and input substitution |
+| `tools` | Tool configurations (`bash`, `web-fetch`, `github`, `mcp-*`, etc.) |
+| `mcp-servers` | Model Context Protocol server configurations |
+| `mcp-scripts` | MCP Scripts configurations |
+| `services` | Docker services for workflow execution |
+| `safe-outputs` | Safe output handlers and configuration |
+| `network` | Network permission specifications |
+| `permissions` | GitHub Actions permissions (validated, not merged) |
+| `runtimes` | Runtime version overrides (node, python, go, etc.) |
+| `secret-masking` | Secret masking steps |
+| `env` | Workflow-level environment variables |
+| `pre-agent-steps` | Steps that run after artifacts download, before engine execution |
+| `post-steps` | Steps that run after engine execution |
+| `github-app` | GitHub App credentials for token minting |
+| `checkout` | Checkout configuration for the agent job |
+| `engine.mcp` | MCP gateway settings (`tool-timeout`, `session-timeout`); engine identifier itself is always inherited from the importing workflow |
 
 ### Field-Specific Merge Semantics
 
@@ -340,9 +320,15 @@ Imports are processed using breadth-first traversal: direct imports first, then 
 | `safe-outputs:` | Each type defined once; main overrides imports. Duplicate types across imports fail. |
 | `runtimes:` | Main overrides imports; imported values fill in unspecified fields. |
 | `services:` | All services merged; duplicate names fail compilation. |
+| `github-app:` | Main workflow's `github-app` takes precedence; first imported value fills in if main does not define one. |
+| `checkout:` | Imported checkout entries are appended after the main workflow's entries. For duplicate (repository, path) pairs, the main workflow's entry takes precedence: first-seen wins for `ref`, and auth is mutually exclusive — once `github-token` or `github-app` is set by the main workflow, an imported duplicate cannot add the other auth method. `checkout: false` in the main workflow disables all checkout including imported entries. |
+| `engine.mcp` | First-wins across imports. Shared files may define `engine:` with only `mcp.tool-timeout` and/or `mcp.session-timeout` (no engine identifier). The importing workflow's own engine setting always takes precedence; the first imported value fills in if the main workflow does not set a value. |
 | `steps:` | Imported steps prepended to main; concatenated in import order. |
+| `pre-agent-steps:` | Imported pre-agent-steps prepended to main; concatenated in import order. |
+| `post-steps:` | Imported post-steps appended after main; concatenated in import order. |
 | `jobs:` | Not merged — define only in the main workflow. Use `safe-outputs.jobs` for importable jobs. |
 | `safe-outputs.jobs` | Names must be unique; duplicates fail. Order determined by `needs:` dependencies. |
+| `env:` | Main workflow env vars take precedence over imports. Duplicate keys across different imports fail compilation — move to the main workflow to override imported values. |
 
 Example — `tools.bash.allowed` merging:
 
@@ -364,7 +350,7 @@ steps:
     id: get-token
     uses: actions/create-github-app-token@v1
     with:
-      app-id: ${{ vars.APP_ID }}
+      client-id: ${{ vars.APP_ID }}
       private-key: ${{ secrets.APP_PRIVATE_KEY }}
 ---
 ```
@@ -409,23 +395,23 @@ network:
 ---
 ```
 
-Import it into any workflow that needs web search:
+Consumers import it with `imports: [shared/mcp/tavily.md]`.
 
-```aw title="research.md" wrap
+### Importing MCP Gateway Settings
+
+Shared workflow files can export `engine.mcp.tool-timeout` and `engine.mcp.session-timeout` without specifying an engine identifier — the engine itself is always inherited from the importing workflow.
+
+```aw title="shared/mcp/slow-backend.md" wrap
 ---
-on: issues
-engine: copilot
-imports:
-  - shared/mcp/tavily.md
-permissions:
-  contents: read
-  issues: write
+description: MCP gateway settings for slow-backend MCP servers
+engine:
+  mcp:
+    tool-timeout: 5m     # Allow up to 5 minutes per tool call
+    session-timeout: 2h  # Keep MCP sessions alive for long-running workflows
 ---
-
-# Research Workflow
-
-Search the web for relevant information and summarize findings in the issue.
 ```
+
+The importing workflow's own `engine.mcp` settings take precedence. Among imports, the first file that declares a timeout wins for that setting.
 
 ### Importing Top-level `jobs:`
 
@@ -509,64 +495,45 @@ safe-outputs:
 ---
 ```
 
-Import and use it in multiple workflows:
+Consumers import it with `imports: [shared/notify.md]` and instruct the agent to call `notify-slack` when appropriate.
 
-```aw title="my-workflow.md" wrap
----
-on: issues
-engine: copilot
-imports:
-  - shared/notify.md
-permissions:
-  contents: read
-  issues: write
----
+## Self-Contained Lock Files (`inlined-imports: true`)
 
-# My Workflow
+Setting `inlined-imports: true` embeds all imported content directly into the compiled `.lock.yml` at compile time. The resulting lock file is **self-contained** — it requires no file-system access or cross-repository checkout at runtime.
 
-Process the issue. When done, use notify-slack to send a summary notification.
-```
+Enable it whenever runtime import resolution would fail:
 
-### Error Handling
+- **Cross-organization `workflow_call`** — a trigger in Org A calling a workflow in Org B cannot check out Org B's `.github` folder with the caller's `GITHUB_TOKEN`, producing `fatal: repository '...' not found`.
+- **Repository rulesets** — workflows used as a [required status check](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/about-rulesets) run in a restricted context that cannot access other files in the repo, producing `ERR_SYSTEM: Runtime import file not found`.
 
-- **Circular imports**: Detected at compile time.
-- **Missing files**: Use `{{#import? file.md}}` for optional imports; required imports fail if missing.
-- **Conflicts**: Duplicate safe-output types across imports fail — define in main workflow to override.
-- **Permissions**: Insufficient permissions fail with detailed error messages.
-
-Remote imports are cached by commit SHA in `.github/aw/imports/`. Keep import chains shallow and consolidate related imports; every compilation records imports in the lock file manifest.
-
-
-## Using Imports in Repository Rulesets (`inlined-imports: true`)
-
-When a workflow is configured as a **required status check** in a [repository ruleset](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/about-rulesets), it runs in a restricted context that does not have access to other files in the repository. Shared files imported with the `imports:` field are loaded at runtime from the repository checkout, but this checkout is not available in the ruleset context, producing an error such as:
-
-```
-ERR_SYSTEM: Runtime import file not found: workflows/shared/file.md
-```
-
-Set `inlined-imports: true` to bundle all imported content directly into the compiled `.lock.yml` at compile time, so no file system access is needed at runtime:
+Both cases are solved by bundling imports into the lock file at compile time:
 
 ```aw wrap
 ---
-on: pull_request
+on:
+  workflow_call:
+
 engine: copilot
+
 inlined-imports: true
+
 imports:
   - shared/common-tools.md
   - shared/security-setup.md
 ---
 
-# My Workflow
+# Platform Gateway Workflow
 
 Workflow instructions here.
 ```
 
-After adding `inlined-imports: true`, recompile the workflow:
+After adding the flag, recompile:
 
 ```bash
 gh aw compile my-workflow
 ```
+
+**Trade-off**: the compiled `.lock.yml` is larger because imported content is embedded inline.
 
 > [!NOTE]
 > With `inlined-imports: true`, any change to an imported file requires recompiling the workflow to take effect. The compiled `.lock.yml` must be committed and pushed for the updated content to run.
@@ -575,7 +542,7 @@ gh aw compile my-workflow
 
 ## Related Documentation
 
-- [Packaging and Updating](/gh-aw/guides/packaging-imports/) - Complete guide to managing workflow imports
+- [Reusing Workflows](/gh-aw/guides/reusing-workflows/) - Adding and updating installed workflows with `gh aw add` and `gh aw update`
 - [Frontmatter](/gh-aw/reference/frontmatter/) - Configuration options reference
 - [MCPs](/gh-aw/guides/mcps/) - Model Context Protocol setup
 - [Safe Outputs](/gh-aw/reference/safe-outputs/) - Safe output configuration details

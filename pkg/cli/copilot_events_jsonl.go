@@ -18,9 +18,11 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/github/gh-aw/pkg/console"
 	"github.com/github/gh-aw/pkg/logger"
+	"github.com/github/gh-aw/pkg/stats"
 	"github.com/github/gh-aw/pkg/workflow"
 )
 
@@ -64,10 +66,12 @@ type copilotEventsJSONLEntryData struct {
 	Success bool   `json:"success"`
 	Model   string `json:"model,omitempty"`
 
+	// user.message / assistant.message / reasoning fields
+	Content string `json:"content,omitempty"`
+
 	// session.shutdown fields
-	ShutdownType         string                          `json:"shutdownType,omitempty"`
-	TotalPremiumRequests int                             `json:"totalPremiumRequests,omitempty"`
-	ModelMetrics         map[string]*copilotModelMetrics `json:"modelMetrics,omitempty"`
+	ShutdownType string                          `json:"shutdownType,omitempty"`
+	ModelMetrics map[string]*copilotModelMetrics `json:"modelMetrics,omitempty"`
 }
 
 // copilotModelMetrics holds per-model usage statistics from the session.shutdown event.
@@ -107,16 +111,22 @@ func findEventsJSONLFile(logDir string) string {
 
 	// Fall back to a recursive search of the full log directory
 	var foundPath string
-	_ = filepath.Walk(logDir, func(path string, info os.FileInfo, err error) error {
-		if err != nil || info == nil {
+	if walkErr := filepath.Walk(logDir, func(path string, info os.FileInfo, err error) error {
+		if err != nil {
+			copilotEventsJSONLLog.Printf("walk error at %s: %v", path, err)
+			return nil
+		}
+		if info == nil {
 			return nil
 		}
 		if !info.IsDir() && info.Name() == "events.jsonl" && foundPath == "" {
 			foundPath = path
-			return errors.New("stop") // sentinel to stop walking
+			return errWalkStop
 		}
 		return nil
-	})
+	}); walkErr != nil && !errors.Is(walkErr, errWalkStop) {
+		fmt.Fprintln(os.Stderr, console.FormatWarningMessage(fmt.Sprintf("filesystem error walking %s: %v", logDir, walkErr)))
+	}
 
 	if foundPath != "" {
 		copilotEventsJSONLLog.Printf("Found events.jsonl via recursive search: %s", foundPath)
@@ -130,31 +140,37 @@ func findEventsJSONLFile(logDir string) string {
 // Returns the first matching path, or empty string if not found.
 func findFileInDir(dir, name string) string {
 	var found string
-	_ = filepath.Walk(dir, func(path string, info os.FileInfo, err error) error {
-		if err != nil || info == nil {
+	if walkErr := filepath.Walk(dir, func(path string, info os.FileInfo, err error) error {
+		if err != nil {
+			copilotEventsJSONLLog.Printf("walk error at %s: %v", path, err)
+			return nil
+		}
+		if info == nil {
 			return nil
 		}
 		if !info.IsDir() && info.Name() == name && found == "" {
 			found = path
-			return errors.New("stop")
+			return errWalkStop
 		}
 		return nil
-	})
+	}); walkErr != nil && !errors.Is(walkErr, errWalkStop) {
+		fmt.Fprintln(os.Stderr, console.FormatWarningMessage(fmt.Sprintf("filesystem error walking %s: %v", dir, walkErr)))
+	}
 	return found
 }
 
-// parseEventsJSONLFile parses a Copilot events.jsonl file and extracts log metrics.
+// parseEventsJSONLMetrics parses a Copilot events.jsonl file and extracts log metrics.
 //
 // events.jsonl provides precise, structured data about a Copilot CLI session:
 //   - "session.start":          session metadata (sessionId, copilotVersion)
 //   - "user.message":           one per conversation turn (used to count turns)
 //   - "tool.execution_start":   a tool invocation (data.toolName)
 //   - "tool.execution_complete": completion of a tool call
-//   - "session.shutdown":       session summary (totalPremiumRequests, modelMetrics)
+//   - "session.shutdown":       session summary (modelMetrics)
 //
 // Returns the extracted metrics and nil on success, or empty metrics and an
 // error if the file cannot be read or contains no recognizable events.
-func parseEventsJSONLFile(path string, verbose bool) (workflow.LogMetrics, error) {
+func parseEventsJSONLMetrics(path string, verbose bool) (workflow.LogMetrics, error) {
 	copilotEventsJSONLLog.Printf("Parsing events.jsonl from: %s", path)
 
 	var metrics workflow.LogMetrics
@@ -173,6 +189,9 @@ func parseEventsJSONLFile(path string, verbose bool) (workflow.LogMetrics, error
 	turns := 0
 	totalTokens := 0
 	foundAnyEvent := false
+
+	// Per-turn timestamps used to compute Time Between Turns (TBT)
+	var turnTimestamps []time.Time
 
 	scanner := bufio.NewScanner(file)
 	buf := make([]byte, maxScannerBufferSize)
@@ -205,6 +224,14 @@ func parseEventsJSONLFile(path string, verbose bool) (workflow.LogMetrics, error
 				metrics.ToolSequences = append(metrics.ToolSequences, currentSequence)
 				currentSequence = []string{}
 			}
+			// Record the timestamp for TBT computation.
+			if entry.Timestamp != "" {
+				if ts, parseErr := time.Parse(time.RFC3339Nano, entry.Timestamp); parseErr == nil {
+					turnTimestamps = append(turnTimestamps, ts)
+				} else if ts, parseErr = time.Parse(time.RFC3339, entry.Timestamp); parseErr == nil {
+					turnTimestamps = append(turnTimestamps, ts)
+				}
+			}
 			copilotEventsJSONLLog.Printf("user.message: turn=%d", turns)
 
 		case "tool.execution_start":
@@ -225,8 +252,6 @@ func parseEventsJSONLFile(path string, verbose bool) (workflow.LogMetrics, error
 
 		case "session.shutdown":
 			// Aggregate token usage across all models from modelMetrics.
-			// modelMetrics provides the most accurate token counts; fall back to
-			// totalPremiumRequests only when modelMetrics is absent.
 			for model, m := range entry.Data.ModelMetrics {
 				if m.Usage != nil {
 					modelTokens := m.Usage.InputTokens + m.Usage.OutputTokens
@@ -235,14 +260,8 @@ func parseEventsJSONLFile(path string, verbose bool) (workflow.LogMetrics, error
 						model, m.Usage.InputTokens, m.Usage.OutputTokens)
 				}
 			}
-			if totalTokens == 0 && entry.Data.TotalPremiumRequests > 0 {
-				// Fallback: use premium requests as a proxy when token counts are unavailable
-				totalTokens = entry.Data.TotalPremiumRequests
-				copilotEventsJSONLLog.Printf("session.shutdown: using totalPremiumRequests=%d as token proxy",
-					entry.Data.TotalPremiumRequests)
-			}
-			copilotEventsJSONLLog.Printf("session.shutdown: type=%s totalPremiumRequests=%d totalTokens=%d",
-				entry.Data.ShutdownType, entry.Data.TotalPremiumRequests, totalTokens)
+			copilotEventsJSONLLog.Printf("session.shutdown: type=%s totalTokens=%d",
+				entry.Data.ShutdownType, totalTokens)
 		}
 	}
 
@@ -266,6 +285,29 @@ func parseEventsJSONLFile(path string, verbose bool) (workflow.LogMetrics, error
 
 	metrics.TokenUsage = totalTokens
 	metrics.Turns = turns
+
+	// Compute Time Between Turns (TBT) from per-turn timestamps.
+	// TBT[i] = timestamp[i] - timestamp[i-1] for i > 0. Two or more timestamps
+	// are required to measure at least one interval. Only positive intervals are
+	// included so that identical or out-of-order timestamps don't skew the statistics.
+	if len(turnTimestamps) >= 2 {
+		var tbtStats stats.StatVar
+		for i := 1; i < len(turnTimestamps); i++ {
+			tbt := turnTimestamps[i].Sub(turnTimestamps[i-1])
+			if tbt > 0 {
+				tbtStats.Add(float64(tbt))
+			}
+		}
+		if tbtStats.Count() > 0 {
+			metrics.AvgTimeBetweenTurns = time.Duration(tbtStats.Mean())
+			metrics.MaxTimeBetweenTurns = time.Duration(tbtStats.Max())
+			metrics.MedianTimeBetweenTurns = time.Duration(tbtStats.Median())
+			metrics.StdDevTimeBetweenTurns = time.Duration(tbtStats.SampleStdDev())
+			copilotEventsJSONLLog.Printf("TBT computed: avg=%s max=%s median=%s stddev=%s intervals=%d",
+				metrics.AvgTimeBetweenTurns, metrics.MaxTimeBetweenTurns,
+				metrics.MedianTimeBetweenTurns, metrics.StdDevTimeBetweenTurns, tbtStats.Count())
+		}
+	}
 
 	copilotEventsJSONLLog.Printf("Parsed events.jsonl: turns=%d totalTokens=%d toolCalls=%d sequences=%d",
 		turns, totalTokens, len(toolCallMap), len(metrics.ToolSequences))

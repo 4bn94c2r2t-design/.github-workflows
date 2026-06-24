@@ -1,4 +1,6 @@
 ---
+private: true
+emoji: "🧪"
 name: Smoke Workflow Call
 description: Reusable workflow to validate checkout from fork works correctly in workflow_call context
 on:
@@ -27,6 +29,8 @@ strict: true
 network:
   allowed:
     - defaults
+imports:
+  - shared/otlp.md
 tools:
   bash:
     - "git status"
@@ -41,11 +45,13 @@ safe-outputs:
     max: 1
   messages:
     append-only-comments: true
-    footer: "> 🔁 *workflow_call smoke test by [{workflow_name}]({run_url})*{effective_tokens_suffix}{history_link}"
+    footer: "> 🔁 *workflow_call smoke test by [{workflow_name}]({run_url})*{ai_credits_suffix}{history_link}"
     run-started: "🔁 [{workflow_name}]({run_url}) is validating workflow_call checkout..."
     run-success: "✅ [{workflow_name}]({run_url}) successfully validated workflow_call checkout."
     run-failure: "❌ [{workflow_name}]({run_url}) failed to validate workflow_call checkout. Check the logs."
 timeout-minutes: 10
+features:
+  gh-aw-detection: true
 ---
 
 # Smoke Test: Workflow Call Checkout Validation
@@ -69,8 +75,4 @@ Add a comment summarizing the checkout validation results:
 - Whether the checkout succeeded (based on git commands working without errors)
 - Overall status: ✅ PASS or ❌ FAIL
 
-**Important**: If no action is needed after completing your analysis, you **MUST** call the `noop` safe-output tool with a brief explanation. Failing to call any safe-output tool is the most common cause of safe-output workflow failures.
-
-```json
-{"noop": {"message": "No action needed: [brief explanation of what was analyzed and why]"}}
-```
+{{#runtime-import shared/noop-reminder.md}}

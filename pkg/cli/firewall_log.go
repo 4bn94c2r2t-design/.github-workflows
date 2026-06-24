@@ -17,6 +17,13 @@ import (
 
 var firewallLogLog = logger.New("cli:firewall_log")
 
+// unknownDomain is a sentinel value used in RequestsByDomain when iptables drops
+// traffic before Squid can identify the destination, and no fallback IP:port is
+// available (both domain and destIPPort are "-"). These entries are tracked for
+// informational purposes but excluded from BlockedDomains/AllowedDomains since
+// they carry no actionable domain information.
+const unknownDomain = "(unknown)"
+
 // Pre-compiled regexes for firewall log parsing (performance optimization)
 var (
 	firewallLogFieldSplitter = regexp.MustCompile(`(?:[^\s"]+|"[^"]*")+`)
@@ -138,12 +145,12 @@ func (f *FirewallAnalysis) AddMetrics(other LogAnalysis) {
 
 		// Merge blocked domain lists
 		if len(otherFirewall.BlockedDomains) > 0 {
-			domainSet := make(map[string]bool, len(f.BlockedDomains)+len(otherFirewall.BlockedDomains))
+			domainSet := make(map[string]struct{}, len(f.BlockedDomains)+len(otherFirewall.BlockedDomains))
 			for _, d := range f.BlockedDomains {
-				domainSet[d] = true
+				domainSet[d] = struct{}{}
 			}
 			for _, d := range otherFirewall.BlockedDomains {
-				domainSet[d] = true
+				domainSet[d] = struct{}{}
 			}
 			merged := make([]string, 0, len(domainSet))
 			for d := range domainSet {
@@ -155,12 +162,12 @@ func (f *FirewallAnalysis) AddMetrics(other LogAnalysis) {
 
 		// Merge allowed domain lists
 		if len(otherFirewall.AllowedDomains) > 0 {
-			domainSet := make(map[string]bool, len(f.AllowedDomains)+len(otherFirewall.AllowedDomains))
+			domainSet := make(map[string]struct{}, len(f.AllowedDomains)+len(otherFirewall.AllowedDomains))
 			for _, d := range f.AllowedDomains {
-				domainSet[d] = true
+				domainSet[d] = struct{}{}
 			}
 			for _, d := range otherFirewall.AllowedDomains {
-				domainSet[d] = true
+				domainSet[d] = struct{}{}
 			}
 			merged := make([]string, 0, len(domainSet))
 			for d := range domainSet {
@@ -281,8 +288,8 @@ func parseFirewallLog(logPath string, verbose bool) (*FirewallAnalysis, error) {
 		RequestsByDomain: make(map[string]DomainRequestStats),
 	}
 
-	allowedDomainsSet := make(map[string]bool)
-	blockedDomainsSet := make(map[string]bool)
+	allowedDomainsSet := make(map[string]struct{})
+	blockedDomainsSet := make(map[string]struct{})
 
 	scanner := bufio.NewScanner(file)
 	for scanner.Scan() {
@@ -312,17 +319,23 @@ func parseFirewallLog(logPath string, verbose bool) (*FirewallAnalysis, error) {
 		domain := entry.Domain
 		if domain == "-" && entry.DestIPPort != "-" && entry.DestIPPort != "-:-" {
 			domain = entry.DestIPPort
+		} else if domain == "-" {
+			// Both domain and destIPPort are placeholders: iptables dropped the traffic before
+			// Squid could identify the destination. Use a sentinel so the entry appears in
+			// RequestsByDomain for informational purposes, but do NOT add it to the domain sets
+			// since "-" is not an actionable domain name.
+			domain = unknownDomain
 		}
 
 		if isAllowed {
 			analysis.AllowedRequests++
-			if !allowedDomainsSet[domain] {
-				allowedDomainsSet[domain] = true
+			if domain != unknownDomain {
+				allowedDomainsSet[domain] = struct{}{}
 			}
 		} else {
 			analysis.BlockedRequests++
-			if !blockedDomainsSet[domain] {
-				blockedDomainsSet[domain] = true
+			if domain != unknownDomain {
+				blockedDomainsSet[domain] = struct{}{}
 			}
 		}
 
@@ -341,8 +354,8 @@ func parseFirewallLog(logPath string, verbose bool) (*FirewallAnalysis, error) {
 	}
 
 	// Convert sets to sorted slices
-	analysis.AllowedDomains = sliceutil.MapToSlice(allowedDomainsSet)
-	analysis.BlockedDomains = sliceutil.MapToSlice(blockedDomainsSet)
+	analysis.AllowedDomains = sliceutil.MapKeys(allowedDomainsSet)
+	analysis.BlockedDomains = sliceutil.MapKeys(blockedDomainsSet)
 
 	sort.Strings(analysis.AllowedDomains)
 	sort.Strings(analysis.BlockedDomains)
@@ -465,7 +478,7 @@ func extractFirewallFromAgentLog(logsPath string, verbose bool) *FirewallAnalysi
 		return nil
 	}
 
-	blockedDomainsSet := make(map[string]bool)
+	blockedDomainsSet := make(map[string]struct{})
 	for line := range strings.SplitSeq(string(content), "\n") {
 		if matches := agentLogAllowDomainsPattern.FindStringSubmatch(line); len(matches) > 1 {
 			// Strip surrounding double quotes if present (e.g., --allow-domains "dom1,dom2")
@@ -473,7 +486,7 @@ func extractFirewallFromAgentLog(logsPath string, verbose bool) *FirewallAnalysi
 			// Domains can be comma-separated in the suggestion
 			for domain := range strings.SplitSeq(allowDomains, ",") {
 				if d := strings.TrimSpace(domain); d != "" {
-					blockedDomainsSet[d] = true
+					blockedDomainsSet[d] = struct{}{}
 				}
 			}
 		}

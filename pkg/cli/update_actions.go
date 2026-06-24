@@ -1,14 +1,18 @@
 package cli
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
-	"sort"
+	"slices"
 	"strings"
+	"time"
+
+	"github.com/github/gh-aw/pkg/constants"
 
 	"github.com/github/gh-aw/pkg/console"
 	"github.com/github/gh-aw/pkg/gitutil"
@@ -22,15 +26,48 @@ func isCoreAction(repo string) bool {
 	return strings.HasPrefix(repo, "actions/")
 }
 
+// isGhAwNativeAction returns true if the action repo is part of the gh-aw native ecosystem
+// (i.e., maintained in the github/gh-aw or github/gh-aw-actions repository). These actions
+// are versioned in lock-step with the CLI and must never be updated beyond the running CLI version.
+func isGhAwNativeAction(repo string) bool {
+	base := gitutil.ExtractBaseRepo(repo)
+	return base == "github/gh-aw" || base == "github/gh-aw-actions"
+}
+
+type actionUpdateDeps struct {
+	getLatestRelease       func(ctx context.Context, repo, currentVersion string, allowMajor, verbose bool) (string, string, error)
+	getLatestReleaseViaGit func(ctx context.Context, repo, currentVersion string, allowMajor, verbose bool) (string, string, error)
+	runGHReleasesAPI       func(ctx context.Context, baseRepo string) ([]byte, error)
+	getActionSHAForTag     func(ctx context.Context, repo, tag string) (string, error)
+}
+
+func defaultActionUpdateDeps() actionUpdateDeps {
+	return actionUpdateDeps{
+		getLatestRelease:       getLatestActionRelease,
+		getLatestReleaseViaGit: getLatestActionReleaseViaGit,
+		runGHReleasesAPI: func(ctx context.Context, baseRepo string) ([]byte, error) {
+			return workflow.RunGHCombinedContext(ctx, "Fetching releases...", "api", fmt.Sprintf("/repos/%s/releases", baseRepo), "--jq", ".[].tag_name")
+		},
+		getActionSHAForTag: getActionSHAForTag,
+	}
+}
+
 // UpdateActions updates GitHub Actions versions in .github/aw/actions-lock.json
 // It checks each action for newer releases and updates the SHA if a newer version is found.
 // By default all actions are updated to the latest major version; pass disableReleaseBump=true
 // to revert to the old behaviour where only core (actions/*) actions bypass the --major flag.
 //
+// coolDown specifies the minimum age a release must have before it is applied. Repos under the
+// "actions/" and "github/" namespaces are always exempt from the cooldown.
+//
 // The ActionCache helpers from pkg/workflow are used so that cached inputs and descriptions
 // for safe-outputs.actions entries are preserved when their SHA is unchanged, and cleared
 // when the SHA changes (prompting a re-fetch on the next compile).
-func UpdateActions(allowMajor, verbose, disableReleaseBump bool) error {
+func UpdateActions(ctx context.Context, allowMajor, verbose, disableReleaseBump bool, coolDown time.Duration) error {
+	return updateActions(ctx, defaultActionUpdateDeps(), allowMajor, verbose, disableReleaseBump, coolDown)
+}
+
+func updateActions(ctx context.Context, deps actionUpdateDeps, allowMajor, verbose, disableReleaseBump bool, coolDown time.Duration) error {
 	updateLog.Print("Starting action updates")
 
 	if verbose {
@@ -70,6 +107,9 @@ func UpdateActions(allowMajor, verbose, disableReleaseBump bool) error {
 	}
 
 	for _, s := range snapshot {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		entry := s.entry
 		updateLog.Printf("Checking action: %s@%s", entry.Repo, entry.Version)
 
@@ -78,12 +118,56 @@ func UpdateActions(allowMajor, verbose, disableReleaseBump bool) error {
 		effectiveAllowMajor := !disableReleaseBump || allowMajor || isCoreAction(entry.Repo)
 
 		// Check for latest release using the injectable function (also used by updateActionRefsInContent)
-		latestVersion, latestSHA, err := getLatestActionReleaseFn(entry.Repo, entry.Version, effectiveAllowMajor, verbose)
+		latestVersion, latestSHA, err := deps.getLatestRelease(ctx, entry.Repo, entry.Version, effectiveAllowMajor, verbose)
 		if err != nil {
 			if verbose {
 				fmt.Fprintln(os.Stderr, console.FormatWarningMessage(fmt.Sprintf("Failed to check %s: %v", entry.Repo, err)))
 			}
 			failedActions = append(failedActions, actionUpdateFailure{name: entry.Repo, err: err.Error()})
+			continue
+		}
+
+		// For gh-aw native actions (github/gh-aw/* and github/gh-aw-actions/*), the action
+		// versions are published in lock-step with the CLI. Never update these actions beyond
+		// the version of the currently running CLI — doing so would pin a newer (possibly
+		// pre-release) action that may be incompatible with the user's installed CLI.
+		if isGhAwNativeAction(entry.Repo) {
+			cliVersion := GetVersion()
+			cliVer := parseVersion(cliVersion)
+			latestVer := parseVersion(latestVersion)
+			if cliVer != nil && latestVer != nil && latestVer.IsNewer(cliVer) {
+				cappedVersion := semverutil.EnsureVPrefix(cliVersion)
+				updateLog.Printf("Capping %s update to CLI version %s (latest available %s exceeds running CLI)", entry.Repo, cappedVersion, latestVersion)
+				if verbose {
+					fmt.Fprintln(os.Stderr, console.FormatVerboseMessage(fmt.Sprintf("%s: capping update target to CLI version %s (latest %s is newer than running CLI)", entry.Repo, cappedVersion, latestVersion)))
+				}
+				cappedSHA, shaErr := deps.getActionSHAForTag(ctx, gitutil.ExtractBaseRepo(entry.Repo), cappedVersion)
+				if shaErr != nil {
+					updateLog.Printf("Cannot resolve SHA for %s@%s (CLI version cap): %v; skipping update", entry.Repo, cappedVersion, shaErr)
+					fmt.Fprintln(os.Stderr, console.FormatWarningMessage(fmt.Sprintf("Skipping %s: cannot resolve SHA for CLI version %s: %v", entry.Repo, cappedVersion, shaErr)))
+					failedActions = append(failedActions, actionUpdateFailure{
+						name: entry.Repo,
+						err:  fmt.Sprintf("cannot resolve SHA for CLI version %s: %v", cappedVersion, shaErr),
+					})
+					continue
+				}
+				latestVersion = cappedVersion
+				latestSHA = cappedSHA
+			}
+		}
+
+		// Prevent downgrades: if the proposed version is older than the current, skip.
+		// This can happen when GitHub Releases do not include every tag
+		// (e.g., v1.1.3 was pushed as a tag-only release without a formal GitHub
+		// Release, so the Releases API only returns v1.1.0 as the latest).
+		currentVer := parseVersion(entry.Version)
+		latestVer := parseVersion(latestVersion)
+		if currentVer != nil && latestVer != nil && currentVer.IsNewer(latestVer) {
+			updateLog.Printf("Skipping %s: proposed version %s is older than current %s (would be a downgrade)", entry.Repo, latestVersion, entry.Version)
+			msg := fmt.Sprintf("%s: skipping proposed update from %s to %s (would be a downgrade)",
+				entry.Repo, entry.Version, latestVersion)
+			fmt.Fprintln(os.Stderr, console.FormatWarningMessage(msg))
+			skippedActions = append(skippedActions, entry.Repo)
 			continue
 		}
 
@@ -94,6 +178,27 @@ func UpdateActions(allowMajor, verbose, disableReleaseBump bool) error {
 			}
 			skippedActions = append(skippedActions, entry.Repo)
 			continue
+		}
+
+		// Apply cooldown: if the repo is not exempt and the release is too recent, skip.
+		if !isExemptFromCoolDown(entry.Repo) {
+			var coolDownResult coolDownCheckResult
+			if cachedDate, ok := actionCache.GetReleasedAt(entry.Repo, latestVersion); ok {
+				// Use cached release date to avoid an extra API call.
+				coolDownResult = checkReleaseCoolDownWithDate(entry.Repo, latestVersion, cachedDate, coolDown)
+			} else {
+				// Fetch from API and cache the date for future runs.
+				coolDownResult = checkReleaseCoolDown(ctx, entry.Repo, latestVersion, coolDown)
+				if !coolDownResult.PublishedAt.IsZero() {
+					actionCache.SetReleasedAt(entry.Repo, latestVersion, coolDownResult.PublishedAt)
+				}
+			}
+			if coolDownResult.InCoolDown {
+				cooldownLog.Printf("Action %s: %s", entry.Repo, coolDownResult.Message)
+				fmt.Fprintln(os.Stderr, console.FormatInfoMessage(fmt.Sprintf("Skipping update for %s: %s", entry.Repo, coolDownResult.Message)))
+				skippedActions = append(skippedActions, entry.Repo)
+				continue
+			}
 		}
 
 		// Update the entry using ActionCache.Set which:
@@ -162,7 +267,11 @@ func UpdateActions(allowMajor, verbose, disableReleaseBump bool) error {
 
 // getLatestActionRelease gets the latest release for an action repository
 // It respects semantic versioning and the allowMajor flag
-func getLatestActionRelease(repo, currentVersion string, allowMajor, verbose bool) (string, string, error) {
+func getLatestActionRelease(ctx context.Context, repo, currentVersion string, allowMajor, verbose bool) (string, string, error) {
+	return getLatestActionReleaseWithDeps(ctx, defaultActionUpdateDeps(), repo, currentVersion, allowMajor, verbose)
+}
+
+func getLatestActionReleaseWithDeps(ctx context.Context, deps actionUpdateDeps, repo, currentVersion string, allowMajor, verbose bool) (string, string, error) {
 	updateLog.Printf("Getting latest release for %s@%s (allowMajor=%v)", repo, currentVersion, allowMajor)
 
 	// Extract base repository (e.g., "actions/cache/restore" -> "actions/cache")
@@ -170,14 +279,14 @@ func getLatestActionRelease(repo, currentVersion string, allowMajor, verbose boo
 	updateLog.Printf("Using base repository: %s for action: %s", baseRepo, repo)
 
 	// Use gh CLI to get releases
-	output, err := runGHReleasesAPIFn(baseRepo)
+	output, err := deps.runGHReleasesAPI(ctx, baseRepo)
 	if err != nil {
 		// Check if this is an authentication error
 		outputStr := string(output)
 		if gitutil.IsAuthError(outputStr) || gitutil.IsAuthError(err.Error()) {
 			updateLog.Printf("GitHub API authentication failed, attempting git ls-remote fallback for %s", repo)
 			// Try fallback using git ls-remote
-			latestRelease, latestSHA, gitErr := getLatestActionReleaseViaGit(repo, currentVersion, allowMajor, verbose)
+			latestRelease, latestSHA, gitErr := deps.getLatestReleaseViaGit(ctx, repo, currentVersion, allowMajor, verbose)
 			if gitErr != nil {
 				return "", "", fmt.Errorf("failed to fetch releases via GitHub API and git: API error: %w, Git Error: %w", err, gitErr)
 			}
@@ -199,7 +308,7 @@ func getLatestActionRelease(repo, currentVersion string, allowMajor, verbose boo
 		if verbose {
 			fmt.Fprintln(os.Stderr, console.FormatInfoMessage(baseRepo+": no GitHub Releases found, falling back to tag scanning (safe to ignore)"))
 		}
-		latestRelease, latestSHA, gitErr := getLatestActionReleaseViaGitFn(repo, currentVersion, allowMajor, verbose)
+		latestRelease, latestSHA, gitErr := deps.getLatestReleaseViaGit(ctx, repo, currentVersion, allowMajor, verbose)
 		if gitErr != nil {
 			return "", "", fmt.Errorf("no releases or tags found for %s: %w", baseRepo, gitErr)
 		}
@@ -232,14 +341,21 @@ func getLatestActionRelease(repo, currentVersion string, allowMajor, verbose boo
 	}
 
 	// Sort releases by semver in descending order (highest first)
-	sort.Slice(validReleases, func(i, j int) bool {
-		return validReleases[i].version.IsNewer(validReleases[j].version)
+	slices.SortFunc(validReleases, func(a, b releaseWithVersion) int {
+		switch {
+		case a.version.IsNewer(b.version):
+			return -1
+		case b.version.IsNewer(a.version):
+			return 1
+		default:
+			return 0
+		}
 	})
 
 	// If current version is not valid, return the highest semver release
 	if currentVer == nil {
 		latestRelease := validReleases[0].tag
-		sha, err := getActionSHAForTagFn(baseRepo, latestRelease)
+		sha, err := deps.getActionSHAForTag(ctx, baseRepo, latestRelease)
 		if err != nil {
 			return "", "", fmt.Errorf("failed to get SHA for %s: %w", latestRelease, err)
 		}
@@ -278,7 +394,7 @@ func getLatestActionRelease(repo, currentVersion string, allowMajor, verbose boo
 	}
 
 	// Get the SHA for the latest compatible release
-	sha, err := getActionSHAForTagFn(baseRepo, latestCompatible)
+	sha, err := deps.getActionSHAForTag(ctx, baseRepo, latestCompatible)
 	if err != nil {
 		return "", "", fmt.Errorf("failed to get SHA for %s: %w", latestCompatible, err)
 	}
@@ -287,7 +403,7 @@ func getLatestActionRelease(repo, currentVersion string, allowMajor, verbose boo
 }
 
 // getLatestActionReleaseViaGit gets the latest release using git ls-remote (fallback)
-func getLatestActionReleaseViaGit(repo, currentVersion string, allowMajor, verbose bool) (string, string, error) {
+func getLatestActionReleaseViaGit(ctx context.Context, repo, currentVersion string, allowMajor, verbose bool) (string, string, error) {
 	if verbose {
 		fmt.Fprintln(os.Stderr, console.FormatVerboseMessage(fmt.Sprintf("Fetching latest release for %s via git ls-remote (current: %s, allow major: %v)", repo, currentVersion, allowMajor)))
 	}
@@ -300,7 +416,8 @@ func getLatestActionReleaseViaGit(repo, currentVersion string, allowMajor, verbo
 	repoURL := fmt.Sprintf("%s/%s.git", githubHost, baseRepo)
 
 	// List all tags
-	cmd := exec.Command("git", "ls-remote", "--tags", repoURL)
+	// #nosec G204 -- repoURL is constructed from workflow configuration authored by the developer
+	cmd := exec.CommandContext(ctx, "git", "ls-remote", "--tags", repoURL)
 	output, err := cmd.Output()
 	if err != nil {
 		return "", "", fmt.Errorf("failed to fetch releases via git ls-remote: %w", err)
@@ -358,8 +475,15 @@ func getLatestActionReleaseViaGit(repo, currentVersion string, allowMajor, verbo
 	}
 
 	// Sort releases by semver in descending order (highest first)
-	sort.Slice(validReleases, func(i, j int) bool {
-		return validReleases[i].version.IsNewer(validReleases[j].version)
+	slices.SortFunc(validReleases, func(a, b releaseWithVersion) int {
+		switch {
+		case a.version.IsNewer(b.version):
+			return -1
+		case b.version.IsNewer(a.version):
+			return 1
+		default:
+			return 0
+		}
 	})
 
 	// If current version is not valid, return the highest semver release
@@ -411,25 +535,45 @@ func getLatestActionReleaseViaGit(repo, currentVersion string, allowMajor, verbo
 	return latestCompatible, sha, nil
 }
 
-// getActionSHAForTag gets the commit SHA for a given tag in an action repository
-func getActionSHAForTag(repo, tag string) (string, error) {
+// getActionSHAForTag gets the commit SHA for a given tag in an action repository.
+// For annotated tags (and chained tag objects), it iteratively peels until it
+// reaches the underlying non-tag object SHA, matching what tools like Renovate expect.
+func getActionSHAForTag(ctx context.Context, repo, tag string) (string, error) {
 	updateLog.Printf("Getting SHA for %s@%s", repo, tag)
 
-	// Use gh CLI to get the git ref for the tag
-	output, err := workflow.RunGH("Fetching tag info...", "api", fmt.Sprintf("/repos/%s/git/ref/tags/%s", repo, tag), "--jq", ".object.sha")
+	// Fetch both SHA and object type to detect annotated tags.
+	// Annotated tags have type "tag" and their SHA points to the tag object,
+	// not the underlying commit. We must peel to get the commit SHA.
+	output, err := workflow.RunGHContext(ctx, "Fetching tag info...", "api", fmt.Sprintf("/repos/%s/git/ref/tags/%s", repo, tag), "--jq", "[.object.sha, .object.type] | @tsv")
 	if err != nil {
 		return "", fmt.Errorf("failed to resolve tag: %w", err)
 	}
 
-	sha := strings.TrimSpace(string(output))
-	if sha == "" {
-		return "", errors.New("empty SHA returned for tag")
+	sha, objType, err := workflow.ParseTagRefTSV(string(output))
+	if err != nil {
+		return "", fmt.Errorf("failed to parse API response for %s@%s: %w", repo, tag, err)
 	}
 
-	// Validate SHA format (should be 40 hex characters)
-	if len(sha) != 40 {
-		return "", fmt.Errorf("invalid SHA format: %s", sha)
+	// Annotated tags (and chained tag objects) point to a tag object rather than
+	// directly to a commit. Iteratively peel until we reach a non-tag object so
+	// that emitted action pins use the stable underlying commit SHA rather than a
+	// mutable tag object SHA (which changes when the tag is re-created).
+	const maxTagPeelDepth = 10
+	for depth := 0; objType == "tag"; depth++ {
+		if depth >= maxTagPeelDepth {
+			return "", fmt.Errorf("failed to peel annotated tag: exceeded max depth %d for %s@%s", maxTagPeelDepth, repo, tag)
+		}
+		updateLog.Printf("Detected annotated tag for %s@%s (depth %d, tag object SHA: %s), peeling to underlying object", repo, tag, depth, sha)
+		output2, err := workflow.RunGHContext(ctx, "Peeling annotated tag...", "api", fmt.Sprintf("/repos/%s/git/tags/%s", repo, sha), "--jq", "[.object.sha, .object.type] | @tsv")
+		if err != nil {
+			return "", fmt.Errorf("failed to peel annotated tag: %w", err)
+		}
+		sha, objType, err = workflow.ParseTagRefTSV(string(output2))
+		if err != nil {
+			return "", fmt.Errorf("failed to parse peeled tag API response for %s@%s: %w", repo, tag, err)
+		}
 	}
+	updateLog.Printf("Resolved %s@%s to %s SHA: %s", repo, tag, objType, sha)
 
 	return sha, nil
 }
@@ -442,25 +586,6 @@ func getActionSHAForTag(repo, tag string) (string, error) {
 // (4) optional version comment (e.g., "v6.0.2" from "# v6.0.2"), (5) trailing whitespace.
 var actionRefPattern = regexp.MustCompile(`(uses:\s+)([a-zA-Z0-9][a-zA-Z0-9_-]*/[a-zA-Z0-9_.-]+(?:/[a-zA-Z0-9_.-]+)*)@([a-fA-F0-9]{40}|[^\s#\n]+?)(\s*#\s*\S+)?(\s*)$`)
 
-// getLatestActionReleaseFn is the function used to fetch the latest release for an action.
-// It is used by both UpdateActions and updateActionRefsInContent and can be replaced in
-// tests to avoid network calls.
-var getLatestActionReleaseFn = getLatestActionRelease
-
-// getLatestActionReleaseViaGitFn is the function used to fetch the latest release via git
-// ls-remote as a fallback. It can be replaced in tests to avoid network calls.
-var getLatestActionReleaseViaGitFn = getLatestActionReleaseViaGit
-
-// runGHReleasesAPIFn calls the GitHub Releases API for the given base repository and
-// returns the raw output. It can be replaced in tests to avoid network calls.
-var runGHReleasesAPIFn = func(baseRepo string) ([]byte, error) {
-	return workflow.RunGHCombined("Fetching releases...", "api", fmt.Sprintf("/repos/%s/releases", baseRepo), "--jq", ".[].tag_name")
-}
-
-// getActionSHAForTagFn resolves the commit SHA for a given tag. It can be replaced in
-// tests to avoid network calls.
-var getActionSHAForTagFn = getActionSHAForTag
-
 // latestReleaseResult caches a resolved version/SHA pair.
 type latestReleaseResult struct {
 	version string
@@ -472,7 +597,11 @@ type latestReleaseResult struct {
 // major version. Updated files are recompiled. By default all actions are updated to
 // the latest major version; pass disableReleaseBump=true to only update core
 // (actions/*) references.
-func UpdateActionsInWorkflowFiles(workflowsDir, engineOverride string, verbose, disableReleaseBump bool, noCompile bool) error {
+func UpdateActionsInWorkflowFiles(ctx context.Context, workflowsDir, engineOverride string, verbose, disableReleaseBump bool, noCompile bool, coolDown time.Duration) error {
+	return updateActionsInWorkflowFiles(ctx, defaultActionUpdateDeps(), workflowsDir, engineOverride, verbose, disableReleaseBump, noCompile, coolDown)
+}
+
+func updateActionsInWorkflowFiles(ctx context.Context, deps actionUpdateDeps, workflowsDir, engineOverride string, verbose, disableReleaseBump bool, noCompile bool, coolDown time.Duration) error {
 	if workflowsDir == "" {
 		workflowsDir = getWorkflowsDir()
 	}
@@ -481,12 +610,17 @@ func UpdateActionsInWorkflowFiles(workflowsDir, engineOverride string, verbose, 
 
 	// Per-invocation cache: key = "repo@currentVersion", avoids repeated API calls
 	cache := make(map[string]latestReleaseResult)
+	// Per-invocation cooldown cache: key = "repo@tag", avoids redundant date API calls
+	coolDownCache := make(map[string]coolDownCheckResult)
 
 	var updatedFiles []string
 
 	err := filepath.WalkDir(workflowsDir, func(path string, d os.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
 		}
 		if d.IsDir() || !strings.HasSuffix(d.Name(), ".md") {
 			return nil
@@ -500,7 +634,7 @@ func UpdateActionsInWorkflowFiles(workflowsDir, engineOverride string, verbose, 
 			return nil
 		}
 
-		updated, newContent, err := updateActionRefsInContent(string(content), cache, !disableReleaseBump, verbose)
+		updated, newContent, err := updateActionRefsInContentWithDeps(ctx, deps, string(content), cache, coolDownCache, !disableReleaseBump, verbose, coolDown)
 		if err != nil {
 			if verbose {
 				fmt.Fprintln(os.Stderr, console.FormatWarningMessage(fmt.Sprintf("Failed to update action refs in %s: %v", path, err)))
@@ -512,7 +646,7 @@ func UpdateActionsInWorkflowFiles(workflowsDir, engineOverride string, verbose, 
 			return nil
 		}
 
-		if err := os.WriteFile(path, []byte(newContent), 0644); err != nil {
+		if err := os.WriteFile(path, []byte(newContent), constants.FilePermPublic); err != nil {
 			return fmt.Errorf("failed to write updated workflow %s: %w", path, err)
 		}
 
@@ -521,7 +655,7 @@ func UpdateActionsInWorkflowFiles(workflowsDir, engineOverride string, verbose, 
 
 		// Recompile the updated workflow (unless --no-compile is set)
 		if !noCompile {
-			if err := compileWorkflowWithRefresh(path, verbose, false, engineOverride, false); err != nil {
+			if err := compileWorkflowWithRefresh(ctx, path, verbose, false, engineOverride, false); err != nil {
 				if verbose {
 					fmt.Fprintln(os.Stderr, console.FormatWarningMessage(fmt.Sprintf("Failed to recompile %s: %v", path, err)))
 				}
@@ -540,13 +674,7 @@ func UpdateActionsInWorkflowFiles(workflowsDir, engineOverride string, verbose, 
 	return nil
 }
 
-// updateActionRefsInContent replaces outdated "uses: org/repo@version" references
-// in content with the latest major version and SHA. Returns (changed, newContent, error).
-// cache is keyed by "repo@currentVersion" and avoids redundant API calls across lines/files.
-// When allowMajor is true (the default), all matched actions are updated to the latest
-// major version. When allowMajor is false (--disable-release-bump), non-core (non
-// actions/*) action refs are skipped; core actions are always updated.
-func updateActionRefsInContent(content string, cache map[string]latestReleaseResult, allowMajor, verbose bool) (bool, string, error) {
+func updateActionRefsInContentWithDeps(ctx context.Context, deps actionUpdateDeps, content string, cache map[string]latestReleaseResult, coolDownCache map[string]coolDownCheckResult, allowMajor, verbose bool, coolDown time.Duration) (bool, string, error) {
 	changed := false
 	lines := strings.Split(content, "\n")
 
@@ -575,7 +703,7 @@ func updateActionRefsInContent(content string, cache map[string]latestReleaseRes
 			continue
 		}
 
-		// Determine the "current version" to pass to getLatestActionReleaseFn
+		// Determine the "current version" to pass to the latest-release resolver.
 		isSHA := IsCommitSHA(ref)
 		currentVersion := ref
 		if isSHA {
@@ -597,7 +725,7 @@ func updateActionRefsInContent(content string, cache map[string]latestReleaseRes
 		cacheKey := repo + "|" + currentVersion
 		result, cached := cache[cacheKey]
 		if !cached {
-			latestVersion, latestSHA, err := getLatestActionReleaseFn(repo, currentVersion, effectiveAllowMajor, verbose)
+			latestVersion, latestSHA, err := deps.getLatestRelease(ctx, repo, currentVersion, effectiveAllowMajor, verbose)
 			if err != nil {
 				updateLog.Printf("Failed to get latest release for %s: %v", repo, err)
 				continue
@@ -615,6 +743,30 @@ func updateActionRefsInContent(content string, cache map[string]latestReleaseRes
 		} else {
 			if latestVersion == ref {
 				continue // Version tag unchanged
+			}
+			// Prevent downgrades: if the proposed version is older than the current, skip.
+			currentVer := parseVersion(ref)
+			proposedVer := parseVersion(latestVersion)
+			if currentVer != nil && proposedVer != nil && currentVer.IsNewer(proposedVer) {
+				updateLog.Printf("Skipping %s in workflow file: proposed version %s is older than current %s (would be a downgrade)", repo, latestVersion, ref)
+				continue
+			}
+		}
+
+		// Apply cooldown: if the repo is not exempt and the release is too recent, skip.
+		if !isExemptFromCoolDown(repo) {
+			coolDownKey := repo + "@" + latestVersion
+			coolDownResult, coolDownCached := coolDownCache[coolDownKey]
+			if !coolDownCached {
+				coolDownResult = checkReleaseCoolDown(ctx, repo, latestVersion, coolDown)
+				coolDownCache[coolDownKey] = coolDownResult
+			}
+			if coolDownResult.InCoolDown {
+				cooldownLog.Printf("Action ref %s in workflow: %s", repo, coolDownResult.Message)
+				if verbose {
+					fmt.Fprintln(os.Stderr, console.FormatInfoMessage(fmt.Sprintf("Skipping update for %s: %s", repo, coolDownResult.Message)))
+				}
+				continue
 			}
 		}
 

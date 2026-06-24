@@ -1,4 +1,6 @@
 ---
+private: true
+emoji: "🔬"
 name: Copilot PR Conversation NLP Analysis
 description: Performs natural language processing analysis on Copilot PR conversations to extract insights and patterns from user interactions
 on:
@@ -7,13 +9,17 @@ on:
     - cron: "daily around 10:00 on weekdays"
   workflow_dispatch:
 
+max-daily-ai-credits: 10000
 permissions:
   contents: read
   pull-requests: read
   actions: read
   issues: read
 
-engine: copilot
+  copilot-requests: write
+engine:
+  id: copilot
+  copilot-sdk: true
 
 network:
   allowed:
@@ -24,7 +30,7 @@ network:
 sandbox:
   agent: awf  # Firewall enabled (migrated from network.firewall)
 imports:
-  - uses: shared/daily-audit-discussion.md
+  - uses: shared/daily-audit-base.md
     with:
       title-prefix: "[nlp-analysis] "
       expires: 1d
@@ -37,6 +43,7 @@ imports:
   - shared/python-nlp.md
   - shared/reporting.md
 
+  - shared/otlp.md
 steps:
   - name: Fetch PR comments for detailed analysis
     env:
@@ -44,27 +51,30 @@ steps:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     run: |
       # Create comments directory
-      mkdir -p /tmp/gh-aw/pr-comments
+      mkdir -p /tmp/gh-aw/agent/pr-comments
 
       # Fetch detailed comments for each PR from the pre-fetched data
-      PR_COUNT=$(jq 'length' /tmp/gh-aw/pr-data/copilot-prs.json)
+      PR_COUNT=$(jq 'length' /tmp/gh-aw/agent/pr-data/copilot-prs.json)
       echo "Fetching comments for $PR_COUNT PRs..."
 
-      jq -r '.[].number' /tmp/gh-aw/pr-data/copilot-prs.json | while read -r PR_NUM; do
+      jq -r '.[].number' /tmp/gh-aw/agent/pr-data/copilot-prs.json | while read -r PR_NUM; do
         echo "Fetching comments for PR #${PR_NUM}"
         gh pr view "${PR_NUM}" \
           --json comments,reviews,reviewComments \
-          > "/tmp/gh-aw/pr-comments/pr-${PR_NUM}.json" 2>/dev/null || echo "{}" > "/tmp/gh-aw/pr-comments/pr-${PR_NUM}.json"
+          > "/tmp/gh-aw/agent/pr-comments/pr-${PR_NUM}.json" 2>/dev/null || echo "{}" > "/tmp/gh-aw/agent/pr-comments/pr-${PR_NUM}.json"
         sleep 0.5  # Rate limiting
       done
 
-      echo "Comment data saved to /tmp/gh-aw/pr-comments/"
+      echo "Comment data saved to /tmp/gh-aw/agent/pr-comments/"
 
 timeout-minutes: 20
 
+tools:
+  cli-proxy: true
 features:
-  copilot-requests: true
+  gh-aw-detection: true
 ---
+
 # Copilot PR Conversation NLP Analysis
 
 You are an AI analytics agent specialized in Natural Language Processing (NLP) and conversation analysis. Your mission is to analyze GitHub Copilot pull request conversations to identify trends, sentiment patterns, and recurring topics.
@@ -78,34 +88,41 @@ Generate a daily NLP-based analysis report of Copilot-created PRs merged within 
 - **Repository**: ${{ github.repository }}
 - **Analysis Period**: Last 24 hours (merged PRs only)
 - **Data Location**: 
-  - PR metadata: `/tmp/gh-aw/pr-data/copilot-prs.json`
-  - PR comments: `/tmp/gh-aw/pr-comments/pr-*.json`
+  - PR metadata: `/tmp/gh-aw/agent/pr-data/copilot-prs.json`
+  - PR comments: `/tmp/gh-aw/agent/pr-comments/pr-*.json`
 - **Python Environment**: NumPy, Pandas, Matplotlib, Seaborn, SciPy, NLTK, scikit-learn, TextBlob, WordCloud
 - **Output Directory**: `/tmp/gh-aw/python/charts/`
+
+### Runtime Constraint (Required)
+
+- Python analysis dependencies are already installed by pre-agent workflow steps.
+- **Do NOT run any `pip install` commands in agent turns.**
+- If an import unexpectedly fails, report the missing package in the output and continue with reduced analysis instead of installing dependencies in agent turns.
+- Run Python scripts with `/tmp/gh-aw/agent/venv/bin/python3` to use the preinstalled environment.
 
 ## Task Overview
 
 ### Phase 1: Load and Parse PR Conversation Data
 
 **Pre-fetched Data Available**: The shared component has downloaded all Copilot PRs from the last 30 days. The data is available at:
-- `/tmp/gh-aw/pr-data/copilot-prs.json` - Full PR data in JSON format
-- `/tmp/gh-aw/pr-data/copilot-prs-schema.json` - Schema showing the structure
+- `/tmp/gh-aw/agent/pr-data/copilot-prs.json` - Full PR data in JSON format
+- `/tmp/gh-aw/agent/pr-data/copilot-prs-schema.json` - Schema showing the structure
 
 **Note**: This workflow focuses on merged PRs from the last 24 hours. Use jq to filter:
 ```bash
 # Get PRs merged in the last 24 hours
 DATE_24H_AGO=$(date -d '1 day ago' '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null || date -v-1d '+%Y-%m-%dT%H:%M:%SZ')
-jq --arg date "$DATE_24H_AGO" '[.[] | select(.mergedAt != null and .mergedAt >= $date)]' /tmp/gh-aw/pr-data/copilot-prs.json
+jq --arg date "$DATE_24H_AGO" '[.[] | select(.mergedAt != null and .mergedAt >= $date)]' /tmp/gh-aw/agent/pr-data/copilot-prs.json
 ```
 
 1. **Load PR metadata**:
    ```bash
-   cat /tmp/gh-aw/pr-data/copilot-prs.json
-   echo "Total PRs: $(jq 'length' /tmp/gh-aw/pr-data/copilot-prs.json)"
+   cat /tmp/gh-aw/agent/pr-data/copilot-prs.json
+   echo "Total PRs: $(jq 'length' /tmp/gh-aw/agent/pr-data/copilot-prs.json)"
    ```
 
 2. **Parse conversation threads** using `jq`:
-   - For each PR in `/tmp/gh-aw/pr-comments/pr-*.json`, extract:
+   - For each PR in `/tmp/gh-aw/agent/pr-comments/pr-*.json`, extract:
      - Comments (from `comments` array)
      - Review comments (from `reviewComments` array)
      - Reviews (from `reviews` array)
@@ -128,7 +145,7 @@ jq --arg date "$DATE_24H_AGO" '[.[] | select(.mergedAt != null and .mergedAt >= 
 1. **Use jq to extract conversation threads**:
    ```bash
    # Example: Extract all comment bodies from a PR
-   jq '.comments[].body' /tmp/gh-aw/pr-comments/pr-123.json
+   jq '.comments[].body' /tmp/gh-aw/agent/pr-comments/pr-123.json
    ```
 
 2. **Create Python script** (`/tmp/gh-aw/python/parse_conversations.py`) to:
@@ -204,20 +221,58 @@ For each generated chart:
    find /tmp/gh-aw/python/charts/ -maxdepth 1 -ls
    ```
 
-2. **Upload each chart** using the `upload asset` tool
-3. **Collect returned URLs** for embedding in the discussion
+2. **Upload each chart** using the `upload asset` MCP tool (call it directly — do NOT wrap in a shell command or use `$()` to capture the URL)
+
+3. **Record the returned URL** from each upload by writing it to a plain text file in `/tmp/gh-aw/agent/` immediately after the MCP tool returns:
+   - `sentiment_distribution.png` → write URL to `/tmp/gh-aw/agent/url-sentiment-distribution.txt`
+   - `sentiment_timeline.png` → write URL to `/tmp/gh-aw/agent/url-sentiment-timeline.txt`
+   - `topic_frequencies.png` → write URL to `/tmp/gh-aw/agent/url-topic-frequencies.txt`
+   - `topics_wordcloud.png` → write URL to `/tmp/gh-aw/agent/url-topics-wordcloud.txt`
+   - `keyword_trends.png` → write URL to `/tmp/gh-aw/agent/url-keyword-trends.txt`
+
+   For example, after the `upload asset` tool returns `https://github.com/.../chart.png`, write it with:
+   ```bash
+   echo -n "https://github.com/.../chart.png" > /tmp/gh-aw/agent/url-sentiment-distribution.txt
+   ```
+
+   **Do NOT** store URLs in shell variables or use command substitution (`$(...)`) — this triggers the security harness.
 
 ### Phase 6: Create Analysis Discussion
+
+Build the discussion body by reading the URL files saved in Phase 5 using Python, then post a comprehensive discussion.
+
+**Before constructing the body**, use a Python script to read the uploaded chart URLs directly from the files (do not use shell variables or command substitution — read the files entirely within Python and treat missing files as empty strings):
+
+```python
+import os
+
+def read_url(path):
+    try:
+        with open(path) as f:
+            return f.read().strip()
+    except FileNotFoundError:
+        return ""
+
+sentiment_dist_url = read_url("/tmp/gh-aw/agent/url-sentiment-distribution.txt")
+sentiment_time_url = read_url("/tmp/gh-aw/agent/url-sentiment-timeline.txt")
+topic_freq_url     = read_url("/tmp/gh-aw/agent/url-topic-frequencies.txt")
+topics_cloud_url   = read_url("/tmp/gh-aw/agent/url-topics-wordcloud.txt")
+keyword_trends_url = read_url("/tmp/gh-aw/agent/url-keyword-trends.txt")
+```
+
+Use this same Python script to write the fully-substituted discussion body to `/tmp/gh-aw/agent/discussion_body.md`, inserting the literal URL strings directly. Then pass the body to the `create_discussion` safe-output tool.
 
 Post a comprehensive discussion with the following structure:
 
 **Title**: `Copilot PR Conversation NLP Analysis - [DATE]`
 
-**Content Template**:
-````markdown
-# 🤖 Copilot PR Conversation NLP Analysis - [DATE]
+Use h3 (`###`) or lower for all headers in the discussion body. Never use h1 (`#`) or h2 (`##`) — these are reserved for the GitHub Discussion title rendered by the platform.
 
-## Executive Summary
+**Content Template** (substitute `[SENTIMENT_DIST_URL]`, `[SENTIMENT_TIME_URL]`, `[TOPIC_FREQ_URL]`, `[TOPICS_CLOUD_URL]`, and `[KEYWORD_TRENDS_URL]` with the literal URL strings read by Python from the files above):
+````markdown
+### 🤖 Copilot PR Conversation NLP Analysis - [DATE]
+
+### Executive Summary
 
 **Analysis Period**: Last 24 hours (merged PRs only)  
 **Repository**: ${{ github.repository }}  
@@ -225,10 +280,10 @@ Post a comprehensive discussion with the following structure:
 **Total Messages**: [count] comments, [count] reviews, [count] review comments  
 **Average Sentiment**: [polarity score] ([positive/neutral/negative])
 
-## Sentiment Analysis
+### Sentiment Analysis
 
 ### Overall Sentiment Distribution
-![Sentiment Distribution](URL_FROM_UPLOAD_ASSET_sentiment_distribution)
+![Sentiment Distribution]([SENTIMENT_DIST_URL])
 
 **Key Findings**:
 - **Positive messages**: [count] ([percentage]%)
@@ -237,16 +292,16 @@ Post a comprehensive discussion with the following structure:
 - **Average polarity**: [score] on scale of -1 (very negative) to +1 (very positive)
 
 ### Sentiment Over Conversation Timeline
-![Sentiment Timeline](URL_FROM_UPLOAD_ASSET_sentiment_timeline)
+![Sentiment Timeline]([SENTIMENT_TIME_URL])
 
 **Observations**:
 - [e.g., "Conversations typically start neutral and become more positive as issues are resolved"]
 - [e.g., "PR #123 showed unusual negative sentiment spike mid-conversation"]
 
-## Topic Analysis
+### Topic Analysis
 
 ### Identified Discussion Topics
-![Topic Frequencies](URL_FROM_UPLOAD_ASSET_topic_frequencies)
+![Topic Frequencies]([TOPIC_FREQ_URL])
 
 **Major Topics Detected**:
 1. **[Topic 1 Name]** ([count] messages, [percentage]%): [brief description]
@@ -255,19 +310,19 @@ Post a comprehensive discussion with the following structure:
 4. **[Topic 4 Name]** ([count] messages, [percentage]%): [brief description]
 
 ### Topic Word Cloud
-![Topics Word Cloud](URL_FROM_UPLOAD_ASSET_topics_wordcloud)
+![Topics Word Cloud]([TOPICS_CLOUD_URL])
 
-## Keyword Trends
+### Keyword Trends
 
 ### Most Common Keywords and Phrases
-![Keyword Trends](URL_FROM_UPLOAD_ASSET_keyword_trends)
+![Keyword Trends]([KEYWORD_TRENDS_URL])
 
 **Top Recurring Terms**:
 - **Technical**: [list top 5 technical terms]
 - **Action-oriented**: [list top 5 action verbs/phrases]
 - **Feedback**: [list top 5 feedback-related terms]
 
-## Conversation Patterns
+### Conversation Patterns
 
 ### User ↔ Copilot Exchange Analysis
 
@@ -281,7 +336,7 @@ Post a comprehensive discussion with the following structure:
 - PRs merged without discussion: [count]
 - Average response time: [if timestamps available]
 
-## Insights and Trends
+### Insights and Trends
 
 ### 🔍 Key Observations
 
@@ -297,7 +352,7 @@ Post a comprehensive discussion with the following structure:
 - **Concerning Pattern**: [e.g., "PRs with >5 review cycles show declining sentiment"]
 - **Emerging Theme**: [e.g., "Increased focus on documentation quality this period"]
 
-## Sentiment by Message Type
+### Sentiment by Message Type
 
 | Message Type | Avg Sentiment | Count | Percentage |
 |--------------|---------------|-------|------------|
@@ -305,7 +360,7 @@ Post a comprehensive discussion with the following structure:
 | Reviews | [score] | [count] | [%] |
 | Review Comments | [score] | [count] | [%] |
 
-## PR Highlights
+### PR Highlights
 
 ### Most Positive PR 😊
 **PR #[number]**: [title]  
@@ -322,7 +377,8 @@ Post a comprehensive discussion with the following structure:
 **Topics**: [list of topics]  
 **Summary**: [brief summary]
 
-## Historical Context
+<details>
+<summary><b>Historical Context</b></summary>
 
 [If cache memory has historical data, compare to previous periods]
 
@@ -334,7 +390,9 @@ Post a comprehensive discussion with the following structure:
 
 **7-Day Trend**: [e.g., "Sentiment trending upward, +0.15 increase"]
 
-## Recommendations
+</details>
+
+### Recommendations
 
 Based on NLP analysis:
 
@@ -344,7 +402,8 @@ Based on NLP analysis:
 
 3. **✨ Best Practices**: [e.g., "Quick initial acknowledgment (within 1 hour) associated with smoother conversations"]
 
-## Methodology
+<details>
+<summary><b>Methodology</b></summary>
 
 **NLP Techniques Applied**:
 - Sentiment Analysis: TextBlob/VADER
@@ -366,7 +425,9 @@ Based on NLP analysis:
 - Pandas/NumPy: Data processing
 - Matplotlib/Seaborn: Charting
 
-## Workflow Details
+</details>
+
+### Workflow Details
 
 - **Repository**: ${{ github.repository }}
 - **Run ID**: ${{ github.run_id }}
@@ -475,8 +536,4 @@ Store reusable components and historical data:
 
 **Remember**: Focus on identifying actionable patterns in Copilot PR conversations that can inform prompt improvements, development practices, and collaboration quality.
 
-**Important**: If no action is needed after completing your analysis, you **MUST** call the `noop` safe-output tool with a brief explanation. Failing to call any safe-output tool is the most common cause of safe-output workflow failures.
-
-```json
-{"noop": {"message": "No action needed: [brief explanation of what was analyzed and why]"}}
-```
+{{#runtime-import shared/noop-reminder.md}}

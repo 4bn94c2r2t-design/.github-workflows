@@ -41,6 +41,9 @@ run-*/
 ehthumbs.db
 Thumbs.db
 
+# Snapshot files
+__snapshots__/
+
 # PNG files (except docs/public/ and subfolders)
 *.png
 !docs/public/**/*.png
@@ -168,6 +171,8 @@ test-inline-*.lock.yml
 *.zip
 # Temporary downloaded logs
 *.txt
+!docs/public/robots.txt
+!docs/public/.well-known/ai.txt
 conclusion/
 detection/
 
@@ -179,3 +184,6 @@ test-script-mode.lock.yml
 .github/workflows/test-metrics-patterns.lock.yml
 .github/workflows/test-*.md
 .github/workflows/test-*.lock.yml
+# Exception: test-quality-sentinel is a production workflow, not a test artifact
+!.github/workflows/test-quality-sentinel.md
+!.github/workflows/test-quality-sentinel.lock.yml

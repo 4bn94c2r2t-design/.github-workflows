@@ -1,8 +1,13 @@
 ---
+private: true
+emoji: "🧪"
 name: Smoke Multi PR
 description: Test creating multiple pull requests in a single workflow run
 on:
-  schedule: every 24h
+  slash_command:
+    name: smoke-multi-pr
+    strategy: centralized
+    events: [issues, issue_comment, pull_request, pull_request_comment]
   workflow_dispatch:
   pull_request:
     types: [labeled]
@@ -19,6 +24,7 @@ network:
     - defaults
     - node
 tools:
+  cli-proxy: true
   edit:
   bash:
     - "date"
@@ -37,13 +43,15 @@ safe-outputs:
     max: 1
   messages:
     append-only-comments: true
-    footer: "> 🧪 *Multi PR smoke test by [{workflow_name}]({run_url})*{effective_tokens_suffix}{history_link}"
+    footer: "> 🧪 *Multi PR smoke test by [{workflow_name}]({run_url})*{ai_credits_suffix}{history_link}"
     run-started: "🧪 [{workflow_name}]({run_url}) is now testing multiple PR creation..."
     run-success: "✅ [{workflow_name}]({run_url}) successfully created multiple PRs."
     run-failure: "❌ [{workflow_name}]({run_url}) failed to create multiple PRs. Check the logs."
 timeout-minutes: 10
 imports:
-  - shared/observability-otlp.md
+  - shared/otlp.md
+features:
+  gh-aw-detection: true
 ---
 
 # Smoke Test: Multiple Pull Request Creation
@@ -90,8 +98,4 @@ Both PRs must be created successfully. After creating both PRs, add a comment to
 - Confirmation that multi-PR creation is working
 - Confirmation that CRLF line endings were handled correctly (PR 2)
 
-**Important**: If no action is needed after completing your analysis, you **MUST** call the `noop` safe-output tool with a brief explanation. Failing to call any safe-output tool is the most common cause of safe-output workflow failures.
-
-```json
-{"noop": {"message": "No action needed: [brief explanation of what was analyzed and why]"}}
-```
+{{#runtime-import shared/noop-reminder.md}}

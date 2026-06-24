@@ -3,10 +3,13 @@ package cli
 import (
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+
+	"github.com/github/gh-aw/pkg/constants"
 
 	"github.com/github/gh-aw/pkg/console"
 	"github.com/github/gh-aw/pkg/fileutil"
@@ -17,8 +20,8 @@ import (
 var gitLog = logger.New("cli:git")
 
 func isGitRepo() bool {
-	cmd := exec.Command("git", "rev-parse", "--git-dir")
-	return cmd.Run() == nil
+	_, err := gitutil.FindGitRoot()
+	return err == nil
 }
 
 // findGitRootForPath finds the root directory of the git repository containing the specified path
@@ -40,20 +43,19 @@ func findGitRootForPath(path string) (string, error) {
 	// Use the directory containing the file
 	dir := filepath.Dir(absPath)
 
-	// Run git command in the file's directory
-	cmd := exec.Command("git", "-C", dir, "rev-parse", "--show-toplevel")
-	output, err := cmd.Output()
+	// Find git root using filesystem traversal from the file's directory
+	gitRoot, err := gitutil.FindGitRootFrom(dir)
 	if err != nil {
 		return "", fmt.Errorf("failed to get repository root for path %s: %w", path, err)
 	}
-	gitRoot := strings.TrimSpace(string(output))
 	gitLog.Printf("Found git root for path: %s", gitRoot)
 	return gitRoot, nil
 }
 
 // parseGitHubRepoSlugFromURL extracts owner/repo from a GitHub URL
-// Supports both HTTPS (https://github.com/owner/repo) and SSH (git@github.com:owner/repo) formats
-// Also supports GitHub Enterprise URLs
+// Supports HTTPS (https://github.com/owner/repo), SCP-style SSH (git@github.com:owner/repo),
+// and SSH URL scheme (ssh://git@github.com/owner/repo) formats.
+// Also supports GitHub Enterprise URLs.
 func parseGitHubRepoSlugFromURL(url string) string {
 	gitLog.Printf("Parsing GitHub repo slug from URL: %s", url)
 
@@ -70,12 +72,24 @@ func parseGitHubRepoSlugFromURL(url string) string {
 		return slug
 	}
 
-	// Handle SSH URLs: git@github.com:owner/repo or git@enterprise.github.com:owner/repo
+	// Handle SCP-style SSH URLs: git@github.com:owner/repo or git@enterprise.github.com:owner/repo
 	sshPrefix := "git@" + githubHostWithoutScheme + ":"
 	if after, ok := strings.CutPrefix(url, sshPrefix); ok {
 		slug := after
 		gitLog.Printf("Extracted slug from SSH URL: %s", slug)
 		return slug
+	}
+
+	// Handle SSH URL scheme: ssh://git@github.com/owner/repo or ssh://github.com/owner/repo
+	if after, ok := strings.CutPrefix(url, "ssh://"); ok {
+		// Strip optional user info (e.g. "git@")
+		if _, userStripped, hasAt := strings.Cut(after, "@"); hasAt {
+			after = userStripped
+		}
+		if slug, ok := strings.CutPrefix(after, githubHostWithoutScheme+"/"); ok {
+			gitLog.Printf("Extracted slug from SSH URL scheme: %s", slug)
+			return slug
+		}
 	}
 
 	gitLog.Print("Could not extract slug from URL")
@@ -86,11 +100,25 @@ func parseGitHubRepoSlugFromURL(url string) string {
 // Supports HTTPS (https://host[:port]/path), HTTP (http://host[:port]/path), and SSH (git@host[:port]:path or ssh://git@host[:port]/path) formats.
 // Returns the host portion as "host[:port]" when parsed, or "github.com" as the default if the URL cannot be parsed.
 func extractHostFromRemoteURL(remoteURL string) string {
-	// HTTPS / HTTP format: https://host/path or http://host/path
+	// HTTPS / HTTP format: https://[userinfo@]host/path or http://[userinfo@]host/path
+	// Use net/url.Parse to correctly handle all userinfo variants (user@, user:pass@,
+	// and passwords containing '@') and to extract the bare host without credentials.
 	for _, scheme := range []string{"https://", "http://"} {
-		if after, ok := strings.CutPrefix(remoteURL, scheme); ok {
+		if strings.HasPrefix(remoteURL, scheme) {
+			if u, err := url.Parse(remoteURL); err == nil && u.Host != "" {
+				return u.Host
+			}
+			// Fallback: strip scheme and any userinfo manually.
+			after := remoteURL[len(scheme):]
 			if host, _, found := strings.Cut(after, "/"); found {
+				// Strip optional userinfo (everything up to and including the last '@').
+				if idx := strings.LastIndex(host, "@"); idx >= 0 {
+					host = host[idx+1:]
+				}
 				return host
+			}
+			if idx := strings.LastIndex(after, "@"); idx >= 0 {
+				return after[idx+1:]
 			}
 			return after
 		}
@@ -204,10 +232,61 @@ func getRepositorySlugFromRemote() string {
 	return slug
 }
 
+// getRepositorySlugFromRemotePreferringUpstream extracts the repository slug (owner/repo)
+// from git remotes, preferring the 'upstream' remote when available.
+// This keeps schedule scattering stable for fork checkouts where origin points to the fork.
+func getRepositorySlugFromRemotePreferringUpstream() string {
+	return getRepositorySlugFromDirPreferringUpstream("")
+}
+
+// getRepositorySlugFromDirPreferringUpstream extracts the repository slug (owner/repo)
+// for a git working directory, preferring the 'upstream' remote when available.
+func getRepositorySlugFromDirPreferringUpstream(dir string) string {
+	gitArgs := func(args ...string) *exec.Cmd {
+		if dir != "" {
+			return exec.Command("git", append([]string{"-C", dir}, args...)...)
+		}
+		return exec.Command("git", args...)
+	}
+
+	if output, err := gitArgs("config", "--get", "remote.upstream.url").Output(); err == nil {
+		upstreamURL := strings.TrimSpace(string(output))
+		if upstreamURL != "" {
+			slug := parseGitHubRepoSlugFromURL(upstreamURL)
+			if slug != "" {
+				gitLog.Printf("Repository slug from upstream remote: %s", slug)
+				return slug
+			}
+			gitLog.Printf("Unable to parse repository slug from upstream remote URL %q; falling back", upstreamURL)
+		}
+	}
+
+	remoteURL, _, err := resolveRemoteURL(dir)
+	if err != nil {
+		if dir == "" {
+			gitLog.Printf("Failed to resolve remote URL: %v", err)
+		} else {
+			gitLog.Printf("Failed to resolve remote URL for path: %v", err)
+		}
+		return ""
+	}
+
+	slug := parseGitHubRepoSlugFromURL(remoteURL)
+	if slug != "" {
+		if dir == "" {
+			gitLog.Printf("Repository slug: %s", slug)
+		} else {
+			gitLog.Printf("Repository slug for path: %s", slug)
+		}
+	}
+
+	return slug
+}
+
 // getRepositorySlugFromRemoteForPath extracts the repository slug (owner/repo) from the git remote URL
 // of the repository containing the specified file path.
-// It prefers the 'origin' remote for backward compatibility. If 'origin' is not
-// configured but exactly one other remote exists, that remote is used instead.
+// It prefers the 'upstream' remote when available, and otherwise follows standard
+// remote resolution (origin first, then single-remote fallback).
 func getRepositorySlugFromRemoteForPath(path string) string {
 	gitLog.Printf("Getting repository slug for path: %s", path)
 
@@ -228,31 +307,20 @@ func getRepositorySlugFromRemoteForPath(path string) string {
 	// Use the directory containing the file
 	dir := filepath.Dir(absPath)
 
-	remoteURL, _, err := resolveRemoteURL(dir)
-	if err != nil {
-		gitLog.Printf("Failed to resolve remote URL for path: %v", err)
-		return ""
-	}
-
-	slug := parseGitHubRepoSlugFromURL(remoteURL)
-	if slug != "" {
-		gitLog.Printf("Repository slug for path: %s", slug)
-	}
-
-	return slug
+	return getRepositorySlugFromDirPreferringUpstream(dir)
 }
 
 func stageWorkflowChanges() {
 	// Find git root and add .github/workflows relative to it
 	if gitRoot, err := gitutil.FindGitRoot(); err == nil {
-		workflowsPath := filepath.Join(gitRoot, ".github/workflows/")
+		workflowsPath := filepath.Join(gitRoot, constants.WorkflowsDirSlash)
 		_ = exec.Command("git", "-C", gitRoot, "add", workflowsPath).Run()
 
 		// Also stage .gitattributes if it was modified
 		_ = stageGitAttributesIfChanged()
 	} else {
 		// Fallback to relative path if git root can't be found
-		_ = exec.Command("git", "add", ".github/workflows/").Run()
+		_ = exec.Command("git", "add", constants.WorkflowsDirSlash).Run()
 		_ = exec.Command("git", "add", ".gitattributes").Run()
 	}
 }
@@ -267,7 +335,7 @@ func ensureGitAttributes() (bool, error) {
 	}
 
 	gitAttributesPath := filepath.Join(gitRoot, ".gitattributes")
-	lockYmlEntry := ".github/workflows/*.lock.yml linguist-generated=true merge=ours"
+	lockYmlEntry := constants.WorkflowsLockYmlGitAttributesEntry
 	requiredEntries := []string{lockYmlEntry}
 
 	// Read existing .gitattributes file if it exists
@@ -289,7 +357,7 @@ func ensureGitAttributes() (bool, error) {
 				break
 			}
 			// Check for old format entries that need updating
-			if strings.HasPrefix(trimmedLine, ".github/workflows/*.lock.yml") && required == lockYmlEntry {
+			if strings.HasPrefix(trimmedLine, constants.WorkflowsLockYmlGlob) && required == lockYmlEntry {
 				gitLog.Print("Updating old .gitattributes entry format")
 				lines[i] = lockYmlEntry
 				found = true
@@ -315,7 +383,7 @@ func ensureGitAttributes() (bool, error) {
 
 	// Write back to file with owner-only read/write permissions (0600) for security best practices
 	content := strings.Join(lines, "\n")
-	if err := os.WriteFile(gitAttributesPath, []byte(content), 0600); err != nil {
+	if err := os.WriteFile(gitAttributesPath, []byte(content), constants.FilePermSensitive); err != nil {
 		gitLog.Printf("Failed to write .gitattributes: %v", err)
 		return false, fmt.Errorf("failed to write .gitattributes: %w", err)
 	}
@@ -342,20 +410,19 @@ func ensureLogsGitignore() error {
 		return err // Not in a git repository, skip
 	}
 
-	logsDir := filepath.Join(gitRoot, ".github", "aw", "logs")
-	gitignorePath := filepath.Join(logsDir, ".gitignore")
+	gitignorePath := filepath.Join(gitRoot, ".github", "aw", "logs", ".gitignore")
 
 	// Check if .gitignore already exists
 	if _, err := os.Stat(gitignorePath); err == nil {
-		gitLog.Print(".github/aw/logs/.gitignore already exists")
+		gitLog.Print(".github/aw/logs/.gitignore already exists") //nolint:hardcodedfilepath
 		return nil
 	}
 
 	gitLog.Print("Creating .github/aw/logs directory and .gitignore")
 	// Create the logs directory if it doesn't exist
-	if err := os.MkdirAll(logsDir, 0755); err != nil {
-		gitLog.Printf("Failed to create logs directory: %v", err)
-		return fmt.Errorf("failed to create .github/aw/logs directory: %w", err)
+	if err := fileutil.EnsureParentDir(gitignorePath, constants.DirPermPublic); err != nil {
+		gitLog.Printf("Failed to ensure .github/aw/logs/.gitignore parent directory: %v", err)
+		return fmt.Errorf("failed to create parent directory for .github/aw/logs/.gitignore: %w", err)
 	}
 
 	// Write the .gitignore file with owner-only read/write permissions (0600) for security best practices
@@ -365,7 +432,7 @@ func ensureLogsGitignore() error {
 # But keep the .gitignore file itself
 !.gitignore
 `
-	if err := os.WriteFile(gitignorePath, []byte(gitignoreContent), 0600); err != nil {
+	if err := os.WriteFile(gitignorePath, []byte(gitignoreContent), constants.FilePermSensitive); err != nil {
 		gitLog.Printf("Failed to write .gitignore: %v", err)
 		return fmt.Errorf("failed to write .github/aw/logs/.gitignore: %w", err)
 	}

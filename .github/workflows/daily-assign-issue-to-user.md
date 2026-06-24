@@ -1,26 +1,34 @@
 ---
+private: true
+emoji: "🔧"
 timeout-minutes: 10
 strict: true
 on:
   schedule: daily
   workflow_dispatch:
+max-daily-ai-credits: 10000
 permissions:
   issues: read
   pull-requests: read
   contents: read
-engine: copilot
+  copilot-requests: write
+engine:
+  id: copilot
+  copilot-sdk: true
 tools:
+  cli-proxy: true
   github:
+    mode: gh-proxy
     toolsets: [issues, pull_requests, repos]
 safe-outputs:
   assign-to-user:
     target: "*"
   add-comment:
     target: "*"
-features:
-  copilot-requests: true
 imports:
-  - shared/observability-otlp.md
+  - shared/otlp.md
+features:
+  gh-aw-detection: true
 ---
 
 {{#runtime-import? .github/shared-instructions.md}}
@@ -44,8 +52,4 @@ If you find a match:
 
 If no unassigned issue exists, exit successfully without taking action.
 
-**Important**: If no action is needed after completing your analysis, you **MUST** call the `noop` safe-output tool with a brief explanation. Failing to call any safe-output tool is the most common cause of safe-output workflow failures.
-
-```json
-{"noop": {"message": "No action needed: [brief explanation of what was analyzed and why]"}}
-```
+{{#runtime-import shared/noop-reminder.md}}

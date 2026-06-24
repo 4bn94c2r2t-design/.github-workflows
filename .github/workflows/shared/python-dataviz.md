@@ -10,8 +10,8 @@
 # - Python environment setup with directory structure
 # - Scientific library installation (NumPy, Pandas, Matplotlib, Seaborn, SciPy)
 # - Automatic artifact upload for charts and source files
-# - Asset upload capability via safe-outputs (upload-assets)
-# - Instructions on data visualization best practices including asset uploads
+# - Upload asset capability via safe-outputs (upload-asset)
+# - Instructions on data visualization best practices including artifact uploads
 #
 # Note: This configuration ensures data separation by enforcing external data storage.
 
@@ -27,6 +27,8 @@ network:
 
 safe-outputs:
   upload-asset:
+    max: 5
+    allowed-exts: [.png, .jpg, .jpeg, .svg]
 
 steps:
   - name: Setup Python environment
@@ -46,33 +48,24 @@ steps:
   - name: Install Python scientific libraries
     run: |
       # Create a virtual environment for proper package isolation (avoids --break-system-packages)
-      if [ ! -d /tmp/gh-aw/venv ]; then
-        python3 -m venv /tmp/gh-aw/venv
+      if [ ! -d /tmp/gh-aw/agent/venv ]; then
+        python3 -m venv /tmp/gh-aw/agent/venv
       fi
-      echo "/tmp/gh-aw/venv/bin" >> "$GITHUB_PATH"
-      /tmp/gh-aw/venv/bin/pip install --quiet numpy pandas matplotlib seaborn scipy
+      echo "/tmp/gh-aw/agent/venv/bin" >> "$GITHUB_PATH"
+      /tmp/gh-aw/agent/venv/bin/pip install --quiet numpy pandas matplotlib seaborn scipy
       
       # Verify installations
-      /tmp/gh-aw/venv/bin/python3 -c "import numpy; print(f'NumPy {numpy.__version__} installed')"
-      /tmp/gh-aw/venv/bin/python3 -c "import pandas; print(f'Pandas {pandas.__version__} installed')"
-      /tmp/gh-aw/venv/bin/python3 -c "import matplotlib; print(f'Matplotlib {matplotlib.__version__} installed')"
-      /tmp/gh-aw/venv/bin/python3 -c "import seaborn; print(f'Seaborn {seaborn.__version__} installed')"
-      /tmp/gh-aw/venv/bin/python3 -c "import scipy; print(f'SciPy {scipy.__version__} installed')"
+      /tmp/gh-aw/agent/venv/bin/python3 -c "import numpy; print(f'NumPy {numpy.__version__} installed')"
+      /tmp/gh-aw/agent/venv/bin/python3 -c "import pandas; print(f'Pandas {pandas.__version__} installed')"
+      /tmp/gh-aw/agent/venv/bin/python3 -c "import matplotlib; print(f'Matplotlib {matplotlib.__version__} installed')"
+      /tmp/gh-aw/agent/venv/bin/python3 -c "import seaborn; print(f'Seaborn {seaborn.__version__} installed')"
+      /tmp/gh-aw/agent/venv/bin/python3 -c "import scipy; print(f'SciPy {scipy.__version__} installed')"
       
       echo "All scientific libraries installed successfully"
 
-  - name: Upload charts
-    if: always()
-    uses: actions/upload-artifact@v7
-    with:
-      name: data-charts
-      path: /tmp/gh-aw/python/charts/*.png
-      if-no-files-found: warn
-      retention-days: 30
-
   - name: Upload source files and data
     if: always()
-    uses: actions/upload-artifact@v7
+    uses: actions/upload-artifact@v7.0.1
     with:
       name: python-source-and-data
       path: |
@@ -162,31 +155,45 @@ plt.savefig('/tmp/gh-aw/python/charts/chart.png',
 - **Grid**: Enable grid lines for easier reading
 - **Colors**: Use colorblind-friendly palettes (seaborn defaults are good)
 
+> **Pattern**: load data from `/tmp/gh-aw/python/data/`, plot with `fig, ax = plt.subplots(figsize=(10,6), dpi=300)`, save to `/tmp/gh-aw/python/charts/`, upload via `upload_asset`.
+
 ## Including Images in Reports
 
-When creating reports (issues, discussions, etc.), use the `upload asset` tool to make images URL-addressable and include them in markdown:
+Use this approach to include chart images in reports (issues, discussions, step summaries):
 
-### Step 1: Generate and Upload Chart
+### Upload Asset (Recommended)
+
+Use the `upload_asset` safe output tool to upload individual chart images. The tool returns a persistent asset URL that can be embedded directly in markdown.
+
+#### Step 1: Generate Chart
 ```python
 # Generate your chart
 plt.savefig('/tmp/gh-aw/python/charts/my_chart.png', dpi=300, bbox_inches='tight')
 ```
 
-### Step 2: Upload as Asset
-Use the `upload asset` tool to upload the chart file. The tool will return a GitHub raw content URL.
+#### Step 2: Upload as Asset
+Use the `upload_asset` tool to upload the chart file and get an embeddable asset URL:
 
-### Step 3: Include in Markdown Report
-When creating your discussion or issue, include the image using markdown:
+```json
+{ "type": "upload_asset", "path": "/tmp/gh-aw/python/charts/my_chart.png" }
+```
+
+The tool returns a URL to the uploaded asset.
+
+#### Step 3: Render in Markdown
+Use the asset URL in markdown to render the image inline:
 
 ```markdown
 ## Visualization Results
 
-![Chart Description](https://raw.githubusercontent.com/owner/repo/assets/workflow-name/my_chart.png)
+![Chart Description](ASSET_URL_FROM_UPLOAD)
 
 The chart above shows...
 ```
 
-**Important**: Assets are published to an orphaned git branch and become URL-addressable after workflow completion.
+The asset URL points to the published asset file in the configured assets branch.
+
+> **Note**: Asset URLs are persistent and suitable for embedding in issues, pull requests, and discussions.
 
 ## Cache Memory Integration
 
@@ -213,47 +220,6 @@ cp /tmp/gh-aw/python/data_loader.py /tmp/gh-aw/cache-memory/
 echo "Saved data_loader.py to cache for future runs"
 ```
 
-## Complete Example Workflow
-
-```python
-#!/usr/bin/env python3
-"""
-Example data visualization script
-Generates a bar chart from external data
-"""
-import pandas as pd
-import matplotlib.pyplot as plt
-import seaborn as sns
-
-# Set style
-sns.set_style("whitegrid")
-sns.set_palette("husl")
-
-# Load data from external file (NEVER inline)
-data = pd.read_csv('/tmp/gh-aw/python/data/data.csv')
-
-# Process data
-summary = data.groupby('category')['value'].sum()
-
-# Create chart
-fig, ax = plt.subplots(figsize=(10, 6), dpi=300)
-summary.plot(kind='bar', ax=ax)
-
-# Customize
-ax.set_title('Data Summary by Category', fontsize=16, fontweight='bold')
-ax.set_xlabel('Category', fontsize=12)
-ax.set_ylabel('Value', fontsize=12)
-ax.grid(True, alpha=0.3)
-
-# Save chart
-plt.savefig('/tmp/gh-aw/python/charts/chart.png',
-            dpi=300,
-            bbox_inches='tight',
-            facecolor='white')
-
-print("Chart saved to /tmp/gh-aw/python/charts/chart.png")
-```
-
 ## Error Handling
 
 **Check File Existence:**
@@ -274,32 +240,23 @@ if missing:
     raise ValueError(f"Missing columns: {missing}")
 ```
 
-## Artifact Upload
+## Asset Upload
 
-Charts and source files are automatically uploaded as artifacts:
+Chart images are uploaded individually via the `upload_asset` safe-output tool. Each image gets a persistent URL for inline rendering.
 
-**Charts Artifact:**
-- Name: `data-charts`
-- Contents: PNG files from `/tmp/gh-aw/python/charts/`
-- Retention: 30 days
+**Chart Image Upload:**
+- Tool: `upload_asset` (safe-output)
+- Config: up to 5 uploads per run with image-only extensions
+- Allowed: PNG, JPG, JPEG, SVG files
+- Persistence: stored as persistent assets (not 30-day artifacts)
+- Returns: persistent asset URL with direct link
 
 **Source and Data Artifact:**
 - Name: `python-source-and-data`
 - Contents: Python scripts and data files
 - Retention: 30 days
 
-Both artifacts are uploaded with `if: always()` condition, ensuring they're available even if the workflow fails.
-
-## Tips for Success
-
-1. **Always Separate Data**: Store data in files, never inline in code
-2. **Use Cache Memory**: Store reusable helpers for faster execution
-3. **High Quality Charts**: Use DPI 300+ and proper sizing
-4. **Clear Documentation**: Add docstrings and comments
-5. **Error Handling**: Validate data and check file existence
-6. **Type Hints**: Use type annotations for better code quality
-7. **Seaborn Defaults**: Leverage seaborn for better aesthetics
-8. **Reproducibility**: Set random seeds when needed
+Source and data files are uploaded with `if: always()` condition, ensuring they're available even if the workflow fails.
 
 ## Common Data Sources
 

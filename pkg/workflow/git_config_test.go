@@ -46,7 +46,7 @@ This is a test workflow to verify git configuration is included.
 	}
 
 	// Generate YAML content
-	lockContent, err := compiler.generateYAML(workflowData, testFile)
+	lockContent, _, _, err := compiler.generateYAML(workflowData, testFile)
 	if err != nil {
 		t.Fatalf("Failed to generate YAML: %v", err)
 	}
@@ -56,21 +56,9 @@ This is a test workflow to verify git configuration is included.
 		t.Error("Expected 'Configure Git credentials' step to be present in compiled workflow")
 	}
 
-	// Verify the git config commands are present
-	if !strings.Contains(lockContent, "git config --global user.email") {
-		t.Error("Expected git config email command to be present")
-	}
-
-	if !strings.Contains(lockContent, "git config --global user.name") {
-		t.Error("Expected git config name command to be present")
-	}
-
-	if !strings.Contains(lockContent, "git config --global am.keepcr true") {
-		t.Error("Expected git config am.keepcr command to be present")
-	}
-
-	if !strings.Contains(lockContent, "github-actions[bot]@users.noreply.github.com") {
-		t.Error("Expected github-actions bot email to be present")
+	// Verify the step calls the git credentials shell script
+	if !strings.Contains(lockContent, "configure_git_credentials.sh") {
+		t.Error("Expected configure_git_credentials.sh to be called in compiled workflow")
 	}
 }
 
@@ -80,24 +68,18 @@ func TestGitConfigurationStepsHelper(t *testing.T) {
 
 	steps := compiler.generateGitConfigurationSteps()
 
-	// Verify we get expected number of lines (12 lines with env block)
-	if len(steps) != 12 {
-		t.Errorf("Expected 12 lines in git configuration steps, got %d", len(steps))
+	// Verify we get expected number of lines (6 lines: name, env, GITHUB_REPOSITORY, GITHUB_SERVER_URL, GITHUB_TOKEN, run)
+	if len(steps) != 6 {
+		t.Errorf("Expected 6 lines in git configuration steps, got %d", len(steps))
 	}
 
 	// Verify the content of the steps
 	expectedContents := []string{
 		"Configure Git credentials",
 		"env:",
-		"REPO_NAME:",
-		"run: |",
-		"git config --global user.email",
-		"git config --global user.name",
-		"git config --global am.keepcr true",
-		"git remote set-url origin",
-		"x-access-token",
-		"${REPO_NAME}.git",
-		"Git configured with standard GitHub Actions identity",
+		"GITHUB_REPOSITORY:",
+		"GITHUB_TOKEN:",
+		"configure_git_credentials.sh",
 	}
 
 	fullContent := strings.Join(steps, "")
@@ -147,14 +129,14 @@ This is a test workflow to verify git credentials cleaner is included.
 	}
 
 	// Generate YAML content
-	lockContent, err := compiler.generateYAML(workflowData, testFile)
+	lockContent, _, _, err := compiler.generateYAML(workflowData, testFile)
 	if err != nil {
 		t.Fatalf("Failed to generate YAML: %v", err)
 	}
 
-	// Verify git credentials cleaner step is present
-	if !strings.Contains(lockContent, "Clean git credentials") {
-		t.Error("Expected 'Clean git credentials' step to be present in compiled workflow")
+	// Verify credentials cleaner step is present
+	if !strings.Contains(lockContent, "Clean credentials") {
+		t.Error("Expected 'Clean credentials' step to be present in compiled workflow")
 	}
 
 	// Verify the cleaner script is called
@@ -164,7 +146,7 @@ This is a test workflow to verify git credentials cleaner is included.
 
 	// Verify the cleaner step comes before the agent execution
 	// Find the positions of both steps
-	cleanerPos := strings.Index(lockContent, "Clean git credentials")
+	cleanerPos := strings.Index(lockContent, "Clean credentials")
 	// The agent execution step is named "Execute GitHub Copilot CLI" (for Copilot engine)
 	// or similar names for other engines
 	agentPos := strings.Index(lockContent, "Execute GitHub Copilot CLI")
@@ -174,7 +156,7 @@ This is a test workflow to verify git credentials cleaner is included.
 	}
 
 	if cleanerPos == -1 {
-		t.Fatal("Could not find 'Clean git credentials' step in compiled workflow")
+		t.Fatal("Could not find 'Clean credentials' step in compiled workflow")
 	}
 
 	if agentPos == -1 {
@@ -183,40 +165,57 @@ This is a test workflow to verify git credentials cleaner is included.
 
 	// Verify cleaner comes before agent execution
 	if cleanerPos >= agentPos {
-		t.Error("Expected 'Clean git credentials' step to come before agent execution step")
+		t.Error("Expected 'Clean credentials' step to come before agent execution step")
 	}
 }
 
-// TestGitCredentialsCleanerStepsHelper tests the generateGitCredentialsCleanerStep helper directly
-func TestGitCredentialsCleanerStepsHelper(t *testing.T) {
+// TestCredentialsCleanerStepsHelper tests the generateCredentialsCleanerStep helper directly
+func TestCredentialsCleanerStepsHelper(t *testing.T) {
 	compiler := NewCompiler()
 
-	steps := compiler.generateGitCredentialsCleanerStep()
+	t.Run("no known actions - only git credentials script", func(t *testing.T) {
+		steps := compiler.generateCredentialsCleanerStep(nil)
 
-	// Verify we get expected number of lines (3 lines: name, continue-on-error, and run)
-	if len(steps) != 3 {
-		t.Errorf("Expected 3 lines in git credentials cleaner steps, got %d", len(steps))
-	}
+		fullContent := strings.Join(steps, "")
 
-	// Verify the content of the steps
-	expectedContents := []string{
-		"Clean git credentials",
-		"continue-on-error: true",
-		"run: bash ${RUNNER_TEMP}/gh-aw/actions/clean_git_credentials.sh",
-	}
-
-	fullContent := strings.Join(steps, "")
-
-	for _, expected := range expectedContents {
-		if !strings.Contains(fullContent, expected) {
-			t.Errorf("Expected git credentials cleaner steps to contain '%s'", expected)
+		expectedContents := []string{
+			"Clean credentials",
+			"continue-on-error: true",
+			"run: bash \"${RUNNER_TEMP}/gh-aw/actions/clean_git_credentials.sh\"",
 		}
-	}
+		for _, expected := range expectedContents {
+			if !strings.Contains(fullContent, expected) {
+				t.Errorf("Expected credentials cleaner steps to contain '%s'", expected)
+			}
+		}
+		if strings.Contains(fullContent, "clean_known_action_credentials.sh") {
+			t.Error("clean_known_action_credentials.sh must not appear when no known actions are detected")
+		}
 
-	// Verify proper indentation (should start with 6 spaces for job step level)
-	if !strings.HasPrefix(steps[0], "      - name:") {
-		t.Error("Expected first line to have proper indentation for job step (6 spaces)")
-	}
+		// Verify proper indentation (should start with 6 spaces for job step level)
+		if !strings.HasPrefix(steps[0], "      - name:") {
+			t.Error("Expected first line to have proper indentation for job step (6 spaces)")
+		}
+	})
+
+	t.Run("with known actions - both scripts in run block", func(t *testing.T) {
+		steps := compiler.generateCredentialsCleanerStep(map[string]struct{}{"GH_AW_CLEAN_AWS": {}})
+
+		fullContent := strings.Join(steps, "")
+
+		if !strings.Contains(fullContent, "Clean credentials") {
+			t.Error("Expected step name 'Clean credentials'")
+		}
+		if !strings.Contains(fullContent, `GH_AW_CLEAN_AWS: "true"`) {
+			t.Error("Expected GH_AW_CLEAN_AWS env var")
+		}
+		if !strings.Contains(fullContent, "clean_git_credentials.sh") {
+			t.Error("Expected clean_git_credentials.sh call")
+		}
+		if !strings.Contains(fullContent, "clean_known_action_credentials.sh") {
+			t.Error("Expected clean_known_action_credentials.sh call")
+		}
+	})
 }
 
 // TestGitConfigurationSkippedWhenCheckoutDisabled verifies that git credential steps
@@ -250,7 +249,7 @@ This workflow uses API tools only and does not need the repository to be checked
 		t.Fatalf("Failed to parse workflow file: %v", err)
 	}
 
-	lockContent, err := compiler.generateYAML(workflowData, testFile)
+	lockContent, _, _, err := compiler.generateYAML(workflowData, testFile)
 	if err != nil {
 		t.Fatalf("Failed to generate YAML: %v", err)
 	}
@@ -261,11 +260,11 @@ This workflow uses API tools only and does not need the repository to be checked
 		t.Error("'Configure Git credentials' step must NOT be present when checkout: false (no .git directory)")
 	}
 
-	// The "Clean git credentials" step should still be present (resilient, continue-on-error).
+	// The "Clean credentials" step should still be present (resilient, continue-on-error).
 	// Assert that the cleaner step block itself contains both the name and continue-on-error
 	// to avoid false positives from other steps that also use continue-on-error.
-	const cleanerStepBlock = "- name: Clean git credentials\n        continue-on-error: true\n        run: bash ${RUNNER_TEMP}/gh-aw/actions/clean_git_credentials.sh"
+	const cleanerStepBlock = "- name: Clean credentials\n        continue-on-error: true\n        run: bash \"${RUNNER_TEMP}/gh-aw/actions/clean_git_credentials.sh\""
 	if !strings.Contains(lockContent, cleanerStepBlock) {
-		t.Error("Expected 'Clean git credentials' step with 'continue-on-error: true' to be present when checkout: false")
+		t.Error("Expected 'Clean credentials' step with 'continue-on-error: true' to be present when checkout: false")
 	}
 }

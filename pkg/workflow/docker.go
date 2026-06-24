@@ -7,44 +7,60 @@ import (
 
 	"github.com/github/gh-aw/pkg/constants"
 	"github.com/github/gh-aw/pkg/logger"
+	"github.com/github/gh-aw/pkg/setutil"
 )
 
 var dockerLog = logger.New("workflow:docker")
 
-// collectDockerImages collects all Docker images used in MCP configurations
+// collectDockerImages collects all Docker images used in MCP configurations.
+// When workflowData.ActionCache contains container pins, the returned slice uses
+// the pinned references (image:tag@sha256:…) instead of the bare tags, ensuring
+// deterministic and supply-chain-safe image pulls.
 func collectDockerImages(tools map[string]any, workflowData *WorkflowData, actionMode ActionMode) []string {
 	var images []string
-	imageSet := make(map[string]bool) // Use a set to avoid duplicates
+	imageSet := make(map[string]struct{}) // Use a set to avoid duplicates
 
 	// Check for GitHub tool (uses Docker image)
-	if githubTool, hasGitHub := tools["github"]; hasGitHub {
-		githubType := getGitHubType(githubTool)
-		// Only add if using local (Docker) mode
-		if githubType == "local" {
-			githubDockerImageVersion := getGitHubDockerImageVersion(githubTool)
-			image := "ghcr.io/github/github-mcp-server:" + githubDockerImageVersion
-			if !imageSet[image] {
-				images = append(images, image)
-				imageSet[image] = true
+	if rawGithubTool, hasGitHub := tools["github"]; hasGitHub {
+		// Only proceed when the value is an actual config map; a boolean false
+		// means the tool is explicitly disabled.
+		if githubTool, ok := rawGithubTool.(map[string]any); ok {
+			githubType := getGitHubType(githubTool)
+			// Only add if using local (Docker) mode
+			if githubType == GitHubMCPModeLocal {
+				githubDockerImageVersion := getGitHubDockerImageVersion(githubTool)
+				image := "ghcr.io/github/github-mcp-server:" + githubDockerImageVersion
+				if !setutil.Contains(imageSet, image) {
+					images = append(images, image)
+					imageSet[image] = struct {
+					}{}
+				}
 			}
 		}
 	}
 
 	// Check for Playwright tool (uses Docker image - no version tag, only one image)
+	// Only in MCP mode; CLI mode installs @playwright/cli via npm instead.
 	if _, hasPlaywright := tools["playwright"]; hasPlaywright {
-		image := "mcr.microsoft.com/playwright/mcp"
-		if !imageSet[image] {
-			images = append(images, image)
-			imageSet[image] = true
+		if !isPlaywrightCLIMode(tools) {
+			image := "mcr.microsoft.com/playwright/mcp"
+			if !setutil.Contains(imageSet, image) {
+				images = append(images, image)
+				imageSet[image] = struct {
+				}{}
+			}
 		}
 	}
 
-	// Check for safe-outputs MCP server (uses node:lts-alpine container)
-	if workflowData != nil && workflowData.SafeOutputs != nil && HasSafeOutputsEnabled(workflowData.SafeOutputs) {
-		image := constants.DefaultNodeAlpineLTSImage
-		if !imageSet[image] {
+	// Check for safe-outputs MCP server.
+	// Safe outputs run in the published gh-aw node container and must be part of
+	// the default predownload set and lock-file manifest whenever enabled.
+	if workflowData != nil && HasSafeOutputsEnabled(workflowData.SafeOutputs) {
+		image := constants.DefaultGhAwNodeImage
+		if !setutil.Contains(imageSet, image) {
 			images = append(images, image)
-			imageSet[image] = true
+			imageSet[image] = struct {
+			}{}
 			dockerLog.Printf("Added safe-outputs MCP server container: %s", image)
 		}
 	}
@@ -56,9 +72,10 @@ func collectDockerImages(tools map[string]any, workflowData *WorkflowData, actio
 		if !actionMode.IsDev() {
 			// Release/script mode: Use alpine:latest (needs to be pulled)
 			image := constants.DefaultAlpineImage
-			if !imageSet[image] {
+			if !setutil.Contains(imageSet, image) {
 				images = append(images, image)
-				imageSet[image] = true
+				imageSet[image] = struct {
+				}{}
 				dockerLog.Printf("Added agentic-workflows MCP server container: %s", image)
 			}
 		}
@@ -74,17 +91,19 @@ func collectDockerImages(tools map[string]any, workflowData *WorkflowData, actio
 
 		// Add squid (proxy) container
 		squidImage := constants.DefaultFirewallRegistry + "/squid:" + awfImageTag
-		if !imageSet[squidImage] {
+		if !setutil.Contains(imageSet, squidImage) {
 			images = append(images, squidImage)
-			imageSet[squidImage] = true
+			imageSet[squidImage] = struct {
+			}{}
 			dockerLog.Printf("Added AWF squid (proxy) container: %s", squidImage)
 		}
 
 		// Add default agent container
 		agentImage := constants.DefaultFirewallRegistry + "/agent:" + awfImageTag
-		if !imageSet[agentImage] {
+		if !setutil.Contains(imageSet, agentImage) {
 			images = append(images, agentImage)
-			imageSet[agentImage] = true
+			imageSet[agentImage] = struct {
+			}{}
 			dockerLog.Printf("Added AWF agent container: %s", agentImage)
 		}
 
@@ -93,10 +112,23 @@ func collectDockerImages(tools map[string]any, workflowData *WorkflowData, actio
 		// Each engine uses its own dedicated port for communication
 		if workflowData != nil && workflowData.AI != "" {
 			apiProxyImage := constants.DefaultFirewallRegistry + "/api-proxy:" + awfImageTag
-			if !imageSet[apiProxyImage] {
+			if !setutil.Contains(imageSet, apiProxyImage) {
 				images = append(images, apiProxyImage)
-				imageSet[apiProxyImage] = true
+				imageSet[apiProxyImage] = struct {
+				}{}
 				dockerLog.Printf("Added AWF api-proxy sidecar container: %s", apiProxyImage)
+			}
+		}
+
+		// Add cli-proxy sidecar container when the cli-proxy is needed.
+		// Without this, --skip-pull causes AWF to fail because the cli-proxy image was never pulled.
+		if isCliProxyNeeded(workflowData) {
+			cliProxyImage := constants.DefaultFirewallRegistry + "/cli-proxy:" + awfImageTag
+			if !setutil.Contains(imageSet, cliProxyImage) {
+				images = append(images, cliProxyImage)
+				imageSet[cliProxyImage] = struct {
+				}{}
+				dockerLog.Printf("Added AWF cli-proxy sidecar container: %s", cliProxyImage)
 			}
 		}
 	}
@@ -117,9 +149,10 @@ func collectDockerImages(tools map[string]any, workflowData *WorkflowData, actio
 					// Use default version if not specified (consistent with mcp_servers.go)
 					image += ":" + string(constants.DefaultMCPGatewayVersion)
 				}
-				if !imageSet[image] {
+				if !setutil.Contains(imageSet, image) {
 					images = append(images, image)
-					imageSet[image] = true
+					imageSet[image] = struct {
+					}{}
 					dockerLog.Printf("Added sandbox.mcp container: %s", image)
 				}
 			}
@@ -137,9 +170,10 @@ func collectDockerImages(tools map[string]any, workflowData *WorkflowData, actio
 					// Check for direct container field
 					if mcpConf.Container != "" {
 						image := mcpConf.Container
-						if !imageSet[image] {
+						if !setutil.Contains(imageSet, image) {
 							images = append(images, image)
-							imageSet[image] = true
+							imageSet[image] = struct {
+							}{}
 						}
 					} else if mcpConf.Command == "docker" && len(mcpConf.Args) > 0 {
 						// Extract container image from docker args
@@ -147,9 +181,10 @@ func collectDockerImages(tools map[string]any, workflowData *WorkflowData, actio
 						// The container image is the last arg
 						image := mcpConf.Args[len(mcpConf.Args)-1]
 						// Skip if it's a docker flag (starts with -)
-						if !strings.HasPrefix(image, "-") && !imageSet[image] {
+						if !strings.HasPrefix(image, "-") && !setutil.Contains(imageSet, image) {
 							images = append(images, image)
-							imageSet[image] = true
+							imageSet[image] = struct {
+							}{}
 						}
 					}
 				}
@@ -160,7 +195,87 @@ func collectDockerImages(tools map[string]any, workflowData *WorkflowData, actio
 	// Sort for stable output
 	sort.Strings(images)
 	dockerLog.Printf("Collected %d Docker images from tools", len(images))
-	return images
+
+	// Apply digest pins from the action cache when available.
+	// Each pinned ref replaces the bare tag with "tag@sha256:…" so that the pull
+	// is bound to a specific immutable manifest and not just to a mutable tag.
+	pinnedImages, imagePins := applyContainerPins(images, workflowData)
+
+	// Store pinned image refs and full pin info in WorkflowData so they can be
+	// included in the compiled lock file header and gh-aw-manifest for auditability.
+	if workflowData != nil {
+		workflowData.DockerImages = mergeDockerImages(workflowData.DockerImages, pinnedImages)
+		workflowData.DockerImagePins = mergeDockerImagePins(workflowData.DockerImagePins, imagePins)
+	}
+
+	return pinnedImages
+}
+
+// applyContainerPins substitutes cached digest-pinned references for any image
+// tags that have an entry in workflowData.ActionCache.ContainerPins.
+// Images without a cached pin are returned unchanged.
+// Returns both the resolved image strings (for script args) and full GHAWManifestContainer
+// entries (for the manifest).
+func applyContainerPins(images []string, workflowData *WorkflowData) ([]string, []GHAWManifestContainer) {
+	result := make([]string, len(images))
+	pins := make([]GHAWManifestContainer, len(images))
+
+	var cache *ActionCache
+	if workflowData != nil {
+		cache = workflowData.ActionCache
+	}
+
+	for i, img := range images {
+		if pin, ok := lookupContainerPin(img, cache); ok && pin.PinnedImage != "" {
+			result[i] = pin.PinnedImage
+			pins[i] = GHAWManifestContainer(pin)
+			dockerLog.Printf("Pinned container image: %s -> %s", img, pin.PinnedImage)
+			continue
+		}
+		result[i] = img
+		pins[i] = GHAWManifestContainer{Image: img}
+	}
+	return result, pins
+}
+
+// mergeDockerImages appends any images from newImages that are not already present
+// in existing, preserving order for stability.
+func mergeDockerImages(existing, newImages []string) []string {
+	seen := make(map[string]struct {
+	}, len(existing))
+	for _, img := range existing {
+		seen[img] = struct {
+		}{}
+	}
+	result := existing
+	for _, img := range newImages {
+		if !setutil.Contains(seen, img) {
+			result = append(result, img)
+			seen[img] = struct {
+			}{}
+		}
+	}
+	return result
+}
+
+// mergeDockerImagePins appends any pin entries from newPins that are not already present
+// in existing (keyed by Image), preserving order for stability.
+func mergeDockerImagePins(existing, newPins []GHAWManifestContainer) []GHAWManifestContainer {
+	seen := make(map[string]struct {
+	}, len(existing))
+	for _, p := range existing {
+		seen[p.Image] = struct {
+		}{}
+	}
+	result := existing
+	for _, p := range newPins {
+		if p.Image != "" && !setutil.Contains(seen, p.Image) {
+			result = append(result, p)
+			seen[p.Image] = struct {
+			}{}
+		}
+	}
+	return result
 }
 
 // generateDownloadDockerImagesStep generates the step to download Docker images
@@ -170,7 +285,7 @@ func generateDownloadDockerImagesStep(yaml *strings.Builder, dockerImages []stri
 	}
 
 	yaml.WriteString("      - name: Download container images\n")
-	yaml.WriteString("        run: bash ${RUNNER_TEMP}/gh-aw/actions/download_docker_images.sh")
+	yaml.WriteString("        run: bash \"${RUNNER_TEMP}/gh-aw/actions/download_docker_images.sh\"")
 	for _, image := range dockerImages {
 		fmt.Fprintf(yaml, " %s", image)
 	}

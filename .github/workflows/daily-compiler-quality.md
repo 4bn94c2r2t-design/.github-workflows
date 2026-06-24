@@ -1,39 +1,102 @@
 ---
-name: Daily Compiler Quality Check
-description: Analyzes compiler code daily to assess if it meets human-written quality standards, creates discussion reports, and uses cache memory to avoid re-analyzing unchanged files
+private: true
 on:
   schedule: daily
-  workflow_dispatch:
+  workflow_dispatch: null
+max-ai-credits: 1000
+max-daily-ai-credits: 10000
 permissions:
   contents: read
+  discussions: read
   issues: read
   pull-requests: read
-tracker-id: daily-compiler-quality
-engine: copilot
+  copilot-requests: write
 imports:
-  - uses: shared/daily-audit-discussion.md
-    with:
-      title-prefix: "[daily-compiler-quality] "
-      expires: 1d
-  - shared/go-source-analysis.md
-  - shared/observability-otlp.md
-tools:
-  github:
-    toolsets:
-      - default
-  cache-memory: true
-  edit:
-  bash:
-    - "find pkg/workflow -name 'compiler*.go' ! -name '*_test.go' -type f"
-    - "wc -l pkg/workflow/compiler*.go"
-    - "git log --since='7 days ago' --format='%h %s' -- pkg/workflow/compiler*.go"
-    - "git diff HEAD~7 -- pkg/workflow/compiler*.go"
-    - "git show HEAD:pkg/workflow/compiler*.go"
-timeout-minutes: 30
+- uses: shared/daily-audit-base.md
+  with:
+    expires: 1d
+    title-prefix: "[daily-compiler-quality] "
+- shared/go-source-analysis.md
+- shared/otlp.md
+safe-outputs:
+  create-discussion:
+    category: audits
+    close-older-discussions: true
+    expires: 1d
+    fallback-to-issue: true
+    max: 1
+    min-body-length: 200
+    title-prefix: "[daily-compiler-quality] "
+description: Analyzes compiler code daily to assess if it meets human-written quality standards, creates discussion reports, and uses cache memory to avoid re-analyzing unchanged files
+emoji: 📊
+engine:
+  id: copilot
+  copilot-sdk: true
+experiments:
+  output_format:
+    analysis_type: mann_whitney
+    description: Tests whether a concise executive-summary report outperforms the current exhaustive per-file report on discussion engagement and token efficiency
+    guardrail_metrics:
+    - name: run_success_rate
+      threshold: ">=0.85"
+    - name: empty_output_rate
+      threshold: <=0.05
+    hypothesis: "H0: no change in discussion engagement. H1: concise variant achieves equal engagement with ≥30% fewer output tokens"
+    issue: 32390
+    metric: discussion_engagement_score
+    min_samples: 20
+    secondary_metrics:
+    - output_token_count
+    - run_duration_ms
+    - run_success_rate
+    start_date: "2026-05-16"
+    tags:
+    - output-quality
+    - token-efficiency
+    - daily-workflows
+    variants:
+    - detailed
+    - concise
+    weight:
+    - 50
+    - 50
+name: Daily Compiler Quality Check
 strict: true
+timeout-minutes: 30
+tools:
+  bash:
+  - set
+  - find
+  - wc
+  - git
+  - mkdir
+  - cat
+  - jq
+  - mv
+  - echo
+  - bc
+  - sed
+  - printf
+  - date
+  - grep
+  - head
+  - ls
+  - pwd
+  - sort
+  - tail
+  - uniq
+  - yq
+  cache-memory: true
+  cli-proxy: true
+  github:
+    mode: gh-proxy
+    toolsets:
+    - discussions
+tracker-id: daily-compiler-quality
 features:
-  copilot-requests: true
+  gh-aw-detection: true
 ---
+
 {{#runtime-import? .github/shared-instructions.md}}
 
 # Daily Compiler Quality Check Agent 🔍
@@ -303,6 +366,29 @@ Compare current analysis with previous analyses:
 
 Generate a comprehensive discussion report with findings.
 
+### Output Contract (Required)
+
+1. Call safe-output tools **directly**. Use the `create_discussion` or `noop` tool itself — **never** use `bash`, `shell`, or `safeoutputs ...` CLI commands to invoke safe outputs.
+2. If the final report body is complete and valid, emit **exactly one** direct `create_discussion` tool call.
+3. Do **not** emit placeholder or draft bodies (for example: `test`, `.`, `todo`, or similar short placeholders).
+4. Only call `create_discussion` after the final report body is complete and fully rendered.
+5. If you cannot produce a valid discussion body, or decide no discussion should be created, call `noop` directly with a brief explanation instead of returning plain text.
+6. The workflow enforces a **minimum 200-character body length**, so very short outputs (placeholder or otherwise) will fail safe-outputs.
+
+### Direct Tool Call Examples
+
+Use the `create_discussion` tool directly:
+
+```json
+{"title":"Daily Compiler Code Quality Report - YYYY-MM-DD","category":"audits","body":"...full markdown report..."}
+```
+
+If you do not create a discussion, use `noop` directly:
+
+```json
+{"message":"No discussion created: [brief explanation]"}
+```
+
 ### Discussion Title
 
 ```
@@ -331,6 +417,7 @@ Daily Compiler Code Quality Report - YYYY-MM-DD
 
 ---
 
+{{#if experiments.output_format == 'detailed' }}
 ### Files Analyzed Today
 
 <details>
@@ -508,6 +595,31 @@ Based on historical analysis, these files consistently score below 70:
    - Ensure all exported functions have godoc comments
    - Add examples for complex functions
 
+{{/if}}
+{{#if experiments.output_format == 'concise' }}
+### Summary Table
+
+| File | Score | Rating | Top Issue |
+|------|-------|--------|-----------|
+| compiler_orchestrator.go | 82/100 | ✅ Good | File size 859 lines |
+| compiler_jobs.go | 78/100 | ✅ Good | Missing docstrings |
+| compiler_yaml.go | 68/100 | ⚠️ Acceptable | Weak error wrapping |
+[One row per file analyzed today — replace example rows with actual Serena analysis results]
+
+**Avg score**: 76/100 · **Files meeting threshold**: 2/3
+[Replace with real average score and threshold count from today's analysis]
+
+### Top 3 Issues
+1. File size — split `compiler_orchestrator.go` (859 lines)
+2. Missing godoc on 3 exported functions
+3. Weak error context in `compiler_yaml.go`
+[Replace with the actual top 3 issues identified across all analyzed files]
+
+### Recommended Action
+Priority: add godoc comments (estimated 30 min).
+[Replace with the single highest-priority actionable recommendation from today's analysis]
+{{/if}}
+
 ---
 
 <details>
@@ -560,6 +672,14 @@ The compiler codebase maintains **good overall quality** with an average score o
 
 ## Important Guidelines
 
+- **Report Formatting**: Use h3 (###) or lower for all headers in your report to maintain proper document hierarchy. Wrap long sections in `<details><summary>Section Name</summary>` tags to improve readability and reduce scrolling.
+
+### Tool Guardrails (Required)
+
+- Do **not** use inline Python shell snippets such as `shell(python3 -c "...")` or similar one-liners for reading/parsing files.
+- When you need file discovery or file content, prefer native tools (`glob`, `grep`, `view`) instead of ad-hoc shell scripting.
+- If Serena (the semantic MCP code-analysis server) is unavailable, use allowed shell utilities (`grep`, `sed`, `head`, `tail`) rather than Python wrappers.
+
 ### Analysis Best Practices
 
 - **Be Objective**: Use concrete metrics from Serena, not subjective opinions
@@ -584,7 +704,7 @@ The compiler codebase maintains **good overall quality** with an average score o
 
 ### Error Handling
 
-- If Serena is unavailable, fall back to basic static analysis with bash/grep
+- If Serena (the semantic MCP code-analysis server) is unavailable, fall back to basic static analysis with bash/grep
 - If a file cannot be analyzed, document the issue and skip to next file
 - If cache is corrupted, reinitialize and start fresh analysis
 
@@ -611,8 +731,4 @@ A successful analysis run:
 
 Begin your analysis now. Remember to use Serena's semantic capabilities to provide deep, meaningful insights into code quality beyond surface-level metrics.
 
-**Important**: If no action is needed after completing your analysis, you **MUST** call the `noop` safe-output tool with a brief explanation. Failing to call any safe-output tool is the most common cause of safe-output workflow failures.
-
-```json
-{"noop": {"message": "No action needed: [brief explanation of what was analyzed and why]"}}
-```
+{{#runtime-import shared/noop-reminder.md}}

@@ -3,11 +3,15 @@
 package workflow
 
 import (
+	"os"
 	"path"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/github/gh-aw/pkg/constants"
+	"github.com/github/gh-aw/pkg/stringutil"
+	"github.com/goccy/go-yaml"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -53,7 +57,16 @@ func TestBuildConsolidatedSafeOutputsJob(t *testing.T) {
 			},
 			expectedJobName:  "safe_outputs",
 			checkPermissions: true,
-			expectedPerms:    []string{"contents: read", "issues: write", "discussions: write"},
+			expectedPerms:    []string{"contents: read", "issues: write", "pull-requests: write"},
+		},
+		{
+			name: "set issue field only",
+			safeOutputs: &SafeOutputsConfig{
+				SetIssueField: &SetIssueFieldConfig{},
+			},
+			expectedJobName:  "safe_outputs",
+			checkPermissions: true,
+			expectedPerms:    []string{"contents: read", "issues: write"},
 		},
 		{
 			name: "create pull requests with patch",
@@ -84,7 +97,7 @@ func TestBuildConsolidatedSafeOutputsJob(t *testing.T) {
 			},
 			expectedJobName:  "safe_outputs",
 			checkPermissions: true,
-			expectedPerms:    []string{"contents: read", "issues: write", "discussions: write"},
+			expectedPerms:    []string{"contents: read", "issues: write", "pull-requests: write"},
 		},
 		{
 			name: "with threat detection enabled",
@@ -154,7 +167,7 @@ func TestBuildConsolidatedSafeOutputsJob(t *testing.T) {
 			}
 
 			// Verify timeout is set
-			assert.Equal(t, 15, job.TimeoutMinutes)
+			assert.Equal(t, 45, job.TimeoutMinutes)
 
 			// Verify job condition is set
 			assert.NotEmpty(t, job.If)
@@ -211,6 +224,226 @@ func TestBuildConsolidatedSafeOutputsJobConcurrencyGroup(t *testing.T) {
 			} else {
 				assert.Empty(t, job.Concurrency, "Job should have no concurrency set")
 			}
+		})
+	}
+}
+
+func TestBuildConsolidatedSafeOutputsJobNeedsIncludesConfiguredDependencies(t *testing.T) {
+	compiler := NewCompiler()
+	compiler.jobManager = NewJobManager()
+
+	workflowData := &WorkflowData{
+		Name:         "Test Workflow",
+		LockForAgent: true,
+		SafeOutputs: &SafeOutputsConfig{
+			CreateIssues: &CreateIssuesConfig{
+				TitlePrefix: "[Test] ",
+			},
+			ThreatDetection: &ThreatDetectionConfig{},
+			Needs:           []string{"secrets_fetcher", "vault_bootstrap"},
+		},
+	}
+
+	job, _, err := compiler.buildConsolidatedSafeOutputsJob(workflowData, string(constants.AgentJobName), "test-workflow.md")
+	require.NoError(t, err, "Should build job without error")
+	require.NotNil(t, job, "Job should not be nil")
+
+	assert.Contains(t, job.Needs, string(constants.AgentJobName), "safe_outputs should depend on agent job")
+	assert.Contains(t, job.Needs, string(constants.ActivationJobName), "safe_outputs should depend on activation job")
+	assert.Contains(t, job.Needs, string(constants.DetectionJobName), "safe_outputs should depend on detection job when enabled")
+	assert.Contains(t, job.Needs, "unlock", "safe_outputs should depend on unlock when lock-for-agent is enabled")
+	assert.Contains(t, job.Needs, "secrets_fetcher", "safe_outputs should include explicit custom dependency")
+	assert.Contains(t, job.Needs, "vault_bootstrap", "safe_outputs should include extra custom dependency")
+
+	secretsFetcherCount := 0
+	for _, need := range job.Needs {
+		if need == "secrets_fetcher" {
+			secretsFetcherCount++
+		}
+	}
+	assert.Equal(t, 1, secretsFetcherCount, "duplicate configured dependencies should be deduplicated")
+}
+
+// TestBuildConsolidatedSafeOutputsJobTimeoutMinutes tests that the timeout-minutes field
+// is correctly applied to the safe_outputs job, with 45 minutes as the default.
+func TestBuildConsolidatedSafeOutputsJobTimeoutMinutes(t *testing.T) {
+	tests := []struct {
+		name            string
+		timeoutMinutes  int
+		expectedTimeout int
+	}{
+		{
+			name:            "default timeout (0 = unset) falls back to 45 minutes",
+			timeoutMinutes:  0,
+			expectedTimeout: 45,
+		},
+		{
+			name:            "custom timeout of 30 minutes",
+			timeoutMinutes:  30,
+			expectedTimeout: 30,
+		},
+		{
+			name:            "custom timeout of 120 minutes",
+			timeoutMinutes:  120,
+			expectedTimeout: 120,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			compiler := NewCompiler()
+			compiler.jobManager = NewJobManager()
+
+			workflowData := &WorkflowData{
+				Name: "Test Workflow",
+				SafeOutputs: &SafeOutputsConfig{
+					CreateIssues:   &CreateIssuesConfig{TitlePrefix: "[Test] "},
+					TimeoutMinutes: tt.timeoutMinutes,
+				},
+			}
+
+			job, _, err := compiler.buildConsolidatedSafeOutputsJob(workflowData, string(constants.AgentJobName), "test-workflow.md")
+			require.NoError(t, err, "Should build job without error")
+			require.NotNil(t, job, "Job should not be nil")
+
+			assert.Equal(t, tt.expectedTimeout, job.TimeoutMinutes, "Job timeout should match expected value")
+		})
+	}
+}
+
+func TestCompileSafeOutputsNeedsForCustomCredentialJob(t *testing.T) {
+	tempDir := t.TempDir()
+	workflowPath := filepath.Join(tempDir, "safe-needs.md")
+	workflowContent := `---
+on:
+  workflow_dispatch: {}
+permissions:
+  contents: read
+safe-outputs:
+  needs: [secrets_fetcher]
+  github-app:
+    app-id: ${{ needs.secrets_fetcher.outputs.app_id }}
+    private-key: ${{ needs.secrets_fetcher.outputs.app_private_key }}
+  noop:
+    report-as-issue: false
+jobs:
+  secrets_fetcher:
+    runs-on: ubuntu-latest
+    outputs:
+      app_id: ${{ steps.fetch.outputs.app_id }}
+      app_private_key: ${{ steps.fetch.outputs.app_private_key }}
+    steps:
+      - id: fetch
+        run: |
+          echo "app_id=placeholder" >> "$GITHUB_OUTPUT"
+          echo "app_private_key=placeholder" >> "$GITHUB_OUTPUT"
+---
+
+# Safe outputs needs test
+`
+	require.NoError(t, os.WriteFile(workflowPath, []byte(workflowContent), 0644), "workflow should be written")
+
+	compiler := NewCompiler()
+	require.NoError(t, compiler.CompileWorkflow(workflowPath), "workflow should compile")
+
+	lockPath := stringutil.MarkdownToLockFile(workflowPath)
+	lockContent, err := os.ReadFile(lockPath)
+	require.NoError(t, err, "compiled lock file should exist")
+
+	var workflow map[string]any
+	require.NoError(t, yaml.Unmarshal(lockContent, &workflow), "lock YAML should parse")
+
+	jobs, ok := workflow["jobs"].(map[string]any)
+	require.True(t, ok, "jobs should be present")
+	safeOutputsJob, ok := jobs["safe_outputs"].(map[string]any)
+	require.True(t, ok, "safe_outputs job should be present")
+
+	needs, ok := safeOutputsJob["needs"].([]any)
+	require.True(t, ok, "safe_outputs job should include needs list")
+
+	needsValues := make([]string, 0, len(needs))
+	for _, need := range needs {
+		if needStr, ok := need.(string); ok {
+			needsValues = append(needsValues, needStr)
+		}
+	}
+
+	assert.Contains(t, needsValues, string(constants.AgentJobName), "safe_outputs should keep built-in dependency on agent")
+	assert.Contains(t, needsValues, string(constants.ActivationJobName), "safe_outputs should keep built-in dependency on activation")
+	assert.Contains(t, needsValues, "secrets_fetcher", "safe_outputs should include custom credential supplier job")
+	assert.Contains(t, string(lockContent), "needs.secrets_fetcher.outputs.app_id", "compiled workflow should retain custom needs output references")
+}
+
+func TestCompileSafeOutputsTimeoutMinutesFromFrontmatter(t *testing.T) {
+	tests := []struct {
+		name            string
+		frontmatter     string
+		expectedTimeout string
+	}{
+		{
+			name: "default timeout is 45 minutes",
+			frontmatter: `---
+on:
+  workflow_dispatch: {}
+permissions:
+  contents: read
+safe-outputs:
+  noop:
+    report-as-issue: false
+---
+# Test
+`,
+			expectedTimeout: "timeout-minutes: 45",
+		},
+		{
+			name: "custom timeout of 30 minutes from frontmatter",
+			frontmatter: `---
+on:
+  workflow_dispatch: {}
+permissions:
+  contents: read
+safe-outputs:
+  timeout-minutes: 30
+  noop:
+    report-as-issue: false
+---
+# Test
+`,
+			expectedTimeout: "timeout-minutes: 30",
+		},
+		{
+			name: "custom timeout of 120 minutes from frontmatter",
+			frontmatter: `---
+on:
+  workflow_dispatch: {}
+permissions:
+  contents: read
+safe-outputs:
+  timeout-minutes: 120
+  noop:
+    report-as-issue: false
+---
+# Test
+`,
+			expectedTimeout: "timeout-minutes: 120",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tempDir := t.TempDir()
+			workflowPath := filepath.Join(tempDir, "safe-timeout.md")
+			require.NoError(t, os.WriteFile(workflowPath, []byte(tt.frontmatter), 0644))
+
+			compiler := NewCompiler()
+			require.NoError(t, compiler.CompileWorkflow(workflowPath))
+
+			lockPath := stringutil.MarkdownToLockFile(workflowPath)
+			lockContent, err := os.ReadFile(lockPath)
+			require.NoError(t, err)
+
+			assert.Contains(t, string(lockContent), tt.expectedTimeout,
+				"safe_outputs job should have the expected timeout-minutes value")
 		})
 	}
 }
@@ -325,6 +558,21 @@ func TestBuildJobLevelSafeOutputEnvVars(t *testing.T) {
 			workflowID:    "test-workflow",
 			checkContains: true,
 		},
+		{
+			name: "with slash command and placeholder",
+			workflowData: &WorkflowData{
+				Name:               "Test Workflow",
+				Command:            []string{"review-bot"},
+				CommandPlaceholder: "to review this PR",
+				SafeOutputs:        &SafeOutputsConfig{},
+			},
+			workflowID: "test-workflow",
+			expectedVars: map[string]string{
+				"GH_AW_COMMANDS":            `"[\"review-bot\"]"`,
+				"GH_AW_COMMAND_PLACEHOLDER": `"to review this PR"`,
+			},
+			checkContains: true,
+		},
 	}
 
 	for _, tt := range tests {
@@ -352,6 +600,21 @@ func TestBuildJobLevelSafeOutputEnvVars(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestBuildJobLevelSafeOutputEnvVarsIncludesCompiledProjectUTC(t *testing.T) {
+	compiler := NewCompiler()
+	compiler.repoConfigLoaded = true
+	compiler.repoConfig = &RepoConfig{UTC: "-07:00"}
+
+	workflowData := &WorkflowData{
+		Name:        "Test Workflow",
+		SafeOutputs: &SafeOutputsConfig{},
+	}
+	envVars := compiler.buildJobLevelSafeOutputEnvVars(workflowData, "test-workflow")
+
+	require.NotNil(t, envVars)
+	assert.Equal(t, `"-07:00"`, envVars["GH_AW_PROJECT_UTC"])
 }
 
 // TestBuildDetectionSuccessCondition tests the detection condition builder
@@ -427,13 +690,14 @@ func TestJobWithGitHubApp(t *testing.T) {
 	// Should include app token minting step
 	assert.Contains(t, stepsContent, "Generate GitHub App token")
 
-	// Should include app token invalidation step
-	assert.Contains(t, stepsContent, "Invalidate GitHub App token")
+	// Explicit app token invalidation step should not be generated.
+	// actions/create-github-app-token handles revocation in its post step.
+	assert.NotContains(t, stepsContent, "Invalidate GitHub App token")
 }
 
 // TestAssignToAgentWithGitHubAppUsesAgentToken tests that when github-app: is configured,
-// assign-to-agent uses GH_AW_AGENT_TOKEN rather than the App installation token.
-// The Copilot assignment API only accepts PATs, not GitHub App tokens.
+// assign-to-agent uses the agent token (GH_AW_ASSIGN_TO_AGENT_TOKEN in the handler manager step)
+// rather than the App installation token. The Copilot assignment API only accepts PATs.
 func TestAssignToAgentWithGitHubAppUsesAgentToken(t *testing.T) {
 	compiler := NewCompiler()
 	compiler.jobManager = NewJobManager()
@@ -461,24 +725,38 @@ func TestAssignToAgentWithGitHubAppUsesAgentToken(t *testing.T) {
 	// App token minting step should be present (github-app: is configured)
 	assert.Contains(t, stepsContent, "Generate GitHub App token", "App token minting step should be present")
 
-	// Find the assign_to_agent step section
-	assignToAgentStart := strings.Index(stepsContent, "id: assign_to_agent")
-	require.Greater(t, assignToAgentStart, -1, "assign_to_agent step should exist")
+	// assign_to_agent is now handled in the process_safe_outputs step
+	assert.NotContains(t, stepsContent, "id: assign_to_agent",
+		"assign_to_agent should not have a dedicated step — it is handled in the handler manager")
 
-	// Find the end of the assign_to_agent step (next step starts with "      - ")
-	nextStepOffset := strings.Index(stepsContent[assignToAgentStart:], "\n      - ")
-	var assignToAgentSection string
+	// Find the process_safe_outputs step section
+	processSafeOutputsStart := strings.Index(stepsContent, "id: process_safe_outputs")
+	require.Greater(t, processSafeOutputsStart, -1, "process_safe_outputs step should exist")
+
+	nextStepOffset := strings.Index(stepsContent[processSafeOutputsStart:], "\n      - ")
+	var processSafeOutputsSection string
 	if nextStepOffset == -1 {
-		assignToAgentSection = stepsContent[assignToAgentStart:]
+		processSafeOutputsSection = stepsContent[processSafeOutputsStart:]
 	} else {
-		assignToAgentSection = stepsContent[assignToAgentStart : assignToAgentStart+nextStepOffset]
+		processSafeOutputsSection = stepsContent[processSafeOutputsStart : processSafeOutputsStart+nextStepOffset]
 	}
 
-	// The assign_to_agent step should use GH_AW_AGENT_TOKEN, NOT the App token
-	assert.Contains(t, assignToAgentSection, "GH_AW_AGENT_TOKEN",
-		"assign_to_agent step should use GH_AW_AGENT_TOKEN, not the App token")
-	assert.NotContains(t, assignToAgentSection, "safe-outputs-app-token.outputs.token",
-		"assign_to_agent step should not use the GitHub App token")
+	// The process_safe_outputs step should have GH_AW_ASSIGN_TO_AGENT_TOKEN using the agent token chain
+	assert.Contains(t, processSafeOutputsSection, "GH_AW_ASSIGN_TO_AGENT_TOKEN",
+		"process_safe_outputs step should set GH_AW_ASSIGN_TO_AGENT_TOKEN for the assign-to-agent handler")
+	assert.Contains(t, processSafeOutputsSection, "GH_AW_AGENT_TOKEN",
+		"GH_AW_ASSIGN_TO_AGENT_TOKEN should use the agent token chain (GH_AW_AGENT_TOKEN)")
+	// Verify GH_AW_ASSIGN_TO_AGENT_TOKEN value specifically does not use the App token
+	// (only the step-level github-token uses the App token, which is expected)
+	tokenLineStart := strings.Index(processSafeOutputsSection, "GH_AW_ASSIGN_TO_AGENT_TOKEN:")
+	require.Greater(t, tokenLineStart, -1, "GH_AW_ASSIGN_TO_AGENT_TOKEN line should exist")
+	tokenLineEnd := strings.Index(processSafeOutputsSection[tokenLineStart:], "\n")
+	if tokenLineEnd == -1 {
+		tokenLineEnd = len(processSafeOutputsSection) - tokenLineStart
+	}
+	tokenLine := processSafeOutputsSection[tokenLineStart : tokenLineStart+tokenLineEnd]
+	assert.NotContains(t, tokenLine, "safe-outputs-app-token.outputs.token",
+		"GH_AW_ASSIGN_TO_AGENT_TOKEN value should not use the GitHub App token")
 }
 
 // TestAssignToAgentWithGitHubAppAndExplicitToken tests that an explicit github-token
@@ -510,25 +788,29 @@ func TestAssignToAgentWithGitHubAppAndExplicitToken(t *testing.T) {
 
 	stepsContent := strings.Join(job.Steps, "")
 
-	// Find the assign_to_agent step section
-	assignToAgentStart := strings.Index(stepsContent, "id: assign_to_agent")
-	require.Greater(t, assignToAgentStart, -1, "assign_to_agent step should exist")
+	// assign_to_agent is now handled in the process_safe_outputs step
+	assert.NotContains(t, stepsContent, "id: assign_to_agent",
+		"assign_to_agent should not have a dedicated step — it is handled in the handler manager")
 
-	nextStepOffset := strings.Index(stepsContent[assignToAgentStart:], "\n      - ")
-	var assignToAgentSection string
+	// Find the process_safe_outputs step section
+	processSafeOutputsStart := strings.Index(stepsContent, "id: process_safe_outputs")
+	require.Greater(t, processSafeOutputsStart, -1, "process_safe_outputs step should exist")
+
+	nextStepOffset := strings.Index(stepsContent[processSafeOutputsStart:], "\n      - ")
+	var processSafeOutputsSection string
 	if nextStepOffset == -1 {
-		assignToAgentSection = stepsContent[assignToAgentStart:]
+		processSafeOutputsSection = stepsContent[processSafeOutputsStart:]
 	} else {
-		assignToAgentSection = stepsContent[assignToAgentStart : assignToAgentStart+nextStepOffset]
+		processSafeOutputsSection = stepsContent[processSafeOutputsStart : processSafeOutputsStart+nextStepOffset]
 	}
 
-	// The explicit token should take precedence
-	assert.Contains(t, assignToAgentSection, "secrets.MY_CUSTOM_TOKEN",
-		"assign_to_agent step should use the explicitly configured github-token")
-	assert.NotContains(t, assignToAgentSection, "safe-outputs-app-token.outputs.token",
-		"assign_to_agent step should not use the GitHub App token even with explicit token")
-	assert.NotContains(t, assignToAgentSection, "GH_AW_AGENT_TOKEN",
-		"assign_to_agent step should not use GH_AW_AGENT_TOKEN when explicit token is set")
+	// GH_AW_ASSIGN_TO_AGENT_TOKEN should use the explicit token, not the agent chain or App token
+	assert.Contains(t, processSafeOutputsSection, "GH_AW_ASSIGN_TO_AGENT_TOKEN",
+		"process_safe_outputs step should set GH_AW_ASSIGN_TO_AGENT_TOKEN for the assign-to-agent handler")
+	assert.Contains(t, processSafeOutputsSection, "secrets.MY_CUSTOM_TOKEN",
+		"GH_AW_ASSIGN_TO_AGENT_TOKEN should use the explicitly configured github-token")
+	assert.NotContains(t, processSafeOutputsSection, "GH_AW_AGENT_TOKEN",
+		"GH_AW_ASSIGN_TO_AGENT_TOKEN should not use the default agent chain when an explicit token is set")
 }
 
 // TestJobOutputs tests that job outputs are correctly configured
@@ -654,9 +936,9 @@ func TestGitHubAppWithPushToPRBranch(t *testing.T) {
 	tokenMintCount := strings.Count(stepsContent, "Generate GitHub App token")
 	assert.Equal(t, 1, tokenMintCount, "App token minting step should appear exactly once, found %d times", tokenMintCount)
 
-	// Should include app token invalidation step exactly once
+	// Explicit app token invalidation step should not be generated
 	tokenInvalidateCount := strings.Count(stepsContent, "Invalidate GitHub App token")
-	assert.Equal(t, 1, tokenInvalidateCount, "App token invalidation step should appear exactly once, found %d times", tokenInvalidateCount)
+	assert.Equal(t, 0, tokenInvalidateCount, "App token invalidation step should not be generated, found %d times", tokenInvalidateCount)
 
 	// Token step should come before checkout step (checkout references the token)
 	tokenIndex := strings.Index(stepsContent, "Generate GitHub App token")
@@ -667,7 +949,186 @@ func TestGitHubAppWithPushToPRBranch(t *testing.T) {
 	assert.Contains(t, stepsContent, "id: safe-outputs-app-token")
 }
 
-// TestJobWithGitHubAppWorkflowCallUsesTargetRepoNameFallback is a regression test verifying that
+func TestBuildSafeOutputJobPreStepsRunBeforeGitHubAppToken(t *testing.T) {
+	compiler := NewCompiler()
+
+	workflowData := &WorkflowData{
+		Name: "Test Workflow",
+		SafeOutputs: &SafeOutputsConfig{
+			GitHubApp: &GitHubAppConfig{
+				AppID:      "${{ vars.ACTIONS_APP_ID }}",
+				PrivateKey: "${{ secrets.ACTIONS_PRIVATE_KEY }}",
+			},
+		},
+	}
+
+	job, err := compiler.buildSafeOutputJob(workflowData, SafeOutputJobConfig{
+		JobName:     "add_comment",
+		StepName:    "Add Comment",
+		StepID:      "add_comment",
+		MainJobName: string(constants.AgentJobName),
+		Script:      "console.log('test')",
+		Permissions: NewPermissionsFromMap(map[PermissionScope]PermissionLevel{
+			PermissionIssues: PermissionWrite,
+		}),
+		PreSteps: []string{
+			"      - name: Pre setup\n",
+			"        run: echo \"pre\"\n",
+		},
+	})
+
+	require.NoError(t, err, "Should successfully build safe output job")
+	require.NotNil(t, job, "Job should not be nil")
+
+	stepsContent := strings.Join(job.Steps, "")
+	preIdx := strings.Index(stepsContent, "Pre setup")
+	tokenIdx := strings.Index(stepsContent, "Generate GitHub App token")
+	scriptIdx := strings.Index(stepsContent, "Add Comment")
+
+	require.NotEqual(t, -1, preIdx, "Pre-step should be present")
+	require.NotEqual(t, -1, tokenIdx, "GitHub App token step should be present")
+	require.NotEqual(t, -1, scriptIdx, "Main safe-output step should be present")
+
+	assert.Less(t, preIdx, tokenIdx, "Pre-steps should run before GitHub App token minting")
+	assert.Less(t, tokenIdx, scriptIdx, "GitHub App token minting should still happen before the main safe-output step")
+}
+
+// TestGitHubAppTokenStepWithOTLPHeaders ensures the app token step insertion point
+// stays aligned when OTLP header masking steps are present.
+func TestGitHubAppTokenStepWithOTLPHeaders(t *testing.T) {
+	compiler := NewCompiler()
+	compiler.jobManager = NewJobManager()
+
+	workflowData := &WorkflowData{
+		Name: "Test Workflow",
+		Env: `"env":
+  OTEL_EXPORTER_OTLP_HEADERS: "Authorization=******"`,
+		SafeOutputs: &SafeOutputsConfig{
+			GitHubApp: &GitHubAppConfig{
+				AppID:      "${{ vars.ACTIONS_APP_ID }}",
+				PrivateKey: "${{ secrets.ACTIONS_PRIVATE_KEY }}",
+			},
+			AddComments: &AddCommentsConfig{},
+			AddLabels: &AddLabelsConfig{
+				Allowed: []string{"bug"},
+			},
+		},
+	}
+
+	job, _, err := compiler.buildConsolidatedSafeOutputsJob(workflowData, string(constants.AgentJobName), "test.md")
+	require.NoError(t, err, "Should successfully build job")
+	require.NotNil(t, job, "Job should not be nil")
+
+	stepsContent := strings.Join(job.Steps, "")
+	maskIndex := strings.Index(stepsContent, "Mask OTLP telemetry headers")
+	downloadIndex := strings.Index(stepsContent, "Download agent output artifact")
+	setupEnvEchoIndex := strings.Index(stepsContent, "GH_AW_AGENT_OUTPUT=/tmp/gh-aw/agent_output.json")
+	tokenIndex := strings.Index(stepsContent, "Generate GitHub App token")
+
+	require.NotEqual(t, -1, maskIndex, "OTLP headers mask step should be present")
+	require.NotEqual(t, -1, downloadIndex, "agent output download step should be present")
+	require.NotEqual(t, -1, setupEnvEchoIndex, "setup-agent-output-env run command should be present")
+	require.NotEqual(t, -1, tokenIndex, "GitHub App token step should be present")
+
+	assert.Less(t, maskIndex, downloadIndex, "masking should happen before artifact download")
+	assert.Less(t, setupEnvEchoIndex, tokenIndex, "app token step must be inserted after setup-agent-output-env run block")
+	// Regression guard: app token insertion must not split setup-agent-output-env and leave
+	// an `echo ...` run line nested under a previous `with:` block.
+	assert.NotContains(t, stepsContent, "with:\n          echo \"GH_AW_AGENT_OUTPUT=/tmp/gh-aw/agent_output.json\" >> \"$GITHUB_OUTPUT\"",
+		"app token step must not split setup-agent-output-env into a nested echo under with:")
+}
+
+// TestGitHubAppTokenStepWithOTLPAttributes ensures the app token step insertion point
+// stays aligned when the OTLP attributes masking step is present (GH_AW_OTLP_ATTRIBUTES path).
+func TestGitHubAppTokenStepWithOTLPAttributes(t *testing.T) {
+	compiler := NewCompiler()
+	compiler.jobManager = NewJobManager()
+
+	workflowData := &WorkflowData{
+		Name: "Test Workflow",
+		Env: `"env":
+  GH_AW_OTLP_ATTRIBUTES: "{\"service.name\":\"test\"}"`,
+		SafeOutputs: &SafeOutputsConfig{
+			GitHubApp: &GitHubAppConfig{
+				AppID:      "${{ vars.ACTIONS_APP_ID }}",
+				PrivateKey: "${{ secrets.ACTIONS_PRIVATE_KEY }}",
+			},
+			AddComments: &AddCommentsConfig{},
+			AddLabels: &AddLabelsConfig{
+				Allowed: []string{"bug"},
+			},
+		},
+	}
+
+	job, _, err := compiler.buildConsolidatedSafeOutputsJob(workflowData, string(constants.AgentJobName), "test.md")
+	require.NoError(t, err, "Should successfully build job")
+	require.NotNil(t, job, "Job should not be nil")
+
+	stepsContent := strings.Join(job.Steps, "")
+	attrMaskIndex := strings.Index(stepsContent, "Mask OTLP custom attribute values")
+	downloadIndex := strings.Index(stepsContent, "Download agent output artifact")
+	setupEnvEchoIndex := strings.Index(stepsContent, "GH_AW_AGENT_OUTPUT=/tmp/gh-aw/agent_output.json")
+	tokenIndex := strings.Index(stepsContent, "Generate GitHub App token")
+
+	require.NotEqual(t, -1, attrMaskIndex, "OTLP attributes mask step should be present")
+	require.NotEqual(t, -1, downloadIndex, "agent output download step should be present")
+	require.NotEqual(t, -1, setupEnvEchoIndex, "setup-agent-output-env run command should be present")
+	require.NotEqual(t, -1, tokenIndex, "GitHub App token step should be present")
+
+	assert.Less(t, attrMaskIndex, downloadIndex, "attributes masking should happen before artifact download")
+	assert.Less(t, setupEnvEchoIndex, tokenIndex, "app token step must be inserted after setup-agent-output-env run block")
+	assert.NotContains(t, stepsContent, "with:\n          echo \"GH_AW_AGENT_OUTPUT=/tmp/gh-aw/agent_output.json\" >> \"$GITHUB_OUTPUT\"",
+		"app token step must not split setup-agent-output-env into a nested echo under with:")
+}
+
+// TestGitHubAppTokenStepWithOTLPHeadersAndAttributes ensures the app token step insertion
+// point stays aligned when both OTLP header masking and attribute masking steps are present
+// (insertIndex is incremented twice — highest-risk composition).
+func TestGitHubAppTokenStepWithOTLPHeadersAndAttributes(t *testing.T) {
+	compiler := NewCompiler()
+	compiler.jobManager = NewJobManager()
+
+	workflowData := &WorkflowData{
+		Name: "Test Workflow",
+		Env: `"env":
+  OTEL_EXPORTER_OTLP_HEADERS: "Authorization=******"
+  GH_AW_OTLP_ATTRIBUTES: "{\"service.name\":\"test\"}"`,
+		SafeOutputs: &SafeOutputsConfig{
+			GitHubApp: &GitHubAppConfig{
+				AppID:      "${{ vars.ACTIONS_APP_ID }}",
+				PrivateKey: "${{ secrets.ACTIONS_PRIVATE_KEY }}",
+			},
+			AddComments: &AddCommentsConfig{},
+			AddLabels: &AddLabelsConfig{
+				Allowed: []string{"bug"},
+			},
+		},
+	}
+
+	job, _, err := compiler.buildConsolidatedSafeOutputsJob(workflowData, string(constants.AgentJobName), "test.md")
+	require.NoError(t, err, "Should successfully build job")
+	require.NotNil(t, job, "Job should not be nil")
+
+	stepsContent := strings.Join(job.Steps, "")
+	headerMaskIndex := strings.Index(stepsContent, "Mask OTLP telemetry headers")
+	attrMaskIndex := strings.Index(stepsContent, "Mask OTLP custom attribute values")
+	downloadIndex := strings.Index(stepsContent, "Download agent output artifact")
+	setupEnvEchoIndex := strings.Index(stepsContent, "GH_AW_AGENT_OUTPUT=/tmp/gh-aw/agent_output.json")
+	tokenIndex := strings.Index(stepsContent, "Generate GitHub App token")
+
+	require.NotEqual(t, -1, headerMaskIndex, "OTLP headers mask step should be present")
+	require.NotEqual(t, -1, attrMaskIndex, "OTLP attributes mask step should be present")
+	require.NotEqual(t, -1, downloadIndex, "agent output download step should be present")
+	require.NotEqual(t, -1, setupEnvEchoIndex, "setup-agent-output-env run command should be present")
+	require.NotEqual(t, -1, tokenIndex, "GitHub App token step should be present")
+
+	assert.Less(t, headerMaskIndex, downloadIndex, "header masking should happen before artifact download")
+	assert.Less(t, attrMaskIndex, downloadIndex, "attributes masking should happen before artifact download")
+	assert.Less(t, setupEnvEchoIndex, tokenIndex, "app token step must be inserted after setup-agent-output-env run block")
+	assert.NotContains(t, stepsContent, "with:\n          echo \"GH_AW_AGENT_OUTPUT=/tmp/gh-aw/agent_output.json\" >> \"$GITHUB_OUTPUT\"",
+		"app token step must not split setup-agent-output-env into a nested echo under with:")
+}
+
 // a safe-output job compiled for a workflow_call trigger uses
 // needs.activation.outputs.target_repo_name (repo name only, no owner prefix) as the repositories
 // fallback for the GitHub App token mint step, instead of the full target_repo slug.
@@ -920,6 +1381,8 @@ func TestCreateCodeScanningAlertUploadJob(t *testing.T) {
 					"Upload job must only run when sarif_file is non-empty")
 				assert.Contains(t, uploadJob.If, string(constants.SafeOutputsJobName),
 					"Upload job if-condition must reference safe_outputs outputs")
+				assert.Contains(t, uploadJob.Permissions, "actions: read",
+					"Upload job permissions must include actions: read for private-repo SARIF uploads")
 
 				uploadSteps := strings.Join(uploadJob.Steps, "")
 

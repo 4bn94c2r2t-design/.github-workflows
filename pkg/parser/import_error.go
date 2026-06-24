@@ -51,12 +51,12 @@ func FormatImportCycleError(err *ImportCycleError) error {
 	for i, file := range err.Chain {
 		indent := strings.Repeat("  ", i)
 		if i == 0 {
-			messageBuilder.WriteString(fmt.Sprintf("%s%s (starting point)\n", indent, file))
+			fmt.Fprintf(&messageBuilder, "%s%s (starting point)\n", indent, file)
 		} else if i == len(err.Chain)-1 {
 			// Last item is the back-edge - highlight it
-			messageBuilder.WriteString(fmt.Sprintf("%s↳ %s ⚠️  cycles back to %s\n", indent, file, err.Chain[0]))
+			fmt.Fprintf(&messageBuilder, "%s↳ %s ⚠️  cycles back to %s\n", indent, file, err.Chain[0])
 		} else {
-			messageBuilder.WriteString(fmt.Sprintf("%s↳ imports %s\n", indent, file))
+			fmt.Fprintf(&messageBuilder, "%s↳ imports %s\n", indent, file)
 		}
 	}
 
@@ -65,7 +65,7 @@ func FormatImportCycleError(err *ImportCycleError) error {
 	messageBuilder.WriteString("2. Remove one of the imports to break the cycle\n")
 	messageBuilder.WriteString("3. Consider restructuring your workflow imports to avoid circular dependencies\n")
 
-	return fmt.Errorf("%s", messageBuilder.String())
+	return &FormattedParserError{formatted: messageBuilder.String(), cause: err}
 }
 
 // FormattedParserError is a sentinel error type returned by FormatImportError (and similar
@@ -151,15 +151,18 @@ func findImportsFieldLocation(yamlContent string) (line int, column int) {
 		if strings.HasPrefix(trimmed, "imports:") {
 			// Find the column where "imports:" starts
 			col := strings.Index(line, "imports:") + 1 // +1 for 1-based indexing
-			return i + 1, col                          // +1 for 1-based line indexing
+			importErrorLog.Printf("Found imports field at line=%d, col=%d", i+1, col)
+			return i + 1, col // +1 for 1-based line indexing
 		}
 	}
 	// Default to line 1, column 1 if not found
+	importErrorLog.Print("imports field not found in YAML content, defaulting to line=1, col=1")
 	return 1, 1
 }
 
 // findImportItemLocation finds the line and column number of a specific import item in YAML content
 func findImportItemLocation(yamlContent string, importPath string) (line int, column int) {
+	importErrorLog.Printf("Locating import item in YAML: path=%s", importPath)
 	lines := strings.Split(yamlContent, "\n")
 	inImportsSection := false
 
@@ -183,11 +186,13 @@ func findImportItemLocation(yamlContent string, importPath string) (line int, co
 			if strings.Contains(line, importPath) {
 				// Find the column where the import path starts
 				col := strings.Index(line, importPath) + 1 // +1 for 1-based indexing
-				return i + 1, col                          // +1 for 1-based line indexing
+				importErrorLog.Printf("Located import item at line=%d, col=%d", i+1, col)
+				return i + 1, col // +1 for 1-based line indexing
 			}
 		}
 	}
 
 	// Fallback to imports field location
+	importErrorLog.Printf("Import item %q not found, falling back to imports field location", importPath)
 	return findImportsFieldLocation(yamlContent)
 }

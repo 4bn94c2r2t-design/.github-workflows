@@ -48,38 +48,42 @@ const (
 
 // WorkflowRun represents a GitHub Actions workflow run with metrics
 type WorkflowRun struct {
-	DatabaseID       int64     `json:"databaseId"`
-	Number           int       `json:"number"`
-	URL              string    `json:"url"`
-	Status           string    `json:"status"`
-	Conclusion       string    `json:"conclusion"`
-	WorkflowName     string    `json:"workflowName"`
-	WorkflowPath     string    `json:"workflowPath"` // Workflow file path (e.g., .github/workflows/copilot-swe-agent.yml)
-	CreatedAt        time.Time `json:"createdAt"`
-	StartedAt        time.Time `json:"startedAt"`
-	UpdatedAt        time.Time `json:"updatedAt"`
-	Event            string    `json:"event"`
-	HeadBranch       string    `json:"headBranch"`
-	HeadSha          string    `json:"headSha"`
-	DisplayTitle     string    `json:"displayTitle"`
-	Duration         time.Duration
-	ActionMinutes    float64 // Billable Actions minutes estimated from wall-clock time
-	TokenUsage       int
-	EstimatedCost    float64
-	Turns            int
-	ErrorCount       int
-	WarningCount     int
-	MissingToolCount int
-	MissingDataCount int
-	NoopCount        int
-	SafeItemsCount   int
-	EffectiveTokens  int // Cost-normalized token count computed from per-model multipliers
-	LogsPath         string
+	DatabaseID          int64     `json:"databaseId"`
+	Number              int       `json:"number"`
+	URL                 string    `json:"url"`
+	Status              string    `json:"status"`
+	Conclusion          string    `json:"conclusion"`
+	WorkflowName        string    `json:"workflowName"`
+	WorkflowPath        string    `json:"workflowPath"` // Workflow file path (e.g., .github/workflows/copilot-swe-agent.yml)
+	CreatedAt           time.Time `json:"createdAt"`
+	StartedAt           time.Time `json:"startedAt"`
+	UpdatedAt           time.Time `json:"updatedAt"`
+	Event               string    `json:"event"`
+	HeadBranch          string    `json:"headBranch"`
+	HeadSha             string    `json:"headSha"`
+	DisplayTitle        string    `json:"displayTitle"`
+	Duration            time.Duration
+	ActionMinutes       float64 // Billable Actions minutes estimated from wall-clock time
+	TokenUsage          int
+	Turns               int
+	ErrorCount          int
+	WarningCount        int
+	MissingToolCount    int
+	MissingDataCount    int
+	NoopCount           int
+	SafeItemsCount      int
+	EffectiveTokens     int           // Cost-normalized token count computed from per-model multipliers
+	AvgTimeBetweenTurns time.Duration // Average time between consecutive LLM API calls (from per-turn timestamps when available)
+	LogsPath            string
 }
 
 // LogMetrics represents extracted metrics from log files
 // This is now an alias to the shared type in workflow package
 type LogMetrics = workflow.LogMetrics
+
+// ToolCallInfo represents statistics for a single tool invocation type
+// This is an alias to the shared type in workflow package
+type ToolCallInfo = workflow.ToolCallInfo
 
 // ProcessedRun represents a workflow run with its associated analysis
 type ProcessedRun struct {
@@ -98,7 +102,15 @@ type ProcessedRun struct {
 	MCPFailures             []MCPFailureReport
 	MCPToolUsage            *MCPToolUsageData
 	TokenUsage              *TokenUsageSummary
+	GitHubRateLimitUsage    *GitHubRateLimitUsage
 	JobDetails              []JobInfoWithDuration
+}
+
+// ReportProvenance holds the shared provenance fields common to all report record types.
+type ReportProvenance struct {
+	Timestamp    string `json:"timestamp"`
+	WorkflowName string `json:"workflow_name,omitempty"` // Tracks which workflow reported this
+	RunID        int64  `json:"run_id,omitempty"`        // Tracks which run reported this
 }
 
 // MissingToolReport represents a missing tool reported by an agentic workflow
@@ -106,17 +118,13 @@ type MissingToolReport struct {
 	Tool         string `json:"tool"`
 	Reason       string `json:"reason"`
 	Alternatives string `json:"alternatives,omitempty"`
-	Timestamp    string `json:"timestamp"`
-	WorkflowName string `json:"workflow_name,omitempty"` // Added for tracking which workflow reported this
-	RunID        int64  `json:"run_id,omitempty"`        // Added for tracking which run reported this
+	ReportProvenance
 }
 
 // NoopReport represents a noop message reported by an agentic workflow
 type NoopReport struct {
-	Message      string `json:"message"`
-	Timestamp    string `json:"timestamp,omitempty"`
-	WorkflowName string `json:"workflow_name,omitempty"` // Added for tracking which workflow reported this
-	RunID        int64  `json:"run_id,omitempty"`        // Added for tracking which run reported this
+	Message string `json:"message"`
+	ReportProvenance
 }
 
 // MissingDataReport represents missing data reported by an agentic workflow
@@ -125,18 +133,14 @@ type MissingDataReport struct {
 	Reason       string `json:"reason"`
 	Context      string `json:"context,omitempty"`
 	Alternatives string `json:"alternatives,omitempty"`
-	Timestamp    string `json:"timestamp"`
-	WorkflowName string `json:"workflow_name,omitempty"` // Added for tracking which workflow reported this
-	RunID        int64  `json:"run_id,omitempty"`        // Added for tracking which run reported this
+	ReportProvenance
 }
 
 // MCPFailureReport represents an MCP server failure detected in a workflow run
 type MCPFailureReport struct {
-	ServerName   string `json:"server_name"`
-	Status       string `json:"status"`
-	Timestamp    string `json:"timestamp,omitempty"`
-	WorkflowName string `json:"workflow_name,omitempty"`
-	RunID        int64  `json:"run_id,omitempty"`
+	ServerName string `json:"server_name"`
+	Status     string `json:"status"`
+	ReportProvenance
 }
 
 // MissingToolSummary aggregates missing tool reports across runs
@@ -195,27 +199,28 @@ var ErrNoArtifacts = errors.New("no artifacts found for this run")
 // - If the CLI version in the summary doesn't match the current version, the run is reprocessed
 // - This ensures that bug fixes and improvements in log parsing are automatically applied
 type RunSummary struct {
-	CLIVersion              string                   `json:"cli_version"`                    // CLI version used to process this run
-	RunID                   int64                    `json:"run_id"`                         // Workflow run database ID
-	ProcessedAt             time.Time                `json:"processed_at"`                   // When this summary was created
-	Run                     WorkflowRun              `json:"run"`                            // Full workflow run metadata
-	Metrics                 LogMetrics               `json:"metrics"`                        // Extracted log metrics
-	AwContext               *AwContext               `json:"context,omitempty"`              // aw_context data from aw_info.json
-	TaskDomain              *TaskDomainInfo          `json:"task_domain,omitempty"`          // Inferred workflow task domain
-	BehaviorFingerprint     *BehaviorFingerprint     `json:"behavior_fingerprint,omitempty"` // Compact execution profile
-	AgenticAssessments      []AgenticAssessment      `json:"agentic_assessments,omitempty"`  // Derived agentic judgments
-	AccessAnalysis          *DomainAnalysis          `json:"access_analysis"`                // Network access analysis
-	FirewallAnalysis        *FirewallAnalysis        `json:"firewall_analysis"`              // Firewall log analysis
-	PolicyAnalysis          *PolicyAnalysis          `json:"policy_analysis,omitempty"`      // Firewall policy rule attribution
-	RedactedDomainsAnalysis *RedactedDomainsAnalysis `json:"redacted_domains_analysis"`      // Redacted URL domains analysis
-	MissingTools            []MissingToolReport      `json:"missing_tools"`                  // Missing tool reports
-	MissingData             []MissingDataReport      `json:"missing_data"`                   // Missing data reports
-	Noops                   []NoopReport             `json:"noops"`                          // Noop messages
-	MCPFailures             []MCPFailureReport       `json:"mcp_failures"`                   // MCP server failures
-	MCPToolUsage            *MCPToolUsageData        `json:"mcp_tool_usage,omitempty"`       // MCP tool usage data
-	TokenUsage              *TokenUsageSummary       `json:"token_usage_summary,omitempty"`  // Token usage from firewall proxy
-	ArtifactsList           []string                 `json:"artifacts_list"`                 // List of downloaded artifact files
-	JobDetails              []JobInfoWithDuration    `json:"job_details"`                    // Job execution details
+	CLIVersion              string                   `json:"cli_version"`                       // CLI version used to process this run
+	RunID                   int64                    `json:"run_id"`                            // Workflow run database ID
+	ProcessedAt             time.Time                `json:"processed_at"`                      // When this summary was created
+	Run                     WorkflowRun              `json:"run"`                               // Full workflow run metadata
+	Metrics                 LogMetrics               `json:"metrics"`                           // Extracted log metrics
+	AwContext               *AwContext               `json:"context,omitempty"`                 // aw_context data from aw_info.json
+	TaskDomain              *TaskDomainInfo          `json:"task_domain,omitempty"`             // Inferred workflow task domain
+	BehaviorFingerprint     *BehaviorFingerprint     `json:"behavior_fingerprint,omitempty"`    // Compact execution profile
+	AgenticAssessments      []AgenticAssessment      `json:"agentic_assessments,omitempty"`     // Derived agentic judgments
+	AccessAnalysis          *DomainAnalysis          `json:"access_analysis"`                   // Network access analysis
+	FirewallAnalysis        *FirewallAnalysis        `json:"firewall_analysis"`                 // Firewall log analysis
+	PolicyAnalysis          *PolicyAnalysis          `json:"policy_analysis,omitempty"`         // Firewall policy rule attribution
+	RedactedDomainsAnalysis *RedactedDomainsAnalysis `json:"redacted_domains_analysis"`         // Redacted URL domains analysis
+	MissingTools            []MissingToolReport      `json:"missing_tools"`                     // Missing tool reports
+	MissingData             []MissingDataReport      `json:"missing_data"`                      // Missing data reports
+	Noops                   []NoopReport             `json:"noops"`                             // Noop messages
+	MCPFailures             []MCPFailureReport       `json:"mcp_failures"`                      // MCP server failures
+	MCPToolUsage            *MCPToolUsageData        `json:"mcp_tool_usage,omitempty"`          // MCP tool usage data
+	TokenUsage              *TokenUsageSummary       `json:"token_usage_summary,omitempty"`     // Token usage from firewall proxy
+	GitHubRateLimitUsage    *GitHubRateLimitUsage    `json:"github_rate_limit_usage,omitempty"` // GitHub API quota consumption
+	ArtifactsList           []string                 `json:"artifacts_list"`                    // List of downloaded artifact files
+	JobDetails              []JobInfoWithDuration    `json:"job_details"`                       // Job execution details
 }
 
 // DownloadResult represents the result of downloading and processing a workflow run
@@ -235,6 +240,7 @@ type DownloadResult struct {
 	MCPFailures             []MCPFailureReport
 	MCPToolUsage            *MCPToolUsageData
 	TokenUsage              *TokenUsageSummary
+	GitHubRateLimitUsage    *GitHubRateLimitUsage
 	JobDetails              []JobInfoWithDuration
 	Error                   error
 	Skipped                 bool

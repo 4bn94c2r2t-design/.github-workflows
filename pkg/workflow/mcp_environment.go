@@ -20,7 +20,6 @@
 //   - Safe Outputs: GH_AW_SAFE_OUTPUTS_*, GH_AW_ASSETS_*
 //   - MCP Scripts: GH_AW_MCP_SCRIPTS_PORT, GH_AW_MCP_SCRIPTS_API_KEY
 //   - Serena: removed (use shared/mcp/serena.md instead)
-//   - qmd: env vars are set directly in the "Start qmd MCP Server" Docker step (not via gateway)
 //   - Playwright: Secrets from custom args expressions
 //   - HTTP MCP: Custom secrets from headers and env sections
 //
@@ -51,6 +50,7 @@ import (
 
 	"slices"
 
+	"github.com/github/gh-aw/pkg/constants"
 	"github.com/github/gh-aw/pkg/logger"
 )
 
@@ -64,10 +64,10 @@ func collectMCPEnvironmentVariables(tools map[string]any, mcpTools []string, wor
 	// Check for GitHub MCP server token
 	hasGitHub := slices.Contains(mcpTools, "github")
 	if hasGitHub {
-		githubTool := tools["github"]
+		toolConfig, _ := tools["github"].(map[string]any)
 
 		// Check if GitHub App is configured for token minting
-		appConfigured := hasGitHubApp(githubTool)
+		appConfigured := hasGitHubApp(toolConfig)
 
 		// If GitHub App is configured, use the app token minted directly in the agent job.
 		// The token cannot be passed via job outputs from the activation job because
@@ -75,10 +75,17 @@ func collectMCPEnvironmentVariables(tools map[string]any, mcpTools []string, wor
 		// GitHub Actions runner silently drops masked values in job outputs (runner v2.308+).
 		if appConfigured {
 			mcpEnvironmentLog.Print("Using GitHub App token from agent job step for GitHub MCP server (overrides custom and default tokens)")
-			envVars["GITHUB_MCP_SERVER_TOKEN"] = "${{ steps.github-mcp-app-token.outputs.token }}"
+			tokenExpression := "${{ steps.github-mcp-app-token.outputs.token }}"
+			if appMap, ok := toolConfig["github-app"].(map[string]any); ok {
+				if appConfig := parseAppConfig(appMap); appConfig.shouldIgnoreMissingKey() {
+					customGitHubToken := getGitHubToken(toolConfig)
+					tokenExpression = combineTokenExpressions(tokenExpression, getEffectiveGitHubToken(customGitHubToken))
+				}
+			}
+			envVars["GITHUB_MCP_SERVER_TOKEN"] = tokenExpression
 		} else {
 			// Otherwise, use custom token or default fallback
-			customGitHubToken := getGitHubToken(githubTool)
+			customGitHubToken := getGitHubToken(toolConfig)
 			effectiveToken := getEffectiveGitHubToken(customGitHubToken)
 			envVars["GITHUB_MCP_SERVER_TOKEN"] = effectiveToken
 		}
@@ -87,7 +94,7 @@ func collectMCPEnvironmentVariables(tools map[string]any, mcpTools []string, wor
 		// Skip only when guard policy is already explicitly set — in that case, the
 		// determine-automatic-lockdown step is not generated.
 		// Security: Pass step outputs through environment variables to prevent template injection.
-		guardPoliciesExplicit := len(getGitHubGuardPolicies(githubTool)) > 0
+		guardPoliciesExplicit := len(getGitHubGuardPolicies(toolConfig)) > 0
 		if !guardPoliciesExplicit {
 			envVars["GITHUB_MCP_GUARD_MIN_INTEGRITY"] = "${{ steps.determine-automatic-lockdown.outputs.min_integrity }}"
 			envVars["GITHUB_MCP_GUARD_REPOS"] = "${{ steps.determine-automatic-lockdown.outputs.repos }}"
@@ -98,6 +105,16 @@ func collectMCPEnvironmentVariables(tools map[string]any, mcpTools []string, wor
 	hasSafeOutputs := slices.Contains(mcpTools, "safe-outputs")
 	if hasSafeOutputs {
 		envVars["GH_AW_SAFE_OUTPUTS"] = "${{ steps.set-runtime-paths.outputs.GH_AW_SAFE_OUTPUTS }}"
+		// GH_AW_SAFE_OUTPUTS_CONFIG_PATH and GH_AW_SAFE_OUTPUTS_TOOLS_PATH are referenced as
+		// ${VAR} placeholders in the safeoutputs MCP container env block and must be resolvable
+		// by the gateway from process.env at startup time.
+		envVars["GH_AW_SAFE_OUTPUTS_CONFIG_PATH"] = "${{ steps.set-runtime-paths.outputs.GH_AW_SAFE_OUTPUTS_CONFIG_PATH }}"
+		envVars["GH_AW_SAFE_OUTPUTS_TOOLS_PATH"] = "${{ steps.set-runtime-paths.outputs.GH_AW_SAFE_OUTPUTS_TOOLS_PATH }}"
+		// GITHUB_TOKEN is needed by the safeoutputs container for GitHub API access.
+		// Only set if not already provided (e.g. by hasAgenticWorkflows below).
+		if _, ok := envVars["GITHUB_TOKEN"]; !ok {
+			envVars["GITHUB_TOKEN"] = "${{ secrets.GITHUB_TOKEN }}"
+		}
 		// Only add upload-assets env vars if upload-assets is configured
 		if workflowData.SafeOutputs.UploadAssets != nil {
 			envVars["GH_AW_ASSETS_BRANCH"] = "${{ env.GH_AW_ASSETS_BRANCH }}"
@@ -109,7 +126,7 @@ func collectMCPEnvironmentVariables(tools map[string]any, mcpTools []string, wor
 	// Check for mcp-scripts env vars
 	// Only add env vars if mcp-scripts is actually enabled (has tools configured)
 	// This prevents referencing step outputs that don't exist when mcp-scripts isn't used
-	if IsMCPScriptsEnabled(workflowData.MCPScripts, workflowData) {
+	if IsMCPScriptsEnabled(workflowData.MCPScripts) {
 		// Add server configuration env vars from step outputs
 		envVars["GH_AW_MCP_SCRIPTS_PORT"] = "${{ steps.mcp-scripts-start.outputs.port }}"
 		envVars["GH_AW_MCP_SCRIPTS_API_KEY"] = "${{ steps.mcp-scripts-start.outputs.api_key }}"
@@ -118,20 +135,6 @@ func collectMCPEnvironmentVariables(tools map[string]any, mcpTools []string, wor
 		mcpScriptsSecrets := collectMCPScriptsSecrets(workflowData.MCPScripts)
 		maps.Copy(envVars, mcpScriptsSecrets)
 	}
-
-	// Add safe-outputs server connection env vars (port and API key for MCP tools)
-	// Only add if safe-outputs is actually enabled — avoids referencing step outputs
-	// that don't exist when safe-outputs isn't used.
-	if workflowData != nil && HasSafeOutputsEnabled(workflowData.SafeOutputs) {
-		// Add server configuration env vars from step outputs
-		envVars["GH_AW_SAFE_OUTPUTS_PORT"] = "${{ steps.safe-outputs-start.outputs.port }}"
-		envVars["GH_AW_SAFE_OUTPUTS_API_KEY"] = "${{ steps.safe-outputs-start.outputs.api_key }}"
-	}
-
-	// qmd env vars (INDEX_PATH, NODE_LLAMA_CPP_GPU) are no longer added to the gateway
-	// environment. qmd now runs as a separate Docker container started by the
-	// "Start qmd MCP Server" step (see qmd.go:generateQmdStartStep), and the gateway
-	// connects to it via HTTP. The env vars are set directly in that Docker start step.
 
 	// Check for agentic-workflows GITHUB_TOKEN
 	if hasAgenticWorkflows {
@@ -195,5 +198,48 @@ func collectMCPEnvironmentVariables(tools map[string]any, mcpTools []string, wor
 		}
 	}
 
+	// Codex engine needs CODEX_HOME available in the gateway setup step so that
+	// the converted MCP config can be copied into the writable Codex home directory.
+	// This matches the value set on the agent step in codex_engine.go.
+	if workflowData != nil && workflowData.AI == string(constants.CodexEngine) {
+		envVars["CODEX_HOME"] = constants.TmpMcpConfigDir
+	}
+
 	return envVars
+}
+
+// hasGitHubOIDCAuthInTools checks if any HTTP MCP server in the tools configuration
+// uses auth.type: "github-oidc". This is used to determine whether the OIDC env vars
+// (ACTIONS_ID_TOKEN_REQUEST_URL, ACTIONS_ID_TOKEN_REQUEST_TOKEN) need to be forwarded
+// to the MCP gateway container.
+func hasGitHubOIDCAuthInTools(tools map[string]any) bool {
+	for toolName, toolValue := range tools {
+		// Skip standard tools that don't support auth config
+		if toolName == "github" || toolName == "playwright" ||
+			toolName == "cache-memory" || toolName == "agentic-workflows" ||
+			toolName == "safe-outputs" || toolName == "mcp-scripts" {
+			continue
+		}
+
+		toolConfig, ok := toolValue.(map[string]any)
+		if !ok {
+			continue
+		}
+
+		hasMcp, _ := hasMCPConfig(toolConfig)
+		if !hasMcp {
+			continue
+		}
+
+		mcpConfig, err := getMCPConfig(toolConfig, toolName)
+		if err != nil {
+			continue
+		}
+
+		if mcpConfig.Type == "http" && mcpConfig.Auth != nil && mcpConfig.Auth.Type == "github-oidc" {
+			mcpEnvironmentLog.Printf("Found github-oidc auth on HTTP MCP server '%s'", toolName)
+			return true
+		}
+	}
+	return false
 }

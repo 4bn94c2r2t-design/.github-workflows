@@ -18,14 +18,13 @@ func TestAnomalyDetector_Analyze(t *testing.T) {
 		isNew             bool
 		cluster           *Cluster
 		wantIsNewTemplate bool
-		wantNewCluster    bool
 		wantLowSimilarity bool
 		wantRareCluster   bool
 		wantScore         float64
 		wantReason        string
 	}{
 		{
-			// isNew=true → both IsNewTemplate and NewClusterCreated; size=1 ≤ rareThreshold=2 → RareCluster.
+			// isNew=true → IsNewTemplate; size=1 ≤ rareThreshold=2 → RareCluster.
 			// score = (1.0 + 0.3) / 2.0 = 0.65
 			name:              "new template creates cluster and is also rare",
 			simThreshold:      0.4,
@@ -34,10 +33,10 @@ func TestAnomalyDetector_Analyze(t *testing.T) {
 			isNew:             true,
 			cluster:           &Cluster{ID: 1, Template: []string{"stage=plan"}, Size: 1},
 			wantIsNewTemplate: true,
-			wantNewCluster:    true,
 			wantLowSimilarity: false,
 			wantRareCluster:   true,
 			wantScore:         0.65,
+			wantReason:        "new log template discovered; rare cluster (few observations)",
 		},
 		{
 			// isNew=false, size=5 > rareThreshold=2 → not rare; similarity=0.2 < threshold=0.4 → LowSimilarity.
@@ -49,10 +48,10 @@ func TestAnomalyDetector_Analyze(t *testing.T) {
 			isNew:             false,
 			cluster:           &Cluster{ID: 1, Template: []string{"a", "b", "c"}, Size: 5},
 			wantIsNewTemplate: false,
-			wantNewCluster:    false,
 			wantLowSimilarity: true,
 			wantRareCluster:   false,
 			wantScore:         0.35,
+			wantReason:        "low similarity to known template",
 		},
 		{
 			// isNew=false, size=1 ≤ rareThreshold=2 → RareCluster; similarity=0.9 ≥ threshold → not low.
@@ -64,10 +63,10 @@ func TestAnomalyDetector_Analyze(t *testing.T) {
 			isNew:             false,
 			cluster:           &Cluster{ID: 1, Template: []string{"a"}, Size: 1},
 			wantIsNewTemplate: false,
-			wantNewCluster:    false,
 			wantLowSimilarity: false,
 			wantRareCluster:   true,
 			wantScore:         0.15,
+			wantReason:        "rare cluster (few observations)",
 		},
 		{
 			// isNew=false, size=100 > rareThreshold=2, similarity=0.9 ≥ threshold → no anomalies.
@@ -78,7 +77,6 @@ func TestAnomalyDetector_Analyze(t *testing.T) {
 			isNew:             false,
 			cluster:           &Cluster{ID: 1, Template: []string{"a", "b"}, Size: 100},
 			wantIsNewTemplate: false,
-			wantNewCluster:    false,
 			wantLowSimilarity: false,
 			wantRareCluster:   false,
 			wantScore:         0.0,
@@ -93,7 +91,6 @@ func TestAnomalyDetector_Analyze(t *testing.T) {
 			isNew:             false,
 			cluster:           &Cluster{ID: 1, Template: []string{"a"}, Size: 5},
 			wantIsNewTemplate: false,
-			wantNewCluster:    false,
 			wantLowSimilarity: false,
 			wantRareCluster:   false,
 			wantScore:         0.0,
@@ -109,10 +106,10 @@ func TestAnomalyDetector_Analyze(t *testing.T) {
 			isNew:             false,
 			cluster:           &Cluster{ID: 1, Template: []string{"a"}, Size: 5},
 			wantIsNewTemplate: false,
-			wantNewCluster:    false,
 			wantLowSimilarity: true,
 			wantRareCluster:   false,
 			wantScore:         0.35,
+			wantReason:        "low similarity to known template",
 		},
 		{
 			// Combined: isNew=false, size=1 ≤ 2 → RareCluster; similarity=0.2 < 0.4 → LowSimilarity.
@@ -124,10 +121,10 @@ func TestAnomalyDetector_Analyze(t *testing.T) {
 			isNew:             false,
 			cluster:           &Cluster{ID: 1, Template: []string{"a"}, Size: 1},
 			wantIsNewTemplate: false,
-			wantNewCluster:    false,
 			wantLowSimilarity: true,
 			wantRareCluster:   true,
 			wantScore:         0.5,
+			wantReason:        "low similarity to known template; rare cluster (few observations)",
 		},
 		{
 			// nil cluster: the rare-cluster check is guarded; RareCluster must stay false.
@@ -138,7 +135,6 @@ func TestAnomalyDetector_Analyze(t *testing.T) {
 			isNew:             false,
 			cluster:           nil,
 			wantIsNewTemplate: false,
-			wantNewCluster:    false,
 			wantLowSimilarity: false,
 			wantRareCluster:   false,
 			wantScore:         0.0,
@@ -154,28 +150,163 @@ func TestAnomalyDetector_Analyze(t *testing.T) {
 			isNew:             true,
 			cluster:           &Cluster{ID: 1, Template: []string{"a"}, Size: 5},
 			wantIsNewTemplate: true,
-			wantNewCluster:    true,
 			wantLowSimilarity: false,
 			wantRareCluster:   true,
 			wantScore:         0.65,
+			wantReason:        "new log template discovered; rare cluster (few observations)",
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			d := NewAnomalyDetector(tt.simThreshold, tt.rareThreshold)
+			d, err := NewAnomalyDetector(tt.simThreshold, tt.rareThreshold)
+			require.NoError(t, err, "NewAnomalyDetector should succeed with valid thresholds")
+			require.NotNil(t, d, "NewAnomalyDetector should return a non-nil detector")
 
 			report := d.Analyze(tt.result, tt.isNew, tt.cluster)
 
 			require.NotNil(t, report, "Analyze should always return a non-nil report")
 			assert.Equal(t, tt.wantIsNewTemplate, report.IsNewTemplate, "IsNewTemplate mismatch")
-			assert.Equal(t, tt.wantNewCluster, report.NewClusterCreated, "NewClusterCreated mismatch")
 			assert.Equal(t, tt.wantLowSimilarity, report.LowSimilarity, "LowSimilarity mismatch")
 			assert.Equal(t, tt.wantRareCluster, report.RareCluster, "RareCluster mismatch")
 			assert.InDelta(t, tt.wantScore, report.AnomalyScore, 1e-9, "AnomalyScore mismatch")
-			if tt.wantReason != "" {
-				assert.Equal(t, tt.wantReason, report.Reason, "Reason mismatch")
+			assert.Equal(t, tt.wantReason, report.Reason, "Reason mismatch")
+		})
+	}
+}
+
+func TestNewAnomalyDetector_ThresholdBoundaries(t *testing.T) {
+	tests := []struct {
+		name          string
+		simThreshold  float64
+		rareThreshold int
+		wantErr       string
+	}{
+		{
+			name:          "zero thresholds are preserved",
+			simThreshold:  0.0,
+			rareThreshold: 0,
+		},
+		{
+			name:          "negative similarity threshold is rejected",
+			simThreshold:  -0.1,
+			rareThreshold: 1,
+			wantErr:       "simThreshold must be in [0,1]",
+		},
+		{
+			name:          "upper-bound similarity threshold is preserved",
+			simThreshold:  1.0,
+			rareThreshold: 5,
+		},
+		{
+			name:          "similarity threshold above one is rejected",
+			simThreshold:  1.1,
+			rareThreshold: 1,
+			wantErr:       "simThreshold must be in [0,1]",
+		},
+		{
+			name:          "negative rare cluster threshold is rejected",
+			simThreshold:  0.4,
+			rareThreshold: -1,
+			wantErr:       "rareClusterThreshold must be non-negative",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			detector, err := NewAnomalyDetector(tt.simThreshold, tt.rareThreshold)
+			if tt.wantErr != "" {
+				require.Error(t, err, "NewAnomalyDetector should reject invalid thresholds")
+				assert.Contains(t, err.Error(), tt.wantErr, "error should describe invalid threshold")
+				assert.Nil(t, detector, "NewAnomalyDetector should return nil detector on validation error")
+				return
 			}
+
+			require.NoError(t, err, "NewAnomalyDetector should succeed with valid thresholds")
+			require.NotNil(t, detector, "NewAnomalyDetector should return a non-nil detector")
+			assert.InDelta(t, tt.simThreshold, detector.threshold, 1e-12, "similarity threshold should be stored as provided")
+			assert.Equal(t, tt.rareThreshold, detector.rareThreshold, "rare cluster threshold should be stored as provided")
+		})
+	}
+}
+
+func TestBuildReason(t *testing.T) {
+	tests := []struct {
+		name          string
+		isNewTemplate bool
+		lowSimilarity bool
+		rareCluster   bool
+		wantReason    string
+	}{
+		{
+			name:          "no flags set",
+			isNewTemplate: false,
+			lowSimilarity: false,
+			rareCluster:   false,
+			wantReason:    "no anomaly detected",
+		},
+		{
+			name:          "new template only",
+			isNewTemplate: true,
+			lowSimilarity: false,
+			rareCluster:   false,
+			wantReason:    "new log template discovered",
+		},
+		{
+			name:          "low similarity only",
+			isNewTemplate: false,
+			lowSimilarity: true,
+			rareCluster:   false,
+			wantReason:    "low similarity to known template",
+		},
+		{
+			name:          "rare cluster only",
+			isNewTemplate: false,
+			lowSimilarity: false,
+			rareCluster:   true,
+			wantReason:    "rare cluster (few observations)",
+		},
+		{
+			name:          "new template and low similarity",
+			isNewTemplate: true,
+			lowSimilarity: true,
+			rareCluster:   false,
+			wantReason:    "new log template discovered; low similarity to known template",
+		},
+		{
+			name:          "new template and rare cluster",
+			isNewTemplate: true,
+			lowSimilarity: false,
+			rareCluster:   true,
+			wantReason:    "new log template discovered; rare cluster (few observations)",
+		},
+		{
+			name:          "low similarity and rare cluster",
+			isNewTemplate: false,
+			lowSimilarity: true,
+			rareCluster:   true,
+			wantReason:    "low similarity to known template; rare cluster (few observations)",
+		},
+		{
+			// This case is valid for buildReason in isolation, but Analyze never sets
+			// both IsNewTemplate and LowSimilarity because those flags are mutually exclusive.
+			name:          "all flags set",
+			isNewTemplate: true,
+			lowSimilarity: true,
+			rareCluster:   true,
+			wantReason:    "new log template discovered; low similarity to known template; rare cluster (few observations)",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			r := &AnomalyReport{
+				IsNewTemplate: tt.isNewTemplate,
+				LowSimilarity: tt.lowSimilarity,
+				RareCluster:   tt.rareCluster,
+			}
+			got := buildReason(r)
+			assert.Equal(t, tt.wantReason, got, "buildReason mismatch")
 		})
 	}
 }
@@ -186,22 +317,42 @@ func TestAnalyzeEvent(t *testing.T) {
 	require.NoError(t, err, "NewMiner should succeed")
 	require.NotNil(t, m, "NewMiner should return a non-nil miner")
 
-	evt := AgentEvent{
+	evtPlan := AgentEvent{
 		Stage:  "plan",
 		Fields: map[string]string{"action": "start", "model": "gpt-4"},
 	}
+	evtFinish := AgentEvent{
+		Stage:  "finish",
+		Fields: map[string]string{"status": "ok"},
+	}
 
-	// First occurrence → new template.
-	result, report, err := m.AnalyzeEvent(evt)
-	require.NoError(t, err, "AnalyzeEvent should not fail on first event")
-	require.NotNil(t, result, "AnalyzeEvent should return a non-nil result on first event")
-	require.NotNil(t, report, "AnalyzeEvent should return a non-nil report on first event")
-	assert.True(t, report.IsNewTemplate, "first event should be detected as a new template")
+	t.Run("first occurrence is flagged as new template", func(t *testing.T) {
+		result, report, analyzeErr := m.AnalyzeEvent(evtPlan)
+		require.NoError(t, analyzeErr, "AnalyzeEvent should not fail for first event")
+		require.NotNil(t, result, "AnalyzeEvent should return a non-nil result")
+		require.NotNil(t, report, "AnalyzeEvent should return a non-nil report")
+		assert.True(t, report.IsNewTemplate, "IsNewTemplate mismatch for first event")
+		assert.InDelta(t, 0.65, report.AnomalyScore, 1e-9, "AnomalyScore mismatch for first event")
+		assert.Equal(t, "new log template discovered; rare cluster (few observations)", report.Reason, "Reason mismatch for first event")
+	})
 
-	// Second occurrence of the same event → not new.
-	result2, report2, err := m.AnalyzeEvent(evt)
-	require.NoError(t, err, "AnalyzeEvent should not fail on second identical event")
-	require.NotNil(t, result2, "AnalyzeEvent should return a non-nil result on second event")
-	require.NotNil(t, report2, "AnalyzeEvent should return a non-nil report on second event")
-	assert.False(t, report2.IsNewTemplate, "second identical event should not be detected as a new template")
+	t.Run("second identical occurrence is not flagged as new", func(t *testing.T) {
+		result, report, analyzeErr := m.AnalyzeEvent(evtPlan)
+		require.NoError(t, analyzeErr, "AnalyzeEvent should not fail for second identical event")
+		require.NotNil(t, result, "AnalyzeEvent should return a non-nil result")
+		require.NotNil(t, report, "AnalyzeEvent should return a non-nil report")
+		assert.False(t, report.IsNewTemplate, "IsNewTemplate mismatch for second identical event")
+		assert.InDelta(t, 0.15, report.AnomalyScore, 1e-9, "AnomalyScore mismatch for second identical event")
+		assert.Equal(t, "rare cluster (few observations)", report.Reason, "Reason mismatch for second identical event")
+	})
+
+	t.Run("distinct event creates its own new template", func(t *testing.T) {
+		result, report, analyzeErr := m.AnalyzeEvent(evtFinish)
+		require.NoError(t, analyzeErr, "AnalyzeEvent should not fail for distinct event")
+		require.NotNil(t, result, "AnalyzeEvent should return a non-nil result")
+		require.NotNil(t, report, "AnalyzeEvent should return a non-nil report")
+		assert.True(t, report.IsNewTemplate, "IsNewTemplate mismatch for distinct event")
+		assert.InDelta(t, 0.65, report.AnomalyScore, 1e-9, "AnomalyScore mismatch for distinct event")
+		assert.Equal(t, "new log template discovered; rare cluster (few observations)", report.Reason, "Reason mismatch for distinct event")
+	})
 }

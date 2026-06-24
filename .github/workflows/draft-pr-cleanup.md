@@ -1,4 +1,6 @@
 ---
+private: true
+emoji: "🧹"
 name: Draft PR Cleanup
 description: Automated cleanup policy for stale draft pull requests to reduce clutter and improve triage efficiency
 on:
@@ -8,10 +10,17 @@ permissions:
   contents: read
   pull-requests: read
   # Note: PR write operations handled via safe-outputs
-engine: copilot
+  copilot-requests: write
+engine:
+  id: copilot
+  copilot-sdk: true
 strict: true
+imports:
+  - shared/otlp.md
 tools:
+  cli-proxy: true
   github:
+    mode: gh-proxy
     toolsets: [pull_requests, repos]
   bash:
     - "jq *"
@@ -28,8 +37,6 @@ safe-outputs:
     run-success: "✅ Draft PR cleanup complete! [{workflow_name}]({run_url}) has reviewed and processed stale drafts."
     run-failure: "❌ Draft PR cleanup failed! [{workflow_name}]({run_url}) {status}. Some draft PRs may not be processed."
 timeout-minutes: 20
-features:
-  copilot-requests: true
 ---
 
 # Draft PR Cleanup Agent 🧹
@@ -261,8 +268,4 @@ PRs closed:
 
 Execute the cleanup policy systematically and maintain consistency in how you calculate inactivity and apply actions.
 
-**Important**: If no action is needed after completing your analysis, you **MUST** call the `noop` safe-output tool with a brief explanation. Failing to call any safe-output tool is the most common cause of safe-output workflow failures.
-
-```json
-{"noop": {"message": "No action needed: [brief explanation of what was analyzed and why]"}}
-```
+{{#runtime-import shared/noop-reminder.md}}

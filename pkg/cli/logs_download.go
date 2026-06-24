@@ -12,6 +12,7 @@ package cli
 
 import (
 	"archive/zip"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -20,13 +21,23 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/github/gh-aw/pkg/constants"
+
 	"github.com/github/gh-aw/pkg/console"
+	"github.com/github/gh-aw/pkg/errorutil"
 	"github.com/github/gh-aw/pkg/fileutil"
 	"github.com/github/gh-aw/pkg/logger"
 	"github.com/github/gh-aw/pkg/workflow"
 )
 
 var logsDownloadLog = logger.New("cli:logs_download")
+
+// isUsageOnlyArtifactFilter reports whether the caller requested only the compact
+// usage artifact. In this mode, workflow-run log downloads are intentionally skipped
+// to minimize API and transfer volume for lightweight reporting paths.
+func isUsageOnlyArtifactFilter(artifactFilter []string) bool {
+	return len(artifactFilter) == 1 && artifactFilter[0] == constants.UsageArtifactName
+}
 
 // flattenSingleFileArtifacts checks artifact directories and flattens any that contain a single file
 // This handles the case where gh CLI creates a directory for each artifact, even if it's just one file
@@ -169,14 +180,14 @@ func flattenArtifactTree(sourceDir, artifactDir, outputDir, label string, verbos
 		destPath := filepath.Join(outputDir, relPath)
 
 		if info.IsDir() {
-			// Create directory in destination with owner+group permissions only (0750)
-			if err := os.MkdirAll(destPath, 0750); err != nil {
+			// Create directory in destination with world-readable permissions (0755)
+			if err := os.MkdirAll(destPath, constants.DirPermPublic); err != nil {
 				return fmt.Errorf("failed to create directory %s: %w", destPath, err)
 			}
 			logsDownloadLog.Printf("Created directory: %s", destPath)
 		} else {
-			// Ensure parent directory exists with owner+group permissions only (0750)
-			if err := os.MkdirAll(filepath.Dir(destPath), 0750); err != nil {
+			// Ensure parent directory exists with world-readable permissions (0755)
+			if err := os.MkdirAll(filepath.Dir(destPath), constants.DirPermPublic); err != nil {
 				return fmt.Errorf("failed to create parent directory for %s: %w", destPath, err)
 			}
 
@@ -278,7 +289,7 @@ func flattenAgentOutputsArtifact(outputDir string, verbose bool) error {
 }
 
 // downloadWorkflowRunLogs downloads and unzips workflow run logs using GitHub API
-func downloadWorkflowRunLogs(runID int64, outputDir string, verbose bool, owner, repo, hostname string) error {
+func downloadWorkflowRunLogs(ctx context.Context, runID int64, outputDir string, verbose bool, owner, repo, hostname string) error {
 	logsDownloadLog.Printf("Downloading workflow run logs: run_id=%d, output_dir=%s, owner=%s, repo=%s", runID, outputDir, owner, repo)
 
 	// Create a temporary file for the zip download
@@ -303,14 +314,17 @@ func downloadWorkflowRunLogs(runID int64, outputDir string, verbose bool, owner,
 		args = append(args, "--hostname", hostname)
 	}
 
-	output, err := workflow.RunGH("Downloading workflow logs...", args...)
+	output, err := workflow.RunGHContext(ctx, "Downloading workflow logs...", args...)
 	if err != nil {
 		// Check for authentication errors
-		if strings.Contains(err.Error(), "exit status 4") {
+		if isPermissionError(err) {
 			return errors.New("GitHub CLI authentication required. Run 'gh auth login' first")
 		}
-		// If logs are not found or run has no logs, this is not a critical error
-		if strings.Contains(string(output), "not found") || strings.Contains(err.Error(), "410") {
+		// If logs are not found or run has no logs, this is not a critical error.
+		// Check both the Go error (via errorutil.IsNotFoundError) and the raw CLI output,
+		// as the gh CLI may write "not found" to stdout without reflecting it in the error.
+		// Also treat HTTP 410 Gone as non-critical (logs may be expired).
+		if errorutil.IsNotFoundError(err) || errorutil.IsNotFoundError(errors.New(string(output))) || errorutil.IsGoneError(err) {
 			if verbose {
 				fmt.Fprintln(os.Stderr, console.FormatWarningMessage(fmt.Sprintf("No logs found for run %d (may be expired or unavailable)", runID)))
 			}
@@ -320,13 +334,13 @@ func downloadWorkflowRunLogs(runID int64, outputDir string, verbose bool, owner,
 	}
 
 	// Write the downloaded zip content to temporary file
-	if err := os.WriteFile(tmpZip, output, 0644); err != nil {
+	if err := os.WriteFile(tmpZip, output, constants.FilePermPublic); err != nil {
 		return fmt.Errorf("failed to write logs zip file: %w", err)
 	}
 
 	// Create a subdirectory for workflow logs to keep the run directory organized
 	workflowLogsDir := filepath.Join(outputDir, "workflow-logs")
-	if err := os.MkdirAll(workflowLogsDir, 0755); err != nil {
+	if err := os.MkdirAll(workflowLogsDir, constants.DirPermPublic); err != nil {
 		return fmt.Errorf("failed to create workflow-logs directory: %w", err)
 	}
 
@@ -385,7 +399,7 @@ func extractZipFile(f *zip.File, destDir string, verbose bool) (extractErr error
 
 	// Create directory if it's a directory entry
 	if f.FileInfo().IsDir() {
-		return os.MkdirAll(filePath, 0750)
+		return os.MkdirAll(filePath, constants.DirPermPublic)
 	}
 
 	// Decompression bomb protection - limit individual file size to 1GB
@@ -396,7 +410,7 @@ func extractZipFile(f *zip.File, destDir string, verbose bool) (extractErr error
 	}
 
 	// Create parent directory if needed
-	if err := os.MkdirAll(filepath.Dir(filePath), 0750); err != nil {
+	if err := os.MkdirAll(filepath.Dir(filePath), constants.DirPermPublic); err != nil {
 		return fmt.Errorf("failed to create directory: %w", err)
 	}
 
@@ -476,7 +490,16 @@ func listArtifacts(outputDir string) ([]string, error) {
 // failing the entire download.
 func isNonZipArtifactError(output []byte) bool {
 	s := string(output)
-	return strings.Contains(s, "zip: not a valid zip file") || strings.Contains(s, "error extracting zip archive")
+	return strings.Contains(s, "zip: not a valid zip file")
+}
+
+// isCaseCollisionArtifactError reports whether gh run download failed because
+// a zip extraction attempted to write a file that already exists. This can
+// happen on case-insensitive filesystems (e.g. macOS) when an artifact
+// contains files whose names differ only by case.
+func isCaseCollisionArtifactError(output []byte) bool {
+	s := string(output)
+	return strings.Contains(s, "error extracting zip archive") && strings.Contains(s, "file exists")
 }
 
 // isDockerBuildArtifact reports whether an artifact name represents a .dockerbuild artifact.
@@ -487,7 +510,7 @@ func isDockerBuildArtifact(name string) bool {
 
 // listRunArtifactNames returns the names of all artifacts for the given workflow run
 // by querying the GitHub Actions API. Returns an error if the API call fails.
-func listRunArtifactNames(runID int64, owner, repo, hostname string, verbose bool) ([]string, error) {
+func listRunArtifactNames(ctx context.Context, runID int64, owner, repo, hostname string, verbose bool) ([]string, error) {
 	var endpoint string
 	if owner != "" && repo != "" {
 		endpoint = fmt.Sprintf("repos/%s/%s/actions/runs/%d/artifacts", owner, repo, runID)
@@ -505,7 +528,7 @@ func listRunArtifactNames(runID int64, owner, repo, hostname string, verbose boo
 		fmt.Fprintln(os.Stderr, console.FormatVerboseMessage("Listing artifacts: gh "+strings.Join(args, " ")))
 	}
 
-	cmd := workflow.ExecGH(args...)
+	cmd := workflow.ExecGHContext(ctx, args...)
 	output, err := cmd.Output()
 	if err != nil {
 		return nil, fmt.Errorf("failed to list artifacts for run %d: %w", runID, err)
@@ -524,8 +547,9 @@ func listRunArtifactNames(runID int64, owner, repo, hostname string, verbose boo
 // downloadArtifactsByName downloads a list of artifacts individually by name.
 // This is used when some artifacts (e.g. .dockerbuild) need to be skipped and
 // only a subset of the run's artifacts should be downloaded.
-func downloadArtifactsByName(runID int64, outputDir string, names []string, verbose bool, owner, repo, hostname string) error {
+func downloadArtifactsByName(ctx context.Context, runID int64, outputDir string, names []string, verbose bool, owner, repo, hostname string) error {
 	var repoFlag string
+	shouldLogProgress := IsRunningInCI() || verbose
 	if owner != "" && repo != "" {
 		if hostname != "" && hostname != "github.com" {
 			repoFlag = hostname + "/" + owner + "/" + repo
@@ -541,11 +565,11 @@ func downloadArtifactsByName(runID int64, outputDir string, names []string, verb
 		}
 
 		logsDownloadLog.Printf("Downloading artifact %q individually: gh %s", name, strings.Join(args, " "))
-		if verbose {
+		if shouldLogProgress {
 			fmt.Fprintln(os.Stderr, console.FormatInfoMessage("Downloading artifact: "+name))
 		}
 
-		cmd := workflow.ExecGH(args...)
+		cmd := workflow.ExecGHContext(ctx, args...)
 		cmdOutput, cmdErr := cmd.CombinedOutput()
 		if cmdErr != nil {
 			logsDownloadLog.Printf("Failed to download artifact %q: %v (%s)", name, cmdErr, string(cmdOutput))
@@ -564,12 +588,13 @@ func downloadArtifactsByName(runID int64, outputDir string, names []string, verb
 // criticalArtifactNames lists the artifact names that are essential for audit analysis.
 // When a bulk download fails partially (e.g., due to non-zip artifacts), these artifacts
 // are retried individually so that flattening and audit extraction have data to work with.
-var criticalArtifactNames = []string{"activation", "agent", "firewall-audit-logs"}
+var criticalArtifactNames = []string{"activation", "agent"}
 
 // retryCriticalArtifacts downloads critical artifacts individually when the bulk download
 // was only partially successful. gh run download aborts on the first non-zip artifact,
 // which may prevent valid artifacts from being downloaded.
-func retryCriticalArtifacts(runID int64, outputDir string, verbose bool, owner, repo, hostname string) {
+// artifactFilter limits which critical artifacts are retried; nil means retry all.
+func retryCriticalArtifacts(ctx context.Context, runID int64, outputDir string, verbose bool, owner, repo, hostname string, artifactFilter []string) {
 	// Build the repo flag once for reuse across retries
 	var repoFlag string
 	if owner != "" && repo != "" {
@@ -581,6 +606,11 @@ func retryCriticalArtifacts(runID int64, outputDir string, verbose bool, owner, 
 	}
 
 	for _, name := range criticalArtifactNames {
+		// Skip artifacts not included in the active filter.
+		if !artifactMatchesFilter(name, artifactFilter) {
+			logsDownloadLog.Printf("Skipping critical artifact %q (not in artifact filter)", name)
+			continue
+		}
 		artifactDir := filepath.Join(outputDir, name)
 		if fileutil.DirExists(artifactDir) {
 			logsDownloadLog.Printf("Critical artifact %q already present, skipping retry", name)
@@ -597,7 +627,7 @@ func retryCriticalArtifacts(runID int64, outputDir string, verbose bool, owner, 
 			fmt.Fprintln(os.Stderr, console.FormatInfoMessage("Retrying download for missing artifact: "+name))
 		}
 
-		retryCmd := workflow.ExecGH(retryArgs...)
+		retryCmd := workflow.ExecGHContext(ctx, retryArgs...)
 		retryOutput, retryErr := retryCmd.CombinedOutput()
 		if retryErr != nil {
 			logsDownloadLog.Printf("Failed to download artifact %q individually: %v (%s)", name, retryErr, string(retryOutput))
@@ -613,31 +643,57 @@ func retryCriticalArtifacts(runID int64, outputDir string, verbose bool, owner, 
 	}
 }
 
-// downloadRunArtifacts downloads artifacts for a specific workflow run
-func downloadRunArtifacts(runID int64, outputDir string, verbose bool, owner, repo, hostname string) error {
-	logsDownloadLog.Printf("Downloading run artifacts: run_id=%d, output_dir=%s, owner=%s, repo=%s", runID, outputDir, owner, repo)
+// downloadRunArtifacts downloads artifacts for a specific workflow run.
+// artifactFilter is a list of artifact base names to download; nil means download all.
+func downloadRunArtifacts(ctx context.Context, runID int64, outputDir string, verbose bool, owner, repo, hostname string, artifactFilter []string) error {
+	logsDownloadLog.Printf("Downloading run artifacts: run_id=%d, output_dir=%s, owner=%s, repo=%s, artifactFilter=%v", runID, outputDir, owner, repo, artifactFilter)
+	shouldLogProgress := IsRunningInCI() || verbose
 
 	// Check if artifacts already exist on disk (since they're immutable)
 	if fileutil.DirExists(outputDir) && !fileutil.IsDirEmpty(outputDir) {
-		// Try to load cached summary
-		if summary, ok := loadRunSummary(outputDir, verbose); ok {
-			// Valid cached summary exists, skip download
-			logsDownloadLog.Printf("Using cached artifacts for run %d", runID)
+		if len(artifactFilter) > 0 {
+			// A specific artifact set is requested. Check whether each requested
+			// artifact base name already has a matching directory on disk so we
+			// can avoid re-downloading artifacts that are already present and only
+			// fetch the ones that are missing.
+			missing := findMissingFilterEntries(artifactFilter, outputDir)
+			if len(missing) == 0 {
+				logsDownloadLog.Printf("All requested artifacts already on disk for run %d", runID)
+				if shouldLogProgress {
+					fmt.Fprintln(os.Stderr, console.FormatInfoMessage(fmt.Sprintf("All requested artifacts already present for run %d, skipping download", runID)))
+				}
+				ensureUsageAwInfoFallback(ctx, runID, outputDir, verbose, owner, repo, hostname, artifactFilter)
+				return nil
+			}
+			// Restrict the download to only the artifacts that are not yet on disk.
+			logsDownloadLog.Printf("Downloading missing artifacts for run %d: %v (already have: %v)", runID, missing, artifactFilter)
+			if shouldLogProgress {
+				fmt.Fprintln(os.Stderr, console.FormatInfoMessage(fmt.Sprintf("Downloading missing artifacts for run %d: %v", runID, missing)))
+			}
+			artifactFilter = missing
+			// Fall through to the download code below (MkdirAll is a no-op for existing dir).
+		} else {
+			// No filter — caller wants all artifacts. Keep the existing behaviour:
+			// if the directory is non-empty we assume the run was previously fully
+			// downloaded and skip the download.
+			if summary, ok := loadRunSummary(outputDir, verbose); ok {
+				// Valid cached summary exists, skip download
+				logsDownloadLog.Printf("Using cached artifacts for run %d", runID)
+				if verbose {
+					fmt.Fprintln(os.Stderr, console.FormatInfoMessage(fmt.Sprintf("Using cached artifacts for run %d at %s (from %s)", runID, outputDir, summary.ProcessedAt.Format("2006-01-02 15:04:05"))))
+				}
+				return nil
+			}
+			// Summary doesn't exist or version mismatch - artifacts exist but need reprocessing
+			// Don't re-download, just reprocess what's there
 			if verbose {
-				fmt.Fprintln(os.Stderr, console.FormatInfoMessage(fmt.Sprintf("Using cached artifacts for run %d at %s (from %s)", runID, outputDir, summary.ProcessedAt.Format("2006-01-02 15:04:05"))))
+				fmt.Fprintln(os.Stderr, console.FormatInfoMessage(fmt.Sprintf("Run folder exists with artifacts, will reprocess run %d without re-downloading", runID)))
 			}
 			return nil
 		}
-		// Summary doesn't exist or version mismatch - artifacts exist but need reprocessing
-		// Don't re-download, just reprocess what's there
-		if verbose {
-			fmt.Fprintln(os.Stderr, console.FormatInfoMessage(fmt.Sprintf("Run folder exists with artifacts, will reprocess run %d without re-downloading", runID)))
-		}
-		// Return nil to indicate success - the artifacts are already there
-		return nil
 	}
 
-	if err := os.MkdirAll(outputDir, 0755); err != nil {
+	if err := os.MkdirAll(outputDir, constants.DirPermPublic); err != nil {
 		return fmt.Errorf("failed to create run output directory: %w", err)
 	}
 	if verbose {
@@ -647,19 +703,22 @@ func downloadRunArtifacts(runID int64, outputDir string, verbose bool, owner, re
 	// Proactively list artifacts to detect .dockerbuild files that gh run download cannot
 	// extract (they are not zip archives). When found, skip them and download the
 	// remaining artifacts individually so the bulk download never encounters them.
-	artifactNames, listErr := listRunArtifactNames(runID, owner, repo, hostname, verbose)
+	artifactNames, listErr := listRunArtifactNames(ctx, runID, owner, repo, hostname, verbose)
 	var dockerBuildArtifacts, downloadableNames []string
 	if listErr == nil {
 		for _, name := range artifactNames {
 			if isDockerBuildArtifact(name) {
 				dockerBuildArtifacts = append(dockerBuildArtifacts, name)
-			} else {
+			} else if artifactMatchesFilter(name, artifactFilter) {
 				downloadableNames = append(downloadableNames, name)
 			}
 		}
 		if len(dockerBuildArtifacts) > 0 {
+			skipDockerBuildMessage := fmt.Sprintf("Skipping %d .dockerbuild artifact(s) (not valid zip archives): %s", len(dockerBuildArtifacts), strings.Join(dockerBuildArtifacts, ", "))
 			logsDownloadLog.Printf("Found %d .dockerbuild artifact(s) that will be skipped: %v", len(dockerBuildArtifacts), dockerBuildArtifacts)
-			fmt.Fprintln(os.Stderr, console.FormatWarningMessage(fmt.Sprintf("Skipping %d .dockerbuild artifact(s) (not valid zip archives): %s", len(dockerBuildArtifacts), strings.Join(dockerBuildArtifacts, ", "))))
+			if verbose {
+				fmt.Fprintln(os.Stderr, console.FormatVerboseMessage(skipDockerBuildMessage))
+			}
 		}
 	} else {
 		logsDownloadLog.Printf("Could not list artifacts (will use bulk download): %v", listErr)
@@ -671,28 +730,33 @@ func downloadRunArtifacts(runID int64, outputDir string, verbose bool, owner, re
 		spinner.Start()
 	}
 
-	if len(dockerBuildArtifacts) > 0 {
-		// .dockerbuild artifacts detected — download only the valid artifacts individually
-		// to avoid the bulk download aborting on the non-zip files.
+	if len(dockerBuildArtifacts) > 0 || len(artifactFilter) > 0 {
+		// When .dockerbuild artifacts are present or an artifact filter is active, download
+		// only the selected artifacts individually instead of using the bulk downloader.
+		// The bulk downloader (gh run download without --name) cannot apply a name filter,
+		// and it aborts on non-zip artifacts.
 		if !verbose {
 			spinner.Stop()
 		}
 		if len(downloadableNames) == 0 {
-			// All artifacts are .dockerbuild; nothing can be downloaded.
-			// Attempt workflow run logs for diagnostics before returning.
-			if logErr := downloadWorkflowRunLogs(runID, outputDir, verbose, owner, repo, hostname); logErr != nil {
-				if verbose {
-					fmt.Fprintln(os.Stderr, console.FormatWarningMessage(fmt.Sprintf("Failed to download workflow run logs: %v", logErr)))
-				}
-				if fileutil.IsDirEmpty(outputDir) {
-					if removeErr := os.RemoveAll(outputDir); removeErr != nil && verbose {
-						fmt.Fprintln(os.Stderr, console.FormatWarningMessage(fmt.Sprintf("Failed to clean up empty directory %s: %v", outputDir, removeErr)))
+			// Nothing to download (all artifacts are either .dockerbuild or excluded by filter).
+			// For usage-only mode, skip workflow logs entirely to keep downloads lightweight.
+			if !isUsageOnlyArtifactFilter(artifactFilter) {
+				// Attempt workflow run logs for diagnostics before returning.
+				if logErr := downloadWorkflowRunLogs(ctx, runID, outputDir, verbose, owner, repo, hostname); logErr != nil {
+					if verbose {
+						fmt.Fprintln(os.Stderr, console.FormatWarningMessage(fmt.Sprintf("Failed to download workflow run logs: %v", logErr)))
+					}
+					if fileutil.IsDirEmpty(outputDir) {
+						if removeErr := os.RemoveAll(outputDir); removeErr != nil && verbose {
+							fmt.Fprintln(os.Stderr, console.FormatWarningMessage(fmt.Sprintf("Failed to clean up empty directory %s: %v", outputDir, removeErr)))
+						}
 					}
 				}
 			}
 			return ErrNoArtifacts
 		}
-		if err := downloadArtifactsByName(runID, outputDir, downloadableNames, verbose, owner, repo, hostname); err != nil {
+		if err := downloadArtifactsByName(ctx, runID, outputDir, downloadableNames, verbose, owner, repo, hostname); err != nil {
 			return err
 		}
 		if fileutil.IsDirEmpty(outputDir) {
@@ -715,12 +779,15 @@ func downloadRunArtifacts(runID int64, outputDir string, verbose bool, owner, re
 			fmt.Fprintln(os.Stderr, console.FormatInfoMessage("Executing: gh "+strings.Join(ghArgs, " ")))
 		}
 
-		cmd := workflow.ExecGH(ghArgs...)
+		cmd := workflow.ExecGHContext(ctx, ghArgs...)
 		output, err := cmd.CombinedOutput()
 
 		// skippedNonZipArtifacts is set when gh run download fails due to non-zip artifacts
 		// that were not detected during the listing phase (e.g., listing failed).
 		var skippedNonZipArtifacts bool
+		// skippedCaseCollisionArtifacts is set when gh run download fails because a single
+		// artifact contains case-colliding paths on case-insensitive filesystems.
+		var skippedCaseCollisionArtifacts bool
 
 		if err != nil {
 			// Stop spinner on error
@@ -738,7 +805,7 @@ func downloadRunArtifacts(runID int64, outputDir string, verbose bool, owner, re
 				}
 				// Even with no artifacts, attempt to download workflow run logs so that
 				// pre-agent step failures (e.g., activation job errors) can be diagnosed.
-				if logErr := downloadWorkflowRunLogs(runID, outputDir, verbose, owner, repo, hostname); logErr != nil {
+				if logErr := downloadWorkflowRunLogs(ctx, runID, outputDir, verbose, owner, repo, hostname); logErr != nil {
 					if verbose {
 						fmt.Fprintln(os.Stderr, console.FormatWarningMessage(fmt.Sprintf("Failed to download workflow run logs: %v", logErr)))
 					}
@@ -752,7 +819,7 @@ func downloadRunArtifacts(runID int64, outputDir string, verbose bool, owner, re
 				return ErrNoArtifacts
 			}
 			// Check for authentication errors
-			if strings.Contains(err.Error(), "exit status 4") {
+			if isPermissionError(err) {
 				return errors.New("GitHub CLI authentication required. Run 'gh auth login' first")
 			}
 			// Check if the error is due to non-zip artifacts (e.g., .dockerbuild files).
@@ -766,6 +833,9 @@ func downloadRunArtifacts(runID int64, outputDir string, verbose bool, owner, re
 				}
 				fmt.Fprintln(os.Stderr, console.FormatWarningMessage("Some artifacts could not be extracted (not a valid zip archive) and were skipped: "+msg))
 				skippedNonZipArtifacts = true
+			} else if isCaseCollisionArtifactError(output) {
+				fmt.Fprintln(os.Stderr, console.FormatWarningMessage("Some artifacts could not be fully extracted due to case-colliding file paths. Retrying artifacts individually and continuing."))
+				skippedCaseCollisionArtifacts = true
 			} else {
 				return fmt.Errorf("failed to download artifacts for run %d: %w (output: %s)", runID, err, string(output))
 			}
@@ -775,7 +845,34 @@ func downloadRunArtifacts(runID int64, outputDir string, verbose bool, owner, re
 		// before downloading all valid artifacts. Retry individually for critical artifacts
 		// that are missing, so flattening and audit analysis can proceed.
 		if skippedNonZipArtifacts {
-			retryCriticalArtifacts(runID, outputDir, verbose, owner, repo, hostname)
+			retryCriticalArtifacts(ctx, runID, outputDir, verbose, owner, repo, hostname, artifactFilter)
+		}
+
+		// When bulk download fails on case-colliding entries, gh CLI aborts and may skip
+		// artifacts that appear later in the run. Retry artifacts individually so one bad
+		// artifact does not block the rest.
+		if skippedCaseCollisionArtifacts {
+			retryNames := downloadableNames
+			if len(retryNames) == 0 {
+				// Initial artifact listing was unavailable, so fetch names now for targeted retry.
+				artifactNamesRetry, retryListErr := listRunArtifactNames(ctx, runID, owner, repo, hostname, verbose)
+				if retryListErr != nil {
+					return fmt.Errorf("bulk artifact download hit case-colliding entries and could not list artifacts for individual retry: %w", retryListErr)
+				}
+				for _, name := range artifactNamesRetry {
+					if isDockerBuildArtifact(name) {
+						continue
+					}
+					if artifactMatchesFilter(name, artifactFilter) {
+						retryNames = append(retryNames, name)
+					}
+				}
+			}
+			if len(retryNames) > 0 {
+				if err := downloadArtifactsByName(ctx, runID, outputDir, retryNames, verbose, owner, repo, hostname); err != nil {
+					return err
+				}
+			}
 		}
 
 		if skippedNonZipArtifacts && fileutil.IsDirEmpty(outputDir) {
@@ -801,6 +898,8 @@ func downloadRunArtifacts(runID int64, outputDir string, verbose bool, owner, re
 		return fmt.Errorf("failed to flatten activation artifact: %w", err)
 	}
 
+	ensureUsageAwInfoFallback(ctx, runID, outputDir, verbose, owner, repo, hostname, artifactFilter)
+
 	// Flatten unified agent directory structure
 	if err := flattenUnifiedArtifact(outputDir, verbose); err != nil {
 		return fmt.Errorf("failed to flatten unified artifact: %w", err)
@@ -811,12 +910,14 @@ func downloadRunArtifacts(runID int64, outputDir string, verbose bool, owner, re
 		return fmt.Errorf("failed to flatten agent_outputs artifact: %w", err)
 	}
 
-	// Download and unzip workflow run logs
-	if err := downloadWorkflowRunLogs(runID, outputDir, verbose, owner, repo, hostname); err != nil {
-		// Log the error but don't fail the entire download process
-		// Logs may not be available for all runs (e.g., expired or deleted)
-		if verbose {
-			fmt.Fprintln(os.Stderr, console.FormatWarningMessage(fmt.Sprintf("Failed to download workflow run logs: %v", err)))
+	// Download and unzip workflow run logs unless caller requested usage-only mode.
+	if !isUsageOnlyArtifactFilter(artifactFilter) {
+		if err := downloadWorkflowRunLogs(ctx, runID, outputDir, verbose, owner, repo, hostname); err != nil {
+			// Log the error but don't fail the entire download process
+			// Logs may not be available for all runs (e.g., expired or deleted)
+			if verbose {
+				fmt.Fprintln(os.Stderr, console.FormatWarningMessage(fmt.Sprintf("Failed to download workflow run logs: %v", err)))
+			}
 		}
 	}
 
@@ -825,8 +926,11 @@ func downloadRunArtifacts(runID int64, outputDir string, verbose bool, owner, re
 		// Enumerate created files (shallow + summary) for immediate visibility
 		var fileCount int
 		var firstFiles []string
-		_ = filepath.Walk(outputDir, func(path string, info os.FileInfo, err error) error {
+		var walkFailed bool
+		if walkErr := filepath.Walk(outputDir, func(path string, info os.FileInfo, err error) error {
 			if err != nil {
+				logsDownloadLog.Printf("walk error at %s: %v", path, err)
+				walkFailed = true
 				return nil
 			}
 			if info.IsDir() {
@@ -840,9 +944,15 @@ func downloadRunArtifacts(runID int64, outputDir string, verbose bool, owner, re
 				}
 			}
 			return nil
-		})
+		}); walkErr != nil {
+			fmt.Fprintln(os.Stderr, console.FormatWarningMessage(fmt.Sprintf("filesystem error enumerating artifacts in %s: %v", outputDir, walkErr)))
+		}
 		if fileCount == 0 {
-			fmt.Fprintln(os.Stderr, console.FormatWarningMessage("Download completed but no artifact files were created (empty run)"))
+			if walkFailed {
+				fmt.Fprintln(os.Stderr, console.FormatWarningMessage("Download completed but artifact files could not be enumerated (filesystem error)"))
+			} else {
+				fmt.Fprintln(os.Stderr, console.FormatWarningMessage("Download completed but no artifact files were created (empty run)"))
+			}
 		} else {
 			fmt.Fprintln(os.Stderr, console.FormatVerboseMessage(fmt.Sprintf("Artifact file count: %d", fileCount)))
 			for _, f := range firstFiles {
@@ -855,4 +965,66 @@ func downloadRunArtifacts(runID int64, outputDir string, verbose bool, owner, re
 	}
 
 	return nil
+}
+
+func ensureUsageAwInfoFallback(ctx context.Context, runID int64, outputDir string, verbose bool, owner, repo, hostname string, artifactFilter []string) {
+	if !isUsageOnlyArtifactFilter(artifactFilter) {
+		return
+	}
+
+	awInfoPath := filepath.Join(outputDir, "aw_info.json")
+	if _, err := os.Stat(awInfoPath); err == nil {
+		return
+	}
+
+	logsDownloadLog.Printf("aw_info.json missing from usage artifact, downloading activation artifact as fallback")
+	if verbose {
+		fmt.Fprintln(os.Stderr, console.FormatInfoMessage("aw_info.json missing from usage artifact; downloading activation artifact as fallback"))
+	}
+
+	activationNames := []string{constants.ActivationArtifactName}
+	if artifactNames, err := listRunArtifactNames(ctx, runID, owner, repo, hostname, verbose); err == nil {
+		var matched []string
+		for _, name := range artifactNames {
+			if artifactMatchesFilter(name, []string{constants.ActivationArtifactName}) {
+				matched = append(matched, name)
+			}
+		}
+		if len(matched) > 0 {
+			activationNames = matched
+		}
+	} else {
+		logsDownloadLog.Printf("Failed to list artifacts for activation fallback: %v", err)
+	}
+
+	if err := downloadArtifactsByName(ctx, runID, outputDir, activationNames, verbose, owner, repo, hostname); err != nil {
+		logsDownloadLog.Printf("Activation artifact fallback download failed: %v", err)
+		if verbose {
+			fmt.Fprintln(os.Stderr, console.FormatWarningMessage(fmt.Sprintf("Could not download activation artifact fallback: %v", err)))
+		}
+	}
+	foundActivationDir := false
+	for _, name := range activationNames {
+		activationDir := findArtifactDir(outputDir, name, "")
+		if activationDir != "" {
+			foundActivationDir = true
+			logsDownloadLog.Printf("Found activation artifact fallback directory: %s", activationDir)
+			if err := flattenActivationArtifact(outputDir, verbose); err != nil {
+				logsDownloadLog.Printf("Failed to flatten fallback activation artifact: %v", err)
+				if verbose {
+					fmt.Fprintln(os.Stderr, console.FormatWarningMessage(fmt.Sprintf("Failed to flatten activation artifact fallback: %v", err)))
+				}
+			}
+			break
+		}
+	}
+	if !foundActivationDir {
+		logsDownloadLog.Print("Activation artifact fallback directory not found after download attempt")
+	}
+	if _, err := os.Stat(awInfoPath); os.IsNotExist(err) {
+		logsDownloadLog.Print("aw_info.json still absent after activation artifact fallback")
+		if verbose {
+			fmt.Fprintln(os.Stderr, console.FormatWarningMessage("aw_info.json still absent after activation artifact fallback"))
+		}
+	}
 }

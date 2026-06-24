@@ -125,7 +125,7 @@ func TestCLIVersionInAwInfo(t *testing.T) {
 			// Set the release flag for this test
 			SetIsRelease(tt.isRelease)
 
-			compiler := NewCompilerWithVersion(tt.cliVersion)
+			compiler := NewCompiler(WithVersion(tt.cliVersion))
 			registry := GetGlobalEngineRegistry()
 			engine, err := registry.GetEngine(tt.engineID)
 			if err != nil {
@@ -164,6 +164,7 @@ func TestAwfVersionInAwInfo(t *testing.T) {
 		name               string
 		firewallEnabled    bool
 		firewallVersion    string
+		agentVersion       string
 		expectedAwfVersion string
 		description        string
 	}{
@@ -185,14 +186,23 @@ func TestAwfVersionInAwInfo(t *testing.T) {
 			name:               "Firewall disabled",
 			firewallEnabled:    false,
 			firewallVersion:    "",
+			agentVersion:       "",
 			expectedAwfVersion: "",
 			description:        "Should have empty awf_version when firewall is disabled",
+		},
+		{
+			name:               "sandbox.agent.version overrides firewall version",
+			firewallEnabled:    true,
+			firewallVersion:    "",
+			agentVersion:       "v0.30.1",
+			expectedAwfVersion: "v0.30.1",
+			description:        "Should prefer sandbox.agent.version override",
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			compiler := NewCompilerWithVersion("1.0.0")
+			compiler := NewCompiler(WithVersion("1.0.0"))
 			registry := GetGlobalEngineRegistry()
 			engine, err := registry.GetEngine("copilot")
 			if err != nil {
@@ -208,6 +218,14 @@ func TestAwfVersionInAwInfo(t *testing.T) {
 					Firewall: &FirewallConfig{
 						Enabled: true,
 						Version: tt.firewallVersion,
+					},
+				}
+			}
+			if tt.agentVersion != "" {
+				workflowData.SandboxConfig = &SandboxConfig{
+					Agent: &AgentSandboxConfig{
+						Type:    SandboxTypeAWF,
+						Version: tt.agentVersion,
 					},
 				}
 			}
@@ -234,7 +252,7 @@ func TestBothVersionsInAwInfo(t *testing.T) {
 	SetIsRelease(true)
 
 	// Test that both CLI version and AWF version are present simultaneously
-	compiler := NewCompilerWithVersion("2.0.0-beta.5")
+	compiler := NewCompiler(WithVersion("2.0.0-beta.5"))
 	registry := GetGlobalEngineRegistry()
 	engine, err := registry.GetEngine("copilot")
 	if err != nil {
@@ -297,7 +315,7 @@ func TestAwmgVersionInAwInfo(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			compiler := NewCompilerWithVersion("1.0.0")
+			compiler := NewCompiler(WithVersion("1.0.0"))
 			registry := GetGlobalEngineRegistry()
 			engine, err := registry.GetEngine("copilot")
 			if err != nil {
@@ -338,7 +356,7 @@ func TestAllVersionsInAwInfo(t *testing.T) {
 	SetIsRelease(true)
 
 	// Test that CLI version, AWF version, and AWMG version are present simultaneously
-	compiler := NewCompilerWithVersion("2.0.0-beta.5")
+	compiler := NewCompiler(WithVersion("2.0.0-beta.5"))
 	registry := GetGlobalEngineRegistry()
 	engine, err := registry.GetEngine("copilot")
 	if err != nil {

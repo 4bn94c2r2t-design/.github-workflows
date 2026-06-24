@@ -7,6 +7,10 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+
+	"github.com/github/gh-aw/pkg/constants"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestDetectRuntimeFromCommand(t *testing.T) {
@@ -59,6 +63,11 @@ func TestDetectRuntimeFromCommand(t *testing.T) {
 			name:     "go command",
 			command:  "go build",
 			expected: []string{"go"},
+		},
+		{
+			name:     "gh aw command",
+			command:  "gh aw add githubnext/agentics",
+			expected: []string{"gh-aw"},
 		},
 		{
 			name:     "ruby command",
@@ -177,6 +186,12 @@ func TestDetectFromCustomSteps(t *testing.T) {
 			expected: []string{"node", "python"},
 		},
 		{
+			name: "detects gh-aw from gh aw command",
+			customSteps: `steps:
+  - run: gh aw add githubnext/agentics`,
+			expected: []string{"gh-aw"},
+		},
+		{
 			name: "detects node even when setup-node exists (filtering happens later)",
 			customSteps: `steps:
   - uses: actions/setup-node@395ad3262231945c25e8478fd5baf05154b1d79f
@@ -266,7 +281,33 @@ func TestDetectFromMCPConfigs(t *testing.T) {
 					t.Errorf("Expected runtime %s to be detected", expectedID)
 				}
 			}
+
 		})
+	}
+}
+
+func TestDetectFromMCPScripts(t *testing.T) {
+	requirements := make(map[string]*RuntimeRequirement)
+	detectFromMCPScripts(&MCPScriptsConfig{
+		Tools: map[string]*MCPScriptToolConfig{
+			"js-tool": {Script: "return { ok: true }"},
+			"py-tool": {Py: "print('ok')"},
+			"go-tool": {Go: `fmt.Println("ok")`},
+			"sh-tool": {Run: "echo ok"},
+		},
+	}, requirements)
+
+	if _, ok := requirements["node"]; !ok {
+		t.Fatal("expected node runtime for script tool")
+	}
+	if _, ok := requirements["python"]; !ok {
+		t.Fatal("expected python runtime for py tool")
+	}
+	if _, ok := requirements["go"]; !ok {
+		t.Fatal("expected go runtime for go tool")
+	}
+	if _, ok := requirements["shell"]; ok {
+		t.Fatal("did not expect shell runtime requirement")
 	}
 }
 
@@ -418,7 +459,7 @@ func TestGenerateRuntimeSetupSteps(t *testing.T) {
 			checkContent: []string{
 				"Setup Go",
 				"actions/setup-go@",
-				"go-version: '1.25'",
+				"go-version: '1.26'",
 				"cache: false",
 				"Capture GOROOT for AWF chroot mode",
 			},
@@ -441,7 +482,7 @@ func TestGenerateRuntimeSetupSteps(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			steps := GenerateRuntimeSetupSteps(tt.requirements)
+			steps := GenerateRuntimeSetupSteps(tt.requirements, nil)
 
 			if len(steps) != tt.expectSteps {
 				t.Errorf("Expected %d steps, got %d", tt.expectSteps, len(steps))
@@ -750,6 +791,51 @@ func TestDeduplicatePreservesUserNodeVersion(t *testing.T) {
 	}
 }
 
+// TestDeduplicatePreservesUserNodeVersionFile tests that when a user specifies
+// node-version-file instead of node-version, deduplication preserves the step.
+func TestDeduplicatePreservesUserNodeVersionFile(t *testing.T) {
+	customSteps := `steps:
+  - name: Setup Node
+    uses: actions/setup-node@v6
+    with:
+      node-version-file: '.node-version'
+      cache: yarn
+  - name: Bootstrap
+    run: yarn kbn bootstrap`
+
+	nodeRuntime := findRuntimeByID("node")
+	if nodeRuntime == nil {
+		t.Fatal("Node runtime not found")
+	}
+
+	requirements := []RuntimeRequirement{
+		{
+			Runtime: nodeRuntime,
+			Version: "", // Auto-detected
+		},
+	}
+
+	deduplicatedSteps, filteredRequirements, err := DeduplicateRuntimeSetupStepsFromCustomSteps(customSteps, requirements)
+	if err != nil {
+		t.Fatalf("Deduplication failed: %v", err)
+	}
+
+	// Node runtime should be filtered out (user owns the setup step)
+	if len(filteredRequirements) != 0 {
+		t.Errorf("Expected 0 filtered requirements, got %d", len(filteredRequirements))
+	}
+
+	// User setup step should be preserved with node-version-file.
+	if !strings.Contains(deduplicatedSteps, "node-version-file") {
+		t.Error("Expected deduplicated steps to contain 'node-version-file'")
+	}
+
+	// The engine default node-version should not be added.
+	if strings.Contains(deduplicatedSteps, "node-version: '24'") {
+		t.Error("Expected default node-version not to be injected when user specifies node-version-file")
+	}
+}
+
 func TestGenerateRuntimeSetupStepsWithIfCondition(t *testing.T) {
 	tests := []struct {
 		name         string
@@ -857,7 +943,7 @@ func TestGenerateRuntimeSetupStepsWithIfCondition(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			steps := GenerateRuntimeSetupSteps(tt.requirements)
+			steps := GenerateRuntimeSetupSteps(tt.requirements, nil)
 
 			if len(steps) != tt.expectSteps {
 				t.Errorf("Expected %d steps, got %d", tt.expectSteps, len(steps))
@@ -878,5 +964,206 @@ func TestGenerateRuntimeSetupStepsWithIfCondition(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// TestIsCustomImageRunner tests detection of non-standard GitHub-hosted runners
+func TestIsCustomImageRunner(t *testing.T) {
+	tests := []struct {
+		name     string
+		runsOn   string
+		expected bool
+	}{
+		{
+			name:     "empty runs-on (default ubuntu-latest applies)",
+			runsOn:   "",
+			expected: false,
+		},
+		{
+			name:     "ubuntu-latest is standard",
+			runsOn:   "runs-on: ubuntu-latest",
+			expected: false,
+		},
+		{
+			name:     "ubuntu-22.04 is standard",
+			runsOn:   "runs-on: ubuntu-22.04",
+			expected: false,
+		},
+		{
+			name:     "ubuntu-24.04 is standard",
+			runsOn:   "runs-on: ubuntu-24.04",
+			expected: false,
+		},
+		{
+			name:     "ubuntu-slim is standard",
+			runsOn:   "runs-on: ubuntu-slim",
+			expected: false,
+		},
+		{
+			name:     "ubuntu prefix case-insensitive",
+			runsOn:   "runs-on: Ubuntu-latest",
+			expected: false,
+		},
+		{
+			name:     "windows-latest is standard",
+			runsOn:   "runs-on: windows-latest",
+			expected: false,
+		},
+		{
+			name:     "windows-2022 is standard",
+			runsOn:   "runs-on: windows-2022",
+			expected: false,
+		},
+		{
+			name:     "self-hosted is custom",
+			runsOn:   "runs-on: self-hosted",
+			expected: true,
+		},
+		{
+			name:     "custom label is custom",
+			runsOn:   "runs-on: my-company-runner",
+			expected: true,
+		},
+		{
+			name:     "array form is custom",
+			runsOn:   "runs-on:\n- self-hosted\n- linux\n",
+			expected: true,
+		},
+		{
+			name:     "object form (group/labels) is custom",
+			runsOn:   "runs-on:\n  group: larger-runners\n  labels:\n  - ubuntu-latest-8-cores\n",
+			expected: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			result := isCustomImageRunner(tt.runsOn)
+			assert.Equal(t, tt.expected, result, "isCustomImageRunner(%q)", tt.runsOn)
+		})
+	}
+}
+
+// TestDetectRuntimeRequirements_CustomImageRunner tests that Node.js v24 is automatically
+// added as a runtime requirement when a custom image runner is specified.
+func TestDetectRuntimeRequirements_CustomImageRunner(t *testing.T) {
+	tests := []struct {
+		name        string
+		runsOn      string
+		customSteps string
+		expectNode  bool
+		description string
+	}{
+		{
+			name:        "custom runner adds node requirement",
+			runsOn:      "runs-on: self-hosted",
+			expectNode:  true,
+			description: "self-hosted runner should trigger Node.js setup",
+		},
+		{
+			name:        "standard ubuntu runner does not add node",
+			runsOn:      "runs-on: ubuntu-latest",
+			expectNode:  false,
+			description: "ubuntu-latest has Node.js pre-installed, no setup needed",
+		},
+		{
+			name:        "empty runs-on (default ubuntu) does not add node",
+			runsOn:      "",
+			expectNode:  false,
+			description: "default ubuntu runner has Node.js pre-installed",
+		},
+		{
+			name:        "custom label runner adds node requirement",
+			runsOn:      "runs-on: enterprise-runner",
+			expectNode:  true,
+			description: "custom enterprise runner should trigger Node.js setup",
+		},
+		{
+			name:        "custom runner with existing npm step does not duplicate node",
+			runsOn:      "runs-on: self-hosted",
+			customSteps: "- name: Install\n  run: npm install\n",
+			expectNode:  true,
+			description: "node requirement from both npm command and custom runner — single entry expected",
+		},
+		{
+			name:        "array runs-on adds node requirement",
+			runsOn:      "runs-on:\n- self-hosted\n- linux\n",
+			expectNode:  true,
+			description: "array form runner should trigger Node.js setup",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			data := &WorkflowData{
+				RunsOn:      tt.runsOn,
+				CustomSteps: tt.customSteps,
+			}
+
+			requirements := DetectRuntimeRequirements(data)
+
+			hasNode := false
+			for _, req := range requirements {
+				if req.Runtime != nil && req.Runtime.ID == "node" {
+					hasNode = true
+					break
+				}
+			}
+
+			assert.Equal(t, tt.expectNode, hasNode, tt.description)
+
+			// When node IS expected, verify there is exactly one node requirement (no duplicates)
+			if tt.expectNode {
+				nodeCount := 0
+				for _, req := range requirements {
+					if req.Runtime != nil && req.Runtime.ID == "node" {
+						nodeCount++
+					}
+				}
+				assert.Equal(t, 1, nodeCount, "Should have exactly one node requirement")
+			}
+		})
+	}
+}
+
+func TestDetectRuntimeRequirements_CustomDriverAddsNode24(t *testing.T) {
+	data := &WorkflowData{
+		RunsOn: "runs-on: ubuntu-latest",
+		EngineConfig: &EngineConfig{
+			ID:            "copilot",
+			HarnessScript: "custom_harness.cjs",
+		},
+	}
+
+	requirements := DetectRuntimeRequirements(data)
+
+	var nodeReq *RuntimeRequirement
+	for i := range requirements {
+		if requirements[i].Runtime != nil && requirements[i].Runtime.ID == "node" {
+			nodeReq = &requirements[i]
+			break
+		}
+	}
+
+	require.NotNil(t, nodeReq, "Expected Node.js runtime requirement when custom copilot driver is configured")
+
+	assert.Equal(t, string(constants.DefaultNodeVersion), nodeReq.Version, "Custom engine driver should require Node.js 24 runtime")
+}
+
+func TestDetectRuntimeRequirements_CustomDriverDoesNotAddNodeForNonCopilotEngine(t *testing.T) {
+	data := &WorkflowData{
+		RunsOn: "runs-on: ubuntu-latest",
+		EngineConfig: &EngineConfig{
+			ID:            "claude",
+			HarnessScript: "custom_harness.cjs",
+		},
+	}
+
+	requirements := DetectRuntimeRequirements(data)
+
+	for _, req := range requirements {
+		if req.Runtime != nil && req.Runtime.ID == "node" {
+			t.Fatalf("Expected no Node.js runtime requirement for non-Copilot engine, got version %q", req.Version)
+		}
 	}
 }

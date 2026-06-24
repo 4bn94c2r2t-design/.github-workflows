@@ -13,7 +13,6 @@ const (
 	prContextPushToPRBranchGuidanceFile     = "pr_context_push_to_pr_branch_guidance.md"
 	tempFolderPromptFile                    = "temp_folder_prompt.md"
 	playwrightPromptFile                    = "playwright_prompt.md"
-	qmdPromptFile                           = "qmd_prompt.md"
 	markdownPromptFile                      = "markdown.md"
 	xpiaPromptFile                          = "xpia.md"
 	cacheMemoryPromptFile                   = "cache_memory_prompt.md"
@@ -23,10 +22,13 @@ const (
 	safeOutputsPromptFile                   = "safe_outputs_prompt.md"
 	safeOutputsCreatePRFile                 = "safe_outputs_create_pull_request.md"
 	safeOutputsPushToBranchFile             = "safe_outputs_push_to_pr_branch.md"
+	safeOutputsCommentMemoryFile            = "safe_outputs_comment_memory.md"
 	safeOutputsAutoCreateIssueFile          = "safe_outputs_auto_create_issue.md"
-	agenticWorkflowsGuideFile               = "agentic_workflows_guide.md"
 	githubMCPToolsPromptFile                = "github_mcp_tools_prompt.md"
 	githubMCPToolsWithSafeOutputsPromptFile = "github_mcp_tools_with_safeoutputs_prompt.md"
+	mcpCLIToolsPromptFile                   = "mcp_cli_tools_prompt.md"
+	cliProxyPromptFile                      = "cli_proxy_prompt.md"
+	cliProxyWithSafeOutputsPromptFile       = "cli_proxy_with_safeoutputs_prompt.md"
 )
 
 // GitHub context prompt is kept embedded because it contains GitHub Actions expressions

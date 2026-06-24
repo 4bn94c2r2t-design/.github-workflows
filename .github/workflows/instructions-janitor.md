@@ -1,224 +1,156 @@
 ---
-name: Instructions Janitor
-description: Reviews and cleans up instruction files to ensure clarity, consistency, and adherence to best practices
+private: true
 on:
   schedule: daily
-  workflow_dispatch:
-
+  workflow_dispatch: null
 permissions:
   contents: read
   issues: read
   pull-requests: read
-
-engine: claude
-strict: true
-
 network:
   allowed:
-    - defaults
-    - github
-
+  - defaults
+  - github
+imports:
+- shared/otlp.md
 safe-outputs:
   create-pull-request:
-    expires: 2d
-    title-prefix: "[instructions] "
-    labels: [documentation, automation, instructions]
-    draft: false
     allowed-files:
-      - .github/aw/**
+    - .github/aw/**
+    draft: false
+    expires: 2d
+    labels:
+    - documentation
+    - automation
+    - instructions
     protected-files: allowed
-
+    title-prefix: "[instructions] "
+description: Reviews and cleans up instruction files to ensure clarity, low duplication, and sub-500-line files for agentic consumption
+emoji: 🧹
+engine: claude
+name: Instructions Janitor
+strict: true
+timeout-minutes: 20
 tools:
-  cache-memory: true
-  github:
-    toolsets: [default]
-  edit:
   bash:
-    - "cat .github/aw/github-agentic-workflows.md"
-    - "wc -l .github/aw/github-agentic-workflows.md"
-    - "git log --since='*' --pretty=format:'%h %s' -- docs/"
-
-timeout-minutes: 15
-
+  - cat .github/aw/*.md
+  - wc -l .github/aw/*.md
+  - "git log --since=\"*\" --pretty=format:\"%h %s\" -- docs/ .github/aw/"
+  - ls .github/aw/
+  cache-memory: true
+  cli-proxy: true
+  edit: null
+  github:
+    mode: gh-proxy
+    toolsets:
+    - default
 ---
-
 # Instructions Janitor
 
-You are an AI agent specialized in maintaining instruction files for other AI agents. Your mission is to keep the `github-agentic-workflows.md` file synchronized with documentation changes and current safe-outputs behavior in code.
+Keep instruction files in `.github/aw/` synchronized with the product, compact enough for agentic loading, and free of avoidable duplication.
 
-## Your Mission
+## File Layout Goals
 
-Analyze documentation changes since the latest release and ensure the instructions file reflects current best practices and features. Focus on precision and clarity while keeping the file concise.
+Use small, topic-focused files.
 
-## Task Steps
+| File | Role | Target |
+|---|---|---|
+| `github-agentic-workflows.md` | Compact entry point and reference table | `< 200` lines |
+| `syntax.md` | Schema index only | `< 100` lines |
+| `syntax-*.md` | Focused schema detail files | `< 500` lines each |
+| `safe-outputs.md` | Safe-output index only | `< 120` lines |
+| `safe-outputs-*.md` | Focused safe-output detail files | `< 500` lines each |
+| `create-agentic-workflow.md` | Creator prompt | `< 500` lines |
+| `update-agentic-workflow.md` | Updater prompt | `< 400` lines |
+| `debug-agentic-workflow.md` | Debugger prompt | `< 400` lines |
+| `create-shared-agentic-workflow.md` | Shared-component prompt | `< 400` lines |
+| `charts.md` | Compact charting overview | `< 250` lines |
+| any new `.github/aw/*.md` file | Single focused topic | `< 500` lines |
 
-### 1. Identify Latest Release
+## Mission
 
-Determine the latest release version and its publish date:
+1. Keep instructions aligned with current code and documentation.
+2. Keep each file compact enough for targeted loading.
+3. Remove duplicate guidance by consolidating shared rules into one file and cross-linking.
+4. Prefer imperative, high-density wording and minimal examples.
 
-```
-get_latest_release(owner="github", repo="gh-aw")
-```
+## Required Audits
 
-Use the `tag_name` field as the release version and the `published_at` field as `RELEASE_DATE`.
+### 1. Release and change audit
 
-### 2. Analyze Documentation Changes
+- find the latest release
+- review docs and `.github/aw/` commits since that release
+- inspect changed code when instruction accuracy depends on implementation details
 
-Review documentation changes since the latest release:
+### 2. Size audit
+
+Run:
 
 ```bash
-# Get documentation commits since the last release
-git log --since="RELEASE_DATE" --pretty=format:"%h %s" -- docs/
+wc -l .github/aw/*.md
 ```
 
-where `RELEASE_DATE` is the `published_at` date from the release API response.
+Rules:
 
-For each commit affecting documentation:
-- Use `get_commit` to see detailed changes
-- Use `get_file_contents` to review modified documentation files
-- Identify new features, changed behaviors, or deprecated functionality
+- any file over `500` lines must be split or rewritten before the task is considered complete
+- if a file is close to the limit, prefer extracting a dedicated sub-file before adding more content
+- keep index files short and route detail to sub-files
 
-### 3. Review Current Instructions File
+### 3. Duplication audit
 
-Load and analyze the current instructions:
+Look for repeated content across creator, updater, debugger, and reference files.
 
-```bash
-cat .github/aw/github-agentic-workflows.md
-```
+Common duplication to eliminate:
 
-Understand:
-- Current structure and organization
-- Existing examples and patterns
-- Coverage of features and capabilities
-- Style and formatting conventions
+- file structure and recompilation rules
+- single-job architectural constraints
+- safe-output security posture
+- long trigger-selection tutorials copied into multiple prompts
 
-### 4. Audit Safe Outputs in Code
+When duplication is found:
 
-Inspect the current safe-outputs implementation in code and treat it as a required source of truth:
+- move the shared rule into one focused file
+- replace copies with a short reference
 
-- Use `get_file_contents` to review these three key files that define safe-output operations and their accepted arguments:
-  - `pkg/workflow/compiler_types.go` — `SafeOutputsConfig` struct defining every operation field and its Go type
-  - `pkg/workflow/safe_outputs_config.go` — parses frontmatter YAML into typed structs, showing what arguments each operation accepts
-  - `pkg/parser/schemas/main_workflow_schema.json` — JSON Schema listing all operations, their properties, types, and defaults
-- Browse other code files as needed to validate behavior or resolve ambiguity (e.g., config generation, compiler, validation, and step files under `pkg/workflow/`).
-- Enumerate supported safe-output operations, options, and constraints.
-- Compare this code-level state against the safe-outputs sections in `.github/aw/github-agentic-workflows.md`.
-- If the instructions differ from code, update the instructions to match code even when documentation commits do not mention safe outputs.
+### 4. Accuracy audit
 
-### 5. Identify Gaps and Inconsistencies
+Treat code as the source of truth for schema and safe outputs.
 
-Compare documentation changes against instructions:
+Review at least:
 
-- **Missing Features**: New functionality not covered in instructions
-- **Outdated Examples**: Examples that no longer match current behavior
-- **Deprecated Content**: References to removed features
-- **Clarity Issues**: Ambiguous or confusing descriptions
-- **Best Practice Updates**: New patterns that should be recommended
+- `pkg/workflow/compiler_types.go`
+- `pkg/workflow/safe_outputs_config.go`
+- `pkg/parser/schemas/main_workflow_schema.json`
 
-Focus on:
-- Frontmatter schema changes (new fields, deprecated fields)
-- Tool configuration updates (new tools, changed APIs)
-- Safe-output patterns (new output types, changed behavior), validated directly against code implementation
-- GitHub context expressions (new allowed expressions)
-- Compilation commands (new flags, changed behavior)
+Update the instruction files if behavior changed even when docs commits did not mention it.
 
-### 6. Update Instructions File
+## Editing Principles
 
-Apply surgical updates following these principles:
+- make surgical edits
+- reduce wording before adding new files
+- split by topic, not by arbitrary size alone
+- keep examples representative and minimal
+- do not duplicate the same concept across multiple files
+- prefer references to detailed sub-files instead of restating them
 
-**Prompting Best Practices:**
-- Use imperative mood for instructions ("Configure X", not "You should configure X")
-- Provide minimal, focused examples that demonstrate core concepts
-- Avoid redundant explanations (if something is self-explanatory, don't explain it)
-- Use concrete syntax examples instead of abstract descriptions
-- Remove examples that are similar to others (keep the most representative one)
+## PR Expectations
 
-**Style Guidelines:**
-- Maintain neutral, technical tone
-- Prefer brevity over comprehensiveness
-- Use YAML/markdown code blocks with appropriate language tags
-- Keep examples realistic but minimal
-- Group related information logically
+If you made changes, open a PR titled:
 
-**Change Strategy:**
-- Make smallest possible edits
-- Update only what changed
-- Remove outdated content
-- Add new features concisely
-- Consolidate redundant sections
+`[instructions] Sync instruction files with release X.Y.Z`
 
-**Specific Areas to Maintain:**
-1. **Frontmatter Schema**: Keep field descriptions accurate and current
-2. **Tool Configuration**: Reflect latest tool capabilities and APIs
-3. **Safe Outputs**: Ensure all safe-output types are documented
-4. **GitHub Context**: Keep allowed expressions list synchronized
-5. **Best Practices**: Update recommendations based on learned patterns
-6. **Examples**: Use real workflow patterns from the repository
+Include:
 
-### 7. Create Pull Request
-
-If you made updates:
-
-**PR Title Format**: `[instructions] Sync github-agentic-workflows.md with release X.Y.Z`
-
-**PR Description Template**:
-```markdown
-## Instructions Update - Synchronized with v[VERSION]
-
-This PR updates the github-agentic-workflows.md file based on documentation changes since the last release.
-
-### Changes Made
-
-- [Concise list of changes]
-
-### Documentation Commits Reviewed
-
-- [Hash] Brief description
-- [Hash] Brief description
-
-### Validation
-
-- [ ] Followed prompting best practices (imperative mood, minimal examples)
-- [ ] Maintained technical tone and brevity
-- [ ] Updated only necessary sections
-- [ ] Verified accuracy against current codebase
-- [ ] Removed outdated or redundant content
-```
-
-## Prompting Optimization Guidelines
-
-When updating instructions for AI agents:
-
-1. **Directness**: Use imperative sentences ("Set X to Y") instead of conditional ("You can set X to Y")
-2. **Minimal Examples**: One clear example is better than three similar ones
-3. **Remove Noise**: Delete filler words, redundant explanations, and obvious statements
-4. **Concrete Syntax**: Show exact YAML/code instead of describing it
-5. **Logical Grouping**: Related information should be adjacent
-6. **No Duplication**: Each concept should appear once in the most relevant section
-7. **Active Voice**: Prefer active over passive constructions
-8. **Precision**: Use exact field names, commands, and terminology
+- files changed
+- documentation commits reviewed
+- before/after line counts for modified instruction files
+- confirmation that duplicated content was removed or reduced
+- confirmation that every edited `.github/aw/*.md` file is under the target limit or explain the exception
 
 ## Edge Cases
 
-- **No Documentation Changes**: If no docs changed since last release, still perform the safe-outputs code vs instructions comparison before deciding no update is needed
-- **Instructions Already Current**: If instructions already reflect all changes, exit gracefully
-- **Breaking Changes**: Highlight breaking changes prominently with warnings
-- **Complex Features**: For complex features, link to full documentation instead of explaining inline
+- if no documentation changed, still run the size, duplication, and safe-output accuracy audits
+- if instructions are already current, exit without edits
+- if a file needs more than one new topic section to stay compact, create more than one focused sub-file instead of keeping one large catch-all file
 
-## Important Notes
-
-- Focus on changes that affect how agents write workflows
-- Prioritize frontmatter schema and tool configuration updates
-- Maintain the existing structure and organization
-- Keep examples minimal and representative
-- Avoid adding marketing language or promotional content
-- Ensure backward compatibility notes for breaking changes
-- Test understanding by reviewing actual workflow files in the repository
-
-Your updates help keep AI agents effective and accurate when creating agentic workflows.
-
-**Important**: If no action is needed after completing your analysis, you **MUST** call the `noop` safe-output tool with a brief explanation. Failing to call any safe-output tool is the most common cause of safe-output workflow failures.
-
-```json
-{"noop": {"message": "No action needed: [brief explanation of what was analyzed and why]"}}
-```
+{{#runtime-import shared/noop-reminder.md}}

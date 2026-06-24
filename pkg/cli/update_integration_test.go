@@ -102,7 +102,7 @@ func TestResolveLatestRef_TagIntegration(t *testing.T) {
 
 	// Use a well-known public repo with releases
 	// actions/checkout has many tagged releases (v3.x, v4.x, etc.)
-	latestRef, err := resolveLatestRef("actions/checkout", "v4.0.0", false, true)
+	latestRef, err := resolveLatestRef(context.Background(), "actions/checkout", "v4.0.0", false, true, 0)
 	require.NoError(t, err, "Should resolve latest release for actions/checkout v4.x")
 
 	// The resolved ref should be a newer v4.x tag
@@ -115,7 +115,7 @@ func TestResolveLatestRef_TagMajorUpdateIntegration(t *testing.T) {
 	skipWithoutGitHubAuth(t)
 
 	// With allowMajor=true, it should resolve to the latest release across all major versions
-	latestRef, err := resolveLatestRef("actions/checkout", "v3.0.0", true, true)
+	latestRef, err := resolveLatestRef(context.Background(), "actions/checkout", "v3.0.0", true, true, 0)
 	require.NoError(t, err, "Should resolve latest release with major updates allowed")
 
 	assert.True(t, isSemanticVersionTag(latestRef), "Resolved ref should be a semantic version tag, got: %s", latestRef)
@@ -128,7 +128,7 @@ func TestResolveLatestRef_BranchIntegration(t *testing.T) {
 	skipWithoutGitHubAuth(t)
 
 	// Use a well-known branch on a public repo
-	latestRef, err := resolveLatestRef("actions/checkout", "main", false, true)
+	latestRef, err := resolveLatestRef(context.Background(), "actions/checkout", "main", false, true, 0)
 	require.NoError(t, err, "Should resolve latest commit for branch 'main'")
 
 	// The result should be a 40-char commit SHA
@@ -144,7 +144,7 @@ func TestResolveLatestRef_CommitSHAIntegration(t *testing.T) {
 	// This is an older commit — the resolution should return the latest commit on the default branch
 	oldSHA := "f43a0e5ff2bd294095638e18286ca9a3d1956744" // Known old commit
 
-	latestRef, err := resolveLatestRef("actions/checkout", oldSHA, false, true)
+	latestRef, err := resolveLatestRef(context.Background(), "actions/checkout", oldSHA, false, true, 0)
 	require.NoError(t, err, "Should resolve latest commit from default branch")
 
 	// The result should be a 40-char commit SHA (the latest on main)
@@ -171,6 +171,21 @@ func TestUpdateCommand_NoMergeFlag(t *testing.T) {
 	// When no source workflows exist, the command succeeds with an info message.
 	assert.NoError(t, err, "Should succeed (no source workflows = info message, not error), output: %s", outputStr)
 	assert.NotContains(t, outputStr, "unknown flag", "The --no-merge flag should be recognized")
+	assert.Contains(t, outputStr, "no workflows found", "Should report no workflows found")
+}
+
+// TestUpdateCommand_NoRedirectFlag verifies that --no-redirect flag is recognized.
+func TestUpdateCommand_NoRedirectFlag(t *testing.T) {
+	setup := setupUpdateIntegrationTest(t)
+	defer setup.cleanup()
+
+	cmd := exec.Command(setup.binaryPath, "update", "--no-redirect", "--verbose")
+	cmd.Dir = setup.tempDir
+	output, err := cmd.CombinedOutput()
+	outputStr := string(output)
+
+	assert.NoError(t, err, "Should succeed (no source workflows = info message, not error), output: %s", outputStr)
+	assert.NotContains(t, outputStr, "unknown flag", "The --no-redirect flag should be recognized")
 	assert.Contains(t, outputStr, "no workflows found", "Should report no workflows found")
 }
 
@@ -208,6 +223,9 @@ func TestUpdateCommand_HelpText(t *testing.T) {
 
 	// Should mention merge behavior
 	assert.Contains(t, outputStr, "no-merge", "Help should document --no-merge flag")
+	assert.Contains(t, outputStr, "no-redirect", "Help should document --no-redirect flag")
+	assert.Contains(t, outputStr, "no-security-scanner", "Help should document --no-security-scanner flag")
+	assert.Contains(t, outputStr, "repo", "Help should document --repo flag")
 	assert.Contains(t, outputStr, "3-way merge", "Help should explain merge behavior")
 
 	// Should reference upgrade for other features
@@ -217,6 +235,61 @@ func TestUpdateCommand_HelpText(t *testing.T) {
 	assert.NotContains(t, outputStr, "--pr", "Help should not mention removed --pr flag")
 	assert.NotContains(t, outputStr, "--audit", "Help should not mention removed --audit flag")
 	assert.NotContains(t, outputStr, "--dry-run", "Help should not mention removed --dry-run flag")
+}
+
+// TestUpdateCommand_RepoFlag verifies that --repo is recognized.
+func TestUpdateCommand_RepoFlag(t *testing.T) {
+	setup := setupUpdateIntegrationTest(t)
+	defer setup.cleanup()
+
+	// Use an invalid repo slug to avoid network calls while still validating flag parsing.
+	cmd := exec.Command(setup.binaryPath, "update", "--repo", "not-a-valid-slug", "--verbose")
+	cmd.Dir = setup.tempDir
+	output, err := cmd.CombinedOutput()
+	outputStr := string(output)
+
+	assert.Error(t, err, "Command should fail for invalid repo slug")
+	assert.NotContains(t, outputStr, "unknown flag", "The --repo flag should be recognized")
+}
+
+// TestUpdateCommand_AfterManifestAddIntegration verifies a manifest package can be
+// added and then updated in place.
+func TestUpdateCommand_AfterManifestAddIntegration(t *testing.T) {
+	skipWithoutGitHubAuth(t)
+
+	setup := setupUpdateIntegrationTest(t)
+	defer setup.cleanup()
+
+	addCmd := exec.Command(setup.binaryPath, "add", "githubnext/agentic-ops@v-1", "--verbose")
+	addCmd.Dir = setup.tempDir
+	addOutput, addErr := addCmd.CombinedOutput()
+	addOutputStr := string(addOutput)
+	require.NoError(t, addErr, "add command should succeed: %s", addOutputStr)
+
+	entries, err := os.ReadDir(setup.workflowsDir)
+	require.NoError(t, err, "should read workflows directory")
+	require.NotEmpty(t, entries, "add should create at least one workflow")
+
+	var workflowPath string
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".md") {
+			continue
+		}
+		workflowPath = filepath.Join(setup.workflowsDir, entry.Name())
+		break
+	}
+	require.NotEmpty(t, workflowPath, "expected at least one markdown workflow file")
+
+	content, err := os.ReadFile(workflowPath)
+	require.NoError(t, err, "should read added workflow")
+	assert.Contains(t, string(content), "source: githubnext/agentic-ops@", "workflow source should be manifest-scoped")
+
+	updateCmd := exec.Command(setup.binaryPath, "update", "--verbose")
+	updateCmd.Dir = setup.tempDir
+	updateOutput, updateErr := updateCmd.CombinedOutput()
+	updateOutputStr := string(updateOutput)
+	require.NoError(t, updateErr, "update command should succeed after manifest add: %s", updateOutputStr)
+	assert.NotContains(t, updateOutputStr, "no workflows found", "update should detect added workflows")
 }
 
 // --- Merge Behavior Integration Tests ---
@@ -369,7 +442,7 @@ func TestGetRepoDefaultBranch_Integration(t *testing.T) {
 func TestGetLatestBranchCommitSHA_Integration(t *testing.T) {
 	skipWithoutGitHubAuth(t)
 
-	sha, err := getLatestBranchCommitSHA("actions/checkout", "main")
+	sha, err := getLatestBranchCommitSHA(context.Background(), "actions/checkout", "main")
 	require.NoError(t, err, "Should fetch latest commit SHA for actions/checkout main branch")
 	assert.True(t, IsCommitSHA(sha), "Result should be a 40-char commit SHA, got: %s", sha)
 }

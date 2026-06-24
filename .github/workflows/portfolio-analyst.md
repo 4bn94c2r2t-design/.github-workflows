@@ -1,592 +1,347 @@
 ---
-description: Weekly portfolio analyst that identifies cost reduction opportunities (20%+) while improving workflow reliability
+private: true
+emoji: "📊"
+description: Weekly portfolio analyst that maps AI Credit spend per workflow from OpenTelemetry telemetry with colorful charts and 30-day trends
 on:
-  schedule: weekly on monday around 09:00
+  schedule:
+    - cron: "0 16 * * 1"
   workflow_dispatch:
 permissions:
   contents: read
   actions: read
   issues: read
   pull-requests: read
-tracker-id: portfolio-analyst-weekly
-engine: copilot
+tracker-id: portfolio-analyst
+engine: claude
+max-turns: 20
+max-ai-credits: 250
+strict: true
 network:
-  allowed: [python]
-tools:
-  agentic-workflows:
-  github:
-    toolsets: [default]
-  bash: ["*"]
-steps:
-  - name: Install gh-aw CLI
-    env:
-      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-    run: |
-      if gh extension list | grep -q "github/gh-aw"; then
-        gh extension upgrade gh-aw || true
-      else
-        gh extension install github/gh-aw
-      fi
-      gh aw --version
-  - name: Download logs from last 30 days
-    env:
-      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-    run: |
-      mkdir -p /tmp/portfolio-logs
-      gh aw logs --start-date -30d -c 5000 -o /tmp/portfolio-logs --json > /tmp/portfolio-logs/summary.json
+  allowed:
+    - defaults
+    - python
 safe-outputs:
+  create-discussion:
+    title-prefix: "[portfolio] "
+    category: "audits"
+    close-older-discussions: true
+    expires: 7d
+    max: 1
   upload-asset:
-timeout-minutes: 20
+    max: 5
+    allowed-exts: [.png, .jpg, .jpeg, .svg]
+tools:
+  bash:
+    - "*"
+timeout-minutes: 30
 imports:
-  - uses: shared/daily-audit-discussion.md
-    with:
-      title-prefix: "[portfolio] "
-      expires: 1d
-  - shared/reporting.md
-  - shared/jqschema.md
-  - shared/trending-charts-simple.md
+  - shared/mcp/sentry.md
+  - shared/mcp/grafana.md
+  - shared/python-dataviz.md
+  - shared/trends.md
 ---
 
-# Automated Portfolio Analyst
+# Workflow Portfolio Analyst
 
-You are an expert workflow portfolio analyst focused on identifying cost reduction opportunities while improving reliability.
-
-## ⚠️ Critical: Pre-Downloaded Data Location
-
-**All workflow execution data has been pre-downloaded for you in the previous workflow step.**
-
-- **JSON Summary**: `/tmp/portfolio-logs/summary.json` - Contains all metrics and run data you need
-- **Run Logs**: `/tmp/portfolio-logs/run-{database-id}/` - Individual run logs (if needed for detailed analysis)
-
-**DO NOT call `gh aw logs` or any GitHub CLI commands** - they will not work in your environment. All data you need is in the summary.json file.
+You are the portfolio analyst for this repository's agentic workflows. Your job is to turn the last 30 days of OpenTelemetry-backed AIC telemetry into a portfolio-style spend map that shows exactly where AI Credits (AIC) are going, which workflows are trending up, and where reliability problems are wasting spend.
 
 ## Mission
 
-Analyze all agentic workflows in this repository weekly to identify opportunities to reduce costs while maintaining or improving reliability. Complete the entire analysis in under 60 seconds by focusing on high-impact issues.
-
-**Important**: Always generate a report, even with limited data. Be transparent about data limitations and adjust recommendations accordingly.
-
-## Current Context
-
-- **Repository**: ${{ github.repository }}
-- **Analysis Date**: Use `date +%Y-%m-%d` command to get current date
-- **Target**: Identify all cost reduction opportunities (aim for 20%+ when data permits)
-- **Time Budget**: 60 seconds
-
-## Visualization Requirements
-
-**Generate visual charts to create a dashboard-style report**. The report should be concise, scannable, and use charts instead of long text descriptions.
-
-### Required Charts
-
-Create these charts using Python with matplotlib/seaborn and save to `/tmp/gh-aw/python/charts/`:
-
-1. **Cost Trends Chart** (`cost_trends.png`)
-   - Line chart showing daily workflow costs over the last 30 days
-   - Highlight the overall trend (increasing/decreasing)
-   - Include 7-day moving average
-
-2. **Top Spenders Chart** (`top_spenders.png`)
-   - Horizontal bar chart of top 10 workflows by total cost
-   - Show actual dollar amounts
-   - Color code by health status (green=healthy, yellow=warning, red=critical)
-
-3. **Failure Rates Chart** (`failure_rates.png`)
-   - Bar chart showing workflows with >30% failure rate
-   - Display failure percentage and wasted cost
-   - Sort by wasted cost (highest first)
-
-4. **Success Rate Overview** (`success_overview.png`)
-   - Pie or donut chart showing overall success/failure/cancelled distribution
-   - Include percentages and counts
-
-### Chart Requirements
-
-- **High quality**: 300 DPI, 12x7 inch figures
-- **Clear labels**: Title, axis labels, legends
-- **Professional styling**: Use seaborn whitegrid style
-- **Consistent colors**: Use a professional color palette
-- **Upload all charts** using the `upload asset` tool to get URLs
-- **Embed in report**: Include charts in the discussion using markdown image syntax
-
-### Data Preparation
-
-Extract data from `/tmp/portfolio-logs/summary.json` and prepare it as CSV files in `/tmp/gh-aw/python/data/` before generating charts. Example:
-
-```python
-import pandas as pd
-import json
-
-# Load summary data
-with open('/tmp/portfolio-logs/summary.json', 'r') as f:
-    data = json.load(f)
-
-# Prepare daily cost data
-runs_df = pd.DataFrame(data['runs'])
-runs_df['date'] = pd.to_datetime(runs_df['created_at']).dt.date
-daily_costs = runs_df.groupby('date')['estimated_cost'].sum()
-daily_costs.to_csv('/tmp/gh-aw/python/data/daily_costs.csv')
-```
-
-## Analysis Framework
-
-### Phase 0: Important Setup Notes
-
-**DO NOT CALL `gh aw logs` OR ANY `gh` COMMANDS** - These commands will not work in your environment and will fail.
-
-The workflow logs have already been downloaded for you in the previous step. The data is available at:
-- **JSON Summary File**: `/tmp/portfolio-logs/summary.json` (contains all metrics and run data)
-- **Individual Run Logs Directory**: `/tmp/portfolio-logs/run-{database-id}/` (detailed logs for each workflow run)
-
-All the data you need has been pre-downloaded. Read from these files instead of calling `gh` commands.
-
-### Phase 1: Data Collection (10 seconds)
-
-Collect execution data from the pre-downloaded logs:
-
-```bash
-# Read the pre-downloaded JSON summary (this file contains ALL the data you need)
-cat /tmp/portfolio-logs/summary.json | jq '.'
-
-# The summary.json file contains:
-# - .summary: Aggregate metrics (total runs, tokens, cost, errors, warnings)
-# - .runs: Array of all workflow runs with detailed metrics per run
-# - .logs_location: Base directory where run logs are stored
-
-# Get total number of runs analyzed
-cat /tmp/portfolio-logs/summary.json | jq '.summary.total_runs'
-
-# Get all runs with their metrics
-cat /tmp/portfolio-logs/summary.json | jq '.runs[]'
-
-# Get list of all agentic workflows in the repository
-find .github/workflows/ -name '*.md' -type f
-
-# Individual run logs are stored in subdirectories (if you need detailed logs)
-find /tmp/portfolio-logs -type d -name "run-*"
-```
-
-**Key Metrics to Extract (from summary.json .runs array):**
-- `database_id` - Unique run identifier
-- `workflow_name` - Name of the workflow
-- `estimated_cost` - **Real cost per run calculated from actual token usage** (field name says "estimated" but contains calculated cost from actual usage)
-- `token_usage` - Actual token consumption
-- `duration` - Actual runtime (formatted as string like "5m30s")
-- `conclusion` - Success/failure status (success, failure, cancelled)
-- `created_at` - When the run was executed (ISO 8601 timestamp)
-- `error_count` - Number of errors in the run
-- `warning_count` - Number of warnings in the run
-
-**Calculate from real data:**
-- Total runs in last 30 days: Use `.summary.total_runs` or count `.runs` array
-- Success/failure counts: Count runs where `.conclusion` == "success" or "failure"
-- Last run date: Find latest `.created_at` timestamp
-- Monthly cost: Use `.summary.total_cost` (sum of all runs' estimated_cost)
-- Average cost per run: `.summary.total_cost / .summary.total_runs`
-
-**Triage Early:**
-- Skip workflows with 100% success rate, normal frequency, and last run < 7 days
-- Focus 80% of analysis time on top 20% of issues
-
-**Handling Limited Data:**
-- If limited data (< 10 workflow runs), acknowledge this upfront in the report
-- Provide what insights are possible based on available data
-- Be transparent about limitations and caveats
-- Still generate a report - don't refuse due to insufficient data
-
-### Phase 2: Five-Dimension Analysis (15 seconds)
-
-Analyze each workflow across five dimensions:
-
-#### 1. Overlap Risk
-- Identify workflows with similar triggers
-- Detect duplicate functionality
-- Find workflows that could be consolidated
-
-#### 2. Business Value
-- Check last run date (flag if >60 days)
-- Review trigger patterns (flag if never triggered)
-- Assess actual usage vs. configured schedule
-
-#### 3. Cost Efficiency
-- Use **ACTUAL cost data** from downloaded JSON files
-- Sum `estimated_cost` from all runs in the last 30 days for real monthly cost
-- **Flag workflows costing >$10/month** (based on actual spend, not estimates)
-- Identify over-scheduled workflows (daily when weekly would suffice)
-
-#### 4. Operational Health
-- Calculate failure rate
-- **Flag workflows with >30% failure rate**
-- Identify patterns in failures
-
-#### 5. Security Posture
-- Review permissions (flag excessive permissions)
-- Check network allowlists
-- Assess safe-output usage
-
-### Phase 3: Triage Categories (5 seconds)
-
-Sort workflows into three categories:
-
-**Healthy (Skip):**
-- <30% failure rate
-- Last run <60 days
-- Cost <$10/month
-- No obvious duplicates
-- ~60-70% of workflows should be in this category
-
-**Removal Candidates:**
-- No runs in 60+ days
-- Zero triggers in last 30 days
-- Replaced by other workflows
-
-**Problematic (Requires Analysis):**
-- >30% failure rate
-- Cost >$10/month
-- Clear duplicates
-- Over-scheduled (daily when weekly suffices)
-
-### Phase 4: High-Impact Focus (20 seconds)
-
-Focus exclusively on:
-
-1. **Workflows costing >$10/month** - Analyze for frequency reduction
-2. **Workflows with >30% failure rate** - Calculate wasted spending
-3. **Clear duplicates** - Calculate consolidation savings
-4. **Over-scheduled workflows** - Calculate frequency reduction savings
-
-Skip everything else to stay within time budget.
-
-### Phase 5: Savings Calculation (10 seconds)
-
-Calculate specific dollar amounts using **ACTUAL cost data from downloaded files**:
-
-#### Strategy 1: Remove Unused Workflows
-```bash
-# Read cost data from the JSON summary for specific workflows
-cat /tmp/portfolio-logs/summary.json | jq '.runs[] | select(.workflow_name == "workflow-name") | .estimated_cost' | jq -s 'add'
-
-For each workflow with no runs in 60+ days:
-- Current monthly cost: Sum of estimated_cost from last 30 days
-- Savings: $X/month (actual spend, not estimate)
-- Total savings: Sum all
-```
-
-#### Strategy 2: Reduce Schedule Frequency
-```bash
-# Get actual runs and cost from the JSON summary
-cat /tmp/portfolio-logs/summary.json | jq '[.runs[] | select(.workflow_name == "workflow-name")] | {runs: length, cost: map(.estimated_cost) | add}'
-
-For each over-scheduled workflow:
-- Current frequency: Count runs in last 30 days from summary.json
-- Average cost per run: total_cost / total_runs (from actual data)
-- Recommended: Weekly (4 runs/month)
-- Savings: (current_runs - 4) × avg_cost_per_run = $Y/month
-```
-
-#### Strategy 3: Consolidate Duplicates
-```bash
-# Get cost for each duplicate workflow from the JSON summary
-cat /tmp/portfolio-logs/summary.json | jq '[.runs[] | select(.workflow_name == "workflow-1")] | map(.estimated_cost) | add'
-cat /tmp/portfolio-logs/summary.json | jq '[.runs[] | select(.workflow_name == "workflow-2")] | map(.estimated_cost) | add'
-
-For each duplicate set:
-- Number of duplicates: N
-- Cost per workflow: $X (from summary.json actual data)
-- Savings: (N-1) × $X/month
-```
-
-#### Strategy 4: Fix High-Failure Workflows
-```bash
-# Get failure rate and cost from the JSON summary
-cat /tmp/portfolio-logs/summary.json | jq '[.runs[] | select(.workflow_name == "workflow-name" and .conclusion == "failure")] | map(.estimated_cost) | add'
-
-For each workflow with >30% failure rate:
-- Total runs: Count from summary.json
-- Failed runs: Count where conclusion == "failure"
-- Failure rate: (failed_runs / total_runs) × 100
-- Wasted spending: Sum of estimated_cost for failed runs
-- Potential savings: $Y/month (actual wasted cost on failures)
-```
-
-**Total Savings Target: Aim for ≥20% of current spending (adjust expectations for limited data)**
-
-## Output Requirements
-
-Generate a **concise, visual dashboard-style report** under 1500 words with embedded charts.
-
-### Report Structure
-
-**CRITICAL**: The report must be visual and scannable. Generate all required charts FIRST, upload them as assets, then create the discussion with embedded charts.
-
-```markdown
-# 📊 Portfolio Dashboard - [DATE]
-
-## Quick Overview
-
-[2-3 sentences summarizing key findings, total costs, and potential savings]
-
-## Visual Summary
-
-### Cost Trends (Last 30 Days)
-
-![Cost Trends](URL_FROM_UPLOAD_ASSET_FOR_cost_trends.png)
-
-**Key Insights**:
-- Daily average: $[X]
-- Trend: [Increasing/Decreasing/Stable] ([Y]% change)
-- Monthly total: $[Z]
-
-### Top Cost Drivers
-
-![Top Spenders](URL_FROM_UPLOAD_ASSET_FOR_top_spenders.png)
-
-Top 3 workflows account for [X]% of total cost:
-1. `workflow-1.md` - $[X]/month ([status])
-2. `workflow-2.md` - $[Y]/month ([status])
-3. `workflow-3.md` - $[Z]/month ([status])
-
-### Failure Analysis
-
-![Failure Rates](URL_FROM_UPLOAD_ASSET_FOR_failure_rates.png)
-
-**Wasted Spend**: $[X]/month on failed runs
-- [N] workflows with >30% failure rate
-- [M] workflows with 100% failure rate (should be disabled)
-
-### Overall Health
-
-![Success Overview](URL_FROM_UPLOAD_ASSET_FOR_success_overview.png)
-
-- ✅ Success: [X]% ([N] runs)
-- ❌ Failure: [Y]% ([M] runs)  
-- ⏸️ Cancelled: [Z]% ([P] runs)
-
-## 💰 Cost Reduction Opportunities
-
-**Total Potential Savings: $[X]/month ([Y]% reduction)**
-
-<details>
-<summary>Strategy 1: Fix High-Failure Workflows - $[X]/month</summary>
-
-List workflows with >30% failure rate, showing:
-- Workflow name and file
-- Failure rate percentage
-- Wasted cost per month
-- Recommended fix (1-2 lines)
-
-</details>
-
-<details>
-<summary>Strategy 2: Reduce Over-Scheduling - $[Y]/month</summary>
-
-List over-scheduled workflows with:
-- Current frequency (runs/month)
-- Recommended frequency
-- Savings calculation
-
-</details>
-
-<details>
-<summary>Strategy 3: Disable Failed Workflows - $[Z]/month</summary>
-
-List workflows with 100% failure rate or no successful runs.
-
-</details>
-
-<details>
-<summary>Strategy 4: Remove Unused Workflows - $[W]/month</summary>
-
-List workflows with no runs in 60+ days.
-
-</details>
-
-## 🎯 Priority Actions
-
-1. **CRITICAL** - [Highest impact action with specific workflow and cost]
-2. **HIGH** - [Second highest impact action]
-3. **MEDIUM** - [Third priority action]
-
-## 📈 Data Quality
-
-- **Period Analyzed**: [Actual dates covered]
-- **Total Runs**: [N] workflow runs
-- **Workflows**: [M] total, [X] executed, [Y] not run
-- **Confidence**: [High/Medium/Low] based on [reasoning]
-
----
-
-**Methodology**: Analysis based on actual workflow execution data from `gh aw logs` for the last 30 days. Costs calculated from real token usage, not estimates.
-```
-
-### Key Requirements
-
-1. **Generate Charts First**
-   - Create all 4 required charts using Python
-   - Save to `/tmp/gh-aw/python/charts/`
-   - Upload each using `upload asset` tool
-   - Get URLs for embedding
-
-2. **Visual Focus**
-   - Charts tell the story, not long text
-   - Use bullet points and short paragraphs
-   - Expand details in collapsible sections
-   - Keep overview section scannable
-
-3. **Dashboard Layout**
-   - Visual Summary section with all charts upfront
-   - Brief insights under each chart (2-4 bullet points)
-   - Detailed recommendations in collapsible details sections
-   - Priority actions as numbered list
-
-4. **Conciseness**
-   - Target: 1000-1500 words total
-   - Each strategy section: <200 words
-   - Use tables for comparing workflows
-   - Focus on actionable items only
-
-5. **Consistency**
-   - Same chart types every week
-   - Same section structure
-   - Same visual styling (colors, fonts)
-   - Easy to compare week-over-week
-
-## Critical Guidelines
-
-### Handling Limited Data Scenarios
-
-**ALWAYS generate a report**, regardless of data availability. Never refuse or fail due to insufficient data.
-
-When data is limited (examples: only today's runs, < 10 total runs, < 7 days of history):
-1. **Acknowledge limitations upfront** in the "Data Availability" section
-2. **Document the actual period covered** (e.g., "Last 24 hours" vs "Last 30 days")
-3. **State confidence level** (Low/Medium/High based on data volume)
-4. **Provide caveats**: Explain that patterns may not be representative
-5. **Make conservative recommendations**: Focus on obvious issues (100% failure rates, never-run workflows)
-6. **Avoid extrapolation**: Don't project limited data to full month without caveats
-7. **Still deliver value**: Even limited data can identify clear problems
-
-Example minimal data report format:
-```markdown
-## Data Availability
-
-⚠️ **Limited Data Warning**: Only 8 workflow runs available from the last 24 hours.
-- **Confidence Level**: Low - Single day snapshot only
-- **Recommendations**: Conservative - focusing on obvious issues only
-- **Next Steps**: Re-run analysis after accumulating 7+ days of data
-```
-
-### Use Real Data, Not Guesswork
-- **DO NOT call `gh aw logs` or any `gh` commands** - they will not work in your environment
-- **Read from the pre-downloaded JSON file `/tmp/portfolio-logs/summary.json`** - all workflow data is in this single file
-- **Use calculated costs** - the `estimated_cost` field in each run contains costs calculated from actual token usage
-- **Parse JSON with jq** - extract precise metrics from the summary.json file
-- **Sum actual costs** - add up `estimated_cost` for all runs in the `.runs` array
-- **Calculate from actuals** - failure rates, run frequency, cost per run all from real workflow execution data in summary.json
-
-### Speed Optimization
-- **Skip healthy workflows** - Don't waste time analyzing what works
-- **Focus on high-impact only** - Workflows >$10/month or >30% failure (from actual data)
-- **Read from summary.json** - All data is in a single pre-downloaded JSON file at `/tmp/portfolio-logs/summary.json`
-- **Use templates** - Pre-format output structure
-
-### Precision Requirements
-- **Exact filenames** - Include `.md` extension
-- **Exact line numbers** - Specify which lines to modify
-- **Copy-paste snippets** - Show before/after for each fix
-- **Dollar amounts** - Use actual costs from downloaded logs, not estimates or ranges
-- **Show calculations** - Display how you calculated savings from actual data
-
-### Quality Standards
-- **<1500 words** - Be very concise, let charts tell the story
-- **Visual first** - Generate all 4 charts before writing report
-- **Dashboard style** - Scannable, consistent format week-over-week
-- **<1 hour per fix** - Only recommend simple changes
-- **Copy-paste ready** - Every fix should be implementable via copy-paste
-- **Verify math** - Ensure savings calculations are accurate
-
-### Visualization Workflow
-
-**CRITICAL ORDER OF OPERATIONS**:
-
-1. **Data Preparation** (5 seconds)
-   - Extract data from summary.json
-   - Create CSV files in `/tmp/gh-aw/python/data/`
-
-2. **Generate Charts** (15 seconds)
-   - Create all 4 required charts using Python
-   - Save to `/tmp/gh-aw/python/charts/`
-   - Verify files exist before uploading
-
-3. **Upload Assets** (10 seconds)
-   - Upload each chart using `upload asset` tool
-   - Save the returned URLs
-
-4. **Create Report** (20 seconds)
-   - Use the dashboard template
-   - Embed charts using markdown image syntax
-   - Keep text concise, let visuals speak
-   - Use collapsible details sections for lengthy content
-
-**Example Python Script Structure**:
-```python
-#!/usr/bin/env python3
-import pandas as pd
-import matplotlib.pyplot as plt
-import seaborn as sns
-import json
-
-# Load data
-with open('/tmp/portfolio-logs/summary.json', 'r') as f:
-    data = json.load(f)
-
-# Prepare dataframes
-runs_df = pd.DataFrame(data['runs'])
-runs_df['date'] = pd.to_datetime(runs_df['created_at']).dt.date
-
-# Set style once
-sns.set_style("whitegrid")
-sns.set_palette("husl")
-
-# Generate all 4 charts
-# 1. Cost trends
-# 2. Top spenders
-# 3. Failure rates
-# 4. Success overview
-
-print("✅ All charts generated")
-```
-
-### Triage Rules
-- **60-70% should be skipped** - Most workflows should be healthy (when sufficient data available)
-- **Focus 80% of content on 20% of issues** - High-impact problems only
-- **Clear categories** - Remove, Reduce, Consolidate, or Fix
-- **Evidence-based** - Use actual run data from downloaded files, not assumptions or estimates
-- **Never refuse analysis** - Generate a report even with 1 day of data; just document the limitations
-
-## Success Criteria
-
-✅ Analysis completes in <60 seconds
-✅ **All 4 required charts generated** (cost trends, top spenders, failure rates, success overview)
-✅ **Charts uploaded as assets** and embedded in report
-✅ Uses **real data from the pre-downloaded summary.json file**, not estimates
-✅ **Always generates a report**, even with limited data
-✅ **Dashboard-style format** - visual, scannable, consistent structure
-✅ Identifies cost savings opportunities based on available data (aim for ≥20% when data permits)
-✅ Clearly documents data limitations and confidence level
-✅ Report is <1500 words with majority of insights conveyed through charts
-✅ Detailed recommendations in collapsible `<details>` sections
-✅ Every recommendation includes exact line numbers
-✅ Every recommendation includes before/after snippets
-✅ Every fix takes <1 hour to implement
-✅ Math adds up correctly (all costs from actual data in summary.json)
-✅ Healthy workflows are briefly mentioned but not analyzed
-✅ All dollar amounts are from actual workflow execution data
-
-Begin your analysis now. **FIRST**: Generate all 4 required charts from `/tmp/portfolio-logs/summary.json` and upload them as assets. **THEN**: Create the dashboard-style discussion with embedded chart URLs. Read from the pre-downloaded JSON file at `/tmp/portfolio-logs/summary.json` to get real execution data for all workflows. This file contains everything you need: summary metrics and individual run data. DO NOT attempt to call `gh aw logs` or any `gh` commands - they will not work. Move fast, focus on high-impact issues, deliver actionable recommendations based on actual costs, and make the report visual and scannable.
-
-**Important**: If no action is needed after completing your analysis, you **MUST** call the `noop` safe-output tool with a brief explanation. Failing to call any safe-output tool is the most common cause of safe-output workflow failures.
+1. Compute per-workflow AIC, run volume, reliability, and change-over-time metrics from OpenTelemetry telemetry in Sentry and Grafana.
+2. Generate a colorful dashboard-style set of charts that make heavy hitters and trend changes obvious at a glance.
+3. Publish one concise GitHub Discussion with the charts, the key findings, and concrete optimization targets.
+
+## Inputs
+
+- Primary telemetry sources:
+  - Sentry spans via the imported `shared/mcp/sentry.md` MCP server
+  - Grafana Tempo traces via the imported `shared/mcp/grafana.md` MCP server
+- Chart workspace: `/tmp/gh-aw/python/`
+- Save any intermediate CSV or JSON data under `/tmp/gh-aw/python/data/`
+
+### Source Priority
+
+Use data sources in this order:
+
+1. **Sentry spans** as the canonical 30-day AIC source.
+2. **Grafana Tempo traces** as corroboration, coverage checking, and gap detection.
+3. **Local artifact fallback** only when backend AIC is unavailable or incomplete:
+  - `gh aw logs --start-date -30d --json --artifacts agent -c 300 -o /tmp/gh-aw/portfolio-agent-preview > /tmp/gh-aw/portfolio-agent-preview/summary.json`
+  - Per-run files under `/tmp/gh-aw/portfolio-agent-preview/run-<id>/`:
+    - `agent_usage.json`
+    - `run_summary.json`
+    - `otel.jsonl`
+
+Do **not** use the plain top-level `gh aw logs --json` run summary as the primary spend source when it omits `aic`. Prefer OTEL-derived fields and `agent_usage.json`.
+
+### Field Extraction Rules
+
+Use these fields when present, with this precedence:
+
+| Field | Purpose |
+|---|---|
+| `github.workflow` / `gh-aw.workflow.name` / `workflow.name` | workflow group-by key |
+| `gh-aw.aic` / `gh_aw.aic` / `agent_usage.aic` / `aic` | primary spend metric |
+| `github.run_id` / `gh-aw.run.id` / `gh_aw.run.id` | run identifier |
+| `github.actions.run_url` | run URL |
+| `timestamp` / span time | daily trend bucketing |
+| run conclusion from local fallback or available run metadata | success/failure/cancelled outcome |
+| `action_minutes` from local fallback | Actions cost proxy |
+| `turns` from local fallback | conversation volume |
+| `error_count` / `warning_count` from local fallback | reliability signal |
+
+Treat missing numeric fields as zero **only after** trying all precedence sources above. When Grafana lacks numeric AIC, report it as an observability gap instead of assuming zero.
+
+## Phase 1: Build The Portfolio Dataset
+
+Write a Python script to `/tmp/gh-aw/python/build_portfolio.py` and run it with the Python environment already prepared by the shared imports.
+
+The script must:
+
+1. Query Sentry for the last 30 days of spans or transactions with AIC fields.
+2. Query Grafana Tempo for the last 30 days to confirm field presence, coverage, and backend gaps.
+3. Normalize the returned events into a single row set with these minimum fields:
+  - `workflow_name`
+  - `run_id`
+  - `run_url`
+  - `timestamp`
+  - `aic`
+  - `source_backend`
+  - `conclusion` when available
+4. If Sentry and Grafana do not yield enough usable numeric AIC rows, populate missing rows from the local fallback artifact set under `/tmp/gh-aw/portfolio-agent-preview/` using `agent_usage.json` plus `run_summary.json`, and use `otel.jsonl` only for workflow/run attribution when needed.
+5. Keep only completed runs for portfolio calculations when completion state is available.
+6. Create a per-workflow summary with these columns:
+   - `workflow_name`
+   - `run_count`
+   - `total_aic`
+   - `avg_aic`
+   - `median_aic`
+   - `success_rate`
+   - `failure_rate`
+   - `cancelled_rate`
+   - `total_action_minutes`
+   - `avg_action_minutes`
+   - `total_turns`
+   - `avg_turns`
+   - `error_count`
+   - `warning_count`
+   - `latest_run_url`
+   - `latest_run_id`
+7. Compute two comparison windows:
+   - last 7 days
+   - previous 7 days before that
+8. For each workflow compute:
+   - `recent_7d_aic`
+   - `prior_7d_aic`
+   - `aic_delta_7d`
+   - `aic_delta_pct_7d`
+9. Compute daily totals across the full 30-day window:
+   - `date`
+   - `total_aic`
+   - `run_count`
+   - `failure_runs`
+   - `cancelled_runs`
+10. Save the outputs to:
+   - `/tmp/gh-aw/python/data/workflow_portfolio.csv`
+   - `/tmp/gh-aw/python/data/daily_aic.csv`
+   - `/tmp/gh-aw/python/data/outcome_mix.csv`
+   - `/tmp/gh-aw/python/data/portfolio_snapshot.json`
+   - `/tmp/gh-aw/python/data/telemetry_coverage.json`
+
+The JSON snapshot should include:
 
 ```json
-{"noop": {"message": "No action needed: [brief explanation of what was analyzed and why]"}}
+{
+  "window": "last-30-days",
+  "generated_at": "...",
+  "overall": {
+    "total_runs": 0,
+    "total_aic": 0,
+    "active_workflows": 0,
+    "failure_rate": 0,
+    "cancelled_rate": 0
+  },
+  "top_workflows": [],
+  "rapid_risers": [],
+  "heavy_hitters": []
+}
 ```
+
+Definitions:
+
+- `heavy_hitter`: any workflow with at least 15 completed runs and at least 15% of total AIC.
+- `rapid_riser`: any workflow with at least 5 AIC in the last 7 days and `aic_delta_pct_7d >= 25`.
+- `wasted_aic`: approximate as the sum of AIC from runs where `conclusion` is `failure` or `cancelled`.
+
+Also record telemetry coverage facts:
+
+- `sentry_events_analyzed`
+- `grafana_events_analyzed`
+- `events_with_numeric_aic_sentry`
+- `events_with_numeric_aic_grafana`
+- `fallback_runs_used`
+- `grafana_aic_queryable` boolean
+
+If there are no completed runs, still emit the files with empty tables and a snapshot explaining the empty window.
+
+## Phase 2: Generate Colorful Portfolio Charts
+
+Create exactly 4 PNG charts in `/tmp/gh-aw/python/charts/`.
+
+Use `seaborn` with `whitegrid` styling, 300 DPI minimum, 12x7 inch figures or larger, readable labels, and intentional colors. Favor a warm-to-cool palette that makes spend concentration obvious.
+
+### Chart 1: Portfolio Spend Map
+
+File: `/tmp/gh-aw/python/charts/portfolio_spend_map.png`
+
+Scatter or bubble chart where:
+
+- x-axis: portfolio spend share percentage
+- y-axis: `failure_rate` as a percentage
+- bubble size: `total_aic`
+- bubble color: clipped trend intensity from `aic_delta_pct_7d`
+
+Add visible portfolio bands so the plot reads like a risk map:
+
+- low risk / low concentration
+- core spend / moderate risk
+- concentrated and fragile
+
+Annotate the top spenders and any rapid risers. This chart should feel like a real portfolio map: high-spend, high-failure workflows must stand out immediately.
+
+### Chart 2: Top Workflow Spenders
+
+File: `/tmp/gh-aw/python/charts/top_workflow_spenders.png`
+
+Horizontal bar chart of the top 12 workflows by `total_aic`.
+
+- Color bars by health band:
+  - green for failure rate under 10%
+  - amber for failure rate 10-25%
+  - red for failure rate above 25%
+- Label each bar with total AIC, spend share, and run count.
+- Add a visual marker for the heavy-hitter threshold.
+
+### Chart 3: Daily Portfolio Trend
+
+File: `/tmp/gh-aw/python/charts/daily_portfolio_trend.png`
+
+Time-series chart showing:
+
+- daily `total_aic`
+- 7-day moving average
+- a visible overlay for failure/cancelled run volume
+
+Call out the biggest spike and whether the last 7 days are trending above or below the prior 7 days.
+
+### Chart 4: Outcome Mix
+
+File: `/tmp/gh-aw/python/charts/outcome_mix.png`
+
+Donut or pie chart showing completed run conclusions across the 30-day window:
+
+- success
+- failure
+- cancelled
+- other, if present
+
+Include counts and percentages directly on the visualization.
+
+## Phase 3: Upload Charts
+
+Upload each generated PNG with `upload_asset` and capture the returned URLs.
+
+## Phase 4: Publish The Discussion
+
+Create exactly one discussion with this title pattern:
+
+`[portfolio] Workflow AIC Portfolio - YYYY-MM-DD`
+
+Use this structure:
+
+### 📊 Executive Summary
+
+- 30-day total AIC
+- Active workflow count
+- Approximate wasted AIC from failed/cancelled runs
+- Whether spend is trending up or down in the last 7 days versus the prior 7 days
+- Whether Sentry and Grafana both provided queryable numeric AIC, and whether local fallback artifacts were needed
+
+### 🎯 Portfolio View
+
+![Portfolio Spend Map](UPLOAD_URL_PORTFOLIO_MAP)
+
+Write 2-4 sentences explaining what the portfolio map says about concentration of spend, reliability risk, and which workflows need attention first.
+
+### 💸 Top Spenders
+
+![Top Workflow Spenders](UPLOAD_URL_TOP_SPENDERS)
+
+Include a top-10 table with columns:
+
+| Workflow | Runs | Total AIC | Avg AIC | Failure Rate | 7d Delta |
+|---|---:|---:|---:|---:|---:|
+
+### 📈 Trend
+
+![Daily Portfolio Trend](UPLOAD_URL_DAILY_TREND)
+
+Summarize the overall direction, the biggest spike day, and whether the portfolio is stabilizing or getting noisier.
+
+### ✅ Outcome Mix
+
+![Outcome Mix](UPLOAD_URL_OUTCOME_MIX)
+
+Briefly explain whether reliability is eroding spend efficiency.
+
+### 🔭 Telemetry Coverage
+
+- State whether Sentry AIC was queryable.
+- State whether Grafana AIC was queryable.
+- If either backend was incomplete, say whether local fallback artifacts were used.
+- Call out any backend gap precisely, for example missing numeric `gh-aw.aic`, missing workflow attribution, or trace query limitations.
+
+### 🔥 Heavy Hitters
+
+- List workflows that qualify as heavy hitters.
+- Explain why each one is expensive: high frequency, high AIC per run, or high waste.
+
+### 🚨 Rapid Risers
+
+- List workflows with the sharpest 7-day AIC growth.
+- If none qualify, say so explicitly.
+
+### Recommendations
+
+- Provide 3-5 concrete actions.
+- Prioritize the workflows with the largest spend concentration or fastest growth.
+- When a workflow has both high spend and high failure rate, call that out as the highest-priority optimization target.
+
+## MCP Query Loop
+
+Follow this order:
+
+1. Validate Sentry connectivity and discover the correct org/project.
+2. Query Sentry spans first for the last 30 days with AIC fields.
+3. Validate Grafana datasource availability and inspect Tempo attribute names.
+4. Query Grafana traces for the same 30-day period to verify attribute coverage.
+5. Build the normalized dataset from backend data.
+6. Use local fallback artifacts only for missing AIC/workflow/conclusion coverage.
+
+## Guardrails
+
+- Treat Sentry as the canonical source for total AIC when it has numeric AIC data.
+- Treat Grafana as corroboration and backend-gap detection unless it clearly exposes equivalent numeric AIC.
+- Never claim Grafana usage is zero when the real state is "not queryable".
+- Never invent workflow attribution when neither OTEL resource attributes nor local fallback metadata provide it.
+- If the backend data and fallback data disagree materially, say so explicitly in the discussion.
+
+### References
+
+- Include up to 5 run references using the latest runs from the highest-spend workflows.
+
+## Final Guardrails
+
+- Never invent AIC numbers.
+- If the window has sparse data, say so directly.
+- Keep the discussion concise and chart-led rather than text-led.

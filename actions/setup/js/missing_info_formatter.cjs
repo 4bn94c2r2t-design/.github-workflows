@@ -10,7 +10,7 @@
 
 /**
  * Escape markdown content to prevent injection
- * @param {string} text - Text to escape
+ * @param {string | null | undefined} text - Text to escape
  * @returns {string} Escaped text
  */
 function escapeMarkdown(text) {
@@ -19,22 +19,30 @@ function escapeMarkdown(text) {
 }
 
 /**
+ * Escape markdown content for table cells
+ * @param {string | null | undefined} text - Text to escape
+ * @returns {string} Escaped table-safe text
+ */
+function escapeMarkdownTableCell(text) {
+  return escapeMarkdown(text).replace(/\|/g, "\\|").replace(/\r?\n/g, "<br>");
+}
+
+/**
  * Format missing_tool messages into markdown list items
- * @param {Array<{tool: string, reason: string, alternatives?: string}>} missingTools - Missing tool messages
+ * @param {Array<{tool: string | null, reason: string, alternatives?: string | null}>} missingTools - Missing tool messages
  * @returns {string} Formatted markdown list
  */
 function formatMissingTools(missingTools) {
   if (!missingTools || missingTools.length === 0) return "";
 
-  const items = missingTools.map(item => {
-    let line = `- **${escapeMarkdown(item.tool)}**: ${escapeMarkdown(item.reason)}`;
-    if (item.alternatives) {
-      line += `\n  - *Alternatives*: ${escapeMarkdown(item.alternatives)}`;
-    }
-    return line;
-  });
+  const items = missingTools.map(item => `- **${escapeMarkdown(item.tool)}**: ${escapeMarkdown(item.reason)}`);
+  const alternativesRows = missingTools.filter(item => item.alternatives).map(item => `| ${escapeMarkdownTableCell(item.tool)} | ${escapeMarkdownTableCell(item.alternatives)} |`);
 
-  return items.join("\n");
+  if (alternativesRows.length === 0) {
+    return items.join("\n");
+  }
+
+  return `${items.join("\n")}\n\nAlternatives:\n\n| Tool | Alternative |\n| --- | --- |\n${alternativesRows.join("\n")}`;
 }
 
 /**
@@ -68,6 +76,25 @@ function formatNoopMessages(noopMessages) {
   if (!noopMessages?.length) return "";
 
   return noopMessages.map(item => `- ${escapeMarkdown(item.message)}`).join("\n");
+}
+
+/**
+ * Format report_incomplete signals into markdown list items
+ * @param {Array<{reason: string, details?: string}>} reportIncomplete - Report incomplete signals
+ * @returns {string} Formatted markdown list
+ */
+function formatReportIncomplete(reportIncomplete) {
+  if (!reportIncomplete || reportIncomplete.length === 0) return "";
+
+  const items = reportIncomplete.map(item => {
+    let line = `- ${escapeMarkdown(item.reason)}`;
+    if (item.details) {
+      line += `\n  - *Details*: ${escapeMarkdown(item.details)}`;
+    }
+    return line;
+  });
+
+  return items.join("\n");
 }
 
 /**
@@ -107,8 +134,20 @@ function generateNoopMessagesSection(noopMessages) {
 }
 
 /**
+ * Generate HTML details section for report_incomplete signals
+ * @param {Array<{reason: string, details?: string}>} reportIncomplete - Report incomplete signals
+ * @returns {string} HTML details section or empty string
+ */
+function generateReportIncompleteSection(reportIncomplete) {
+  if (!reportIncomplete || reportIncomplete.length === 0) return "";
+
+  const content = formatReportIncomplete(reportIncomplete);
+  return `\n\n<details>\n<summary>Incomplete Signals</summary>\n\n${content}\n\n</details>`;
+}
+
+/**
  * Generate complete missing information sections for both tools and data
- * @param {{missingTools?: Array<any>, missingData?: Array<any>, noopMessages?: Array<any>}} missings - Object containing missing tools, data, and noop messages
+ * @param {{missingTools?: Array<any>, missingData?: Array<any>, noopMessages?: Array<any>, reportIncomplete?: Array<any>}} missings - Object containing missing tools, data, noop messages, and incomplete signals
  * @returns {string} Combined HTML details sections
  */
 function generateMissingInfoSections(missings) {
@@ -118,6 +157,7 @@ function generateMissingInfoSections(missings) {
     missings.missingTools && generateMissingToolsSection(missings.missingTools),
     missings.missingData && generateMissingDataSection(missings.missingData),
     missings.noopMessages && generateNoopMessagesSection(missings.noopMessages),
+    missings.reportIncomplete && generateReportIncompleteSection(missings.reportIncomplete),
   ];
 
   return sections.filter(Boolean).join("");
@@ -128,8 +168,10 @@ module.exports = {
   formatMissingTools,
   formatMissingData,
   formatNoopMessages,
+  formatReportIncomplete,
   generateMissingToolsSection,
   generateMissingDataSection,
   generateNoopMessagesSection,
+  generateReportIncompleteSection,
   generateMissingInfoSections,
 };

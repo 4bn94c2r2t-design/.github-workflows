@@ -18,7 +18,7 @@
 const fs = require("fs");
 const path = require("path");
 const { getErrorMessage } = require("./error_helpers.cjs");
-const { extractHashFromLockFile, computeFrontmatterHash, createGitHubFileReader } = require("./frontmatter_hash_pure.cjs");
+const { extractHashFromLockFile, extractBodyHashFromLockFile, computeFrontmatterHash, computeBodyHash, createGitHubFileReader } = require("./frontmatter_hash_pure.cjs");
 const { getFileContent } = require("./github_api_helpers.cjs");
 const { ERR_CONFIG } = require("./error_codes.cjs");
 
@@ -34,27 +34,31 @@ async function main() {
     return;
   }
 
+  // Determine if full stale check mode is enabled (checks both frontmatter and body hashes).
+  const fullCheckMode = process.env.GH_AW_STALE_CHECK_FULL === "true";
+
   // Construct file paths
   const workflowBasename = workflowFile.replace(".lock.yml", "");
   const workflowMdPath = `.github/workflows/${workflowBasename}.md`;
   const lockFilePath = `.github/workflows/${workflowFile}`;
 
-  core.info(`Checking for stale lock file using frontmatter hash:`);
+  core.info(`Checking for stale lock file using ${fullCheckMode ? "frontmatter + body" : "frontmatter"} hash:`);
   core.info(`  Source: ${workflowMdPath}`);
   core.info(`  Lock file: ${lockFilePath}`);
 
   // Determine workflow source repository from the workflow ref for cross-repo support.
   //
-  // For cross-repo workflow_call invocations (reusable workflows called from another repo),
-  // the GITHUB_WORKFLOW_REF env var always points to the TOP-LEVEL CALLER's workflow, not
-  // the reusable workflow being executed. This causes the script to look for lock files in
-  // the wrong repository.
+  // For cross-repo reusable workflow invocations, both GITHUB_WORKFLOW_REF (env var) and
+  // ${{ github.workflow_ref }} (injected as GH_AW_CONTEXT_WORKFLOW_REF) resolve to the
+  // TOP-LEVEL CALLER's workflow, not the reusable workflow being executed. This causes the
+  // script to look for lock files in the wrong repository when used alone.
   //
-  // The GitHub Actions expression ${{ github.workflow_ref }} is injected as GH_AW_CONTEXT_WORKFLOW_REF
-  // by the compiler and correctly identifies the CURRENT reusable workflow's ref even in
-  // cross-repo workflow_call scenarios. We prefer it over GITHUB_WORKFLOW_REF when available.
+  // The reliable fix is the referenced_workflows API lookup below, which identifies the
+  // callee's repo/ref from the caller's run object. GH_AW_CONTEXT_WORKFLOW_REF is only
+  // used as a fallback when the API lookup is unavailable or finds no matching entry.
   //
-  // Ref: https://github.com/github/gh-aw/issues/23935
+  // Refs: https://github.com/github/gh-aw/issues/23935
+  //       https://github.com/github/gh-aw/issues/24422
   const workflowEnvRef = process.env.GH_AW_CONTEXT_WORKFLOW_REF || process.env.GITHUB_WORKFLOW_REF || "";
   const currentRepo = process.env.GITHUB_REPOSITORY || `${context.repo.owner}/${context.repo.repo}`;
 
@@ -82,14 +86,18 @@ async function main() {
     ref = undefined;
   }
 
-  // For workflow_call events, use referenced_workflows from the GitHub API run object to
-  // resolve the callee (reusable workflow) repo and ref.
+  // Attempt referenced_workflows API lookup to detect cross-repo callee repo/ref.
+  //
+  // IMPORTANT: GITHUB_EVENT_NAME inside a reusable workflow reflects the ORIGINAL trigger
+  // event (e.g., "push", "issues"), NOT "workflow_call". We therefore cannot rely on event
+  // name to detect cross-repo scenarios.
+  //
+  // Similarly, GH_AW_CONTEXT_WORKFLOW_REF (${{ github.workflow_ref }}) resolves to the
+  // CALLER's workflow ref, not the callee's. It is used as a fallback only when the API
+  // lookup is unavailable or finds no matching entry.
   //
   // Resolution priority:
   //   1. referenced_workflows[].sha  — immutable commit SHA from the callee repo (most precise).
-  //      GH_AW_CONTEXT_WORKFLOW_REF (${{ github.workflow_ref }}) correctly identifies the callee
-  //      in most cases, but referenced_workflows carries the pinned sha which won't drift if a
-  //      branch ref moves during a long-running job.
   //   2. referenced_workflows[].ref  — branch/tag ref from the callee (fallback when sha absent).
   //   3. GH_AW_CONTEXT_WORKFLOW_REF  — injected by the compiler; used when the API is unavailable
   //      or when no matching entry is found in referenced_workflows.
@@ -98,60 +106,66 @@ async function main() {
   // are set to the caller's run ID and repo. The caller's run object includes a
   // referenced_workflows array listing the callee's exact path, sha, and ref.
   //
-  // GITHUB_EVENT_NAME and GITHUB_RUN_ID are always set in GitHub Actions environments.
-  // context.eventName / context.runId are fallbacks for environments where env vars are absent.
+  // Short-circuit: if the env workflow ref already ends with the current workflow file,
+  // the env vars already correctly identify the source (same-repo or non-reusable run).
+  // Skip the API call to avoid unnecessary rate-limit usage and permission noise.
   //
-  // Ref: https://github.com/github/gh-aw/issues/24422
-  const eventName = process.env.GITHUB_EVENT_NAME || context.eventName;
-  if (eventName === "workflow_call") {
-    const runId = parseInt(process.env.GITHUB_RUN_ID || String(context.runId), 10);
-    if (Number.isFinite(runId)) {
-      const [runOwner, runRepo] = currentRepo.split("/");
-      try {
-        core.info(`workflow_call event detected, resolving callee repo via referenced_workflows API (run ${runId})`);
-        const runResponse = await github.rest.actions.getWorkflowRun({
-          owner: runOwner,
-          repo: runRepo,
-          run_id: runId,
-        });
+  // GITHUB_RUN_ID is always set in GitHub Actions environments.
+  // context.runId is a fallback for environments where env vars are absent.
+  //
+  // Refs: https://github.com/github/gh-aw/issues/24422
+  const runId = parseInt(process.env.GITHUB_RUN_ID || String(context.runId), 10);
+  const envRefWithoutAt = workflowEnvRef.replace(/@.*$/, "");
+  const envRefMatchesWorkflow = envRefWithoutAt.endsWith(`/.github/workflows/${workflowFile}`);
 
-        const referencedWorkflows = runResponse.data.referenced_workflows || [];
-        core.info(`Found ${referencedWorkflows.length} referenced workflow(s) in caller run`);
+  if (envRefMatchesWorkflow) {
+    core.info("Env workflow ref already identifies this workflow, skipping referenced_workflows API lookup");
+  } else if (Number.isFinite(runId)) {
+    const [runOwner, runRepo] = currentRepo.split("/");
+    try {
+      core.info(`Checking for cross-repo callee via referenced_workflows API (run ${runId})`);
+      const runResponse = await github.rest.actions.getWorkflowRun({
+        owner: runOwner,
+        repo: runRepo,
+        run_id: runId,
+      });
 
-        // Find the entry whose path matches the current workflow file.
-        // Path format: "org/repo/.github/workflows/file.lock.yml@ref"
-        // Using replace to robustly strip the optional @ref suffix before matching.
-        const matchingEntry = referencedWorkflows.find(wf => {
-          const pathWithoutRef = wf.path.replace(/@.*$/, "");
-          return pathWithoutRef.endsWith(`/.github/workflows/${workflowFile}`);
-        });
+      const referencedWorkflows = runResponse.data.referenced_workflows || [];
+      core.info(`Found ${referencedWorkflows.length} referenced workflow(s) in run`);
 
-        if (matchingEntry) {
-          const pathMatch = matchingEntry.path.match(GITHUB_REPO_PATH_RE);
-          if (pathMatch) {
-            owner = pathMatch[1];
-            repo = pathMatch[2];
-            // Prefer sha (immutable) over ref (branch/tag can drift) over path-parsed ref.
-            ref = matchingEntry.sha || matchingEntry.ref || pathMatch[3];
-            workflowRepo = `${owner}/${repo}`;
-            core.info(`Resolved callee repo from referenced_workflows: ${owner}/${repo} @ ${ref || "(default branch)"}`);
-            core.info(`  Referenced workflow path: ${matchingEntry.path}`);
-          }
-        } else {
-          core.info(`No matching entry in referenced_workflows for "${workflowFile}", falling back to GH_AW_CONTEXT_WORKFLOW_REF`);
+      // Find the entry whose path matches the current workflow file.
+      // Path format: "org/repo/.github/workflows/file.lock.yml@ref"
+      // Using replace to robustly strip the optional @ref suffix before matching.
+      const matchingEntry = referencedWorkflows.find(wf => {
+        const pathWithoutRef = wf.path.replace(/@.*$/, "");
+        return pathWithoutRef.endsWith(`/.github/workflows/${workflowFile}`);
+      });
+
+      if (matchingEntry) {
+        const pathMatch = matchingEntry.path.match(GITHUB_REPO_PATH_RE);
+        if (pathMatch) {
+          owner = pathMatch[1];
+          repo = pathMatch[2];
+          // Prefer sha (immutable) over ref (branch/tag can drift) over path-parsed ref.
+          ref = matchingEntry.sha || matchingEntry.ref || pathMatch[3];
+          workflowRepo = `${owner}/${repo}`;
+          core.info(`Resolved callee repo from referenced_workflows: ${owner}/${repo} @ ${ref || "(default branch)"}`);
+          core.info(`  Referenced workflow path: ${matchingEntry.path}`);
         }
-      } catch (error) {
-        core.info(`Could not fetch referenced_workflows from API: ${getErrorMessage(error)}, falling back to GH_AW_CONTEXT_WORKFLOW_REF`);
+      } else {
+        core.info(`No matching entry in referenced_workflows for "${workflowFile}", falling back to GH_AW_CONTEXT_WORKFLOW_REF`);
       }
-    } else {
-      core.info("workflow_call event detected but run ID is unavailable or invalid, falling back to GH_AW_CONTEXT_WORKFLOW_REF");
+    } catch (error) {
+      core.info(`Could not fetch referenced_workflows from API: ${getErrorMessage(error)}, falling back to GH_AW_CONTEXT_WORKFLOW_REF`);
     }
+  } else {
+    core.info("Run ID is unavailable or invalid, falling back to GH_AW_CONTEXT_WORKFLOW_REF");
   }
 
   const contextWorkflowRef = process.env.GH_AW_CONTEXT_WORKFLOW_REF;
   core.info(`GITHUB_WORKFLOW_REF: ${process.env.GITHUB_WORKFLOW_REF || "(not set)"}`);
   if (contextWorkflowRef) {
-    core.info(`GH_AW_CONTEXT_WORKFLOW_REF: ${contextWorkflowRef} (used for source repo resolution)`);
+    core.info(`GH_AW_CONTEXT_WORKFLOW_REF: ${contextWorkflowRef} (available as env fallback)`);
   }
   core.info(`GITHUB_REPOSITORY: ${currentRepo}`);
   core.info(`Resolved source repo: ${owner}/${repo} @ ${ref || "(default branch)"}`);
@@ -168,6 +182,34 @@ async function main() {
   // The activation job's "Checkout .github and .agents folders" step always runs before
   // this check and places the workflow source files in $GITHUB_WORKSPACE, so the local
   // files are always available at this point.
+
+  /**
+   * Compares the stored body hash in the lock file content against the body hash
+   * recomputed from the workflow source. Returns true if they match (or if the lock
+   * file predates body hash support), false if they differ.
+   * @param {string} lockFileContent - Content of the .lock.yml file
+   * @param {string} mdPath - Path to the .md file to compute the body hash from
+   * @param {Object} [options] - Options forwarded to computeBodyHash
+   * @param {Function} [options.fileReader] - Custom file reader (defaults to local filesystem)
+   * @param {string} [label] - Optional label appended to log lines for context (e.g. "local filesystem fallback")
+   * @returns {Promise<boolean>} true if match or no body hash present, false if mismatch
+   */
+  async function compareBodyHashes(lockFileContent, mdPath, { fileReader } = {}, label) {
+    const suffix = label ? ` (${label})` : "";
+    const storedBodyHash = extractBodyHashFromLockFile(lockFileContent);
+    if (!storedBodyHash) {
+      core.info(`No body hash found in lock file; skipping body hash check${suffix} (lock file may predate body hash support)`);
+      return true;
+    }
+    const recomputedBodyHash = await computeBodyHash(mdPath, { fileReader });
+    const match = storedBodyHash === recomputedBodyHash;
+    core.info(`Body hash comparison${suffix}:`);
+    core.info(`  Lock file body hash:    ${storedBodyHash}`);
+    core.info(`  Recomputed body hash:   ${recomputedBodyHash}`);
+    core.info(`  Status: ${match ? "✅ Body hashes match" : "⚠️  Body hashes differ"}`);
+    return match;
+  }
+
   async function compareFrontmatterHashesFromLocalFiles() {
     const workspace = process.env.GITHUB_WORKSPACE;
     if (!workspace) {
@@ -216,12 +258,17 @@ async function main() {
       // computeFrontmatterHash uses the local filesystem reader by default
       const recomputedHash = await computeFrontmatterHash(localMdFilePath);
 
-      const match = storedHash === recomputedHash;
+      let match = storedHash === recomputedHash;
 
       core.info(`Frontmatter hash comparison (local filesystem fallback):`);
       core.info(`  Lock file hash:    ${storedHash}`);
       core.info(`  Recomputed hash:   ${recomputedHash}`);
       core.info(`  Status: ${match ? "✅ Hashes match" : "⚠️  Hashes differ"}`);
+
+      // When full check mode is enabled, also compare body hashes.
+      if (match && fullCheckMode) {
+        match = await compareBodyHashes(localLockContent, localMdFilePath, undefined, "local filesystem fallback");
+      }
 
       return { match, storedHash, recomputedHash };
     } catch (error) {
@@ -232,19 +279,36 @@ async function main() {
 
   // Primary: compare frontmatter hashes using the GitHub API.
   // Falls back to local filesystem if the API is inaccessible.
+  // Returns { result, crossRepoAuthFailure } where:
+  //   result             — { match, storedHash, recomputedHash } | null
+  //   crossRepoAuthFailure — { status, repo } when a cross-repo 401/403/404 was the root cause, else null
   async function compareFrontmatterHashes() {
     try {
-      // Fetch lock file content to extract stored hash
-      const lockFileContent = await getFileContent(github, owner, repo, lockFilePath, ref);
+      // Fetch lock file content to extract stored hash.
+      // errorStatus is populated when the API call fails so we can detect cross-repo auth
+      // failures: the caller's GITHUB_TOKEN is repo-scoped and cannot read from a private
+      // callee repo, returning 404/401/403.
+      const { content: lockFileContent, errorStatus } = await getFileContent(github, owner, repo, lockFilePath, ref);
+
+      // When the callee is a private repo, the caller's GITHUB_TOKEN (which is scoped to the
+      // caller repo) will receive a 404/401/403 from the callee's Contents API.  Record this so
+      // that the final error message can give actionable remediation guidance instead of
+      // directing the user to re-run `gh aw compile`.
+      let crossRepoAuthFailure = null;
+      if (!lockFileContent && workflowRepo !== currentRepo && (errorStatus === 401 || errorStatus === 403 || errorStatus === 404)) {
+        crossRepoAuthFailure = { status: errorStatus, repo: workflowRepo };
+        core.info(`Cross-repo API access failed (HTTP ${errorStatus}): GITHUB_TOKEN is scoped to the caller repo and cannot read from '${workflowRepo}'. Configure GH_AW_GITHUB_TOKEN with read access to '${workflowRepo}' to resolve this.`);
+      }
+
       if (!lockFileContent) {
         core.info("Unable to fetch lock file content for hash comparison via API, trying local filesystem fallback");
-        return await compareFrontmatterHashesFromLocalFiles();
+        return { result: await compareFrontmatterHashesFromLocalFiles(), crossRepoAuthFailure };
       }
 
       const storedHash = extractHashFromLockFile(lockFileContent);
       if (!storedHash) {
         core.info("No frontmatter hash found in lock file");
-        return null;
+        return { result: null, crossRepoAuthFailure: null };
       }
 
       // Compute hash using pure JavaScript implementation
@@ -252,7 +316,7 @@ async function main() {
       const fileReader = createGitHubFileReader(github, owner, repo, ref);
       const recomputedHash = await computeFrontmatterHash(workflowMdPath, { fileReader });
 
-      const match = storedHash === recomputedHash;
+      let match = storedHash === recomputedHash;
 
       // Log hash comparison
       core.info(`Frontmatter hash comparison:`);
@@ -260,22 +324,92 @@ async function main() {
       core.info(`  Recomputed hash:   ${recomputedHash}`);
       core.info(`  Status: ${match ? "✅ Hashes match" : "⚠️  Hashes differ"}`);
 
-      return { match, storedHash, recomputedHash };
+      // When full check mode is enabled, also compare body hashes.
+      if (match && fullCheckMode) {
+        match = await compareBodyHashes(lockFileContent, workflowMdPath, { fileReader });
+      }
+
+      return { result: { match, storedHash, recomputedHash }, crossRepoAuthFailure: null };
     } catch (error) {
       const errorMessage = getErrorMessage(error);
       core.info(`Could not compute frontmatter hash via API: ${errorMessage}`);
       // Fall back to local filesystem when API is unavailable
       // (e.g., cross-org reusable workflow where caller token lacks source repo access)
-      return await compareFrontmatterHashesFromLocalFiles();
+      return { result: await compareFrontmatterHashesFromLocalFiles(), crossRepoAuthFailure: null };
     }
   }
 
-  const hashComparison = await compareFrontmatterHashes();
+  /**
+   * Re-runs the hash computation with full step-by-step debug logging.
+   * Called only when the first comparison reveals a mismatch or failure so that
+   * the extra verbosity does not appear in healthy runs.
+   * Uses the same file reader strategy (API first, local filesystem fallback).
+   */
+  async function recomputeHashWithDebugLogging() {
+    core.info("═══ Debug hash recomputation (verbose mode) ═══");
+    core.info("Re-running hash computation with full logging to aid debugging.");
+    core.info(`  Source file: ${workflowMdPath}`);
+    core.info(`  Source repo: ${owner}/${repo} @ ${ref || "(default branch)"}`);
+    try {
+      // Try API first (same strategy as compareFrontmatterHashes)
+      let fileReader;
+      try {
+        const { content: testContent } = await getFileContent(github, owner, repo, workflowMdPath, ref);
+        if (testContent) {
+          fileReader = createGitHubFileReader(github, owner, repo, ref);
+          core.info("  Using GitHub API file reader for debug pass");
+        }
+      } catch (_apiErr) {
+        // ignore; fall through to local filesystem
+      }
+
+      if (!fileReader) {
+        // Local filesystem fallback
+        const workspace = process.env.GITHUB_WORKSPACE;
+        if (workspace) {
+          const localMdFilePath = path.resolve(workspace, workflowMdPath);
+          const allowedDir = path.resolve(workspace, ".github", "workflows");
+          if (localMdFilePath.startsWith(allowedDir + path.sep)) {
+            core.info("  Using local filesystem file reader for debug pass");
+            // defaultFileReader is the built-in fs-based reader; wrap it as async
+            fileReader = async filePath => fs.readFileSync(filePath, "utf8");
+            // Override workflowMdPath to the resolved local path for this pass
+            await computeFrontmatterHash(localMdFilePath, { fileReader, verbose: true });
+            core.info("═══ End of debug hash recomputation ═══");
+            return;
+          }
+        }
+        core.info("  Cannot determine file reader for debug pass (API and local filesystem both unavailable)");
+        core.info("═══ End of debug hash recomputation ═══");
+        return;
+      }
+
+      await computeFrontmatterHash(workflowMdPath, { fileReader, verbose: true });
+    } catch (debugErr) {
+      core.info(`  Debug recomputation encountered an error: ${getErrorMessage(debugErr)}`);
+    }
+    core.info("═══ End of debug hash recomputation ═══");
+  }
+
+  const { result: hashComparison, crossRepoAuthFailure } = await compareFrontmatterHashes();
 
   if (!hashComparison) {
-    // Could not compute hash - be conservative and fail
+    // Could not compute hash - run verbose pass for debugging then fail
     core.warning("Could not compare frontmatter hashes - assuming lock file is outdated");
-    const warningMessage = `Lock file '${lockFilePath}' is outdated or unverifiable! Could not verify frontmatter hash for '${workflowMdPath}'. Run 'gh aw compile' to regenerate the lock file.`;
+    await recomputeHashWithDebugLogging();
+
+    let warningMessage;
+    let actionRequiredText;
+
+    if (crossRepoAuthFailure) {
+      // The root cause is an auth gap, not a stale lock file. Direct the user to fix the token,
+      // not to re-run `gh aw compile` (which would not resolve the issue).
+      warningMessage = `Lock file '${lockFilePath}' could not be verified: GITHUB_TOKEN cannot access the callee repo '${crossRepoAuthFailure.repo}' (HTTP ${crossRepoAuthFailure.status}). Configure GH_AW_GITHUB_TOKEN with read access to '${crossRepoAuthFailure.repo}'.`;
+      actionRequiredText = `**Root cause:** \`GITHUB_TOKEN\` is scoped to the caller repo and cannot read from the private callee repo \`${crossRepoAuthFailure.repo}\`.\n\n**Action Required:** Configure \`GH_AW_GITHUB_TOKEN\` with \`contents: read\` access to \`${crossRepoAuthFailure.repo}\`.\n\n`;
+    } else {
+      warningMessage = `Lock file '${lockFilePath}' is outdated or unverifiable! Could not verify frontmatter hash for '${workflowMdPath}'. Run 'gh aw compile' to regenerate the lock file.`;
+      actionRequiredText = "**Action Required:** Run `gh aw compile` to regenerate the lock file.\n\n";
+    }
 
     let summary = core.summary
       .addRaw("### ⚠️ Workflow Lock File Warning\n\n")
@@ -283,16 +417,19 @@ async function main() {
       .addRaw("**Files:**\n")
       .addRaw(`- Source: \`${workflowMdPath}\`\n`)
       .addRaw(`- Lock: \`${lockFilePath}\`\n\n`)
-      .addRaw("**Action Required:** Run `gh aw compile` to regenerate the lock file.\n\n");
+      .addRaw(actionRequiredText);
 
     await summary.write();
 
+    core.setOutput("stale_lock_file_failed", "true");
     core.setFailed(`${ERR_CONFIG}: ${warningMessage}`);
   } else if (hashComparison.match) {
     // Hashes match - lock file is up to date
     core.info("✅ Lock file is up to date (hashes match)");
   } else {
-    // Hashes differ - lock file needs recompilation
+    // Hashes differ - run verbose pass for debugging then fail
+    await recomputeHashWithDebugLogging();
+
     const warningMessage = `Lock file '${lockFilePath}' is outdated! The workflow file '${workflowMdPath}' frontmatter has changed. Run 'gh aw compile' to regenerate the lock file.`;
 
     let summary = core.summary
@@ -306,6 +443,10 @@ async function main() {
       .addRaw("**Action Required:** Run `gh aw compile` to regenerate the lock file.\n\n");
 
     await summary.write();
+
+    // Signal the activation job so the conclusion job can surface this as a
+    // specialised failure issue (separate from agent runtime failures).
+    core.setOutput("stale_lock_file_failed", "true");
 
     // Fail the step to prevent workflow from running with outdated configuration
     core.setFailed(`${ERR_CONFIG}: ${warningMessage}`);

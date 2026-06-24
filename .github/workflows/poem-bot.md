@@ -1,4 +1,6 @@
 ---
+private: true
+emoji: "🎭"
 description: Generates creative poems on specified themes when invoked with /poem-bot command
 # Custom triggers: command with events filter, workflow_dispatch
 on:
@@ -7,6 +9,7 @@ on:
     - maintainer
   # Command trigger - responds to /poem-bot mentions
   slash_command:
+    strategy: centralized
     name: poem-bot
     events: [issues]
   
@@ -26,19 +29,23 @@ permissions:
 
 # AI engine configuration
 engine:
-  id: copilot
-  model: gpt-5
+  id: pi
+  model: copilot/gpt-5.4
+  bare: true
 
 # Import shared reporting guidelines
 imports:
   - shared/reporting.md
 
 # Deny all network access
+  - shared/otlp.md
 network: {}
 
 # Tools configuration
 tools:
+  cli-proxy: true
   github:
+    mode: gh-proxy
     toolsets: [default]
   edit:
   bash:
@@ -47,7 +54,7 @@ tools:
     - "git"
   # Memory cache for persistent AI memory across runs
   cache-memory:
-    key: poem-memory-${{ github.workflow }}-${{ github.run_id }}
+    key: poem-memory-${{ github.workflow }}
     retention-days: 30
 
 # Comprehensive safe-outputs configuration - ALL types with staged mode
@@ -125,8 +132,9 @@ safe-outputs:
   create-agent-session:
     base: main
 
-  # Upload assets
-  upload-asset:
+  # Upload artifacts (30-day retention)
+  upload-artifact:
+    retention-days: 30
 
   # Missing tool reporting
   missing-tool:
@@ -136,7 +144,7 @@ safe-outputs:
 
   # Custom messages in poetic style
   messages:
-    footer: "> 🪶 *Verses penned by [{workflow_name}]({run_url})*{effective_tokens_suffix}{history_link}"
+    footer: "> 🪶 *Verses penned by [{workflow_name}]({run_url})*{ai_credits_suffix}{history_link}"
     run-started: "🎭 Hear ye! The muse stirs! [{workflow_name}]({run_url}) takes quill in hand for this {event_type}..."
     run-success: "🪶 The poem is writ! [{workflow_name}]({run_url}) has composed verses most fair. Applause! 👏"
     run-failure: "🎭 Alas! [{workflow_name}]({run_url}) {status}. The muse has fled, leaving verses unsung..."
@@ -189,8 +197,4 @@ Use the safe-outputs capabilities to:
 
 Examine the current context and create your masterpiece! Let your digital creativity flow through the universal language of poetry.
 
-**Important**: If no action is needed after completing your analysis, you **MUST** call the `noop` safe-output tool with a brief explanation. Failing to call any safe-output tool is the most common cause of safe-output workflow failures.
-
-```json
-{"noop": {"message": "No action needed: [brief explanation of what was analyzed and why]"}}
-```
+{{#runtime-import shared/noop-reminder.md}}

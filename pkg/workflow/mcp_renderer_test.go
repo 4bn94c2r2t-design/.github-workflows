@@ -3,6 +3,7 @@
 package workflow
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 
@@ -66,6 +67,7 @@ func TestNewMCPConfigRenderer(t *testing.T) {
 }
 
 func TestRenderSafeOutputsMCP_JSON_Copilot(t *testing.T) {
+	pinnedGhAwNodeImage := resolveMCPGatewayContainerImage(constants.DefaultGhAwNodeImage, nil)
 	renderer := NewMCPConfigRenderer(MCPRendererOptions{
 		IncludeCopilotFields: true,
 		InlineArgs:           true,
@@ -78,30 +80,41 @@ func TestRenderSafeOutputsMCP_JSON_Copilot(t *testing.T) {
 
 	output := yaml.String()
 
-	// Verify Safe Outputs now uses HTTP transport
-	if !strings.Contains(output, `"type": "http"`) {
-		t.Error("Expected 'type': 'http' field (safe outputs uses HTTP transport)")
+	// Verify Safe Outputs now uses containerized stdio transport
+	if !strings.Contains(output, `"type": "stdio"`) {
+		t.Error("Expected 'type': 'stdio' field for Copilot safe outputs server")
 	}
 	if !strings.Contains(output, `"safeoutputs": {`) {
 		t.Error("Expected safeoutputs server ID")
 	}
-	// Verify HTTP-based configuration
-	if !strings.Contains(output, `"url": "http://host.docker.internal:$GH_AW_SAFE_OUTPUTS_PORT"`) {
-		t.Error("Expected HTTP URL field")
+	if !strings.Contains(output, `"container": "`+pinnedGhAwNodeImage+`"`) {
+		t.Error("Expected gh-aw node container image")
 	}
-	if !strings.Contains(output, `"headers": {`) {
-		t.Error("Expected headers field")
+	if !strings.Contains(output, `"mounts": ["\${GITHUB_WORKSPACE}:\${GITHUB_WORKSPACE}:rw", "${RUNNER_TEMP}/gh-aw/safeoutputs:${RUNNER_TEMP}/gh-aw/safeoutputs:rw", "/tmp/gh-aw:/tmp/gh-aw:rw"]`) {
+		t.Error("Expected workspace, safe-outputs, log, and tmp mounts")
 	}
-	if !strings.Contains(output, `"Authorization":`) {
-		t.Error("Expected Authorization header")
+	if !strings.Contains(output, `"args": ["-w", "\${GITHUB_WORKSPACE}"]`) {
+		t.Error("Expected working directory args")
 	}
-	// Check for env var with backslash escaping (Copilot format)
-	if !strings.Contains(output, `\${`) {
-		t.Error("Expected backslash-escaped env vars for Copilot")
+	if !strings.Contains(output, `"entrypoint": "sh"`) {
+		t.Error("Expected entrypoint override to sh")
+	}
+	if !strings.Contains(output, `"entrypointArgs": ["-c", "sh ${RUNNER_TEMP}/gh-aw/safeoutputs/start_safe_outputs_mcp.sh"]`) {
+		t.Error("Expected entrypointArgs to run the stdio MCP server script")
+	}
+	if !strings.Contains(output, `"GH_AW_SAFE_OUTPUTS_CONFIG_PATH": "\${GH_AW_SAFE_OUTPUTS_CONFIG_PATH}"`) {
+		t.Error("Expected safe-outputs config path env var")
+	}
+	if strings.Contains(output, `"url": "http://`) {
+		t.Error("Did not expect HTTP URL field")
+	}
+	if strings.Contains(output, `"Authorization":`) {
+		t.Error("Did not expect Authorization header")
 	}
 }
 
 func TestRenderSafeOutputsMCP_JSON_Claude(t *testing.T) {
+	pinnedGhAwNodeImage := resolveMCPGatewayContainerImage(constants.DefaultGhAwNodeImage, nil)
 	renderer := NewMCPConfigRenderer(MCPRendererOptions{
 		IncludeCopilotFields: false,
 		InlineArgs:           false,
@@ -114,27 +127,37 @@ func TestRenderSafeOutputsMCP_JSON_Claude(t *testing.T) {
 
 	output := yaml.String()
 
-	// Verify HTTP transport is used (same as Copilot)
-	if !strings.Contains(output, `"type": "http"`) {
-		t.Error("Expected 'type': 'http' field for HTTP transport")
-	}
 	if !strings.Contains(output, `"safeoutputs": {`) {
 		t.Error("Expected safeoutputs server ID")
 	}
-	// Should not contain 'tools' field (HTTP servers don't have tools field)
+	if !strings.Contains(output, `"container": "`+pinnedGhAwNodeImage+`"`) {
+		t.Error("Expected gh-aw node container image")
+	}
+	if !strings.Contains(output, `"entrypoint": "sh"`) {
+		t.Error("Expected entrypoint override to sh")
+	}
+	if !strings.Contains(output, `"entrypointArgs": ["-c", "sh ${RUNNER_TEMP}/gh-aw/safeoutputs/start_safe_outputs_mcp.sh"]`) {
+		t.Error("Expected entrypointArgs to run the stdio MCP server script")
+	}
+	if !strings.Contains(output, `"GH_AW_SAFE_OUTPUTS": "\${GH_AW_SAFE_OUTPUTS}"`) {
+		t.Error("Expected backslash-escaped shell variable reference for safe outputs path")
+	}
+	if !strings.Contains(output, `"RUNNER_TEMP": "\${RUNNER_TEMP}"`) {
+		t.Error("Expected backslash-escaped shell variable reference for RUNNER_TEMP")
+	}
 	if strings.Contains(output, `"tools"`) {
-		t.Error("Should not contain 'tools' field for HTTP servers")
+		t.Error("Should not contain 'tools' field")
 	}
-	// Check for env var without backslash escaping (Claude format)
-	if strings.Contains(output, `\${`) {
-		t.Error("Should not have backslash-escaped env vars for Claude")
+	if strings.Contains(output, `"type"`) {
+		t.Error("Should not contain 'type' field for Claude stdio server config")
 	}
-	if !strings.Contains(output, `"$GH_AW_SAFE_OUTPUTS`) {
-		t.Error("Expected direct shell variable reference for Claude")
+	if strings.Contains(output, `"url": "http://`) {
+		t.Error("Did not expect HTTP URL field")
 	}
 }
 
 func TestRenderSafeOutputsMCP_TOML(t *testing.T) {
+	pinnedGhAwNodeImage := resolveMCPGatewayContainerImage(constants.DefaultGhAwNodeImage, nil)
 	renderer := NewMCPConfigRenderer(MCPRendererOptions{
 		IncludeCopilotFields: false,
 		InlineArgs:           false,
@@ -147,21 +170,33 @@ func TestRenderSafeOutputsMCP_TOML(t *testing.T) {
 
 	output := yaml.String()
 
-	// Verify TOML format with HTTP transport
+	// Verify TOML format with containerized stdio transport
 	if !strings.Contains(output, "[mcp_servers.safeoutputs]") {
 		t.Error("Expected TOML section header")
 	}
-	if !strings.Contains(output, `type = "http"`) {
-		t.Error("Expected TOML type field for HTTP transport")
+	if !strings.Contains(output, `container = "`+pinnedGhAwNodeImage+`"`) {
+		t.Error("Expected gh-aw node container image")
 	}
-	if !strings.Contains(output, `url = "http://host.docker.internal:$GH_AW_SAFE_OUTPUTS_PORT"`) {
-		t.Error("Expected TOML HTTP URL")
+	if !strings.Contains(output, `mounts = ["\${GITHUB_WORKSPACE}:\${GITHUB_WORKSPACE}:rw", "${RUNNER_TEMP}/gh-aw/safeoutputs:${RUNNER_TEMP}/gh-aw/safeoutputs:rw", "/tmp/gh-aw:/tmp/gh-aw:rw"]`) {
+		t.Error("Expected TOML mounts")
 	}
-	if !strings.Contains(output, "[mcp_servers.safeoutputs.headers]") {
-		t.Error("Expected TOML headers section")
+	if !strings.Contains(output, `args = ["-w", "$GITHUB_WORKSPACE"]`) {
+		t.Error("Expected TOML args")
 	}
-	if !strings.Contains(output, `Authorization = "$GH_AW_SAFE_OUTPUTS_API_KEY"`) {
-		t.Error("Expected TOML Authorization header")
+	if !strings.Contains(output, `entrypoint = "sh"`) {
+		t.Error("Expected TOML entrypoint override to sh")
+	}
+	if !strings.Contains(output, `entrypointArgs = ["-c", "sh ${RUNNER_TEMP}/gh-aw/safeoutputs/start_safe_outputs_mcp.sh"]`) {
+		t.Error("Expected TOML entrypointArgs to run the stdio MCP server script")
+	}
+	if !strings.Contains(output, `env_vars = ["DEBUG", "DEFAULT_BRANCH", "GH_AW_ASSETS_ALLOWED_EXTS", "GH_AW_ASSETS_BRANCH", "GH_AW_ASSETS_MAX_SIZE_KB", "GH_AW_MCP_LOG_DIR", "GH_AW_SAFE_OUTPUTS", "GH_AW_SAFE_OUTPUTS_CONFIG_PATH", "GH_AW_SAFE_OUTPUTS_TOOLS_PATH", "GITHUB_REPOSITORY", "GITHUB_TOKEN", "GITHUB_WORKSPACE", "RUNNER_TEMP"]`) {
+		t.Error("Expected TOML env vars")
+	}
+	if strings.Contains(output, `type = "http"`) {
+		t.Error("Did not expect TOML HTTP type field")
+	}
+	if strings.Contains(output, `url = "http://`) {
+		t.Error("Did not expect TOML HTTP URL")
 	}
 }
 
@@ -505,6 +540,242 @@ func TestOptionCombinations(t *testing.T) {
 			}
 			workflowData := &WorkflowData{Name: "test"}
 			renderer.RenderGitHubMCP(&yaml, githubTool, workflowData)
+		})
+	}
+}
+
+func TestRenderJSONMCPConfig_OTLPGateway(t *testing.T) {
+	tests := []struct {
+		name         string
+		otlpEndpoint string
+		otlpHeaders  string
+		wantEndpoint bool
+	}{
+		{
+			name:         "OTLP endpoint only (no headers)",
+			otlpEndpoint: "https://otel.example.com:4318",
+			otlpHeaders:  "",
+			wantEndpoint: true,
+		},
+		{
+			name:         "OTLP endpoint and headers",
+			otlpEndpoint: "https://otel.example.com:4318",
+			otlpHeaders:  "Authorization=Bearer token123",
+			wantEndpoint: true,
+		},
+		{
+			name:         "no OTLP config",
+			otlpEndpoint: "",
+			otlpHeaders:  "",
+			wantEndpoint: false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			gatewayConfig := &MCPGatewayRuntimeConfig{
+				Domain:       "localhost",
+				APIKey:       "test-api-key",
+				OTLPEndpoint: tt.otlpEndpoint,
+				OTLPHeaders:  tt.otlpHeaders,
+			}
+
+			workflowData := &WorkflowData{
+				Name:            "test-workflow",
+				FrontmatterHash: "abc123",
+			}
+
+			var output strings.Builder
+			err := RenderJSONMCPConfig(
+				&output,
+				map[string]any{},
+				[]string{},
+				workflowData,
+				JSONMCPConfigOptions{
+					ConfigPath:    "/tmp/test/mcp-servers.json",
+					GatewayConfig: gatewayConfig,
+					Renderers:     MCPToolRenderers{},
+				},
+			)
+
+			if err != nil {
+				t.Fatalf("RenderJSONMCPConfig returned error: %v", err)
+			}
+
+			result := output.String()
+
+			// Verify no node/bash preamble for header conversion is emitted
+			if strings.Contains(result, "_GH_AW_OTLP_HEADERS_JSON") {
+				t.Error("output must not contain old _GH_AW_OTLP_HEADERS_JSON preamble")
+			}
+			if strings.Contains(result, "_GH_AW_OTLP_HEADERS_ESC") {
+				t.Error("output must not contain _GH_AW_OTLP_HEADERS_ESC preamble")
+			}
+
+			// Verify headers field is never emitted in JSON config; headers are now
+			// passed exclusively via the OTEL_EXPORTER_OTLP_HEADERS container env var.
+			if strings.Contains(result, `"headers"`) {
+				t.Errorf("headers field must not appear in gateway JSON config (use OTEL_EXPORTER_OTLP_HEADERS env var instead)\noutput:\n%s", result)
+			}
+
+			// Verify endpoint is present iff configured
+			if tt.wantEndpoint && !strings.Contains(result, `"endpoint": "${OTEL_EXPORTER_OTLP_ENDPOINT}"`) {
+				t.Errorf("expected endpoint in output\noutput:\n%s", result)
+			}
+			if !tt.wantEndpoint && strings.Contains(result, `"opentelemetry"`) {
+				t.Errorf("expected no opentelemetry section when no endpoint configured\noutput:\n%s", result)
+			}
+		})
+	}
+}
+
+// TestRenderJSONMCPConfig_SessionTimeout verifies that sessionTimeout is emitted
+// in the gateway JSON section when set on the MCPGatewayRuntimeConfig.
+func TestRenderJSONMCPConfig_SessionTimeout(t *testing.T) {
+	tests := []struct {
+		name           string
+		sessionTimeout string
+		wantField      bool
+	}{
+		{
+			name:           "includes sessionTimeout when set",
+			sessionTimeout: "4h",
+			wantField:      true,
+		},
+		{
+			name:           "omits sessionTimeout when empty",
+			sessionTimeout: "",
+			wantField:      false,
+		},
+		{
+			name:           "includes sessionTimeout 30m",
+			sessionTimeout: "30m",
+			wantField:      true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			gatewayConfig := &MCPGatewayRuntimeConfig{
+				Domain:         "localhost",
+				APIKey:         "test-api-key",
+				SessionTimeout: tt.sessionTimeout,
+			}
+
+			workflowData := &WorkflowData{
+				Name:            "test-workflow",
+				FrontmatterHash: "abc123",
+			}
+
+			var output strings.Builder
+			err := RenderJSONMCPConfig(
+				&output,
+				map[string]any{},
+				[]string{},
+				workflowData,
+				JSONMCPConfigOptions{
+					ConfigPath:    "/tmp/test/mcp-servers.json",
+					GatewayConfig: gatewayConfig,
+					Renderers:     MCPToolRenderers{},
+				},
+			)
+
+			if err != nil {
+				t.Fatalf("RenderJSONMCPConfig returned error: %v", err)
+			}
+
+			result := output.String()
+			hasField := strings.Contains(result, `"sessionTimeout":`)
+			if hasField != tt.wantField {
+				t.Errorf("sessionTimeout field presence = %v, want %v\noutput:\n%s", hasField, tt.wantField, result)
+			}
+
+			if tt.wantField && tt.sessionTimeout != "" {
+				expected := `"sessionTimeout": "` + tt.sessionTimeout + `"`
+				if !strings.Contains(result, expected) {
+					t.Errorf("expected %q in output\noutput:\n%s", expected, result)
+				}
+			}
+		})
+	}
+}
+
+// TestRenderJSONMCPConfig_ToolTimeout verifies that toolTimeout is emitted
+// in the gateway JSON section when set on the MCPGatewayRuntimeConfig.
+func TestRenderJSONMCPConfig_ToolTimeout(t *testing.T) {
+	tests := []struct {
+		name        string
+		toolTimeout string
+		expected    int
+		wantField   bool
+	}{
+		{
+			name:        "includes toolTimeout when set",
+			toolTimeout: "2m",
+			expected:    120,
+			wantField:   true,
+		},
+		{
+			name:        "omits toolTimeout when empty",
+			toolTimeout: "",
+			wantField:   false,
+		},
+		{
+			name:        "includes toolTimeout 30s",
+			toolTimeout: "30s",
+			expected:    30,
+			wantField:   true,
+		},
+		{
+			name:        "rounds fractional toolTimeout to nearest second",
+			toolTimeout: "90500ms",
+			expected:    91,
+			wantField:   true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			gatewayConfig := &MCPGatewayRuntimeConfig{
+				Domain:      "localhost",
+				APIKey:      "test-api-key",
+				ToolTimeout: tt.toolTimeout,
+			}
+
+			workflowData := &WorkflowData{
+				Name:            "test-workflow",
+				FrontmatterHash: "abc123",
+			}
+
+			var output strings.Builder
+			err := RenderJSONMCPConfig(
+				&output,
+				map[string]any{},
+				[]string{},
+				workflowData,
+				JSONMCPConfigOptions{
+					ConfigPath:    "/tmp/test/mcp-servers.json",
+					GatewayConfig: gatewayConfig,
+					Renderers:     MCPToolRenderers{},
+				},
+			)
+
+			if err != nil {
+				t.Fatalf("RenderJSONMCPConfig returned error: %v", err)
+			}
+
+			result := output.String()
+			hasField := strings.Contains(result, `"toolTimeout":`)
+			if hasField != tt.wantField {
+				t.Errorf("toolTimeout field presence = %v, want %v\noutput:\n%s", hasField, tt.wantField, result)
+			}
+
+			if tt.wantField && tt.toolTimeout != "" {
+				expected := fmt.Sprintf(`"toolTimeout": %d`, tt.expected)
+				if !strings.Contains(result, expected) {
+					t.Errorf("expected %q in output\noutput:\n%s", expected, result)
+				}
+			}
 		})
 	}
 }

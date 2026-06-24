@@ -4,6 +4,7 @@ describe("checkout_pr_branch.cjs", () => {
   let mockCore;
   let mockExec;
   let mockContext;
+  let mockGithub;
 
   beforeEach(() => {
     // Mock core actions methods
@@ -30,12 +31,16 @@ describe("checkout_pr_branch.cjs", () => {
     // Mock context
     mockContext = {
       eventName: "pull_request",
+      actor: "test-actor",
       sha: "abc123def456",
       repo: {
         owner: "test-owner",
         repo: "test-repo",
       },
       payload: {
+        repository: {
+          fork: false,
+        },
         pull_request: {
           number: 123,
           state: "open",
@@ -66,14 +71,55 @@ describe("checkout_pr_branch.cjs", () => {
     global.core = mockCore;
     global.exec = mockExec;
     global.context = mockContext;
+
+    // Mock GitHub API for fetchPRDetails (used in the else branch for non-fork PR events)
+    mockGithub = {
+      rest: {
+        repos: {
+          getCollaboratorPermissionLevel: vi.fn().mockResolvedValue({
+            data: {
+              permission: "write",
+            },
+          }),
+        },
+        users: {
+          getByUsername: vi.fn().mockResolvedValue({
+            data: {
+              login: "test-actor",
+            },
+          }),
+        },
+        pulls: {
+          get: vi.fn().mockResolvedValue({
+            data: {
+              state: "open",
+              commits: 1,
+              head: {
+                ref: "feature-branch",
+                repo: { full_name: "test-owner/test-repo", owner: { login: "test-owner" } },
+              },
+              base: {
+                ref: "main",
+                repo: { full_name: "test-owner/test-repo", owner: { login: "test-owner" } },
+              },
+            },
+          }),
+        },
+      },
+    };
+    global.github = mockGithub;
+
     process.env.GITHUB_TOKEN = "test-token";
+    process.env.GITHUB_SERVER_URL = "https://github.com";
   });
 
   afterEach(() => {
     delete global.core;
     delete global.exec;
     delete global.context;
+    delete global.github;
     delete process.env.GITHUB_TOKEN;
+    delete process.env.GITHUB_SERVER_URL;
     vi.clearAllMocks();
   });
 
@@ -93,6 +139,7 @@ describe("checkout_pr_branch.cjs", () => {
       }
       if (module === "./messages_core.cjs") {
         return {
+          getPromptPath: name => `/mock/prompts/${name}`,
           renderTemplateFromFile: (templatePath, context) => {
             const template = mockRequire("fs").readFileSync(templatePath, "utf8");
             return template.replace(/\{(\w+)\}/g, (match, key) => {
@@ -191,6 +238,94 @@ If the pull request is still open, verify that:
       expect(mockCore.setFailed).not.toHaveBeenCalled();
     });
 
+    describe("runtime checkout safety assertions", () => {
+      it("should fail when runtime repository context is a fork", async () => {
+        mockContext.payload.repository.fork = true;
+
+        await runScript();
+
+        expect(mockExec.exec).not.toHaveBeenCalledWith("git", ["fetch", "origin", "feature-branch", "--depth=2"]);
+        expect(mockExec.exec).not.toHaveBeenCalledWith("git", ["checkout", "feature-branch"]);
+        expect(mockCore.setOutput).toHaveBeenCalledWith("checkout_pr_success", "false");
+        expect(mockCore.setFailed).toHaveBeenCalledWith(expect.stringContaining("Refusing PR checkout in forked repository runtime context"));
+      });
+
+      it("should fail when actor does not have write-or-higher permission", async () => {
+        mockGithub.rest.repos.getCollaboratorPermissionLevel.mockResolvedValue({
+          data: {
+            permission: "triage",
+          },
+        });
+
+        await runScript();
+
+        expect(mockExec.exec).not.toHaveBeenCalledWith("git", ["fetch", "origin", "feature-branch", "--depth=2"]);
+        expect(mockExec.exec).not.toHaveBeenCalledWith("git", ["checkout", "feature-branch"]);
+        expect(mockCore.setOutput).toHaveBeenCalledWith("checkout_pr_success", "false");
+        expect(mockCore.setFailed).toHaveBeenCalledWith(expect.stringContaining("requires write or higher"));
+      });
+
+      it("should allow checkout for Bot actor without calling the collaborator API", async () => {
+        mockContext.actor = "Copilot";
+        mockContext.payload.sender = { login: "Copilot", type: "Bot" };
+
+        await runScript();
+
+        expect(mockGithub.rest.repos.getCollaboratorPermissionLevel).not.toHaveBeenCalled();
+        expect(mockCore.info).toHaveBeenCalledWith("Runtime safety check passed for bot/app actor 'Copilot' (sender type: Bot)");
+        expect(mockCore.setFailed).not.toHaveBeenCalled();
+        expect(mockExec.exec).toHaveBeenCalledWith("git", ["fetch", "origin", "feature-branch", "--depth=2"]);
+        expect(mockExec.exec).toHaveBeenCalledWith("git", ["checkout", "feature-branch"]);
+      });
+
+      it("should allow checkout when collaborator API returns 404 (app actor without sender type)", async () => {
+        mockContext.actor = "Copilot";
+        // No sender.type set — simulates an event payload without type info
+        const notAUserError = Object.assign(new Error("Copilot is not a user"), { status: 404 });
+        mockGithub.rest.repos.getCollaboratorPermissionLevel.mockRejectedValue(notAUserError);
+        mockGithub.rest.users.getByUsername.mockRejectedValue(notAUserError);
+
+        await runScript();
+
+        expect(mockGithub.rest.repos.getCollaboratorPermissionLevel).toHaveBeenCalled();
+        expect(mockGithub.rest.users.getByUsername).toHaveBeenCalledWith({ username: "Copilot" });
+        expect(mockCore.info).toHaveBeenCalledWith("Runtime safety check passed for app actor 'Copilot' (not a regular user)");
+        expect(mockCore.setFailed).not.toHaveBeenCalled();
+        expect(mockExec.exec).toHaveBeenCalledWith("git", ["fetch", "origin", "feature-branch", "--depth=2"]);
+        expect(mockExec.exec).toHaveBeenCalledWith("git", ["checkout", "feature-branch"]);
+      });
+
+      it("should fail when collaborator API returns 404 for a regular non-collaborator user", async () => {
+        mockContext.actor = "real-user";
+        const notCollaboratorError = Object.assign(new Error("Not Found"), { status: 404 });
+        mockGithub.rest.repos.getCollaboratorPermissionLevel.mockRejectedValue(notCollaboratorError);
+        mockGithub.rest.users.getByUsername.mockResolvedValue({
+          data: {
+            login: "real-user",
+          },
+        });
+
+        await runScript();
+
+        expect(mockGithub.rest.repos.getCollaboratorPermissionLevel).toHaveBeenCalled();
+        expect(mockGithub.rest.users.getByUsername).toHaveBeenCalledWith({ username: "real-user" });
+        expect(mockExec.exec).not.toHaveBeenCalledWith("git", ["fetch", "origin", "feature-branch", "--depth=2"]);
+        expect(mockExec.exec).not.toHaveBeenCalledWith("git", ["checkout", "feature-branch"]);
+        expect(mockCore.setOutput).toHaveBeenCalledWith("checkout_pr_success", "false");
+        expect(mockCore.setFailed).toHaveBeenCalledWith(expect.stringContaining("is not a collaborator"));
+      });
+
+      it("should fail when collaborator API returns a non-404 error", async () => {
+        const serverError = Object.assign(new Error("Internal Server Error"), { status: 500 });
+        mockGithub.rest.repos.getCollaboratorPermissionLevel.mockRejectedValue(serverError);
+
+        await runScript();
+
+        expect(mockGithub.rest.repos.getCollaboratorPermissionLevel).toHaveBeenCalled();
+        expect(mockCore.setFailed).toHaveBeenCalledWith(expect.stringContaining("Internal Server Error"));
+      });
+    });
+
     it("should handle git fetch errors", async () => {
       mockExec.exec.mockRejectedValueOnce(new Error("git fetch failed"));
 
@@ -223,7 +358,7 @@ If the pull request is still open, verify that:
       expect(mockCore.setFailed).toHaveBeenCalledWith(`${ERR_API}: Failed to checkout PR branch: git checkout failed`);
     });
 
-    it("should use gh pr checkout for fork PR in pull_request event", async () => {
+    it("should use git fetch refs/pull for fork PR in pull_request event", async () => {
       // Set up fork PR: head repo is different from base repo
       mockContext.payload.pull_request.head.repo.full_name = "fork-owner/test-repo";
       mockContext.payload.pull_request.head.repo.owner.login = "fork-owner";
@@ -234,14 +369,15 @@ If the pull request is still open, verify that:
 
       // Verify fork is detected
       expect(mockCore.info).toHaveBeenCalledWith("Is fork PR: true (different repository names)");
-      expect(mockCore.warning).toHaveBeenCalledWith("⚠️ Fork PR detected - gh pr checkout will fetch from fork repository");
+      expect(mockCore.warning).toHaveBeenCalledWith("⚠️ Fork PR detected - fetching via refs/pull/N/head from origin");
 
-      // Verify strategy is gh pr checkout, not git fetch
-      expect(mockCore.info).toHaveBeenCalledWith("Strategy: gh pr checkout");
-      expect(mockCore.info).toHaveBeenCalledWith("Reason: pull_request event from fork repository; head branch exists only in fork, not in origin");
+      // Verify strategy is git fetch refs/pull + checkout
+      expect(mockCore.info).toHaveBeenCalledWith("Strategy: git fetch refs/pull + checkout");
+      expect(mockCore.info).toHaveBeenCalledWith("Reason: pull_request event from fork repository; fetching via refs/pull/N/head");
 
-      // Verify gh pr checkout is used instead of git fetch
-      expect(mockExec.exec).toHaveBeenCalledWith("gh", ["pr", "checkout", "123"]);
+      // Verify git fetch refs/pull/N/head is used
+      expect(mockExec.exec).toHaveBeenCalledWith("git", ["fetch", "origin", "+refs/pull/123/head:refs/remotes/origin/pr-head", "--depth=2"]);
+      expect(mockExec.exec).toHaveBeenCalledWith("git", ["checkout", "-B", "feature-branch", "origin/pr-head"]);
       expect(mockExec.exec).not.toHaveBeenCalledWith("git", ["fetch", "origin", "feature-branch", "--depth=2"]);
 
       expect(mockCore.setFailed).not.toHaveBeenCalled();
@@ -285,7 +421,7 @@ If the pull request is still open, verify that:
       mockContext.eventName = "issue_comment";
     });
 
-    it("should checkout PR using gh pr checkout", async () => {
+    it("should checkout PR using git fetch refs/pull", async () => {
       await runScript();
 
       expect(mockCore.info).toHaveBeenCalledWith("Event: issue_comment");
@@ -296,19 +432,18 @@ If the pull request is still open, verify that:
 
       // Verify strategy logging
       expect(mockCore.startGroup).toHaveBeenCalledWith("🔄 Checkout Strategy");
-      expect(mockCore.info).toHaveBeenCalledWith("Strategy: gh pr checkout");
+      expect(mockCore.info).toHaveBeenCalledWith("Strategy: git fetch refs/pull + checkout");
 
-      expect(mockCore.info).toHaveBeenCalledWith("Checking out PR #123 using gh CLI");
-
-      // Updated expectation: no env options passed, GH_TOKEN comes from step environment
-      expect(mockExec.exec).toHaveBeenCalledWith("gh", ["pr", "checkout", "123"]);
+      // Verify git fetch refs/pull/N/head and checkout
+      expect(mockExec.exec).toHaveBeenCalledWith("git", ["fetch", "origin", "+refs/pull/123/head:refs/remotes/origin/pr-head", "--depth=2"]);
+      expect(mockExec.exec).toHaveBeenCalledWith("git", ["checkout", "-B", "feature-branch", "origin/pr-head"]);
 
       expect(mockCore.info).toHaveBeenCalledWith("✅ Successfully checked out PR #123");
       expect(mockCore.setFailed).not.toHaveBeenCalled();
     });
 
-    it("should handle gh pr checkout errors", async () => {
-      mockExec.exec.mockRejectedValueOnce(new Error("gh pr checkout failed"));
+    it("should handle git fetch errors for PR ref", async () => {
+      mockExec.exec.mockRejectedValueOnce(new Error("git fetch failed"));
 
       await runScript();
 
@@ -317,24 +452,73 @@ If the pull request is still open, verify that:
 
       const summaryCall = mockCore.summary.addRaw.mock.calls[0][0];
       expect(summaryCall).toContain("Failed to Checkout PR Branch");
-      expect(summaryCall).toContain("gh pr checkout failed");
+      expect(summaryCall).toContain("git fetch failed");
       expect(summaryCall).toContain("pull request has been closed");
 
-      expect(mockCore.setFailed).toHaveBeenCalledWith(`${ERR_API}: Failed to checkout PR branch: gh pr checkout failed`);
+      expect(mockCore.setFailed).toHaveBeenCalledWith(`${ERR_API}: Failed to checkout PR branch: git fetch failed`);
     });
 
-    it("should pass environment variables to gh command", async () => {
-      // This test is no longer relevant since we don't pass env options explicitly
-      // The GH_TOKEN is now set at the step level, not in the exec options
-      // Keeping the test but updating to verify the call without env options
-      process.env.CUSTOM_VAR = "custom-value";
+    it("should resolve fork status from API when payload has minimal PR (no head/base)", async () => {
+      // Simulate issue_comment with no pull_request in payload, only issue.pull_request
+      mockContext.payload.pull_request = null;
+      mockContext.payload.issue = {
+        number: 456,
+        state: "open",
+        pull_request: { url: "https://api.github.com/repos/test-owner/test-repo/pulls/456" },
+      };
+      // fetchPRDetails returns full PR data with same-repo (non-fork)
+      mockGithub.rest.pulls.get.mockResolvedValueOnce({
+        data: {
+          state: "open",
+          commits: 3,
+          head: { ref: "my-feature", repo: { full_name: "test-owner/test-repo", owner: { login: "test-owner" } } },
+          base: { ref: "main", repo: { full_name: "test-owner/test-repo", owner: { login: "test-owner" } } },
+        },
+      });
 
       await runScript();
 
-      // Verify exec is called without env options
-      expect(mockExec.exec).toHaveBeenCalledWith("gh", ["pr", "checkout", "123"]);
+      // Fork status should be "unknown" initially (minimal PR object)
+      expect(mockCore.info).toHaveBeenCalledWith("Is fork PR: unknown (head/base repo details not available in event payload)");
+      // After API call, fork status should be resolved
+      expect(mockCore.info).toHaveBeenCalledWith("Is fork PR (from API): false (same repository)");
+      // Should NOT emit fork warning for a non-fork PR
+      expect(mockCore.warning).not.toHaveBeenCalledWith(expect.stringContaining("Fork PR detected"));
+      // Should successfully checkout
+      expect(mockExec.exec).toHaveBeenCalledWith("git", ["fetch", "origin", "+refs/pull/456/head:refs/remotes/origin/pr-head", "--depth=4"]);
+      expect(mockExec.exec).toHaveBeenCalledWith("git", ["checkout", "-B", "my-feature", "origin/pr-head"]);
+      expect(mockCore.setFailed).not.toHaveBeenCalled();
+    });
 
-      delete process.env.CUSTOM_VAR;
+    it("should detect fork PR from API when payload has minimal PR", async () => {
+      // Simulate issue_comment with no pull_request in payload
+      mockContext.payload.pull_request = null;
+      mockContext.payload.issue = {
+        number: 789,
+        state: "open",
+        pull_request: { url: "https://api.github.com/repos/test-owner/test-repo/pulls/789" },
+      };
+      // fetchPRDetails returns full PR data from a fork
+      mockGithub.rest.pulls.get.mockResolvedValueOnce({
+        data: {
+          state: "open",
+          commits: 2,
+          head: { ref: "fork-feature", repo: { full_name: "fork-owner/test-repo", owner: { login: "fork-owner" } } },
+          base: { ref: "main", repo: { full_name: "test-owner/test-repo", owner: { login: "test-owner" } } },
+        },
+      });
+
+      await runScript();
+
+      // Fork status should be "unknown" initially, then resolved from API
+      expect(mockCore.info).toHaveBeenCalledWith("Is fork PR: unknown (head/base repo details not available in event payload)");
+      expect(mockCore.info).toHaveBeenCalledWith("Is fork PR (from API): true (different repository names)");
+      // Should emit fork warning
+      expect(mockCore.warning).toHaveBeenCalledWith("⚠️ Fork PR detected - fetching via refs/pull/N/head from origin");
+      // Should successfully checkout
+      expect(mockExec.exec).toHaveBeenCalledWith("git", ["fetch", "origin", "+refs/pull/789/head:refs/remotes/origin/pr-head", "--depth=3"]);
+      expect(mockExec.exec).toHaveBeenCalledWith("git", ["checkout", "-B", "fork-feature", "origin/pr-head"]);
+      expect(mockCore.setFailed).not.toHaveBeenCalled();
     });
   });
 
@@ -377,9 +561,9 @@ If the pull request is still open, verify that:
       await runScript();
 
       expect(mockCore.info).toHaveBeenCalledWith("Event: pull_request_target");
-      // pull_request_target uses gh pr checkout, not git
-      // Updated expectation: no third argument (env options removed)
-      expect(mockExec.exec).toHaveBeenCalledWith("gh", ["pr", "checkout", "123"]);
+      // pull_request_target uses git fetch refs/pull + checkout
+      expect(mockExec.exec).toHaveBeenCalledWith("git", ["fetch", "origin", "+refs/pull/123/head:refs/remotes/origin/pr-head", "--depth=2"]);
+      expect(mockExec.exec).toHaveBeenCalledWith("git", ["checkout", "-B", "feature-branch", "origin/pr-head"]);
     });
 
     it("should handle pull_request_review event", async () => {
@@ -388,9 +572,9 @@ If the pull request is still open, verify that:
       await runScript();
 
       expect(mockCore.info).toHaveBeenCalledWith("Event: pull_request_review");
-      // pull_request_review uses gh pr checkout, not git
-      // Updated expectation: no third argument (env options removed)
-      expect(mockExec.exec).toHaveBeenCalledWith("gh", ["pr", "checkout", "123"]);
+      // pull_request_review uses git fetch refs/pull + checkout
+      expect(mockExec.exec).toHaveBeenCalledWith("git", ["fetch", "origin", "+refs/pull/123/head:refs/remotes/origin/pr-head", "--depth=2"]);
+      expect(mockExec.exec).toHaveBeenCalledWith("git", ["checkout", "-B", "feature-branch", "origin/pr-head"]);
     });
 
     it("should handle pull_request_review_comment event", async () => {
@@ -398,8 +582,9 @@ If the pull request is still open, verify that:
 
       await runScript();
 
-      // Updated expectation: no third argument (env options removed)
-      expect(mockExec.exec).toHaveBeenCalledWith("gh", ["pr", "checkout", "123"]);
+      // pull_request_review_comment uses git fetch refs/pull + checkout
+      expect(mockExec.exec).toHaveBeenCalledWith("git", ["fetch", "origin", "+refs/pull/123/head:refs/remotes/origin/pr-head", "--depth=2"]);
+      expect(mockExec.exec).toHaveBeenCalledWith("git", ["checkout", "-B", "feature-branch", "origin/pr-head"]);
     });
   });
 
@@ -466,6 +651,8 @@ If the pull request is still open, verify that:
 
       expect(mockCore.setOutput).toHaveBeenCalledWith("checkout_pr_success", "true");
       expect(mockCore.setFailed).not.toHaveBeenCalled();
+      // Verify git operations were used (not gh CLI)
+      expect(mockExec.exec).toHaveBeenCalledWith("git", ["fetch", "origin", "+refs/pull/123/head:refs/remotes/origin/pr-head", "--depth=2"]);
     });
 
     it("should set output to false on checkout failure", async () => {
@@ -498,8 +685,8 @@ If the pull request is still open, verify that:
 
       // Verify fork detection logging with reason
       expect(mockCore.info).toHaveBeenCalledWith("Is fork PR: true (different repository names)");
-      expect(mockCore.warning).toHaveBeenCalledWith("⚠️ Fork PR detected - gh pr checkout will fetch from fork repository");
-      expect(mockExec.exec).toHaveBeenCalledWith("gh", ["pr", "checkout", "123"]);
+      expect(mockCore.warning).toHaveBeenCalledWith("⚠️ Fork PR detected - fetching via refs/pull/N/head from origin");
+      expect(mockExec.exec).toHaveBeenCalledWith("git", ["fetch", "origin", "+refs/pull/123/head:refs/remotes/origin/pr-head", "--depth=2"]);
     });
 
     it("should NOT detect fork when repo has fork flag but same full_name", async () => {
@@ -514,8 +701,8 @@ If the pull request is still open, verify that:
       // Same full_name = not a fork PR
       expect(mockCore.info).toHaveBeenCalledWith("Is fork PR: false (same repository)");
       expect(mockCore.warning).not.toHaveBeenCalledWith(expect.stringContaining("Fork PR detected"));
-      // Still uses gh pr checkout because pull_request_target always does
-      expect(mockExec.exec).toHaveBeenCalledWith("gh", ["pr", "checkout", "123"]);
+      // Still uses git fetch refs/pull because pull_request_target always does
+      expect(mockExec.exec).toHaveBeenCalledWith("git", ["fetch", "origin", "+refs/pull/123/head:refs/remotes/origin/pr-head", "--depth=2"]);
     });
 
     it("should detect non-fork PRs in pull_request_target events", async () => {
@@ -536,12 +723,25 @@ If the pull request is still open, verify that:
       // Simulate deleted fork scenario
       delete mockContext.payload.pull_request.head.repo;
 
+      // fetchPRDetails returns full PR data with deleted head repo
+      mockGithub.rest.pulls.get.mockResolvedValueOnce({
+        data: {
+          state: "open",
+          commits: 1,
+          head: { ref: "feature-branch", repo: null },
+          base: { ref: "main", repo: { full_name: "test-owner/test-repo", owner: { login: "test-owner" } } },
+        },
+      });
+
       await runScript();
 
       // Verify deleted fork detection
       expect(mockCore.warning).toHaveBeenCalledWith("⚠️ Head repo information not available (repo may be deleted)");
-      expect(mockCore.info).toHaveBeenCalledWith("Is fork PR: true (head repository deleted (was likely a fork))");
-      expect(mockCore.warning).toHaveBeenCalledWith("⚠️ Fork PR detected - gh pr checkout will fetch from fork repository");
+      // logPRContext reports unknown because head.repo is missing in the payload
+      expect(mockCore.info).toHaveBeenCalledWith("Is fork PR: unknown (head/base repo details not available in event payload)");
+      // After API call, fork status is resolved via detectForkPR
+      expect(mockCore.info).toHaveBeenCalledWith("Is fork PR (from API): true (head repository deleted (was likely a fork))");
+      expect(mockCore.warning).toHaveBeenCalledWith("⚠️ Fork PR detected - fetching via refs/pull/N/head from origin");
     });
 
     it("should log detailed PR context with startGroup/endGroup", async () => {
@@ -572,22 +772,12 @@ If the pull request is still open, verify that:
       await runScript();
 
       expect(mockCore.startGroup).toHaveBeenCalledWith("🔄 Checkout Strategy");
-      expect(mockCore.info).toHaveBeenCalledWith("Strategy: gh pr checkout");
-      expect(mockCore.info).toHaveBeenCalledWith("Reason: pull_request_target runs in base repo context; for fork PRs, head branch doesn't exist in origin");
+      expect(mockCore.info).toHaveBeenCalledWith("Strategy: git fetch refs/pull + checkout");
+      expect(mockCore.info).toHaveBeenCalledWith("Reason: pull_request_target runs in base repo context; fetching via refs/pull/N/head");
     });
 
-    it("should log current branch after successful gh pr checkout", async () => {
+    it("should log current branch after successful refs/pull checkout", async () => {
       mockContext.eventName = "issue_comment";
-
-      // Mock the git branch command to return a branch name
-      mockExec.exec.mockImplementation((cmd, args, options) => {
-        if (cmd === "git" && args[0] === "branch" && args[1] === "--show-current") {
-          if (options?.listeners?.stdout) {
-            options.listeners.stdout(Buffer.from("feature-branch\n"));
-          }
-        }
-        return Promise.resolve(0);
-      });
 
       await runScript();
 
@@ -659,16 +849,16 @@ If the pull request is still open, verify that:
       expect(mockCore.setFailed).not.toHaveBeenCalled();
     });
 
-    it("should treat checkout failure as warning for closed PR (gh pr checkout)", async () => {
+    it("should treat checkout failure as warning for closed PR (refs/pull checkout)", async () => {
       mockContext.eventName = "issue_comment";
       mockContext.payload.pull_request.state = "closed";
-      mockExec.exec.mockRejectedValueOnce(new Error("gh pr checkout failed - PR closed"));
+      mockExec.exec.mockRejectedValueOnce(new Error("git fetch failed - PR closed"));
 
       await runScript();
 
       // Should log as warning, not error
       expect(mockCore.startGroup).toHaveBeenCalledWith("⚠️ Closed PR Checkout Warning");
-      expect(mockCore.warning).toHaveBeenCalledWith("Checkout failed (expected for closed PR): gh pr checkout failed - PR closed");
+      expect(mockCore.warning).toHaveBeenCalledWith("Checkout failed (expected for closed PR): git fetch failed - PR closed");
 
       // Should NOT fail the step
       expect(mockCore.setFailed).not.toHaveBeenCalled();
@@ -729,6 +919,158 @@ If the pull request is still open, verify that:
 
       // State is already logged in logPRContext
       expect(mockCore.info).toHaveBeenCalledWith("PR state: closed");
+    });
+  });
+
+  describe("race condition - PR merged after workflow trigger", () => {
+    it("should treat checkout failure as warning when PR was merged after workflow triggered", async () => {
+      // PR was "open" in webhook payload, but branch was deleted after merge
+      mockContext.payload.pull_request.state = "open";
+      mockExec.exec.mockRejectedValueOnce(new Error("fatal: couldn't find remote ref feature-branch"));
+      // Non-fork pull_request uses fast path (no fetchPRDetails call).
+      // Only the error handler re-check calls pulls.get → returns closed.
+      mockGithub.rest.pulls.get.mockResolvedValueOnce({
+        data: {
+          state: "closed",
+          commits: 1,
+          head: { ref: "feature-branch", repo: { full_name: "test-owner/test-repo", owner: { login: "test-owner" } } },
+          base: { ref: "main", repo: { full_name: "test-owner/test-repo", owner: { login: "test-owner" } } },
+        },
+      });
+
+      await runScript();
+
+      // Should log info about the state change
+      expect(mockCore.info).toHaveBeenCalledWith(expect.stringContaining("is now closed"));
+      expect(mockCore.info).toHaveBeenCalledWith(expect.stringContaining("was 'open' in webhook payload"));
+
+      // Should log as warning, not error
+      expect(mockCore.startGroup).toHaveBeenCalledWith("⚠️ Closed PR Checkout Warning");
+      expect(mockCore.warning).toHaveBeenCalledWith("Event type: pull_request");
+      expect(mockCore.warning).toHaveBeenCalledWith("PR number: 123");
+      expect(mockCore.warning).toHaveBeenCalledWith("PR state: closed (merged after workflow was triggered)");
+      expect(mockCore.warning).toHaveBeenCalledWith(expect.stringContaining("couldn't find remote ref"));
+      expect(mockCore.warning).toHaveBeenCalledWith("Branch likely deleted: feature-branch");
+      expect(mockCore.warning).toHaveBeenCalledWith("This is expected behavior when a PR is closed - the branch may have been deleted.");
+
+      // Should write summary with the "merged after" message
+      expect(mockCore.summary.addRaw).toHaveBeenCalled();
+      const summaryCall = mockCore.summary.addRaw.mock.calls[0][0];
+      expect(summaryCall).toContain("⚠️ Closed Pull Request");
+      expect(summaryCall).toContain("was merged after this workflow was triggered");
+      expect(summaryCall).toContain("This is not an error");
+
+      // Should set output to true (handled gracefully)
+      expect(mockCore.setOutput).toHaveBeenCalledWith("checkout_pr_success", "true");
+
+      // Should NOT fail the step
+      expect(mockCore.setFailed).not.toHaveBeenCalled();
+    });
+
+    it("should still fail when PR is still open and checkout fails", async () => {
+      mockContext.payload.pull_request.state = "open";
+      mockExec.exec.mockRejectedValueOnce(new Error("network error"));
+      // Non-fork pull_request: error handler re-check confirms still open (default mock)
+
+      await runScript();
+
+      // Should log as error (not a closed PR)
+      expect(mockCore.startGroup).toHaveBeenCalledWith("❌ Checkout Error Details");
+      expect(mockCore.setFailed).toHaveBeenCalledWith(`${ERR_API}: Failed to checkout PR branch: network error`);
+      expect(mockCore.setOutput).toHaveBeenCalledWith("checkout_pr_success", "false");
+      expect(mockCore.startGroup).not.toHaveBeenCalledWith("⚠️ Closed PR Checkout Warning");
+    });
+
+    it("should still fail when API re-check itself fails", async () => {
+      mockContext.payload.pull_request.state = "open";
+      mockExec.exec.mockRejectedValueOnce(new Error("fetch failed"));
+      // Non-fork pull_request: error handler re-check fails
+      const apiError = new Error("API rate limited");
+      apiError.status = 429;
+      mockGithub.rest.pulls.get.mockRejectedValueOnce(apiError);
+
+      await runScript();
+
+      // Should warn about the failed API check with HTTP status
+      expect(mockCore.warning).toHaveBeenCalledWith(expect.stringContaining("Could not fetch current PR state"));
+      expect(mockCore.warning).toHaveBeenCalledWith(expect.stringContaining("HTTP 429"));
+
+      // Cannot confirm PR is closed, so should still fail
+      expect(mockCore.setFailed).toHaveBeenCalledWith(`${ERR_API}: Failed to checkout PR branch: fetch failed`);
+      expect(mockCore.setOutput).toHaveBeenCalledWith("checkout_pr_success", "false");
+    });
+
+    it("should include HTTP status code in API re-check failure warning", async () => {
+      mockContext.payload.pull_request.state = "open";
+      mockExec.exec.mockRejectedValueOnce(new Error("fetch failed"));
+      // Non-fork pull_request: error handler re-check fails with 404
+      const apiError = new Error("Not Found");
+      apiError.status = 404;
+      mockGithub.rest.pulls.get.mockRejectedValueOnce(apiError);
+
+      await runScript();
+
+      expect(mockCore.warning).toHaveBeenCalledWith(expect.stringContaining("HTTP 404"));
+    });
+
+    it("should omit HTTP status suffix when API error has no status code", async () => {
+      mockContext.payload.pull_request.state = "open";
+      mockExec.exec.mockRejectedValueOnce(new Error("fetch failed"));
+      // Non-fork pull_request: error handler re-check fails without status
+      mockGithub.rest.pulls.get.mockRejectedValueOnce(new Error("network timeout"));
+
+      await runScript();
+
+      const warningCalls = mockCore.warning.mock.calls.map(c => c[0]);
+      const apiWarning = warningCalls.find(w => typeof w === "string" && w.includes("Could not fetch current PR state"));
+      expect(apiWarning).toBeDefined();
+      expect(apiWarning).not.toMatch(/HTTP \d+/);
+      expect(apiWarning).toContain("network timeout");
+    });
+
+    it("should call the GitHub API with the correct PR number and repo", async () => {
+      mockContext.payload.pull_request.state = "open";
+      mockExec.exec.mockRejectedValueOnce(new Error("fetch failed"));
+      // Non-fork pull_request: error handler re-check returns closed
+      mockGithub.rest.pulls.get.mockResolvedValueOnce({
+        data: {
+          state: "closed",
+          commits: 1,
+          head: { ref: "feature-branch", repo: { full_name: "test-owner/test-repo", owner: { login: "test-owner" } } },
+          base: { ref: "main", repo: { full_name: "test-owner/test-repo", owner: { login: "test-owner" } } },
+        },
+      });
+
+      await runScript();
+
+      expect(mockGithub.rest.pulls.get).toHaveBeenCalledWith({
+        owner: "test-owner",
+        repo: "test-repo",
+        pull_number: 123,
+      });
+    });
+
+    it("should handle race condition for refs/pull checkout path (issue_comment event)", async () => {
+      mockContext.eventName = "issue_comment";
+      mockContext.payload.pull_request.state = "open";
+      // First pulls.get (fetchPRDetails): succeeds
+      // Second pulls.get (re-check): shows PR was merged
+      const fullPRData = {
+        state: "open",
+        commits: 1,
+        head: { ref: "feature-branch", repo: { full_name: "test-owner/test-repo", owner: { login: "test-owner" } } },
+        base: { ref: "main", repo: { full_name: "test-owner/test-repo", owner: { login: "test-owner" } } },
+      };
+      const closedPRData = { ...fullPRData, state: "closed" };
+      mockGithub.rest.pulls.get.mockResolvedValueOnce({ data: fullPRData }).mockResolvedValueOnce({ data: closedPRData });
+      mockExec.exec.mockRejectedValueOnce(new Error("git fetch failed - PR closed"));
+
+      await runScript();
+
+      // Should treat as warning, not error
+      expect(mockCore.startGroup).toHaveBeenCalledWith("⚠️ Closed PR Checkout Warning");
+      expect(mockCore.setOutput).toHaveBeenCalledWith("checkout_pr_success", "true");
+      expect(mockCore.setFailed).not.toHaveBeenCalled();
     });
   });
 });

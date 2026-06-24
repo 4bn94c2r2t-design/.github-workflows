@@ -1,8 +1,8 @@
 ---
-description: CI cleaner that fixes format, lint, and test issues when CI fails on main branch. Runs twice daily (6am, 6pm UTC) to optimize token spend. Includes early exit when CI is passing to prevent unnecessary token consumption.
+private: true
+emoji: "🧹"
+description: CI cleaner that fixes format, lint, and test issues when CI fails on main branch. Schedule disabled (issue #26015); use workflow_dispatch to trigger manually.
 on:
-  schedule:
-    - cron: '15 6,18 * * *'  # Twice daily (~6am, ~6pm UTC, offset to avoid thundering herd)
   workflow_dispatch:
 permissions:
   contents: read
@@ -16,21 +16,24 @@ tracker-id: hourly-ci-cleaner
 # - Target: Focus on systematic fix application with minimal iteration
 # - Budget target: 15-20 turns for typical CI fixes
 # - max-turns: 20 (hard limit via Claude engine)
+max-turns: 20
 engine:
   id: claude
-  max-turns: 20
   agent: ci-cleaner
 network:
   allowed:
     - defaults
     - go
 tools:
+  cli-proxy: true
   github:
+    mode: gh-proxy
     toolsets: [default]
   bash: ["*"]
   edit:
 sandbox:
   agent:
+    id: awf
     mounts:
       - "/usr/bin/make:/usr/bin/make:ro"
       - "/usr/bin/go:/usr/bin/go:ro"
@@ -51,7 +54,7 @@ jobs:
       ci_run_id: ${{ steps.ci_check.outputs.ci_run_id }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0  # v7.0.0
         with:
           persist-credentials: false
       - name: Check last CI workflow run status on main branch
@@ -96,7 +99,7 @@ steps:
       go-version-file: go.mod
       cache: true
   - name: Setup Node.js
-    uses: actions/setup-node@v6.3.0
+    uses: actions/setup-node@v6.4.0
     with:
       node-version: "24"
       cache: npm
@@ -115,6 +118,9 @@ safe-outputs:
 timeout-minutes: 45
 imports:
   - ../agents/ci-cleaner.agent.md
+
+
+  - shared/otlp.md
 ---
 
 # CI Cleaner

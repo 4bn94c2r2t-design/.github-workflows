@@ -2,6 +2,7 @@ package workflow
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/github/gh-aw/pkg/logger"
@@ -9,17 +10,28 @@ import (
 
 var toolDescriptionEnhancerLog = logger.New("workflow:tool_description_enhancer")
 
-// formatLabelList formats a slice of labels with proper quoting for readability
+// formatStringList formats a slice of strings with proper quoting for readability
 // Example: ["bug", "feature request", "docs"] -> ["bug" "feature request" "docs"]
-func formatLabelList(labels []string) string {
-	if len(labels) == 0 {
+func formatStringList(items []string) string {
+	if len(items) == 0 {
 		return "[]"
 	}
-	quoted := make([]string, len(labels))
-	for i, label := range labels {
-		quoted[i] = fmt.Sprintf("%q", label)
+	quoted := make([]string, len(items))
+	for i, item := range items {
+		quoted[i] = fmt.Sprintf("%q", item)
 	}
 	return "[" + strings.Join(quoted, " ") + "]"
+}
+
+func appendAllowedIssueFieldsConstraint(constraints *[]string, allowedFields []string) {
+	if len(allowedFields) == 0 {
+		return
+	}
+	if slices.Contains(allowedFields, "*") {
+		*constraints = append(*constraints, "Any issue field is allowed.")
+		return
+	}
+	*constraints = append(*constraints, fmt.Sprintf("Only these issue fields are allowed: %s.", formatStringList(allowedFields)))
 }
 
 // enhanceToolDescription adds configuration-specific constraints to tool descriptions
@@ -44,16 +56,34 @@ func enhanceToolDescription(toolName, baseDescription string, safeOutputs *SafeO
 				constraints = append(constraints, fmt.Sprintf("Title will be prefixed with %q.", config.TitlePrefix))
 			}
 			if len(config.Labels) > 0 {
-				constraints = append(constraints, fmt.Sprintf("Labels %s will be automatically added.", formatLabelList(config.Labels)))
+				constraints = append(constraints, fmt.Sprintf("Labels %s will be automatically added.", formatStringList(config.Labels)))
 			}
 			if len(config.AllowedLabels) > 0 {
-				constraints = append(constraints, fmt.Sprintf("Only these labels are allowed: %s.", formatLabelList(config.AllowedLabels)))
+				constraints = append(constraints, fmt.Sprintf("Only these labels are allowed: %s.", formatStringList(config.AllowedLabels)))
 			}
+			appendAllowedIssueFieldsConstraint(&constraints, config.AllowedFields)
 			if len(config.Assignees) > 0 {
-				constraints = append(constraints, fmt.Sprintf("Assignees %s will be automatically assigned.", formatLabelList(config.Assignees)))
+				constraints = append(constraints, fmt.Sprintf("Assignees %s will be automatically assigned.", formatStringList(config.Assignees)))
 			}
 			if config.TargetRepoSlug != "" {
 				constraints = append(constraints, fmt.Sprintf("Issues will be created in repository %q.", config.TargetRepoSlug))
+			}
+			if config.RequireTemporaryID {
+				constraints = append(constraints, "temporary_id is required.")
+			}
+			if config.NormalizeClosingKeywords != nil && *config.NormalizeClosingKeywords {
+				constraints = append(constraints, "Backtick-wrapped issue-closing keyword references (e.g. `Closes #1`) in the body field will be automatically normalized to plain text.")
+			}
+		}
+
+	case "set_issue_field":
+		if config := safeOutputs.SetIssueField; config != nil {
+			if templatableIntValue(config.Max) > 0 {
+				constraints = append(constraints, fmt.Sprintf("Maximum %d issue field update(s) can be made.", templatableIntValue(config.Max)))
+			}
+			appendAllowedIssueFieldsConstraint(&constraints, config.AllowedFields)
+			if config.TargetRepoSlug != "" {
+				constraints = append(constraints, fmt.Sprintf("Issue fields will be updated in repository %q.", config.TargetRepoSlug))
 			}
 		}
 
@@ -85,7 +115,7 @@ func enhanceToolDescription(toolName, baseDescription string, safeOutputs *SafeO
 				constraints = append(constraints, fmt.Sprintf("Discussions will be created in category %q.", config.Category))
 			}
 			if len(config.AllowedLabels) > 0 {
-				constraints = append(constraints, fmt.Sprintf("Only these labels are allowed: %s.", formatLabelList(config.AllowedLabels)))
+				constraints = append(constraints, fmt.Sprintf("Only these labels are allowed: %s.", formatStringList(config.AllowedLabels)))
 			}
 			if config.TargetRepoSlug != "" {
 				constraints = append(constraints, fmt.Sprintf("Discussions will be created in repository %q.", config.TargetRepoSlug))
@@ -100,8 +130,14 @@ func enhanceToolDescription(toolName, baseDescription string, safeOutputs *SafeO
 			if config.Target != "" {
 				constraints = append(constraints, fmt.Sprintf("Target: %s.", config.Target))
 			}
+			if config.TargetRepoSlug != "" {
+				constraints = append(constraints, fmt.Sprintf("Discussions will be closed in repository %q.", config.TargetRepoSlug))
+			}
 			if config.RequiredTitlePrefix != "" {
 				constraints = append(constraints, fmt.Sprintf("Only discussions with title prefix %q can be closed.", config.RequiredTitlePrefix))
+			}
+			if config.AllowBody != nil && !*config.AllowBody {
+				constraints = append(constraints, "Closing comments are disabled: do not include a body field.")
 			}
 		}
 
@@ -121,7 +157,7 @@ func enhanceToolDescription(toolName, baseDescription string, safeOutputs *SafeO
 			}
 			if config.Labels != nil {
 				if len(config.AllowedLabels) > 0 {
-					constraints = append(constraints, fmt.Sprintf("Only these labels are allowed: %s.", formatLabelList(config.AllowedLabels)))
+					constraints = append(constraints, fmt.Sprintf("Only these labels are allowed: %s.", formatStringList(config.AllowedLabels)))
 				} else {
 					constraints = append(constraints, "Label updates are allowed.")
 				}
@@ -139,6 +175,9 @@ func enhanceToolDescription(toolName, baseDescription string, safeOutputs *SafeO
 			if config.RequiredTitlePrefix != "" {
 				constraints = append(constraints, fmt.Sprintf("Only issues with title prefix %q can be closed.", config.RequiredTitlePrefix))
 			}
+			if config.AllowBody != nil && !*config.AllowBody {
+				constraints = append(constraints, "Closing comments are disabled: do not include a body field.")
+			}
 		}
 
 	case "close_pull_request":
@@ -149,11 +188,24 @@ func enhanceToolDescription(toolName, baseDescription string, safeOutputs *SafeO
 			if config.Target != "" {
 				constraints = append(constraints, fmt.Sprintf("Target: %s.", config.Target))
 			}
+			if config.TargetRepoSlug != "" {
+				constraints = append(constraints, fmt.Sprintf("Pull requests will be closed in repository %q.", config.TargetRepoSlug))
+			}
 			if len(config.RequiredLabels) > 0 {
 				constraints = append(constraints, fmt.Sprintf("Only PRs with labels %v can be closed.", config.RequiredLabels))
 			}
 			if config.RequiredTitlePrefix != "" {
 				constraints = append(constraints, fmt.Sprintf("Only PRs with title prefix %q can be closed.", config.RequiredTitlePrefix))
+			}
+		}
+
+	case "mark_pull_request_as_ready_for_review":
+		if config := safeOutputs.MarkPullRequestAsReadyForReview; config != nil {
+			if templatableIntValue(config.Max) > 0 {
+				constraints = append(constraints, fmt.Sprintf("Maximum %d pull request(s) can be marked as ready for review.", templatableIntValue(config.Max)))
+			}
+			if config.TargetRepoSlug != "" {
+				constraints = append(constraints, fmt.Sprintf("Pull requests will be marked as ready in repository %q.", config.TargetRepoSlug))
 			}
 		}
 
@@ -168,7 +220,11 @@ func enhanceToolDescription(toolName, baseDescription string, safeOutputs *SafeO
 			if config.TargetRepoSlug != "" {
 				constraints = append(constraints, fmt.Sprintf("Comments will be added in repository %q.", config.TargetRepoSlug))
 			}
+			if config.NormalizeClosingKeywords != nil && *config.NormalizeClosingKeywords {
+				constraints = append(constraints, "Backtick-wrapped issue-closing keyword references (e.g. `Closes #1`) in the body field will be automatically normalized to plain text.")
+			}
 		}
+		constraints = append(constraints, "Supports reply_to_id for discussion threading.")
 
 	case "create_pull_request":
 		if config := safeOutputs.CreatePullRequests; config != nil {
@@ -176,20 +232,29 @@ func enhanceToolDescription(toolName, baseDescription string, safeOutputs *SafeO
 			if templatableIntValue(config.Max) > 0 {
 				constraints = append(constraints, fmt.Sprintf("Maximum %d pull request(s) can be created.", templatableIntValue(config.Max)))
 			}
+			if config.BranchPrefix != "" {
+				constraints = append(constraints, fmt.Sprintf("Branch name will be prefixed with %q.", config.BranchPrefix))
+			}
 			if config.TitlePrefix != "" {
 				constraints = append(constraints, fmt.Sprintf("Title will be prefixed with %q.", config.TitlePrefix))
 			}
 			if len(config.Labels) > 0 {
-				constraints = append(constraints, fmt.Sprintf("Labels %s will be automatically added.", formatLabelList(config.Labels)))
+				constraints = append(constraints, fmt.Sprintf("Labels %s will be automatically added.", formatStringList(config.Labels)))
 			}
 			if len(config.AllowedLabels) > 0 {
-				constraints = append(constraints, fmt.Sprintf("Only these labels are allowed: %s.", formatLabelList(config.AllowedLabels)))
+				constraints = append(constraints, fmt.Sprintf("Only these labels are allowed: %s.", formatStringList(config.AllowedLabels)))
 			}
 			if config.Draft != nil && *config.Draft == "true" {
 				constraints = append(constraints, "PRs will be created as drafts.")
 			}
 			if len(config.Reviewers) > 0 {
-				constraints = append(constraints, fmt.Sprintf("Reviewers %s will be assigned.", formatLabelList(config.Reviewers)))
+				constraints = append(constraints, fmt.Sprintf("Reviewers %s will be assigned.", formatStringList(config.Reviewers)))
+			}
+			if config.RequireTemporaryID {
+				constraints = append(constraints, "temporary_id is required.")
+			}
+			if config.NormalizeClosingKeywords != nil && *config.NormalizeClosingKeywords {
+				constraints = append(constraints, "Backtick-wrapped issue-closing keyword references (e.g. `Closes #1`) in the body field will be automatically normalized to plain text.")
 			}
 		}
 
@@ -207,6 +272,12 @@ func enhanceToolDescription(toolName, baseDescription string, safeOutputs *SafeO
 		if config := safeOutputs.SubmitPullRequestReview; config != nil {
 			if templatableIntValue(config.Max) > 0 {
 				constraints = append(constraints, fmt.Sprintf("Maximum %d review(s) can be submitted.", templatableIntValue(config.Max)))
+			}
+			if config.Target != "" {
+				constraints = append(constraints, fmt.Sprintf("Target: %s.", config.Target))
+			}
+			if config.TargetRepoSlug != "" {
+				constraints = append(constraints, fmt.Sprintf("Reviews will be submitted in repository %q.", config.TargetRepoSlug))
 			}
 		}
 
@@ -231,13 +302,23 @@ func enhanceToolDescription(toolName, baseDescription string, safeOutputs *SafeO
 			}
 		}
 
+	case "create_check_run":
+		if config := safeOutputs.CreateCheckRun; config != nil {
+			if templatableIntValue(config.Max) > 0 {
+				constraints = append(constraints, fmt.Sprintf("Maximum %d check run(s) can be created.", templatableIntValue(config.Max)))
+			}
+			if config.Name != "" {
+				constraints = append(constraints, fmt.Sprintf("Check run name: %q.", config.Name))
+			}
+		}
+
 	case "add_labels":
 		if config := safeOutputs.AddLabels; config != nil {
 			if templatableIntValue(config.Max) > 0 {
 				constraints = append(constraints, fmt.Sprintf("Maximum %d label(s) can be added.", templatableIntValue(config.Max)))
 			}
 			if len(config.Allowed) > 0 {
-				constraints = append(constraints, fmt.Sprintf("Only these labels are allowed: %s.", formatLabelList(config.Allowed)))
+				constraints = append(constraints, fmt.Sprintf("Only these labels are allowed: %s.", formatStringList(config.Allowed)))
 			}
 			if config.Target != "" {
 				constraints = append(constraints, fmt.Sprintf("Target: %s.", config.Target))
@@ -251,6 +332,29 @@ func enhanceToolDescription(toolName, baseDescription string, safeOutputs *SafeO
 			}
 			if len(config.Allowed) > 0 {
 				constraints = append(constraints, fmt.Sprintf("Only these labels can be removed: %v.", config.Allowed))
+			}
+			if config.Target != "" {
+				constraints = append(constraints, fmt.Sprintf("Target: %s.", config.Target))
+			}
+		}
+
+	case "replace_label":
+		if config := safeOutputs.ReplaceLabel; config != nil {
+			if templatableIntValue(config.Max) > 0 {
+				constraints = append(constraints, fmt.Sprintf("Maximum %d label replacement(s) allowed.", templatableIntValue(config.Max)))
+			}
+			if len(config.AllowedTransitions) > 0 {
+				pairs := make([]string, len(config.AllowedTransitions))
+				for i, t := range config.AllowedTransitions {
+					pairs[i] = fmt.Sprintf("%q → %q", t.From, t.To)
+				}
+				constraints = append(constraints, fmt.Sprintf("Only these label transitions are allowed: %s.", formatStringList(pairs)))
+			}
+			if len(config.AllowedAdd) > 0 {
+				constraints = append(constraints, fmt.Sprintf("Only these labels can be added: %s.", formatStringList(config.AllowedAdd)))
+			}
+			if len(config.AllowedRemove) > 0 {
+				constraints = append(constraints, fmt.Sprintf("Only these labels can be removed: %s.", formatStringList(config.AllowedRemove)))
 			}
 			if config.Target != "" {
 				constraints = append(constraints, fmt.Sprintf("Target: %s.", config.Target))
@@ -345,12 +449,18 @@ func enhanceToolDescription(toolName, baseDescription string, safeOutputs *SafeO
 			if config.SubTitlePrefix != "" {
 				constraints = append(constraints, fmt.Sprintf("The sub-issue title must start with %q.", config.SubTitlePrefix))
 			}
+			if config.TargetRepoSlug != "" {
+				constraints = append(constraints, fmt.Sprintf("Sub-issues will be linked in repository %q.", config.TargetRepoSlug))
+			}
 		}
 
 	case "assign_milestone":
 		if config := safeOutputs.AssignMilestone; config != nil {
 			if templatableIntValue(config.Max) > 0 {
 				constraints = append(constraints, fmt.Sprintf("Maximum %d milestone assignment(s) can be made.", templatableIntValue(config.Max)))
+			}
+			if config.TargetRepoSlug != "" {
+				constraints = append(constraints, fmt.Sprintf("Milestones will be assigned in repository %q.", config.TargetRepoSlug))
 			}
 		}
 
@@ -369,7 +479,6 @@ func enhanceToolDescription(toolName, baseDescription string, safeOutputs *SafeO
 				constraints = append(constraints, fmt.Sprintf("Agent assignment can target these repositories: %v.", config.AllowedRepos))
 			}
 		}
-
 	case "update_project":
 		if config := safeOutputs.UpdateProjects; config != nil {
 			if templatableIntValue(config.Max) > 0 {

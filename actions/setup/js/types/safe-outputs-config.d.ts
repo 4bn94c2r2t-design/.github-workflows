@@ -13,6 +13,7 @@ interface SafeOutputConfig {
  */
 interface CreateIssueConfig extends SafeOutputConfig {
   "title-prefix"?: string;
+  "deduplicate-by-title"?: boolean | number;
   labels?: string[];
   "target-repo"?: string;
   "allowed-repos"?: string[];
@@ -38,6 +39,8 @@ interface CloseDiscussionConfig extends SafeOutputConfig {
   "required-title-prefix"?: string;
   "required-category"?: string;
   target?: string;
+  /** When false, any body provided by the agent is silently dropped and the discussion is closed without a comment. Default: true. */
+  "allow-body"?: boolean;
 }
 
 /**
@@ -47,6 +50,8 @@ interface CloseIssueConfig extends SafeOutputConfig {
   "required-labels"?: string[];
   "required-title-prefix"?: string;
   target?: string;
+  /** When false, any body provided by the agent is silently dropped and the issue is closed without a comment. Default: true. */
+  "allow-body"?: boolean;
 }
 
 /**
@@ -81,8 +86,12 @@ interface AddCommentConfig extends SafeOutputConfig {
 interface CreatePullRequestConfig extends SafeOutputConfig {
   "title-prefix"?: string;
   labels?: string[];
+  reviewers?: string | string[];
+  "team-reviewers"?: string | string[];
+  assignees?: string | string[];
   draft?: boolean;
   "if-no-changes"?: string;
+  "allowed-branches"?: string[];
   footer?: boolean;
   "auto-close-issue"?: boolean | string;
 }
@@ -107,6 +116,7 @@ interface SubmitPullRequestReviewConfig extends SafeOutputConfig {
   target?: string;
   "target-repo"?: string;
   "allowed-repos"?: string[];
+  "allowed-events"?: Array<"APPROVE" | "COMMENT" | "REQUEST_CHANGES">;
   footer?: boolean | "always" | "none" | "if-body";
 }
 
@@ -158,6 +168,7 @@ interface AddLabelsConfig extends SafeOutputConfig {
  */
 interface AddReviewerConfig extends SafeOutputConfig {
   reviewers?: string[];
+  "team-reviewers"?: string[];
   target?: string;
 }
 
@@ -196,9 +207,22 @@ interface UpdatePullRequestConfig extends SafeOutputConfig {
  */
 interface PushToPullRequestBranchConfig extends SafeOutputConfig {
   target?: string;
+  "required-title-prefix"?: string;
   "title-prefix"?: string;
+  "required-labels"?: string[];
   labels?: string[];
   "if-no-changes"?: string;
+}
+
+/**
+ * Configuration for merging pull requests with policy checks.
+ */
+interface MergePullRequestConfig extends SafeOutputConfig {
+  "required-labels"?: string[];
+  "allowed-labels"?: string[];
+  "allowed-branches"?: string[];
+  "allowed-files"?: string[];
+  "protected-files"?: string[];
 }
 
 /**
@@ -330,6 +354,7 @@ type SpecificSafeOutputConfig =
   | AddReviewerConfig
   | UpdateIssueConfig
   | UpdatePullRequestConfig
+  | MergePullRequestConfig
   | PushToPullRequestBranchConfig
   | UploadAssetConfig
   | AssignMilestoneConfig
@@ -366,6 +391,7 @@ export {
   AddReviewerConfig,
   UpdateIssueConfig,
   UpdatePullRequestConfig,
+  MergePullRequestConfig,
   PushToPullRequestBranchConfig,
   UploadAssetConfig,
   AssignMilestoneConfig,

@@ -19,6 +19,12 @@ import (
 
 var trialRepoLog = logger.New("cli:trial_repository")
 
+// trialRepoInitDelay gives GitHub time to finish initializing a newly created repository.
+const trialRepoInitDelay = 2 * time.Second
+
+// checkoutActionPattern matches actions/checkout step lines with leading indentation
+var checkoutActionPattern = regexp.MustCompile(`^(\s*)(uses: actions/checkout@[^\s]*)(.*)$`)
+
 // ensureTrialRepository creates a host repository if it doesn't exist, or reuses existing one
 // For clone-repo mode, reusing an existing host repository is not allowed
 // If forceDeleteHostRepo is true, deletes the repository if it exists before creating it
@@ -147,7 +153,7 @@ func ensureTrialRepository(repoSlug string, cloneRepoSlug string, forceDeleteHos
 	}
 
 	// Give GitHub a moment to fully initialize the repository
-	time.Sleep(2 * time.Second)
+	time.Sleep(trialRepoInitDelay)
 
 	return nil
 }
@@ -232,14 +238,14 @@ func installWorkflowInTrialMode(ctx context.Context, tempDir string, parsedSpec 
 			if opts.Verbose {
 				fmt.Fprintln(os.Stderr, console.FormatInfoMessage(fmt.Sprintf("Installing local workflow '%s' from '%s' in trial mode", parsedSpec.WorkflowName, parsedSpec.WorkflowPath)))
 			}
-			return FetchWorkflowFromSource(specToFetch, opts.Verbose)
+			return FetchWorkflowFromSourceWithContext(ctx, specToFetch, opts.Verbose)
 		}()
 	} else {
 		// Remote workflows can be fetched from any directory
 		if opts.Verbose {
 			fmt.Fprintln(os.Stderr, console.FormatInfoMessage(fmt.Sprintf("Installing workflow '%s' from '%s' in trial mode", parsedSpec.WorkflowName, parsedSpec.RepoSlug)))
 		}
-		fetched, err = FetchWorkflowFromSource(specToFetch, opts.Verbose)
+		fetched, err = FetchWorkflowFromSourceWithContext(ctx, specToFetch, opts.Verbose)
 	}
 
 	if err != nil {
@@ -247,6 +253,17 @@ func installWorkflowInTrialMode(ctx context.Context, tempDir string, parsedSpec 
 	}
 
 	content := fetched.Content
+
+	// When the fetch used a fallback path (e.g. .github/workflows/my-workflow.md
+	// instead of the short-form my-workflow.md), SourcePath holds the actual
+	// repo-root-relative path. Normalize parsedSpec so all downstream dependency
+	// resolution (source field, includes, imports, dispatch workflows, resources)
+	// uses the same effective workflow path.
+	if !fetched.IsLocal && fetched.SourcePath != "" && fetched.SourcePath != parsedSpec.WorkflowPath {
+		specCopy := *parsedSpec
+		specCopy.WorkflowPath = fetched.SourcePath
+		parsedSpec = &specCopy
+	}
 
 	// Add source field to frontmatter for remote workflows
 	if !fetched.IsLocal && fetched.CommitSHA != "" {
@@ -295,7 +312,7 @@ func installWorkflowInTrialMode(ctx context.Context, tempDir string, parsedSpec 
 
 	// Compile the workflow with trial modifications
 	config := CompileConfig{
-		MarkdownFiles:        []string{".github/workflows/" + parsedSpec.WorkflowName + ".md"},
+		MarkdownFiles:        []string{constants.WorkflowsDirSlash + parsedSpec.WorkflowName + ".md"},
 		Verbose:              opts.Verbose,
 		EngineOverride:       opts.EngineOverride,
 		Validate:             true,
@@ -359,7 +376,7 @@ func writeWorkflowToTrialDir(tempDir string, workflowName string, content []byte
 	if err != nil {
 		return nil, fmt.Errorf("invalid workflows directory path: %w", err)
 	}
-	if err := os.MkdirAll(workflowsDir, 0755); err != nil {
+	if err := os.MkdirAll(workflowsDir, constants.DirPermPublic); err != nil {
 		return nil, fmt.Errorf("failed to create workflows directory: %w", err)
 	}
 
@@ -381,7 +398,7 @@ func writeWorkflowToTrialDir(tempDir string, workflowName string, content []byte
 	}
 
 	// Write the content to the destination
-	if err := os.WriteFile(destPath, content, 0644); err != nil {
+	if err := os.WriteFile(destPath, content, constants.FilePermPublic); err != nil {
 		return nil, fmt.Errorf("failed to write workflow to destination: %w", err)
 	}
 
@@ -422,11 +439,10 @@ func modifyWorkflowForTrialMode(tempDir, workflowName, logicalRepoSlug string, v
 		// Also replace any hardcoded checkout actions to use the simulated host repo
 		// Split content into lines to preserve indentation
 		lines := strings.Split(modifiedContent, "\n")
-		checkoutPattern := regexp.MustCompile(`^(\s*)(uses: actions/checkout@[^\s]*)(.*)$`)
 
 		var newLines []string
 		for _, line := range lines {
-			if matches := checkoutPattern.FindStringSubmatch(line); len(matches) >= 3 {
+			if matches := checkoutActionPattern.FindStringSubmatch(line); len(matches) >= 3 {
 				indentation := matches[1]
 				usesLine := matches[2]
 				remainder := matches[3]
@@ -447,7 +463,7 @@ func modifyWorkflowForTrialMode(tempDir, workflowName, logicalRepoSlug string, v
 	}
 
 	// Write the modified content back
-	if err := os.WriteFile(workflowPath, []byte(modifiedContent), 0644); err != nil {
+	if err := os.WriteFile(workflowPath, []byte(modifiedContent), constants.FilePermPublic); err != nil {
 		return fmt.Errorf("failed to write modified workflow: %w", err)
 	}
 
@@ -478,7 +494,7 @@ func commitAndPushWorkflow(tempDir, workflowName string, verbose bool) error {
 	}
 
 	// If no changes, skip commit and push
-	if len(strings.TrimSpace(string(statusOutput))) == 0 {
+	if strings.TrimSpace(string(statusOutput)) == "" {
 		if verbose {
 			fmt.Fprintln(os.Stderr, console.FormatInfoMessage("No changes detected, skipping commit"))
 		}

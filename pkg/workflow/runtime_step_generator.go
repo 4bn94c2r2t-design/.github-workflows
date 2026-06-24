@@ -4,21 +4,25 @@ import (
 	"fmt"
 	"maps"
 	"sort"
-	"strings"
 
 	"github.com/github/gh-aw/pkg/logger"
 )
 
 var runtimeStepGeneratorLog = logger.New("workflow:runtime_step_generator")
 
-// GenerateRuntimeSetupSteps creates GitHub Actions steps for runtime setup
-func GenerateRuntimeSetupSteps(requirements []RuntimeRequirement) []GitHubActionStep {
+// GenerateRuntimeSetupSteps creates GitHub Actions steps for runtime setup.
+// data is the WorkflowData for the workflow being compiled; it is forwarded to
+// generateSetupStep so that the gh-aw setup-cli step can use the lock-file-aware
+// pin resolver (getActionPinWithData) rather than the static embedded-pins fallback.
+// Pass nil only when WorkflowData is unavailable or when tests specifically
+// target non-gh-aw runtime behavior.
+func GenerateRuntimeSetupSteps(requirements []RuntimeRequirement, data *WorkflowData) []GitHubActionStep {
 	runtimeStepGeneratorLog.Printf("Generating runtime setup steps: requirement_count=%d", len(requirements))
 	runtimeSetupLog.Printf("Generating runtime setup steps for %d requirements", len(requirements))
 	var steps []GitHubActionStep
 
 	for _, req := range requirements {
-		steps = append(steps, generateSetupStep(&req))
+		steps = append(steps, generateSetupStep(&req, data))
 
 		// Add environment variable capture steps after setup actions for AWF chroot mode.
 		// Most env vars are inherited via AWF_HOST_PATH, but Go is special.
@@ -51,18 +55,51 @@ func generateEnvCaptureStep(envVar string, captureCmd string) GitHubActionStep {
 }
 
 // generateSetupStep creates a setup step for a given runtime requirement
-func generateSetupStep(req *RuntimeRequirement) GitHubActionStep {
+func generateSetupStep(req *RuntimeRequirement, data *WorkflowData) GitHubActionStep {
 	runtime := req.Runtime
 	version := req.Version
 	runtimeStepGeneratorLog.Printf("Generating setup step for runtime: %s, version=%s, if=%s", runtime.ID, version, req.IfCondition)
 	runtimeSetupLog.Printf("Generating setup step for runtime: %s, version=%s, if=%s", runtime.ID, version, req.IfCondition)
-	// Use default version if none specified
+
+	if runtime.ID == "gh-aw" {
+		if version == "" {
+			version = getDefaultGhAWRuntimeVersion()
+		}
+
+		allExtraFields := make(map[string]string)
+		// runtime.ExtraWithFields are already YAML-formatted by runtime definitions.
+		maps.Copy(allExtraFields, runtime.ExtraWithFields)
+		// req.ExtraFields come from user input and need YAML formatting.
+		for k, v := range req.ExtraFields {
+			allExtraFields[k] = formatYAMLValue(v)
+		}
+
+		step, err := generateGhAwSetupStep(ghAwSetupStepConfig{
+			actionMode:           actionModeForRuntimeSetup(IsRelease()),
+			ifCondition:          req.IfCondition,
+			cliVersion:           version,
+			actionRepo:           runtime.ActionRepo,
+			fallbackActionRefTag: version,
+			workflowData:         data,
+			withFields:           allExtraFields,
+		})
+		if err != nil {
+			runtimeStepGeneratorLog.Printf("Failed to resolve pinned setup-cli action reference for %s@%s: %v", runtime.ActionRepo, version, err)
+		}
+		return step
+	}
+
+	// Use default version if none specified.
 	if version == "" {
-		version = runtime.DefaultVersion
+		if runtime.ID == "gh-aw" {
+			version = getDefaultGhAWRuntimeVersion()
+		} else {
+			version = runtime.DefaultVersion
+		}
 	}
 
 	// Use SHA-pinned action reference for security if available
-	actionRef := GetActionPin(runtime.ActionRepo)
+	actionRef := getActionPin(runtime.ActionRepo)
 
 	// If no pin exists (custom action repo), use the action repo with its version
 	if actionRef == "" {
@@ -138,56 +175,15 @@ func generateSetupStep(req *RuntimeRequirement) GitHubActionStep {
 	sort.Strings(allKeys)
 	for _, key := range allKeys {
 		step = append(step, fmt.Sprintf("          %s: %s", key, allExtraFields[key]))
-		log.Printf("  Added extra field to runtime setup: %s = %s", key, allExtraFields[key])
+		workflowLog.Printf("  Added extra field to runtime setup: %s = %s", key, allExtraFields[key])
 	}
 
 	return step
 }
 
-// GenerateMultiSecretValidationStep creates a GitHub Actions step that validates at least one
-// of multiple secrets is available.
-// secretNames: slice of secret names to validate (e.g., []string{"CODEX_API_KEY", "OPENAI_API_KEY"})
-// engineName: the display name of the engine (e.g., "Codex")
-// docsURL: URL to the documentation page for setting up the secret
-// envOverrides: optional map of env var key to expression override (from engine.env); when set,
-// the overridden expression is used instead of the default "${{ secrets.KEY }}" so the
-// validation step checks the user-provided secret reference rather than the default one.
-func GenerateMultiSecretValidationStep(secretNames []string, engineName, docsURL string, envOverrides map[string]string) GitHubActionStep {
-	if len(secretNames) == 0 {
-		// This is a programming error - engine configurations should always provide secrets
-		// Log the error and return empty step to avoid breaking compilation
-		runtimeStepGeneratorLog.Printf("ERROR: GenerateMultiSecretValidationStep called with empty secretNames for engine %s", engineName)
-		return GitHubActionStep{}
+func actionModeForRuntimeSetup(isRelease bool) ActionMode {
+	if isRelease {
+		return ActionModeRelease
 	}
-
-	// Build the step name
-	stepName := fmt.Sprintf("      - name: Validate %s secret", strings.Join(secretNames, " or "))
-
-	// Build the command to call the validation script
-	// The script expects: SECRET_NAME1 [SECRET_NAME2 ...] ENGINE_NAME DOCS_URL
-	// Use shellJoinArgs to properly escape multi-word engine names and special characters
-	scriptArgs := append(secretNames, engineName, docsURL)
-	scriptArgsStr := shellJoinArgs(scriptArgs)
-
-	stepLines := []string{
-		stepName,
-		"        id: validate-secret",
-		"        run: ${RUNNER_TEMP}/gh-aw/actions/validate_multi_secret.sh " + scriptArgsStr,
-		"        env:",
-	}
-
-	// Add env section with all secrets. When engine.env provides an override for a key,
-	// use that expression (e.g. "${{ secrets.MY_ORG_TOKEN }}") so the validation step
-	// validates the user-supplied secret instead of the default one.
-	for _, secretName := range secretNames {
-		expr := fmt.Sprintf("${{ secrets.%s }}", secretName)
-		if envOverrides != nil {
-			if override, ok := envOverrides[secretName]; ok {
-				expr = override
-			}
-		}
-		stepLines = append(stepLines, fmt.Sprintf("          %s: %s", secretName, expr))
-	}
-
-	return GitHubActionStep(stepLines)
+	return ActionModeDev
 }

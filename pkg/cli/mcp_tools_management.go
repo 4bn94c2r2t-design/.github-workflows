@@ -3,6 +3,7 @@ package cli
 import (
 	"context"
 	"strconv"
+	"strings"
 
 	"github.com/github/gh-aw/pkg/logger"
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
@@ -11,18 +12,19 @@ import (
 
 var mcpToolsManagementLog = logger.New("cli:mcp_tools_management")
 
+// addArgs holds the input parameters for the add tool.
+type addArgs struct {
+	Workflows []string `json:"workflows" jsonschema:"Workflows to add (e.g., 'owner/repo/workflow-name' or 'owner/repo/workflow-name@version')"`
+	Number    int      `json:"number,omitempty" jsonschema:"Create multiple numbered copies (corresponds to -c flag, default: 1)"`
+	Name      string   `json:"name,omitempty" jsonschema:"Specify name for the added workflow - without .md extension (corresponds to -n flag)"`
+}
+
 // registerAddTool registers the add tool with the MCP server.
 func registerAddTool(server *mcp.Server, execCmd execCmdFunc) {
-	type addArgs struct {
-		Workflows []string `json:"workflows" jsonschema:"Workflows to add (e.g., 'owner/repo/workflow-name' or 'owner/repo/workflow-name@version')"`
-		Number    int      `json:"number,omitempty" jsonschema:"Create multiple numbered copies (corresponds to -c flag, default: 1)"`
-		Name      string   `json:"name,omitempty" jsonschema:"Specify name for the added workflow - without .md extension (corresponds to -n flag)"`
-	}
-
 	mcp.AddTool(server, &mcp.Tool{
 		Name: "add",
 		Annotations: &mcp.ToolAnnotations{
-			OpenWorldHint: boolPtr(true),
+			OpenWorldHint: new(true),
 		},
 		Description: "Add workflows from remote repositories to .github/workflows",
 		Icons: []mcp.Icon{
@@ -39,6 +41,14 @@ func registerAddTool(server *mcp.Server, execCmd execCmdFunc) {
 		// Validate required arguments
 		if len(args.Workflows) == 0 {
 			return nil, nil, newMCPError(jsonrpc.CodeInvalidParams, "missing required parameter: at least one workflow specification is required", nil)
+		}
+		for _, workflowSpec := range args.Workflows {
+			if isRepositoryOnlyWorkflowSpec(workflowSpec) {
+				return nil, nil, newMCPError(jsonrpc.CodeInvalidParams, "failed to add workflows", map[string]any{
+					"error": "workflow specification must be in format 'owner/repo/workflow-name[@version]'",
+					"spec":  workflowSpec,
+				})
+			}
 		}
 
 		mcpToolsManagementLog.Printf("add tool invoked: workflows=%d, number=%d, name=%q", len(args.Workflows), args.Number, args.Name)
@@ -58,8 +68,7 @@ func registerAddTool(server *mcp.Server, execCmd execCmdFunc) {
 		}
 
 		// Execute the CLI command
-		cmd := execCmd(ctx, cmdArgs...)
-		output, err := cmd.CombinedOutput()
+		output, err := runMCPExecCombinedOutput(ctx, execCmd, cmdArgs...)
 
 		if err != nil {
 			return nil, nil, newMCPError(jsonrpc.CodeInternalError, "failed to add workflows", map[string]any{"error": err.Error(), "output": string(output)})
@@ -73,18 +82,30 @@ func registerAddTool(server *mcp.Server, execCmd execCmdFunc) {
 	})
 }
 
-// registerUpdateTool registers the update tool with the MCP server.
-func registerUpdateTool(server *mcp.Server, execCmd execCmdFunc) {
-	type updateArgs struct {
-		Workflows []string `json:"workflows,omitempty" jsonschema:"Workflow IDs to update (empty for all workflows)"`
-		Major     bool     `json:"major,omitempty" jsonschema:"Allow major version updates when updating tagged releases"`
-		Force     bool     `json:"force,omitempty" jsonschema:"Force update even if no changes detected"`
+func isRepositoryOnlyWorkflowSpec(spec string) bool {
+	if strings.HasPrefix(spec, "http://") || strings.HasPrefix(spec, "https://") || isLocalWorkflowPath(spec) {
+		return false
 	}
 
+	// Strip optional @version suffix so owner/repo@v1 is treated as repository-only.
+	specWithoutVersion := strings.SplitN(spec, "@", 2)[0]
+	slashParts := strings.Split(specWithoutVersion, "/")
+	return len(slashParts) == 2 && slashParts[0] != "" && slashParts[1] != ""
+}
+
+// updateArgs holds the input parameters for the update tool.
+type updateArgs struct {
+	Workflows []string `json:"workflows,omitempty" jsonschema:"Workflow IDs to update (empty for all workflows)"`
+	Major     bool     `json:"major,omitempty" jsonschema:"Allow major version updates when updating tagged releases"`
+	Force     bool     `json:"force,omitempty" jsonschema:"Force update even if no changes detected"`
+}
+
+// registerUpdateTool registers the update tool with the MCP server.
+func registerUpdateTool(server *mcp.Server, execCmd execCmdFunc) {
 	mcp.AddTool(server, &mcp.Tool{
 		Name: "update",
 		Annotations: &mcp.ToolAnnotations{
-			OpenWorldHint: boolPtr(true),
+			OpenWorldHint: new(true),
 		},
 		Description: `Update workflows from their source repositories and check for gh-aw updates.
 
@@ -130,8 +151,7 @@ Returns formatted text output showing:
 		}
 
 		// Execute the CLI command
-		cmd := execCmd(ctx, cmdArgs...)
-		output, err := cmd.CombinedOutput()
+		output, err := runMCPExecCombinedOutput(ctx, execCmd, cmdArgs...)
 
 		if err != nil {
 			return nil, nil, newMCPError(jsonrpc.CodeInternalError, "failed to update workflows", map[string]any{"error": err.Error(), "output": string(output)})
@@ -145,20 +165,21 @@ Returns formatted text output showing:
 	})
 }
 
+// fixArgs holds the input parameters for the fix tool.
+type fixArgs struct {
+	Workflows    []string `json:"workflows,omitempty" jsonschema:"Workflow IDs to fix (empty for all workflows)"`
+	Write        bool     `json:"write,omitempty" jsonschema:"Write changes to files (default is dry-run)"`
+	ListCodemods bool     `json:"list_codemods,omitempty" jsonschema:"List all available codemods and exit"`
+}
+
 // registerFixTool registers the fix tool with the MCP server.
 func registerFixTool(server *mcp.Server, execCmd execCmdFunc) {
-	type fixArgs struct {
-		Workflows    []string `json:"workflows,omitempty" jsonschema:"Workflow IDs to fix (empty for all workflows)"`
-		Write        bool     `json:"write,omitempty" jsonschema:"Write changes to files (default is dry-run)"`
-		ListCodemods bool     `json:"list_codemods,omitempty" jsonschema:"List all available codemods and exit"`
-	}
-
 	mcp.AddTool(server, &mcp.Tool{
 		Name: "fix",
 		Annotations: &mcp.ToolAnnotations{
 			IdempotentHint:  true,
-			DestructiveHint: boolPtr(false),
-			OpenWorldHint:   boolPtr(false),
+			DestructiveHint: new(false),
+			OpenWorldHint:   new(false),
 		},
 		Description: `Apply automatic codemod-style fixes to agentic workflow files.
 
@@ -211,8 +232,7 @@ Returns formatted text output showing:
 		}
 
 		// Execute the CLI command
-		cmd := execCmd(ctx, cmdArgs...)
-		output, err := cmd.CombinedOutput()
+		output, err := runMCPExecCombinedOutput(ctx, execCmd, cmdArgs...)
 
 		if err != nil {
 			return nil, nil, newMCPError(jsonrpc.CodeInternalError, "failed to fix workflows", map[string]any{"error": err.Error(), "output": string(output)})

@@ -246,6 +246,43 @@ func TestValidateSafeOutputsTarget(t *testing.T) {
 			},
 			wantErr: false,
 		},
+		{
+			name: "valid wildcard target for submit-pull-request-review",
+			config: &SafeOutputsConfig{
+				SubmitPullRequestReview: &SubmitPullRequestReviewConfig{
+					BaseSafeOutputConfig: BaseSafeOutputConfig{},
+					SafeOutputTargetConfig: SafeOutputTargetConfig{
+						Target: "*",
+					},
+				},
+			},
+			wantErr: false,
+		},
+		{
+			name: "valid numeric target for submit-pull-request-review",
+			config: &SafeOutputsConfig{
+				SubmitPullRequestReview: &SubmitPullRequestReviewConfig{
+					BaseSafeOutputConfig: BaseSafeOutputConfig{},
+					SafeOutputTargetConfig: SafeOutputTargetConfig{
+						Target: "99",
+					},
+				},
+			},
+			wantErr: false,
+		},
+		{
+			name: "invalid target for submit-pull-request-review",
+			config: &SafeOutputsConfig{
+				SubmitPullRequestReview: &SubmitPullRequestReviewConfig{
+					BaseSafeOutputConfig: BaseSafeOutputConfig{},
+					SafeOutputTargetConfig: SafeOutputTargetConfig{
+						Target: "invalid-value",
+					},
+				},
+			},
+			wantErr: true,
+			errText: "invalid target value for submit-pull-request-review: \"invalid-value\"",
+		},
 	}
 
 	for _, tt := range tests {
@@ -374,7 +411,7 @@ func TestValidateTargetValue(t *testing.T) {
 	}
 }
 
-func TestIsGitHubExpression(t *testing.T) {
+func TestContainsExpressionForTargetValidation(t *testing.T) {
 	tests := []struct {
 		name string
 		s    string
@@ -434,9 +471,9 @@ func TestIsGitHubExpression(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := isGitHubExpression(tt.s)
+			got := containsExpression(tt.s)
 			if got != tt.want {
-				t.Errorf("isGitHubExpression() = %v, want %v", got, tt.want)
+				t.Errorf("containsExpression() = %v, want %v", got, tt.want)
 			}
 		})
 	}

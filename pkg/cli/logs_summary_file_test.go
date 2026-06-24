@@ -22,7 +22,6 @@ func TestWriteSummaryFile(t *testing.T) {
 			TotalRuns:         3,
 			TotalDuration:     "1h30m",
 			TotalTokens:       15000,
-			TotalCost:         2.50,
 			TotalTurns:        25,
 			TotalErrors:       2,
 			TotalWarnings:     5,
@@ -30,7 +29,7 @@ func TestWriteSummaryFile(t *testing.T) {
 		},
 		Runs: []RunData{
 			{
-				DatabaseID:       12345,
+				RunID:            12345,
 				Number:           1,
 				WorkflowName:     "Test Workflow",
 				Agent:            "copilot",
@@ -38,7 +37,6 @@ func TestWriteSummaryFile(t *testing.T) {
 				Conclusion:       "success",
 				Duration:         "30m",
 				TokenUsage:       5000,
-				EstimatedCost:    0.75,
 				Turns:            10,
 				ErrorCount:       0,
 				WarningCount:     2,
@@ -85,8 +83,8 @@ func TestWriteSummaryFile(t *testing.T) {
 		t.Errorf("Expected %d runs, got %d", len(logsData.Runs), len(parsedData.Runs))
 	}
 	if len(parsedData.Runs) > 0 {
-		if parsedData.Runs[0].DatabaseID != logsData.Runs[0].DatabaseID {
-			t.Errorf("Expected DatabaseID %d, got %d", logsData.Runs[0].DatabaseID, parsedData.Runs[0].DatabaseID)
+		if parsedData.Runs[0].RunID != logsData.Runs[0].RunID {
+			t.Errorf("Expected RunID %d, got %d", logsData.Runs[0].RunID, parsedData.Runs[0].RunID)
 		}
 	}
 }

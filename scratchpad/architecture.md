@@ -1,73 +1,108 @@
 # Architecture Diagram
 
-> Last updated: 2026-04-05 · Source: [Issue #aw_arch001](https://github.com/github/gh-aw/issues)
+> Last updated: 2026-06-22 · Source: [Workflow run §27946410822](https://github.com/github/gh-aw/actions/runs/27946410822)
 
 ## Overview
 
-This diagram shows the package structure and dependencies of the `gh-aw` codebase.
+This diagram shows the package structure and dependency layers of the `gh-aw` codebase.
+The project compiles markdown workflow files into GitHub Actions YAML via a layered pipeline:
+CLI entry points → core packages (cli, workflow, parser, console) → domain helpers → utility leaf packages.
 
 ```
-┌────────────────────────────────────────────────────────────────────────────────────────────────────┐
-│                                         ENTRY POINTS                                               │
-│  ┌────────────────────────────┐   ┌────────────────────────┐   ┌────────────────────────────────┐ │
-│  │        cmd/gh-aw           │   │    cmd/gh-aw-wasm      │   │     internal/tools/ (×2)       │ │
-│  │  GitHub CLI extension bin  │   │   WebAssembly target   │   │  actions-build, gen-metadata   │ │
-│  └────────────┬───────────────┘   └────────────┬───────────┘   └──────────────┬─────────────────┘ │
-│               │                                 │                              │                   │
-├───────────────┼─────────────────────────────────┼──────────────────────────────┼───────────────────┤
-│               ▼          CORE PACKAGES           ▼                              ▼                  │
-│  ┌──────────────────┐   ┌──────────────────────┐   ┌────────────────────┐   ┌───────────────────┐ │
-│  │    pkg/cli       │──▶│    pkg/workflow       │──▶│    pkg/parser      │   │   pkg/console     │ │
-│  │  Command impls   │   │  Workflow compilation │   │  MD/YAML parsing   │◀──│  Terminal UI      │ │
-│  └──────┬───────────┘   └──────────────────────┘   └────────────────────┘   └───────────────────┘ │
-│         │                                                                                           │
-│         ▼                                                                                           │
-│  ┌──────────────────────┐                                                                          │
-│  │    pkg/agentdrain    │                                                                          │
-│  │  Log template mining │                                                                          │
-│  └──────────────────────┘                                                                          │
-│                                                                                                     │
-│                 ┌──────────────────────────────────────────────────────────────────────────────┐   │
-│                 │           pkg/constants · pkg/types   (shared primitives, no deps)           │   │
-│                 └──────────────────────────────────────────────────────────────────────────────┘   │
-├─────────────────────────────────────────────────────────────────────────────────────────────────────┤
-│                                           UTILITIES                                                 │
-│  ┌──────────┐ ┌──────────────┐ ┌────────────┐ ┌───────────┐ ┌──────────┐ ┌──────────┐            │
-│  │pkg/logger│ │pkg/stringutil│ │pkg/fileutil│ │pkg/gitutil│ │pkg/styles│ │  pkg/tty │            │
-│  └──────────┘ └──────────────┘ └────────────┘ └───────────┘ └──────────┘ └──────────┘            │
-│  ┌───────────┐ ┌─────────────┐ ┌─────────────┐ ┌──────────────┐ ┌────────────┐                   │
-│  │pkg/envutil│ │pkg/repoutil │ │pkg/sliceutil│ │pkg/semverutil│ │pkg/timeutil│                   │
-│  └───────────┘ └─────────────┘ └─────────────┘ └──────────────┘ └────────────┘                   │
-│  ┌──────────────┐                                                                                  │
-│  │ pkg/testutil │  (test support only)                                                            │
-│  └──────────────┘                                                                                  │
-└─────────────────────────────────────────────────────────────────────────────────────────────────────┘
+┌──────────────────────────────────────────────────────────────────────────────────────────┐
+│                                    ENTRY POINTS                                          │
+│                                                                                          │
+│   ┌──────────────────┐      ┌──────────────────────┐      ┌─────────────────────┐        │
+│   │   cmd/gh-aw      │      │   cmd/gh-aw-wasm      │      │    cmd/linters      │       │
+│   │   (main binary)  │      │   (WebAssembly target)│      │    (linter runner)  │       │
+│   └────────┬─────────┘      └──────────┬────────────┘      └──────────┬──────────┘       │
+│            │                            │                               │                │
+├──────────────────────────────────────────────────────────────────────────────────────────┤
+│            ▼           CORE PACKAGES    ▼                               ▼                │
+│                                                                    pkg/linters/*         │
+│                                                                                          │
+│   ┌──────────────────────────┐   ┌──────────────────────────────────────────────────┐    │
+│   │          cli             │   │                  workflow                         │   │
+│   │  Command implementations │──▶│  Compilation engine (MD → GH Actions YAML)       │    │
+│   │  compile, run, audit,    │   │  Frontmatter eval, engine dispatch,              │    │
+│   │  mcp, logs, campaigns    │   │  lock file generation                            │    │
+│   └──────────┬───────────────┘   └──────────────────┬───────────────────────────────┘    │
+│              │             ┌────────────────────────┘                                    │
+│              ▼             ▼                                                             │
+│   ┌──────────────────────┐   ┌────────────────────────────────────────────────────┐      │
+│   │       console        │   │                      parser                         │     │
+│   │  Terminal UI         │   │  Markdown frontmatter & YAML parsing, schema        │     │
+│   │  rendering and msg   │   │  validation, expression extraction                  │     │
+│   └──────────────────────┘   └────────────────────────────────────────────────────┘      │
+│                                                                                          │
+│   ┌──────────────────┐  ┌────────────────────────────────┐  ┌────────────────────────┐   │
+│   │      types       │  │           constants             │  │  workflow/compilerenv  │  │
+│   │  Shared domain   │  │  Semantic type aliases,         │  │  Compiler env          │  │
+│   │  type definitions│  │  engine/job names, flags        │  │  management            │  │
+│   └──────────────────┘  └────────────────────────────────┘  │  (used by cli+workflow)│   │
+│                                                              └────────────────────────┘  │
+├──────────────────────────────────── DOMAIN PACKAGES ─────────────────────────────────────┤
+│                                                                                          │
+│  ┌─────────────────┐  ┌─────────────────┐  ┌───────────────────────┐  ┌────────────┐     │
+│  │   actionpins    │  │   agentdrain    │  │        linters         │  │   stats    │    │
+│  │  Action pin     │  │  Agent lifecycle│  │  Custom Go vet-style   │  │ Numerical  │    │
+│  │  resolution &   │  │  & drain helpers│  │  code analyzers        │  │ statistics │    │
+│  │  version mgmt   │  └─────────────────┘  └───────────────────────┘  └────────────┘     │
+│  └─────────────────┘                                                                     │
+│  ┌──────────────────────────────────────────────────────────────────────────────────┐    │
+│  │  github  —  GitHub label ↔ objective-value mapping (configurable audit scoring)  │    │
+│  └──────────────────────────────────────────────────────────────────────────────────┘    │
+│  ┌──────────────────────────────────────────────────────────────────────────────────┐    │
+│  │  intent  —  PR intent attribution resolver (maps PRs to issues/objectives)       │    │
+│  └──────────────────────────────────────────────────────────────────────────────────┘    │
+├──────────────────────────────────── UTILITY PACKAGES ────────────────────────────────────┤
+│                                                                                          │
+│  ┌──────────┐ ┌─────────┐ ┌────────────┐ ┌────────┐ ┌─────────┐ ┌──────────┐             │
+│  │ fileutil │ │ gitutil │ │ stringutil │ │ logger │ │ envutil │ │ errorutil│             │
+│  └──────────┘ └─────────┘ └────────────┘ └────────┘ └─────────┘ └──────────┘             │
+│                                                                                          │
+│  ┌──────────┐ ┌──────────┐ ┌──────────┐ ┌─────────┐ ┌────────┐ ┌──────────┐ ┌─────┐      │
+│  │ jsonutil │ │ repoutil │ │semverutil│ │ sliceutil│ │syncutil│ │ timeutil │ │ tty │     │
+│  └──────────┘ └──────────┘ └──────────┘ └─────────┘ └────────┘ └──────────┘ └─────┘      │
+│                                                                                          │
+│  ┌──────────┐ ┌──────────┐ ┌─────────┐ ┌────────────────────────────┐ ┌──────────────┐   │
+│  │ typeutil │ │  styles  │ │ setutil │ │  importinpututil           │ │  testutil    │   │
+│  └──────────┘ └──────────┘ └─────────┘ └────────────────────────────┘ └──────────────┘   │
+└──────────────────────────────────────────────────────────────────────────────────────────┘
 ```
 
 ## Package Reference
 
 | Package | Layer | Description |
 |---------|-------|-------------|
-| cmd/gh-aw | Entry | GitHub CLI extension binary entry point |
-| cmd/gh-aw-wasm | Entry | WebAssembly target entry point |
-| internal/tools/actions-build | Internal | Build/validate custom GitHub Actions |
-| internal/tools/generate-action-metadata | Internal | Generate action.yml and README.md for JS modules |
-| pkg/cli | Core | Command implementations (cobra commands) |
-| pkg/workflow | Core | Workflow compilation engine (MD → GitHub Actions YAML) |
-| pkg/parser | Core | Markdown frontmatter and YAML parsing |
-| pkg/console | Core | Terminal UI rendering and formatting |
-| pkg/agentdrain | Core | Drain3 log template mining and anomaly detection |
-| pkg/constants | Shared | Shared constants and semantic type aliases |
-| pkg/types | Shared | Shared type definitions across packages |
-| pkg/logger | Utility | Namespace-based debug logging with zero overhead when disabled |
-| pkg/stringutil | Utility | String manipulation utilities |
-| pkg/fileutil | Utility | File path and file operation utilities |
-| pkg/gitutil | Utility | Git repository utilities |
-| pkg/styles | Utility | Centralized terminal color and style definitions |
-| pkg/tty | Utility | TTY (terminal) detection utilities |
-| pkg/envutil | Utility | Environment variable reading and validation |
-| pkg/repoutil | Utility | GitHub repository slug and URL utilities |
-| pkg/sliceutil | Utility | Generic slice utility functions |
-| pkg/semverutil | Utility | Semantic versioning primitives |
-| pkg/timeutil | Utility | Time formatting utilities |
-| pkg/testutil | Utility | Test support utilities (test-only) |
+| `cli` | Core | Command implementations (compile, run, audit, mcp, logs, campaigns) |
+| `workflow` | Core | Workflow compilation engine — markdown → GitHub Actions YAML |
+| `parser` | Core | Markdown frontmatter & YAML parsing, schema validation, expression extraction |
+| `console` | Core | Terminal UI rendering and message formatting |
+| `types` | Core | Shared domain type definitions |
+| `constants` | Core | Semantic type aliases, engine/job names, feature flags |
+| `workflow/compilerenv` | Core | Compiler environment management (used by cli + workflow) |
+| `github` | Domain | GitHub label ↔ objective-value mapping for audit/outcomes scoring |
+| `intent` | Domain | PR intent attribution resolver (maps PRs to closing issues/objectives) |
+| `actionpins` | Domain | GitHub Actions pin resolution and version management |
+| `agentdrain` | Domain | Agent drain/lifecycle utilities |
+| `linters` | Domain | Custom Go analysis linters (vet-style checks) |
+| `stats` | Domain | Numerical statistics for metric collection |
+| `fileutil` | Util | File path and file operation helpers |
+| `gitutil` | Util | Git repository helpers |
+| `stringutil` | Util | String utilities (ANSI stripping, transforms) |
+| `logger` | Util | Namespace-based debug logging with zero overhead |
+| `envutil` | Util | Environment variable reading and validation |
+| `errorutil` | Util | Error classification and inspection helpers |
+| `jsonutil` | Util | JSON serialization helpers |
+| `repoutil` | Util | GitHub repository slug and URL utilities |
+| `semverutil` | Util | Semantic versioning primitives |
+| `sliceutil` | Util | Generic slice operation helpers |
+| `setutil` | Util | Generic set operation helpers (map[K]struct{}) |
+| `syncutil` | Util | Concurrency synchronization helpers |
+| `timeutil` | Util | Time formatting helpers |
+| `tty` | Util | TTY detection utilities |
+| `typeutil` | Util | General-purpose type conversion utilities |
+| `styles` | Util | Centralized terminal color/style definitions |
+| `importinpututil` | Util | Import path / sub-key resolver |
+| `testutil` | Util | Test helpers (test-only, not used in production) |

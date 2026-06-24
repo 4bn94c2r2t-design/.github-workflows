@@ -3,11 +3,13 @@
 package styles
 
 import (
+	"os"
 	"strings"
 	"testing"
 
 	lipgloss "charm.land/lipgloss/v2"
 	"charm.land/lipgloss/v2/compat"
+	"github.com/charmbracelet/colorprofile"
 )
 
 // TestAdaptiveColorsHaveBothVariants verifies that all adaptive colors
@@ -252,6 +254,84 @@ func TestAdaptiveColorVarsUseHexConstants(t *testing.T) {
 			}
 			if c.Dark == nil {
 				t.Errorf("%s.Dark is nil", name)
+			}
+		})
+	}
+}
+
+func TestConfigureLipglossCompatUsesStderr(t *testing.T) {
+	originalProfile := compat.Profile
+	originalHasDarkBackground := compat.HasDarkBackground
+	t.Cleanup(func() {
+		compat.Profile = originalProfile
+		compat.HasDarkBackground = originalHasDarkBackground
+	})
+
+	configureLipglossCompat()
+
+	expectedHasDarkBackground := lipgloss.HasDarkBackground(os.Stdin, os.Stderr)
+	expectedProfile := colorprofile.Detect(os.Stderr, os.Environ())
+
+	if compat.HasDarkBackground != expectedHasDarkBackground {
+		t.Fatalf("compat.HasDarkBackground = %v, want %v", compat.HasDarkBackground, expectedHasDarkBackground)
+	}
+	if compat.Profile != expectedProfile {
+		t.Fatalf("compat.Profile = %v, want %v", compat.Profile, expectedProfile)
+	}
+}
+
+func TestShouldConfigureLipglossCompat(t *testing.T) {
+	tests := []struct {
+		name       string
+		goos       string
+		stderrMode os.FileMode
+		statErr    error
+		want       bool
+	}{
+		{
+			name:       "windows character device",
+			goos:       "windows",
+			stderrMode: os.ModeDevice | os.ModeCharDevice,
+			want:       true,
+		},
+		{
+			name:       "windows redirected pipe",
+			goos:       "windows",
+			stderrMode: os.ModeNamedPipe,
+			want:       false,
+		},
+		{
+			name:       "windows zero mode stat success",
+			goos:       "windows",
+			stderrMode: os.FileMode(0),
+			want:       false,
+		},
+		{
+			name:    "windows stat error",
+			goos:    "windows",
+			statErr: os.ErrPermission,
+			want:    false,
+		},
+		{
+			name:    "windows ErrInvalid fallback",
+			goos:    "windows",
+			statErr: os.ErrInvalid,
+			want:    false,
+		},
+		{
+			name:       "non-windows still configures",
+			goos:       "linux",
+			stderrMode: os.ModeNamedPipe,
+			statErr:    os.ErrPermission,
+			want:       true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := shouldConfigureLipglossCompat(tt.goos, tt.stderrMode, tt.statErr)
+			if got != tt.want {
+				t.Fatalf("shouldConfigureLipglossCompat(%q, %v, %v) = %v, want %v", tt.goos, tt.stderrMode, tt.statErr, got, tt.want)
 			}
 		})
 	}

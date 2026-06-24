@@ -34,15 +34,18 @@ func NewCopilotEngine() *CopilotEngine {
 	copilotLog.Print("Creating new Copilot engine instance")
 	return &CopilotEngine{
 		BaseEngine: BaseEngine{
-			id:                       "copilot",
-			displayName:              "GitHub Copilot CLI",
-			description:              "Uses GitHub Copilot CLI with MCP server support",
-			experimental:             false,
-			supportsToolsAllowlist:   true,
-			supportsMaxTurns:         false, // Copilot CLI does not support max-turns feature yet
-			supportsMaxContinuations: true,  // Copilot CLI supports --autopilot with --max-autopilot-continues
-			supportsWebSearch:        false, // Copilot CLI does not have built-in web-search support
-			llmGatewayPort:           constants.CopilotLLMGatewayPort,
+			id:           "copilot",
+			displayName:  "GitHub Copilot CLI",
+			description:  "Uses GitHub Copilot CLI with MCP server support",
+			experimental: false,
+			capabilities: EngineCapabilities{
+				ToolsAllowlist:   true,
+				MaxTurns:         true,  // AWF max-turns is supported for Copilot runs
+				MaxContinuations: true,  // Copilot CLI supports --autopilot with --max-autopilot-continues
+				WebSearch:        false, // Copilot CLI does not have built-in web-search support
+				BareMode:         true,  // Copilot CLI supports --no-custom-instructions
+			},
+			dedicatedLLMGatewayPort: constants.CopilotLLMGatewayPort,
 		},
 	}
 }
@@ -58,11 +61,31 @@ func (e *CopilotEngine) GetModelEnvVarName() string {
 	return constants.CopilotCLIModelEnvVar
 }
 
-// GetRequiredSecretNames returns the list of secrets required by the Copilot engine
-// This includes COPILOT_GITHUB_TOKEN and optionally MCP_GATEWAY_API_KEY
+// ResolveLLMProvider returns the effective provider for Copilot inference.
+// Default is github, overridable via engine.model-provider.
+func (e *CopilotEngine) ResolveLLMProvider(workflowData *WorkflowData) string {
+	return resolveEngineLLMProvider(workflowData, LLMProviderGitHub)
+}
+
+// GetRequiredSecretNames returns the list of secrets required by the Copilot engine.
+// This includes COPILOT_GITHUB_TOKEN and optionally MCP_GATEWAY_API_KEY.
+// It also includes COPILOT_PROVIDER_* env var keys that may carry secrets when BYOK mode
+// is configured — allowing them to pass through strict-mode validation and the secret filter.
 func (e *CopilotEngine) GetRequiredSecretNames(workflowData *WorkflowData) []string {
 	copilotLog.Print("Collecting required secrets for Copilot engine")
-	secrets := []string{"COPILOT_GITHUB_TOKEN"}
+	provider := e.ResolveLLMProvider(workflowData)
+	secrets := append([]string{}, llmProviderSecretNames(provider)...)
+	secrets = append(secrets,
+		// BYOK provider variables that may carry secrets in engine.env.
+		// Listed unconditionally: checking for their presence in the current workflow's
+		// EngineConfig.Env would add complexity without security benefit, since these
+		// keys only carry secrets when the workflow author explicitly sets them.
+		// Listing them here allows strict-mode validation to recognise them as engine
+		// credentials and lets FilterEnvForSecrets pass their values through to the step.
+		constants.CopilotProviderBaseURL,
+		constants.CopilotProviderAPIKey,
+		constants.CopilotProviderBearerToken,
+	)
 
 	// Add MCP gateway API key if MCP servers are present (gateway is always started with MCP servers)
 	if HasMCPServers(workflowData) {
@@ -86,7 +109,7 @@ func (e *CopilotEngine) GetRequiredSecretNames(workflowData *WorkflowData) []str
 	}
 
 	// Add mcp-scripts secret names
-	if IsMCPScriptsEnabled(workflowData.MCPScripts, workflowData) {
+	if IsMCPScriptsEnabled(workflowData.MCPScripts) {
 		mcpScriptsSecrets := collectMCPScriptsSecrets(workflowData.MCPScripts)
 		for varName := range mcpScriptsSecrets {
 			secrets = append(secrets, varName)
@@ -107,11 +130,27 @@ func (e *CopilotEngine) GetDeclaredOutputFiles() []string {
 	return []string{logsFolder}
 }
 
-// GetAgentManifestFiles returns Copilot-specific instruction files that should be
-// treated as security-sensitive manifests.  Modifying these files could redirect
-// the AI agent's behaviour in subsequent runs.
+// GetAgentManifestFiles returns instruction files that should be treated as
+// security-sensitive manifests to protect against injection attacks in fork PRs.
+// AGENTS.md is the cross-engine convention read by Copilot; CLAUDE.md and GEMINI.md
+// are also protected so that multi-engine repositories cannot be poisoned via
+// whichever instruction file a given fork PR happens to target.
 func (e *CopilotEngine) GetAgentManifestFiles() []string {
-	return []string{"AGENTS.md"}
+	return []string{"AGENTS.md", "CLAUDE.md", "GEMINI.md"}
+}
+
+// GetAgentManifestPathPrefixes returns Copilot-specific config directory prefixes
+// that must be protected from fork PR injection.
+// The .github/ directory contains copilot-instructions.md, path-specific instruction
+// files, and copilot-setup-steps.yml — any of which can alter agent behaviour.
+func (e *CopilotEngine) GetAgentManifestPathPrefixes() []string {
+	return []string{constants.GithubDir}
+}
+
+// GetHarnessScriptName returns the filename of the JavaScript harness script that wraps
+// the Copilot CLI with retry logic for transient CAPIError 400 errors.
+func (e *CopilotEngine) GetHarnessScriptName() string {
+	return "copilot_harness.cjs"
 }
 
 // GetExecutionSteps is implemented in copilot_engine_execution.go

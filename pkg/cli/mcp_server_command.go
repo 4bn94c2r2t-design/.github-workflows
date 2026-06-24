@@ -2,13 +2,9 @@ package cli
 
 import (
 	"context"
-	"fmt"
 	"os"
-	"strings"
 
-	"github.com/github/gh-aw/pkg/console"
 	"github.com/github/gh-aw/pkg/logger"
-	"github.com/github/gh-aw/pkg/workflow"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/spf13/cobra"
 )
@@ -33,8 +29,9 @@ secrets are not shared with the MCP server process itself.
 The server provides the following tools:
   - status      - Show status of agentic workflow files
   - compile     - Compile Markdown workflows to GitHub Actions YAML
-  - logs        - Download and analyze workflow logs (requires write+ access)
-  - audit       - Investigate a workflow run, job, or step and generate a report (requires write+ access)
+  - logs        - Download and analyze workflow logs (requires write access or higher)
+  - audit       - Investigate a workflow run, job, or step and generate a report (requires write access or higher)
+  - checks      - Classify CI check state for a pull request
   - mcp-inspect - Inspect MCP servers in workflows and list available tools
   - add         - Add workflows from remote repositories to .github/workflows
   - update      - Update workflows from their source repositories
@@ -44,24 +41,22 @@ Access Control:
   The GITHUB_ACTOR environment variable specifies the GitHub username for role-based
   access control. The actor's repository role (admin, maintain, write, etc.) determines
   which tools are available. Tools requiring elevated permissions (logs, audit) are always
-  mounted but will return permission denied errors if the actor lacks write+ access.
+  mounted but will return permission denied errors if the actor lacks write access or higher.
 
   Use the --validate-actor flag to enforce actor validation. When enabled, logs and audit
   tools will return permission denied errors if GITHUB_ACTOR is not set. When disabled
   (default), these tools will work without actor validation.
 
 By default, the server uses stdio transport. Use the --port flag to run
-an HTTP server with SSE (Server-Sent Events) transport instead.
-
-Examples:
-  gh aw mcp-server                                     # Run with stdio transport (default for MCP clients)
+an HTTP server with SSE (Server-Sent Events) transport instead.`,
+		Example: `  gh aw mcp-server                                     # Run with stdio transport (default for MCP clients)
   gh aw mcp-server --validate-actor                    # Run with actor validation enforced
-  gh aw mcp-server --port 8080                         # Run HTTP server on port 8080 (for web-based clients)
+  gh aw mcp-server --port 8080                         # Run HTTP server on port 8080 with SSE transport (for web-based clients)
   gh aw mcp-server --cmd ./gh-aw                       # Use custom gh-aw binary path
   GITHUB_ACTOR=octocat gh aw mcp-server                # Set actor via environment variable for access control
-  DEBUG=mcp:* GITHUB_ACTOR=octocat gh aw mcp-server    # Run with verbose logging and actor`,
+  DEBUG=mcp:* GITHUB_ACTOR=octocat gh aw mcp-server    # Run with verbose debug logging and actor set via environment variable`,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return runMCPServer(port, cmdPath, validateActor)
+			return runMCPServer(cmd.Context(), port, cmdPath, validateActor)
 		},
 	}
 
@@ -72,46 +67,21 @@ Examples:
 	return cmd
 }
 
-// checkAndLogGHVersion checks if gh CLI is available and logs its version
-func checkAndLogGHVersion() {
-	cmd := workflow.ExecGH("version")
-	output, err := cmd.CombinedOutput()
-
-	if err != nil {
-		mcpLog.Print("WARNING: gh CLI not found in PATH")
-		fmt.Fprintln(os.Stderr, console.FormatWarningMessage("gh CLI not found in PATH - some MCP server operations may fail"))
-		return
-	}
-
-	// Parse and log the version
-	versionOutput := strings.TrimSpace(string(output))
-	mcpLog.Printf("gh CLI version: %s", versionOutput)
-
-	// Extract just the first line for cleaner logging to stderr
-	firstLine := strings.Split(versionOutput, "\n")[0]
-	fmt.Fprintln(os.Stderr, console.FormatInfoMessage("gh CLI: "+firstLine))
-}
-
 // runMCPServer starts the MCP server on stdio or HTTP transport
-func runMCPServer(port int, cmdPath string, validateActor bool) error {
+func runMCPServer(ctx context.Context, port int, cmdPath string, validateActor bool) error {
+	mcpServerEnv := withNonInteractiveCIEnv(nil)
+
 	// Get actor from environment variable
 	actor := os.Getenv("GITHUB_ACTOR")
 
 	if validateActor {
 		mcpLog.Printf("Actor validation enabled (--validate-actor flag)")
-		fmt.Fprintln(os.Stderr, console.FormatInfoMessage("Actor validation enabled"))
 	}
 
 	if actor != "" {
 		mcpLog.Printf("Using actor: %s", actor)
-		fmt.Fprintln(os.Stderr, console.FormatInfoMessage("Actor: "+actor))
 	} else {
 		mcpLog.Print("No actor specified (GITHUB_ACTOR environment variable)")
-		if validateActor {
-			fmt.Fprintln(os.Stderr, console.FormatWarningMessage("No actor specified - logs and audit tools will not be mounted (actor validation enabled)"))
-		} else {
-			fmt.Fprintln(os.Stderr, console.FormatWarningMessage("No actor specified - all tools will be mounted (actor validation disabled)"))
-		}
 	}
 
 	if port > 0 {
@@ -135,25 +105,40 @@ func runMCPServer(port int, cmdPath string, validateActor bool) error {
 	// Log current working directory
 	if cwd, err := os.Getwd(); err == nil {
 		mcpLog.Printf("Current working directory: %s", cwd)
-		fmt.Fprintln(os.Stderr, console.FormatInfoMessage("Current working directory: "+cwd))
 	} else {
 		mcpLog.Printf("WARNING: Failed to get current working directory: %v", err)
-		fmt.Fprintln(os.Stderr, console.FormatWarningMessage(fmt.Sprintf("Failed to get current working directory: %v", err)))
 	}
-
-	// Check and log gh CLI version
-	checkAndLogGHVersion()
 
 	// Validate that the CLI and secrets are properly configured
 	// Note: Validation failures are logged as warnings but don't prevent server startup
 	// This allows the server to start in test environments or non-repository directories
-	if err := validateMCPServerConfiguration(cmdPath); err != nil {
+	if err := validateMCPServerConfiguration(ctx, cmdPath, mcpServerEnv); err != nil {
 		mcpLog.Printf("Configuration validation warning: %v", err)
-		fmt.Fprintln(os.Stderr, console.FormatWarningMessage(fmt.Sprintf("Configuration validation warning: %v", err)))
+	}
+
+	// Pre-cache lock-file manifests at startup, before any agent can modify the working tree.
+	// The cache is serialised to a temp file so that each compile subprocess invocation
+	// can reference it via --prior-manifest-file.
+	manifestCacheFile := ""
+	manifestCache := CollectLockFileManifests("")
+	if len(manifestCache) > 0 {
+		cacheFile, err := WritePriorManifestFile(manifestCache)
+		if err != nil {
+			mcpLog.Printf("Failed to write manifest cache file: %v (safe update will fall back to git HEAD / filesystem)", err)
+		} else {
+			manifestCacheFile = cacheFile
+			mcpLog.Printf("Manifest cache written to %s (%d entries)", cacheFile, len(manifestCache))
+			// Clean up the temp file when the server exits
+			defer func() {
+				if removeErr := os.Remove(cacheFile); removeErr != nil && !os.IsNotExist(removeErr) {
+					mcpLog.Printf("Failed to remove manifest cache file %s: %v", cacheFile, removeErr)
+				}
+			}()
+		}
 	}
 
 	// Create the server configuration
-	server := createMCPServer(cmdPath, actor, validateActor)
+	server := createMCPServer(cmdPath, actor, validateActor, manifestCacheFile, mcpServerEnv)
 
 	if port > 0 {
 		// Run HTTP server with SSE transport
@@ -162,5 +147,5 @@ func runMCPServer(port int, cmdPath string, validateActor bool) error {
 
 	// Run stdio transport
 	mcpLog.Print("MCP server ready on stdio")
-	return server.Run(context.Background(), &mcp.StdioTransport{})
+	return server.Run(ctx, &mcp.StdioTransport{})
 }

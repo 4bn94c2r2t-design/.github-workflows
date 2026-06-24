@@ -60,10 +60,13 @@ Please navigate to example.com and take a screenshot.
 		t.Error("Expected Playwright MCP configuration to include official Docker image 'mcr.microsoft.com/playwright/mcp'")
 	}
 
-	// Verify the playwright output directory is pre-created so the Docker container
-	// can write screenshots to the mounted volume path without ENOENT errors
+	// Verify the playwright output directory is pre-created and made writable so the Docker container
+	// (which runs as a non-root user) can write screenshots to the mounted volume path
 	if !strings.Contains(lockContentStr, "mkdir -p /tmp/gh-aw/mcp-logs/playwright") {
 		t.Error("Expected 'mkdir -p /tmp/gh-aw/mcp-logs/playwright' in Start MCP Gateway step to pre-create screenshot directory")
+	}
+	if !strings.Contains(lockContentStr, "chmod 777 /tmp/gh-aw/mcp-logs/playwright") {
+		t.Error("Expected 'chmod 777 /tmp/gh-aw/mcp-logs/playwright' in Start MCP Gateway step so non-root Docker user can write screenshots")
 	}
 
 	// Verify MCP logs are uploaded via the unified artifact upload
@@ -71,8 +74,8 @@ Please navigate to example.com and take a screenshot.
 		t.Error("Expected 'Upload agent artifacts' step to be in generated workflow")
 	}
 
-	// Verify the upload step uses actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
-	if !strings.Contains(lockContentStr, "uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f") {
+	// Verify the upload step uses actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+	if !strings.Contains(lockContentStr, "uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a") {
 		t.Error("Expected upload-artifact action to be used for artifact upload step")
 	}
 
@@ -90,6 +93,9 @@ Please navigate to example.com and take a screenshot.
 	uploadArtifactsIndex := strings.Index(lockContentStr, "- name: Upload agent artifacts")
 	if uploadArtifactsIndex == -1 {
 		t.Fatal("Upload agent artifacts step not found")
+	}
+	if !strings.Contains(lockContentStr, "- name: Stop MCP Gateway") {
+		t.Fatal("Stop MCP Gateway step not found")
 	}
 
 	// Find the next step after upload agent artifacts step
@@ -173,8 +179,8 @@ This workflow does not use Playwright but should still have MCP logs upload.
 		t.Error("Expected MCP logs path in unified artifact upload even when Playwright is not used")
 	}
 
-	// Verify the upload step uses actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
-	if !strings.Contains(lockContentStr, "uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f") {
+	// Verify the upload step uses actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+	if !strings.Contains(lockContentStr, "uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a") {
 		t.Error("Expected upload-artifact action to be used for artifact upload step")
 	}
 

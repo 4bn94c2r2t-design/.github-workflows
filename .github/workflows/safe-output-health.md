@@ -1,4 +1,6 @@
 ---
+private: true
+emoji: "🔒"
 description: Monitors and analyzes the health of safe output operations across all agentic workflows
 on:
   schedule: daily
@@ -9,16 +11,20 @@ permissions:
    pull-requests: read
    actions: read
 engine: claude
+max-ai-credits: 1500
+tools:
+  cli-proxy: true
 timeout-minutes: 30
 strict: true
 imports:
-  - uses: shared/daily-audit-discussion.md
+  - uses: shared/daily-audit-base.md
     with:
       title-prefix: "[safe-output-health] "
       expires: 1d
   - shared/aw-logs-24h-fetch.md
-  - shared/jqschema.md
-  - shared/reporting.md
+  - ../skills/jqschema/SKILL.md
+
+  - shared/otlp.md
 ---
 # Safe Output Health Monitor
 
@@ -298,6 +304,13 @@ For each significant issue cluster, provide a structured work item plan:
 
 ## Important Guidelines
 
+### Analysis Integrity
+
+- **Never submit placeholder content**: The discussion body must contain actual analysis from your investigation. Never submit the literal word "PLACEHOLDER" or any unfilled template text as the body.
+- **No empty or trivial reports**: If no workflow runs were found, state that explicitly (e.g., "No workflow runs were found in the last 24 hours."). If logs could not be retrieved, explain why. Either way, produce a real body with substantive content — not a single word or a stub.
+- **Replace all template tokens**: The discussion template uses tokens like `[DATE]`, `[NUMBER]`, `[NUM]`, `[PCT]%` as examples. You must replace every such token with actual data from your analysis before submitting.
+- **Minimum content requirement**: The discussion body must be at least 64 characters and contain your real findings. A body shorter than this will be rejected by the safe-output validation system.
+
 ### Focus on Safe Output Jobs Only
 
 - **IN SCOPE**: Errors in create_discussion, create_issue, add_comment, create_pull_request, and other safe output jobs
@@ -358,8 +371,4 @@ A successful audit:
 
 Begin your audit now. Collect the logs, analyze safe output job failures thoroughly, cluster errors, identify root causes, and create a discussion with your findings and recommendations.
 
-**Important**: If no action is needed after completing your analysis, you **MUST** call the `noop` safe-output tool with a brief explanation. Failing to call any safe-output tool is the most common cause of safe-output workflow failures.
-
-```json
-{"noop": {"message": "No action needed: [brief explanation of what was analyzed and why]"}}
-```
+{{#runtime-import shared/noop-reminder.md}}

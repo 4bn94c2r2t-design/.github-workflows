@@ -1,5 +1,6 @@
 // This file contains MCP (Model Context Protocol) validation functions.
 // This file consolidates validation logic for MCP server configurations.
+// Binary path utilities (GetBinaryPath, logAndValidateBinaryPath) live in mcp_helpers.go.
 
 package cli
 
@@ -9,7 +10,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
-	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -21,62 +22,8 @@ import (
 
 var mcpValidationLog = logger.New("cli:mcp_validation")
 
-// GetBinaryPath returns the path to the currently running gh-aw binary.
-// This is used by the MCP server to determine where the gh-aw binary is located
-// when launching itself with different arguments.
-//
-// Returns the absolute path to the binary, or an error if the path cannot be determined.
-func GetBinaryPath() (string, error) {
-	// Get the path to the currently running executable
-	exePath, err := os.Executable()
-	if err != nil {
-		return "", fmt.Errorf("failed to get executable path: %w", err)
-	}
-
-	// Resolve any symlinks to get the actual binary path
-	// This is important because gh extensions are typically symlinked
-	// Note: EvalSymlinks already returns an absolute path
-	resolvedPath, err := filepath.EvalSymlinks(exePath)
-	if err != nil {
-		// If we can't resolve symlinks, use the original path
-		mcpValidationLog.Printf("Warning: failed to resolve symlinks for %s: %v", exePath, err)
-		return exePath, nil
-	}
-
-	return resolvedPath, nil
-}
-
-// logAndValidateBinaryPath determines the binary path, logs it, and validates it exists.
-// Returns the detected binary path and an error if the path cannot be determined or if the file doesn't exist.
-// This is a helper used by both runMCPServer and validateMCPServerConfiguration.
-func logAndValidateBinaryPath() (string, error) {
-	binaryPath, err := GetBinaryPath()
-	if err != nil {
-		mcpValidationLog.Printf("Warning: failed to get binary path: %v", err)
-		fmt.Fprintln(os.Stderr, console.FormatWarningMessage(fmt.Sprintf("Warning: failed to get binary path: %v", err)))
-		return "", err
-	}
-
-	// Check if the binary file exists
-	if _, err := os.Stat(binaryPath); err != nil {
-		if os.IsNotExist(err) {
-			mcpValidationLog.Printf("ERROR: binary file does not exist at path: %s", binaryPath)
-			fmt.Fprintln(os.Stderr, console.FormatErrorMessage("ERROR: binary file does not exist at path: "+binaryPath))
-			return "", fmt.Errorf("binary file does not exist at path: %s", binaryPath)
-		}
-		mcpValidationLog.Printf("Warning: failed to stat binary file at %s: %v", binaryPath, err)
-		fmt.Fprintln(os.Stderr, console.FormatWarningMessage(fmt.Sprintf("Warning: failed to stat binary file at %s: %v", binaryPath, err)))
-		return "", err
-	}
-
-	// Log the binary path for debugging
-	mcpValidationLog.Printf("gh-aw binary path: %s", binaryPath)
-	fmt.Fprintln(os.Stderr, console.FormatInfoMessage("gh-aw binary path: "+binaryPath))
-	return binaryPath, nil
-}
-
 // validateServerSecrets checks if required environment variables/secrets are available
-func validateServerSecrets(config parser.MCPServerConfig, verbose bool, useActionsSecrets bool) error {
+func validateServerSecrets(config parser.RegistryMCPServerConfig, verbose bool, useActionsSecrets bool) error {
 	mcpValidationLog.Printf("Validating server secrets: server=%s, type=%s, useActionsSecrets=%v", config.Name, config.Type, useActionsSecrets)
 
 	// Extract secrets from the config
@@ -221,8 +168,9 @@ func validateServerSecrets(config parser.MCPServerConfig, verbose bool, useActio
 }
 
 // validateMCPServerConfiguration validates that the CLI is properly configured
-// by running the status command as a test
-func validateMCPServerConfiguration(cmdPath string) error {
+// by running the status command as a test.
+// Diagnostics are emitted through the debug logger only.
+func validateMCPServerConfiguration(ctx context.Context, cmdPath string, env []string) error {
 	mcpValidationLog.Printf("Validating MCP server configuration: cmdPath=%s", cmdPath)
 
 	// Determine, log, and validate the binary path only if --cmd flag is not provided
@@ -237,7 +185,7 @@ func validateMCPServerConfiguration(cmdPath string) error {
 	}
 
 	// Try to run the status command to verify CLI is working
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 
 	var cmd *exec.Cmd
@@ -250,14 +198,15 @@ func validateMCPServerConfiguration(cmdPath string) error {
 		// Use default gh aw command with proper token handling
 		cmd = workflow.ExecGHContext(ctx, "aw", "status")
 	}
-	output, err := cmd.CombinedOutput()
+	if env != nil {
+		cmd.Env = append([]string(nil), env...)
+	}
+	output, err := runMCPSubprocessCombinedOutput(ctx, cmd)
 
 	if err != nil {
 		// Check for common error cases
-		if ctx.Err() == context.DeadlineExceeded {
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 			mcpValidationLog.Print("Status command timed out")
-			errMsg := "status command timed out - this may indicate a configuration issue"
-			fmt.Fprintln(os.Stderr, console.FormatErrorMessage(errMsg))
 			return errors.New("status command timed out - this may indicate a configuration issue")
 		}
 
@@ -265,17 +214,61 @@ func validateMCPServerConfiguration(cmdPath string) error {
 
 		// If the command failed, provide helpful error message
 		if cmdPath != "" {
-			errMsg := fmt.Sprintf("failed to run status command with custom command '%s': %v\nOutput: %s\n\nPlease ensure:\n  - The command path is correct and executable\n  - You are in a git repository with .github/workflows directory", cmdPath, err, string(output))
-			fmt.Fprintln(os.Stderr, console.FormatErrorMessage(errMsg))
 			return fmt.Errorf("failed to run status command with custom command '%s': %w\nOutput: %s\n\nPlease ensure:\n  - The command path is correct and executable\n  - You are in a git repository with .github/workflows directory", cmdPath, err, string(output))
 		}
-		errMsg := fmt.Sprintf("failed to run status command: %v\nOutput: %s\n\nPlease ensure:\n  - gh CLI is installed and in PATH\n  - gh aw extension is installed (run: gh extension install github/gh-aw)\n  - You are in a git repository with .github/workflows directory", err, string(output))
-		fmt.Fprintln(os.Stderr, console.FormatErrorMessage(errMsg))
 		return fmt.Errorf("failed to run status command: %w\nOutput: %s\n\nPlease ensure:\n  - gh CLI is installed and in PATH\n  - gh aw extension is installed (run: gh extension install github/gh-aw)\n  - You are in a git repository with .github/workflows directory", err, string(output))
 	}
 
 	// Status command succeeded - configuration is valid
 	mcpValidationLog.Print("MCP server configuration validated successfully")
-	fmt.Fprintln(os.Stderr, console.FormatSuccessMessage("✅ Configuration validated successfully"))
 	return nil
+}
+
+// validateMCPWorkflowName validates that a workflow name exists in the repository.
+// Returns nil if the workflow exists, or an error with suggestions if not.
+// Empty workflow names are considered valid (means "all workflows").
+//
+// Note: Unlike ValidateWorkflowName in validators.go (which enforces strict format
+// rules and rejects empty names), this MCP-specific function accepts empty names
+// because in the MCP context an empty workflow name is a valid wildcard meaning
+// "apply to all workflows". It also performs existence checks rather than format
+// checks, delegating to workflow.ResolveWorkflowName and the live workflow list.
+func validateMCPWorkflowName(workflowName string) error {
+	// Empty workflow name means "all workflows" - this is valid in the MCP context
+	if workflowName == "" {
+		return nil
+	}
+
+	mcpLog.Printf("Validating workflow name: %s", workflowName)
+
+	// Try to resolve as workflow ID first
+	resolvedName, err := workflow.ResolveWorkflowName(workflowName)
+	if err == nil {
+		mcpLog.Printf("Workflow name resolved successfully: %s -> %s", workflowName, resolvedName)
+		return nil
+	}
+
+	// Check if it's a valid GitHub Actions workflow name
+	agenticWorkflowNames, nameErr := getAgenticWorkflowNames(false)
+	if nameErr == nil && slices.Contains(agenticWorkflowNames, workflowName) {
+		mcpLog.Printf("Workflow name is valid GitHub Actions workflow name: %s", workflowName)
+		return nil
+	}
+
+	// Workflow not found - build error with suggestions
+	mcpLog.Printf("Workflow name not found: %s", workflowName)
+
+	suggestions := []string{
+		"Use the 'status' tool to see all available workflows",
+		"Check for typos in the workflow name",
+		"Use the workflow ID (e.g., 'test-claude') or GitHub Actions workflow name (e.g., 'Test Claude')",
+	}
+
+	// Add fuzzy match suggestions
+	similarNames := suggestWorkflowNames(workflowName)
+	if len(similarNames) > 0 {
+		suggestions = append([]string{fmt.Sprintf("Did you mean: %s?", strings.Join(similarNames, ", "))}, suggestions...)
+	}
+
+	return fmt.Errorf("workflow '%s' not found. %s", workflowName, strings.Join(suggestions, " "))
 }

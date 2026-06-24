@@ -1,4 +1,6 @@
 ---
+private: true
+emoji: "📊"
 description: Generate an organization-wide health report for all public repositories in the GitHub org
 on:
   schedule: weekly on monday around 09:00
@@ -9,9 +11,13 @@ permissions:
   issues: read
   pull-requests: read
   discussions: read
-engine: copilot
+engine:
+  id: copilot
+  copilot-sdk: true
 tools:
+  cli-proxy: true
   github:
+    mode: gh-proxy
     min-integrity: approved
     toolsets:
       - repos
@@ -27,7 +33,10 @@ safe-outputs:
     category: "reports"
     max: 1
     close-older-discussions: true
-  upload-asset:
+  upload-artifact:
+    max-uploads: 3
+    retention-days: 30
+    skip-archive: true
 timeout-minutes: 60
 strict: true
 network:
@@ -37,8 +46,11 @@ network:
 imports:
   - shared/github-guard-policy.md
   - shared/python-dataviz.md
-  - shared/jqschema.md
+  - ../skills/jqschema/SKILL.md
   - shared/reporting.md
+
+
+  - shared/otlp.md
 ---
 
 # Organization Health Report
@@ -68,10 +80,10 @@ Generate an organization-wide health report that:
 Create working directories for data storage and processing:
 
 ```bash
-mkdir -p /tmp/gh-aw/org-health
-mkdir -p /tmp/gh-aw/org-health/repos
-mkdir -p /tmp/gh-aw/org-health/issues
-mkdir -p /tmp/gh-aw/org-health/prs
+mkdir -p /tmp/gh-aw/agent/org-health
+mkdir -p /tmp/gh-aw/agent/org-health/repos
+mkdir -p /tmp/gh-aw/agent/org-health/issues
+mkdir -p /tmp/gh-aw/agent/org-health/prs
 mkdir -p /tmp/gh-aw/python/data
 mkdir -p /tmp/gh-aw/cache-memory/org-health
 ```
@@ -84,17 +96,17 @@ mkdir -p /tmp/gh-aw/cache-memory/org-health
    - Query: `org:github archived:false`
    - Fetch repositories in batches with pagination
    - Add 2-3 second delays between pages to avoid rate limiting
-   - Save repository list to `/tmp/gh-aw/org-health/repos/repositories.json`
+   - Save repository list to `/tmp/gh-aw/agent/org-health/repos/repositories.json`
 
 2. **Extract repository names** for subsequent queries:
    ```bash
    jq '[.[] | {name: .name, full_name: .full_name, stars: .stargazers_count, open_issues: .open_issues_count}]' \
-     /tmp/gh-aw/org-health/repos/repositories.json > /tmp/gh-aw/org-health/repos/repo_list.json
+     /tmp/gh-aw/agent/org-health/repos/repositories.json > /tmp/gh-aw/agent/org-health/repos/repo_list.json
    ```
 
 3. **Log progress**:
    ```bash
-   echo "Found $(jq 'length' /tmp/gh-aw/org-health/repos/repo_list.json) public repositories"
+   echo "Found $(jq 'length' /tmp/gh-aw/agent/org-health/repos/repo_list.json) public repositories"
    ```
 
 ### Phase 2: Collect Issues Data
@@ -107,7 +119,7 @@ mkdir -p /tmp/gh-aw/cache-memory/org-health
    - Use the `search_issues` tool with query: `repo:github/{repo_name} is:issue`
    - Collect: state, created date, closed date, author, labels, assignees, comments count
    - Add **5 second delay** between repository queries
-   - Save to individual JSON files: `/tmp/gh-aw/org-health/issues/{repo_name}.json`
+   - Save to individual JSON files: `/tmp/gh-aw/agent/org-health/issues/{repo_name}.json`
 
 2. **Alternative approach for large orgs**: Use organization-wide search:
    - Query: `org:github is:issue created:>=YYYY-MM-DD` for last 30 days
@@ -116,7 +128,7 @@ mkdir -p /tmp/gh-aw/cache-memory/org-health
 
 3. **Aggregate data**:
    ```bash
-   jq -s 'add' /tmp/gh-aw/org-health/issues/*.json > /tmp/gh-aw/org-health/all_issues.json
+   jq -s 'add' /tmp/gh-aw/agent/org-health/issues/*.json > /tmp/gh-aw/agent/org-health/all_issues.json
    ```
 
 ### Phase 3: Collect Pull Requests Data
@@ -129,7 +141,7 @@ mkdir -p /tmp/gh-aw/cache-memory/org-health
    - Use the `search_pull_requests` tool with query: `repo:github/{repo_name} is:pr`
    - Collect: state, created date, closed date, merged status, author, comments count
    - Add **5 second delay** between repository queries
-   - Save to individual JSON files: `/tmp/gh-aw/org-health/prs/{repo_name}.json`
+   - Save to individual JSON files: `/tmp/gh-aw/agent/org-health/prs/{repo_name}.json`
 
 2. **Alternative approach for large orgs**: Use organization-wide search:
    - Query: `org:github is:pr created:>=YYYY-MM-DD` for last 30 days
@@ -138,7 +150,7 @@ mkdir -p /tmp/gh-aw/cache-memory/org-health
 
 3. **Aggregate data**:
    ```bash
-   jq -s 'add' /tmp/gh-aw/org-health/prs/*.json > /tmp/gh-aw/org-health/all_prs.json
+   jq -s 'add' /tmp/gh-aw/agent/org-health/prs/*.json > /tmp/gh-aw/agent/org-health/all_prs.json
    ```
 
 ### Phase 4: Process and Analyze Data with Python
@@ -159,10 +171,10 @@ from datetime import datetime, timedelta
 from collections import Counter
 
 # Load data
-with open('/tmp/gh-aw/org-health/all_issues.json') as f:
+with open('/tmp/gh-aw/agent/org-health/all_issues.json') as f:
     issues_data = json.load(f)
 
-with open('/tmp/gh-aw/org-health/all_prs.json') as f:
+with open('/tmp/gh-aw/agent/org-health/all_prs.json') as f:
     prs_data = json.load(f)
 
 # Convert to DataFrames
@@ -493,8 +505,4 @@ A successful health report:
 
 Begin the organization health report analysis now. Follow the phases in order, add appropriate delays, and generate a comprehensive report for maintainers.
 
-**Important**: If no action is needed after completing your analysis, you **MUST** call the `noop` safe-output tool with a brief explanation. Failing to call any safe-output tool is the most common cause of safe-output workflow failures.
-
-```json
-{"noop": {"message": "No action needed: [brief explanation of what was analyzed and why]"}}
-```
+{{#runtime-import shared/noop-reminder.md}}

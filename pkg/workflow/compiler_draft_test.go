@@ -184,8 +184,8 @@ This is a test workflow for draft filtering.
 
 			if tt.shouldHaveIf {
 				// Check that the expected if condition is present (normalize for multiline comparison)
-				normalizedLockContent := NormalizeExpressionForComparison(lockContent)
-				normalizedExpectedIf := NormalizeExpressionForComparison(tt.expectedIf)
+				normalizedLockContent := strings.Join(strings.Fields(lockContent), " ")
+				normalizedExpectedIf := strings.Join(strings.Fields(tt.expectedIf), " ")
 				if !strings.Contains(normalizedLockContent, normalizedExpectedIf) {
 					t.Errorf("Expected lock file to contain '%s' but it didn't.\nExpected (normalized): %s\nActual (normalized): %s\nOriginal Content:\n%s",
 						tt.expectedIf, normalizedExpectedIf, normalizedLockContent, lockContent)
@@ -227,6 +227,18 @@ func TestCommentOutProcessedFieldsInOnSection(t *testing.T) {
             - go.sum
     workflow_dispatch:`,
 			description: "Should comment out draft but keep paths",
+		},
+		{
+			name: "pull_request with two-space indentation",
+			input: `on:
+  pull_request:
+    draft: false
+  workflow_dispatch:`,
+			expected: `on:
+  pull_request:
+    # draft: false # Draft filtering applied via job conditions
+  workflow_dispatch:`,
+			description: "Should comment out draft with two-space indentation style",
 		},
 		{
 			name: "pull_request with draft and types",
@@ -299,6 +311,220 @@ func TestCommentOutProcessedFieldsInOnSection(t *testing.T) {
         types:
             - opened`,
 			description: "Should leave unchanged when no draft field in pull_request",
+		},
+		{
+			name: "issues names after pull_request forks array",
+			input: `on:
+  pull_request:
+    forks:
+      - trusted/*
+  issues:
+    names:
+      - bug
+  workflow_dispatch:`,
+			expected: `on:
+  pull_request:
+    # forks: # Fork filtering applied via job conditions
+      # - trusted/* # Fork filtering applied via job conditions
+  issues:
+    # names: # Label filtering applied via job conditions
+      # - bug # Label filtering applied via job conditions
+  workflow_dispatch:`,
+			description: "Should reset forks array tracker when entering a new event section",
+		},
+		{
+			name: "issues names after workflow_run conclusion array",
+			input: `on:
+  workflow_run:
+    conclusion:
+      - failure
+  issues:
+    names:
+      - bug
+  workflow_dispatch:`,
+			expected: `on:
+  workflow_run:
+    # conclusion: # Conclusion filtering compiled into if condition
+      # - failure # Conclusion filtering compiled into if condition
+  issues:
+    # names: # Label filtering applied via job conditions
+      # - bug # Label filtering applied via job conditions
+  workflow_dispatch:`,
+			description: "Should reset workflow_run conclusion tracker when entering a new event section",
+		},
+		{
+			name: "workflow_run followed by bots keeps workflows and types uncommented",
+			input: `on:
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
+  bots:
+    - dependabot
+  workflow_dispatch:`,
+			expected: `on:
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
+  # bots: # Bots processed as bot check in pre-activation job
+    # - dependabot # Bots processed as bot check in pre-activation job
+  workflow_dispatch:`,
+			description: "Should not let bots array state leak into workflow_run fields",
+		},
+		{
+			name: "bots before workflow_run do not comment workflow_run list items",
+			input: `on:
+  bots:
+    - dependabot
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
+  workflow_dispatch:`,
+			expected: `on:
+  # bots: # Bots processed as bot check in pre-activation job
+    # - dependabot # Bots processed as bot check in pre-activation job
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
+  workflow_dispatch:`,
+			description: "Should reset bots array tracker before entering workflow_run section",
+		},
+		{
+			name: "bots before workflow_run with multi-line arrays do not comment workflow_run list items",
+			input: `on:
+  bots:
+    - dependabot
+  workflow_run:
+    workflows:
+      - CI
+    types:
+      - completed
+  workflow_dispatch:`,
+			expected: `on:
+  # bots: # Bots processed as bot check in pre-activation job
+    # - dependabot # Bots processed as bot check in pre-activation job
+  workflow_run:
+    workflows:
+      - CI
+    types:
+      - completed
+  workflow_dispatch:`,
+			description: "Should not comment out multi-line workflow_run.workflows/types items when bots precedes workflow_run",
+		},
+		{
+			name: "skip-if-check-failing before workflow_run does not corrupt workflow_run list items",
+			input: `on:
+  skip-if-check-failing:
+    - build
+  workflow_run:
+    workflows:
+      - CI
+    types:
+      - completed
+  workflow_dispatch:`,
+			expected: `on:
+  # skip-if-check-failing: # Skip-if-check-failing processed as check status gate in pre-activation job
+    # - build
+  workflow_run:
+    workflows:
+      - CI
+    types:
+      - completed
+  workflow_dispatch:`,
+			description: "Should reset inSkipIfCheckFailing before entering workflow_run to prevent list-item corruption",
+		},
+		{
+			name: "roles before workflow_run do not comment workflow_run list items",
+			input: `on:
+  roles:
+    - write
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
+  workflow_dispatch:`,
+			expected: `on:
+  # roles: # Roles processed as role check in pre-activation job
+    # - write # Roles processed as role check in pre-activation job
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
+  workflow_dispatch:`,
+			description: "Should reset roles array tracker before entering workflow_run section",
+		},
+		{
+			name: "roles all before workflow_run keeps workflow_run intact",
+			input: `on:
+  roles: all
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
+  workflow_dispatch:`,
+			expected: `on:
+  # roles: all # Roles processed as role check in pre-activation job
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
+  workflow_dispatch:`,
+			description: "Should handle inline roles value without affecting workflow_run fields",
+		},
+		{
+			name: "top-level on needs array",
+			input: `on:
+  needs:
+    - study_repo
+  schedule:
+    - cron: "23 * * * *"
+  workflow_dispatch:`,
+			expected: `on:
+  # needs: # Needs processed as dependency in pre-activation job
+    # - study_repo # Needs processed as dependency in pre-activation job
+  schedule:
+    - cron: "23 * * * *"
+  workflow_dispatch:`,
+			description: "Should comment out needs in on section after compiler processing",
+		},
+		{
+			name: "top-level on needs array with compact list indentation",
+			input: `on:
+  needs:
+  - study_repo
+  schedule:
+  - cron: "23 * * * *"
+  workflow_dispatch:`,
+			expected: `on:
+  # needs: # Needs processed as dependency in pre-activation job
+  # - study_repo # Needs processed as dependency in pre-activation job
+  schedule:
+  - cron: "23 * * * *"
+  workflow_dispatch:`,
+			description: "Should comment out needs list items when emitted with compact indentation",
+		},
+		{
+			name: "top-level on needs inline array",
+			input: `on:
+  needs: [study_repo, setup]
+  schedule:
+    - cron: "23 * * * *"
+  workflow_dispatch:`,
+			expected: `on:
+  # needs: [study_repo, setup] # Needs processed as dependency in pre-activation job
+  schedule:
+    - cron: "23 * * * *"
+  workflow_dispatch:`,
+			description: "Should comment out needs when emitted as an inline YAML array",
+		},
+		{
+			name: "issues with two-space indentation names",
+			input: `on:
+  issues:
+    names:
+      - bug
+  workflow_dispatch:`,
+			expected: `on:
+  issues:
+    # names: # Label filtering applied via job conditions
+      # - bug # Label filtering applied via job conditions
+  workflow_dispatch:`,
+			description: "Should comment out names in issues section with two-space indentation style",
 		},
 	}
 

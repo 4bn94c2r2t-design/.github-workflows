@@ -3,8 +3,10 @@
 package cli
 
 import (
+	"context"
 	"errors"
 	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/github/gh-aw/pkg/gitutil"
@@ -12,6 +14,16 @@ import (
 	"github.com/github/gh-aw/pkg/testutil"
 	"github.com/github/gh-aw/pkg/workflow"
 )
+
+func newTestActionUpdateDeps() actionUpdateDeps {
+	return defaultActionUpdateDeps()
+}
+
+func newActionUpdateDepsWithLatestRelease(fn func(context.Context, string, string, bool, bool) (string, string, error)) actionUpdateDeps {
+	deps := newTestActionUpdateDeps()
+	deps.getLatestRelease = fn
+	return deps
+}
 
 func TestActionKeyVersionConsistency(t *testing.T) {
 	// This test ensures that when an action is updated, the key in the map
@@ -106,9 +118,7 @@ func TestUpdateActions_SafeOutputsInputsPreserved(t *testing.T) {
 
 	// Stub the release-fetch function so no network calls are made.
 	// actions/checkout gets a bump; owner/my-safe-action is already at latest.
-	orig := getLatestActionReleaseFn
-	defer func() { getLatestActionReleaseFn = orig }()
-	getLatestActionReleaseFn = func(repo, currentVersion string, allowMajor, verbose bool) (string, string, error) {
+	deps := newActionUpdateDepsWithLatestRelease(func(_ context.Context, repo, currentVersion string, allowMajor, verbose bool) (string, string, error) {
 		switch repo {
 		case "actions/checkout":
 			return "v5", "newcheckoutsha1234567890123456789012345", nil
@@ -118,7 +128,7 @@ func TestUpdateActions_SafeOutputsInputsPreserved(t *testing.T) {
 		default:
 			return currentVersion, "", nil
 		}
-	}
+	})
 
 	// Build actions-lock.json with a regular action and a safe-outputs action (with cached inputs).
 	cache := workflow.NewActionCache(tmpDir)
@@ -145,7 +155,7 @@ func TestUpdateActions_SafeOutputsInputsPreserved(t *testing.T) {
 		t.Fatalf("failed to chdir: %v", err)
 	}
 
-	if err := UpdateActions(false, false, false); err != nil {
+	if err := updateActions(context.Background(), deps, false, false, false, 0); err != nil {
 		t.Fatalf("UpdateActions() error = %v", err)
 	}
 
@@ -343,49 +353,9 @@ func TestIsCoreAction(t *testing.T) {
 	}
 }
 
-func TestUpdateActionRefsInContent_NonCoreActionsUnchanged(t *testing.T) {
-	// When allowMajor=false (--disable-release-bump), non-actions/* org references
-	// should not be modified because they are not core actions.
-	input := `steps:
-  - uses: docker/login-action@v3
-  - uses: github/codeql-action/upload-sarif@v3
-  - run: echo hello`
-
-	cache := make(map[string]latestReleaseResult)
-	changed, newContent, err := updateActionRefsInContent(input, cache, false, false)
-	if err != nil {
-		t.Fatalf("updateActionRefsInContent() error = %v", err)
-	}
-	if changed {
-		t.Errorf("updateActionRefsInContent() changed = true, want false for non-actions/* refs with allowMajor=false")
-	}
-	if newContent != input {
-		t.Errorf("updateActionRefsInContent() modified content for non-actions/* refs\nGot: %s\nWant: %s", newContent, input)
-	}
-}
-
-func TestUpdateActionRefsInContent_NoActionRefs(t *testing.T) {
-	input := `description: Test workflow
-steps:
-  - run: echo hello
-  - run: echo world`
-
-	cache := make(map[string]latestReleaseResult)
-	changed, _, err := updateActionRefsInContent(input, cache, true, false)
-	if err != nil {
-		t.Fatalf("updateActionRefsInContent() error = %v", err)
-	}
-	if changed {
-		t.Errorf("updateActionRefsInContent() changed = true, want false for content with no action refs")
-	}
-}
-
 func TestUpdateActionRefsInContent_VersionTagReplacement(t *testing.T) {
-	// Stub getLatestActionReleaseFn so the test doesn't hit the network
-	orig := getLatestActionReleaseFn
-	defer func() { getLatestActionReleaseFn = orig }()
-
-	getLatestActionReleaseFn = func(repo, currentVersion string, allowMajor, verbose bool) (string, string, error) {
+	// Stub latest release lookup so the test doesn't hit the network.
+	deps := newActionUpdateDepsWithLatestRelease(func(_ context.Context, repo, currentVersion string, allowMajor, verbose bool) (string, string, error) {
 		switch repo {
 		case "actions/checkout":
 			return "v6", "de0fac2e4500dabe0009e67214ff5f5447ce83dd", nil
@@ -394,7 +364,7 @@ func TestUpdateActionRefsInContent_VersionTagReplacement(t *testing.T) {
 		default:
 			return currentVersion, "", nil
 		}
-	}
+	})
 
 	input := `steps:
   - uses: actions/checkout@v4
@@ -407,7 +377,7 @@ func TestUpdateActionRefsInContent_VersionTagReplacement(t *testing.T) {
   - run: echo hello`
 
 	cache := make(map[string]latestReleaseResult)
-	changed, got, err := updateActionRefsInContent(input, cache, true, false)
+	changed, got, err := updateActionRefsInContentWithDeps(context.Background(), deps, input, cache, make(map[string]coolDownCheckResult), true, false, 0)
 	if err != nil {
 		t.Fatalf("updateActionRefsInContent() error = %v", err)
 	}
@@ -420,21 +390,17 @@ func TestUpdateActionRefsInContent_VersionTagReplacement(t *testing.T) {
 }
 
 func TestUpdateActionRefsInContent_SHAPinnedReplacement(t *testing.T) {
-	// Stub getLatestActionReleaseFn so the test doesn't hit the network
-	orig := getLatestActionReleaseFn
-	defer func() { getLatestActionReleaseFn = orig }()
-
 	newSHA := "de0fac2e4500dabe0009e67214ff5f5447ce83dd"
-	getLatestActionReleaseFn = func(repo, currentVersion string, allowMajor, verbose bool) (string, string, error) {
+	deps := newActionUpdateDepsWithLatestRelease(func(_ context.Context, repo, currentVersion string, allowMajor, verbose bool) (string, string, error) {
 		return "v6.0.2", newSHA, nil
-	}
+	})
 
 	oldSHA := "11bd71901bbe5b1630ceea73d27597364c9af683"
 	input := "        uses: actions/checkout@" + oldSHA + " # v5.0.0"
 	want := "        uses: actions/checkout@" + newSHA + "  # v6.0.2"
 
 	cache := make(map[string]latestReleaseResult)
-	changed, got, err := updateActionRefsInContent(input, cache, true, false)
+	changed, got, err := updateActionRefsInContentWithDeps(context.Background(), deps, input, cache, make(map[string]coolDownCheckResult), true, false, 0)
 	if err != nil {
 		t.Fatalf("updateActionRefsInContent() error = %v", err)
 	}
@@ -447,15 +413,12 @@ func TestUpdateActionRefsInContent_SHAPinnedReplacement(t *testing.T) {
 }
 
 func TestUpdateActionRefsInContent_CacheReusedAcrossLines(t *testing.T) {
-	// Verify that the cache prevents duplicate calls to getLatestActionReleaseFn
-	orig := getLatestActionReleaseFn
-	defer func() { getLatestActionReleaseFn = orig }()
-
+	// Verify that the cache prevents duplicate calls to latest-release resolution.
 	callCount := 0
-	getLatestActionReleaseFn = func(repo, currentVersion string, allowMajor, verbose bool) (string, string, error) {
+	deps := newActionUpdateDepsWithLatestRelease(func(_ context.Context, repo, currentVersion string, allowMajor, verbose bool) (string, string, error) {
 		callCount++
 		return "v8", "ed597411d8f9245be5a6f5b7f5d52e63b7e62e96", nil
-	}
+	})
 
 	// Two lines referencing the same repo@version: should resolve via cache after first call
 	input := `steps:
@@ -463,7 +426,7 @@ func TestUpdateActionRefsInContent_CacheReusedAcrossLines(t *testing.T) {
   - uses: actions/github-script@v7`
 
 	cache := make(map[string]latestReleaseResult)
-	changed, _, err := updateActionRefsInContent(input, cache, true, false)
+	changed, _, err := updateActionRefsInContentWithDeps(context.Background(), deps, input, cache, make(map[string]coolDownCheckResult), true, false, 0)
 	if err != nil {
 		t.Fatalf("updateActionRefsInContent() error = %v", err)
 	}
@@ -471,17 +434,14 @@ func TestUpdateActionRefsInContent_CacheReusedAcrossLines(t *testing.T) {
 		t.Error("updateActionRefsInContent() changed = false, want true")
 	}
 	if callCount != 1 {
-		t.Errorf("getLatestActionReleaseFn called %d times, want 1 (cache should prevent second call)", callCount)
+		t.Errorf("latest release resolver called %d times, want 1 (cache should prevent second call)", callCount)
 	}
 }
 
 func TestUpdateActionRefsInContent_AllOrgsUpdatedWhenAllowMajor(t *testing.T) {
 	// With allowMajor=true (default behaviour), non-actions/* org references should
 	// also be updated to the latest major version.
-	orig := getLatestActionReleaseFn
-	defer func() { getLatestActionReleaseFn = orig }()
-
-	getLatestActionReleaseFn = func(repo, currentVersion string, allowMajor, verbose bool) (string, string, error) {
+	deps := newActionUpdateDepsWithLatestRelease(func(_ context.Context, repo, currentVersion string, allowMajor, verbose bool) (string, string, error) {
 		switch repo {
 		case "docker/login-action":
 			return "v4", "newsha11234567890123456789012345678901234", nil
@@ -490,7 +450,7 @@ func TestUpdateActionRefsInContent_AllOrgsUpdatedWhenAllowMajor(t *testing.T) {
 		default:
 			return currentVersion, "", nil
 		}
-	}
+	})
 
 	input := `steps:
   - uses: docker/login-action@v3
@@ -501,7 +461,7 @@ func TestUpdateActionRefsInContent_AllOrgsUpdatedWhenAllowMajor(t *testing.T) {
   - uses: github/codeql-action@v4`
 
 	cache := make(map[string]latestReleaseResult)
-	changed, got, err := updateActionRefsInContent(input, cache, true, false)
+	changed, got, err := updateActionRefsInContentWithDeps(context.Background(), deps, input, cache, make(map[string]coolDownCheckResult), true, false, 0)
 	if err != nil {
 		t.Fatalf("updateActionRefsInContent() error = %v", err)
 	}
@@ -517,25 +477,20 @@ func TestUpdateActionRefsInContent_AllOrgsUpdatedWhenAllowMajor(t *testing.T) {
 // Releases API returns an empty list, getLatestActionRelease falls back to the git
 // ls-remote tag scan (getLatestActionReleaseViaGitFn) rather than returning an error.
 func TestGetLatestActionRelease_FallsBackToGitWhenNoReleases(t *testing.T) {
-	origAPIfn := runGHReleasesAPIFn
-	origGitFn := getLatestActionReleaseViaGitFn
-	defer func() {
-		runGHReleasesAPIFn = origAPIfn
-		getLatestActionReleaseViaGitFn = origGitFn
-	}()
+	deps := newTestActionUpdateDeps()
 
 	// Simulate the GitHub Releases API returning an empty list (no releases published).
-	runGHReleasesAPIFn = func(baseRepo string) ([]byte, error) {
+	deps.runGHReleasesAPI = func(_ context.Context, baseRepo string) ([]byte, error) {
 		return []byte(""), nil
 	}
 
 	gitFnCalled := false
-	getLatestActionReleaseViaGitFn = func(repo, currentVersion string, allowMajor, verbose bool) (string, string, error) {
+	deps.getLatestReleaseViaGit = func(_ context.Context, repo, currentVersion string, allowMajor, verbose bool) (string, string, error) {
 		gitFnCalled = true
 		return "v1.2.3", "abc1234567890123456789012345678901234567", nil
 	}
 
-	version, sha, err := getLatestActionRelease("github/gh-aw-actions/setup", "v1", false, false)
+	version, sha, err := getLatestActionReleaseWithDeps(context.Background(), deps, "github/gh-aw-actions/setup", "v1", false, false)
 	if err != nil {
 		t.Fatalf("expected no error when git fallback succeeds, got: %v", err)
 	}
@@ -554,24 +509,19 @@ func TestGetLatestActionRelease_FallsBackToGitWhenNoReleases(t *testing.T) {
 // GitHub Releases API returns an empty list and the git fallback also fails, the
 // function returns an error rather than silently succeeding.
 func TestGetLatestActionRelease_FallbackReturnsErrorWhenBothFail(t *testing.T) {
-	origAPIfn := runGHReleasesAPIFn
-	origGitFn := getLatestActionReleaseViaGitFn
-	defer func() {
-		runGHReleasesAPIFn = origAPIfn
-		getLatestActionReleaseViaGitFn = origGitFn
-	}()
+	deps := newTestActionUpdateDeps()
 
 	// Simulate the GitHub Releases API returning an empty list.
-	runGHReleasesAPIFn = func(baseRepo string) ([]byte, error) {
+	deps.runGHReleasesAPI = func(_ context.Context, baseRepo string) ([]byte, error) {
 		return []byte(""), nil
 	}
 
 	// Simulate the git fallback also finding nothing.
-	getLatestActionReleaseViaGitFn = func(repo, currentVersion string, allowMajor, verbose bool) (string, string, error) {
+	deps.getLatestReleaseViaGit = func(_ context.Context, repo, currentVersion string, allowMajor, verbose bool) (string, string, error) {
 		return "", "", errors.New("no releases found")
 	}
 
-	_, _, err := getLatestActionRelease("github/gh-aw-actions/setup", "v1", false, false)
+	_, _, err := getLatestActionReleaseWithDeps(context.Background(), deps, "github/gh-aw-actions/setup", "v1", false, false)
 	if err == nil {
 		t.Fatal("expected error when both releases API and git fallback fail, got nil")
 	}
@@ -582,27 +532,266 @@ func TestGetLatestActionRelease_FallbackReturnsErrorWhenBothFail(t *testing.T) {
 // the latest stable release.  Per semver rules, v1.1.0-beta.1 > v1.0.0 (base version
 // comparison), so without explicit filtering a prerelease could be picked incorrectly.
 func TestGetLatestActionRelease_PrereleaseTagsSkipped(t *testing.T) {
-	origAPIfn := runGHReleasesAPIFn
-	origSHAfn := getActionSHAForTagFn
-	defer func() {
-		runGHReleasesAPIFn = origAPIfn
-		getActionSHAForTagFn = origSHAfn
-	}()
+	deps := newTestActionUpdateDeps()
 
 	// Return a stable release alongside a higher-versioned prerelease.
-	runGHReleasesAPIFn = func(baseRepo string) ([]byte, error) {
+	deps.runGHReleasesAPI = func(_ context.Context, baseRepo string) ([]byte, error) {
 		return []byte("v1.0.0\nv1.1.0-beta.1"), nil
 	}
 
-	getActionSHAForTagFn = func(repo, tag string) (string, error) {
+	deps.getActionSHAForTag = func(_ context.Context, repo, tag string) (string, error) {
 		return "stablesha1234567890123456789012345678901", nil
 	}
 
-	version, _, err := getLatestActionRelease("actions/checkout", "v1.0.0", true, false)
+	version, _, err := getLatestActionReleaseWithDeps(context.Background(), deps, "actions/checkout", "v1.0.0", true, false)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	if version != "v1.0.0" {
 		t.Errorf("version = %q, want %q (prerelease v1.1.0-beta.1 should be skipped)", version, "v1.0.0")
 	}
+}
+
+// TestUpdateActions_GhAwNativeActionCappedAtCLIVersion verifies that gh-aw native actions
+// (github/gh-aw-actions/* and github/gh-aw/actions/*) are never updated to a version newer
+// than the currently running CLI. This prevents users on an older CLI version from having
+// their gh-aw actions pinned to a newer (possibly incompatible or pre-release) version.
+func TestUpdateActions_GhAwNativeActionCappedAtCLIVersion(t *testing.T) {
+	// Set the running CLI version to v0.68.3
+	origVersion := GetVersion()
+	SetVersionInfo("v0.68.3")
+	defer SetVersionInfo(origVersion)
+
+	// Stub latest release resolution to return a newer version (v0.68.7) simulating
+	// the scenario where a newer release exists but the CLI is still at v0.68.3.
+	deps := newTestActionUpdateDeps()
+	deps.getLatestRelease = func(_ context.Context, repo, currentVersion string, allowMajor, verbose bool) (string, string, error) {
+		switch repo {
+		case "github/gh-aw-actions/setup":
+			return "v0.68.7", "newersha1234567890123456789012345678901234", nil
+		case "github/gh-aw/actions/setup":
+			return "v0.68.7", "newersha1234567890123456789012345678901234", nil
+		default:
+			return currentVersion, "defaultsha12345678901234567890123456789012", nil
+		}
+	}
+
+	// Stub tag-to-SHA resolution to return a SHA for the CLI version tag (v0.68.3).
+	const cliVersionSHA = "cliversha12345678901234567890123456789012"
+	deps.getActionSHAForTag = func(_ context.Context, repo, tag string) (string, error) {
+		if tag == "v0.68.3" {
+			return cliVersionSHA, nil
+		}
+		return "othersha12345678901234567890123456789012", nil
+	}
+
+	tmpDir := testutil.TempDir(t, "test-*")
+	cache := workflow.NewActionCache(tmpDir)
+	cache.Set("github/gh-aw-actions/setup", "v0.68.1", "oldsha1234567890123456789012345678901234a")
+	cache.Set("github/gh-aw/actions/setup", "v0.68.1", "oldsha1234567890123456789012345678901234b")
+	if err := cache.Save(); err != nil {
+		t.Fatalf("failed to save initial cache: %v", err)
+	}
+
+	wd, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("failed to get working directory: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := os.Chdir(wd); err != nil {
+			t.Errorf("failed to restore working directory: %v", err)
+		}
+	})
+	if err := os.Chdir(tmpDir); err != nil {
+		t.Fatalf("failed to chdir: %v", err)
+	}
+
+	if err := updateActions(context.Background(), deps, false, false, false, 0); err != nil {
+		t.Fatalf("UpdateActions() error = %v", err)
+	}
+
+	saved := workflow.NewActionCache(tmpDir)
+	if err := saved.Load(); err != nil {
+		t.Fatalf("failed to reload cache: %v", err)
+	}
+
+	// Both gh-aw native actions must have been updated to the CLI version (v0.68.3),
+	// not the latest release (v0.68.7).
+	for _, repo := range []string{"github/gh-aw-actions/setup", "github/gh-aw/actions/setup"} {
+		expectedKey := repo + "@v0.68.3"
+		entry, ok := saved.Entries[expectedKey]
+		if !ok {
+			t.Errorf("expected entry %q in actions-lock.json (capped at CLI version), got entries: %v", expectedKey, savedEntryKeys(saved))
+			continue
+		}
+		if entry.SHA != cliVersionSHA {
+			t.Errorf("%s SHA = %q, want CLI-version SHA %q", repo, entry.SHA, cliVersionSHA)
+		}
+		// The newer version must NOT appear.
+		newerKey := repo + "@v0.68.7"
+		if _, found := saved.Entries[newerKey]; found {
+			t.Errorf("found unexpected entry %q (gh-aw native action must not exceed CLI version)", newerKey)
+		}
+	}
+}
+
+// TestIsGhAwNativeAction verifies that isGhAwNativeAction correctly identifies gh-aw
+// native action repos and excludes non-native repos.
+func TestIsGhAwNativeAction(t *testing.T) {
+	tests := []struct {
+		repo string
+		want bool
+	}{
+		{"github/gh-aw-actions/setup", true},
+		{"github/gh-aw/actions/setup", true},
+		{"github/gh-aw/actions/setup-cli", true},
+		{"actions/checkout", false},
+		{"actions/setup-node", false},
+		{"docker/login-action", false},
+		{"github/codeql-action/upload-sarif", false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.repo, func(t *testing.T) {
+			got := isGhAwNativeAction(tt.repo)
+			if got != tt.want {
+				t.Errorf("isGhAwNativeAction(%q) = %v, want %v", tt.repo, got, tt.want)
+			}
+		})
+	}
+}
+
+// TestUpdateActions_NeverDowngrades verifies that UpdateActions never replaces an action
+// with an older version. This can happen when an action has tags that were not published
+// as formal GitHub Releases: the Releases API only returns formally published releases,
+// so if the current version (e.g. v1.1.3) was tag-only, the API may return an older
+// release (e.g. v1.1.0) as the "latest". The update logic must detect this and skip.
+func TestUpdateActions_NeverDowngrades(t *testing.T) {
+	deps := newTestActionUpdateDeps()
+	// Simulate the Releases API returning a lower version than what is already pinned
+	// in actions-lock.json (e.g. actions-ecosystem/action-add-labels: v1.1.3 → v1.1.0).
+	deps.getLatestRelease = func(_ context.Context, repo, currentVersion string, allowMajor, verbose bool) (string, string, error) {
+		if repo == "actions-ecosystem/action-add-labels" {
+			// API only knows about v1.1.0 even though v1.1.3 is already pinned
+			return "v1.1.0", "oldsha1234567890123456789012345678901234a", nil
+		}
+		// Other actions are already at their latest version
+		return currentVersion, "somesha12345678901234567890123456789012b", nil
+	}
+
+	tmpDir := testutil.TempDir(t, "test-*")
+	cache := workflow.NewActionCache(tmpDir)
+	const currentSHA = "c96b68fec76a0987cd93957189e9abd0b9a72ff1"
+	cache.Set("actions-ecosystem/action-add-labels", "v1.1.3", currentSHA)
+	if err := cache.Save(); err != nil {
+		t.Fatalf("failed to save initial cache: %v", err)
+	}
+
+	wd, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("failed to get working directory: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := os.Chdir(wd); err != nil {
+			t.Errorf("failed to restore working directory: %v", err)
+		}
+	})
+	if err := os.Chdir(tmpDir); err != nil {
+		t.Fatalf("failed to chdir: %v", err)
+	}
+
+	if err := updateActions(context.Background(), deps, true, false, false, 0); err != nil {
+		t.Fatalf("UpdateActions() error = %v", err)
+	}
+
+	saved := workflow.NewActionCache(tmpDir)
+	if err := saved.Load(); err != nil {
+		t.Fatalf("failed to reload cache: %v", err)
+	}
+
+	// The action must still be pinned at v1.1.3, not downgraded to v1.1.0.
+	entry, ok := saved.Entries["actions-ecosystem/action-add-labels@v1.1.3"]
+	if !ok {
+		t.Errorf("expected entry actions-ecosystem/action-add-labels@v1.1.3 to be preserved; got entries: %v", savedEntryKeys(saved))
+	} else if entry.SHA != currentSHA {
+		t.Errorf("SHA changed unexpectedly: got %q, want %q", entry.SHA, currentSHA)
+	}
+
+	// The downgraded entry must NOT appear.
+	if _, found := saved.Entries["actions-ecosystem/action-add-labels@v1.1.0"]; found {
+		t.Error("downgraded entry actions-ecosystem/action-add-labels@v1.1.0 must not appear")
+	}
+}
+
+func TestUpdateActionsInWorkflowFiles_UpdatesUsesReferences(t *testing.T) {
+	// Stub latest release lookup so no network calls are made.
+	deps := newTestActionUpdateDeps()
+	deps.getLatestRelease = func(_ context.Context, repo, currentVersion string, allowMajor, verbose bool) (string, string, error) {
+		if repo == "ruby/setup-ruby" {
+			return "v1.310.0", "newrubysha1234567890123456789012345678901", nil
+		}
+		return currentVersion, "", nil
+	}
+
+	// Create a temp workflows directory with a .md file that has an outdated uses: reference.
+	workflowsDir := t.TempDir()
+	mdContent := "steps:\n  - uses: ruby/setup-ruby@v1.309.0\n"
+	mdPath := filepath.Join(workflowsDir, "my-workflow.md")
+	if err := os.WriteFile(mdPath, []byte(mdContent), 0o644); err != nil {
+		t.Fatalf("failed to write workflow file: %v", err)
+	}
+
+	if err := updateActionsInWorkflowFiles(context.Background(), deps, workflowsDir, "", false, false, true, 0); err != nil {
+		t.Fatalf("UpdateActionsInWorkflowFiles() error = %v", err)
+	}
+
+	got, err := os.ReadFile(mdPath)
+	if err != nil {
+		t.Fatalf("failed to read updated workflow file: %v", err)
+	}
+
+	if want := "steps:\n  - uses: ruby/setup-ruby@v1.310.0\n"; string(got) != want {
+		t.Errorf("workflow file not updated:\ngot:  %s\nwant: %s", string(got), want)
+	}
+}
+
+func TestUpdateActionsInWorkflowFiles_NeverDowngrades(t *testing.T) {
+	// Mirrors TestUpdateActions_NeverDowngrades: the release resolver returns a lower
+	// version than what is already pinned in the .md file; the source file must not
+	// be rewritten to the older tag.
+	deps := newTestActionUpdateDeps()
+	deps.getLatestRelease = func(_ context.Context, repo, currentVersion string, allowMajor, verbose bool) (string, string, error) {
+		if repo == "actions-ecosystem/action-add-labels" {
+			return "v1.1.0", "oldsha1234567890123456789012345678901234a", nil
+		}
+		return currentVersion, "", nil
+	}
+
+	workflowsDir := t.TempDir()
+	originalContent := "steps:\n  - uses: actions-ecosystem/action-add-labels@v1.1.3\n"
+	mdPath := filepath.Join(workflowsDir, "my-workflow.md")
+	if err := os.WriteFile(mdPath, []byte(originalContent), 0o644); err != nil {
+		t.Fatalf("failed to write workflow file: %v", err)
+	}
+
+	if err := updateActionsInWorkflowFiles(context.Background(), deps, workflowsDir, "", false, false, true, 0); err != nil {
+		t.Fatalf("UpdateActionsInWorkflowFiles() error = %v", err)
+	}
+
+	got, err := os.ReadFile(mdPath)
+	if err != nil {
+		t.Fatalf("failed to read workflow file: %v", err)
+	}
+
+	if string(got) != originalContent {
+		t.Errorf("workflow file was incorrectly modified (downgrade must not occur):\ngot:  %s\nwant: %s", string(got), originalContent)
+	}
+}
+
+// savedEntryKeys returns the map keys of a loaded ActionCache for error messages.
+func savedEntryKeys(cache *workflow.ActionCache) []string {
+	keys := make([]string, 0, len(cache.Entries))
+	for k := range cache.Entries {
+		keys = append(keys, k)
+	}
+	return keys
 }

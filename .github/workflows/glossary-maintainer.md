@@ -1,4 +1,6 @@
 ---
+private: true
+emoji: "📝"
 name: Glossary Maintainer
 description: Maintains and updates the documentation glossary based on codebase changes
 on:
@@ -9,7 +11,6 @@ on:
 
 permissions:
   contents: read
-  issues: read
   pull-requests: read
   actions: read
 
@@ -21,24 +22,14 @@ network:
   allowed:
     - defaults
     - github
-    - nodejs.org
+    - node
 
 imports:
   - ../skills/documentation/SKILL.md
   - ../agents/technical-doc-writer.agent.md
   - shared/mcp/serena-go.md
-  - uses: shared/qmd.md
-    with:
-      runs-on: aw-gpu-runner-T4
-      gpu: true
-      checkouts:
-        - name: gh-aw
-          pattern: "**/*.{md,mdx}"
-          ignore:
-            - ".git/**"
-            - "node_modules/**"
-          context: "gh-aw project documentation, agent definitions, and workflow authoring instructions"
 
+  - shared/otlp.md
 safe-outputs:
   create-pull-request:
     expires: 2d
@@ -47,16 +38,53 @@ safe-outputs:
     draft: false
 
 tools:
+  cli-proxy: true
   cache-memory: true
   repo-memory:
     wiki: true
     description: "Project glossary and terminology reference"
   github:
-    toolsets: [default]
+    mode: gh-proxy
+    toolsets: [repos, pull_requests]  # scoped to avoid search_repositories (in default); repos covers commits/files, pull_requests covers PRs
   edit:
   bash: true
 
 timeout-minutes: 20
+
+checkout:
+  fetch-depth: 0  # full history required so git log --since works across all commits
+
+steps:
+  - name: Fetch recent changes
+    run: |
+      set -euo pipefail
+      mkdir -p /tmp/gh-aw/agent
+
+      # Determine scan scope: Monday = full weekly scan, other weekdays = daily
+      DAY=$(date +%u)
+      if [ "$DAY" -eq 1 ]; then
+        SINCE="7 days ago"
+        SCOPE="weekly"
+      else
+        SINCE="24 hours ago"
+        SCOPE="daily"
+      fi
+
+      echo "Scan scope: $SCOPE (since: $SINCE)"
+
+      # Fetch recent commits (all files) — includes file names for context
+      git log --since="$SINCE" --oneline --name-only \
+        > /tmp/gh-aw/agent/recent-commits.txt
+
+      # Fetch commits that touched docs
+      git log --since="$SINCE" --name-only \
+        --format="%H %s" -- 'docs/**/*.md' 'docs/**/*.mdx' \
+        > /tmp/gh-aw/agent/doc-changes.txt
+
+      echo "Recent commits: $(wc -l < /tmp/gh-aw/agent/recent-commits.txt)"
+      echo "Doc file changes: $(wc -l < /tmp/gh-aw/agent/doc-changes.txt)"
+      echo "$SCOPE" > /tmp/gh-aw/agent/scan-scope.txt
+
 
 ---
 
@@ -74,9 +102,9 @@ Keep the glossary up-to-date by:
 
 ## Available Tools
 
-### `search` (QMD — use this first)
+### `search`
 
-Use the `search` tool to find relevant documentation with natural language queries — it queries a local vector database of project docs, agent definitions, and workflow files.
+Use the `search` tool to find relevant documentation with natural language queries — it queries the repository's documentation files using text search.
 
 **Always use `search` first** when you need to find, verify, or search documentation:
 - Before writing new glossary entries — check whether documentation already exists for the term
@@ -84,10 +112,7 @@ Use the `search` tool to find relevant documentation with natural language queri
 - When identifying relevant files — use it to narrow down which pages cover a feature or concept
 - When understanding a term — query to find authoritative documentation describing it
 
-Example queries:
-- `search("safe-outputs create-pull-request options")`
-- `search("engine configuration copilot")`
-- `search("qmd documentation search tool")`
+Example: `search("safe-outputs create-pull-request options")`
 
 Always read the returned file paths to get full content — `search` returns paths, not content.
 
@@ -105,21 +130,23 @@ Use Serena to:
 
 ## Task Steps
 
+**Turn limit**: If you have completed more than 55 turns without successfully calling `create-pull-request` or `noop`, stop immediately. Call `noop` with a brief status note describing how far you got. Do not continue processing.
+
 ### 1. Determine Scan Scope
 
-Check what day it is:
-- **Monday**: Full scan (review changes from last 7 days)
-- **Other weekdays**: Incremental scan (review changes from last 24 hours)
-
-Use bash commands to check recent activity:
+The pre-step has already determined the scan scope. Read all context files in one step (the glossary is read here early for efficiency, so Step 4 can work with already-loaded content):
 
 ```bash
-# For incremental (daily) scan
-git log --since='24 hours ago' --oneline
-
-# For full (weekly) scan on Monday
-git log --since='7 days ago' --oneline
+cat /tmp/gh-aw/agent/scan-scope.txt \
+    /tmp/gh-aw/agent/recent-commits.txt \
+    /tmp/gh-aw/agent/doc-changes.txt \
+    docs/src/content/docs/reference/glossary.md
 ```
+
+- **`weekly`** (Monday): Full scan — review changes from the last 7 days
+- **`daily`** (other weekdays): Incremental scan — review changes from the last 24 hours
+
+Do not run additional `git log` commands to re-fetch this data; the files above are already populated.
 
 ### 2. Load Cache Memory
 
@@ -134,38 +161,18 @@ Check your cache to avoid duplicate work:
 
 ### 3. Scan Recent Changes
 
-Based on the scope (daily or weekly):
+Use the `discover-terms` sub-agent to identify new technical terms from the pre-fetched files. Invoke it by name and pass these file paths as context:
+- `/tmp/gh-aw/agent/scan-scope.txt`
+- `/tmp/gh-aw/agent/recent-commits.txt`
+- `/tmp/gh-aw/agent/doc-changes.txt`
 
-**Use QMD search first** — for each changed area or feature name, run `search` to discover whether existing documentation already covers it before deciding if a new glossary term is needed:
-- e.g., `search("cache-memory workflow persistence")` to check for existing docs before adding a term
-- e.g., `search("MCP server configuration tools")` to find all documentation on a concept
-
-**Use GitHub tools to:**
-- List recent commits using `list_commits` for the appropriate timeframe
-- Get detailed commit information using `get_commit` for commits that might introduce new terminology
-- Search for merged pull requests using `search_pull_requests`
-
-**Look for new terminology in `docs/**/*.{md,mdx}` (and nowhere else)**
-- New configuration fields in frontmatter (YAML keys)
-- New CLI commands or flags
-- New tool names or MCP servers
-- New concepts or features
-- Technical acronyms (MCP, CLI, YAML, etc.)
-- Specialized terminology (safe-outputs, frontmatter, engine, etc.)
+The sub-agent returns a JSON array of candidate terms with context and source references. Collect this list for use in Steps 4–7.
 
 ### 4. Review Current Glossary
 
-Read the current glossary:
+The current glossary was already read in Step 1 along with the scope files.
 
-```bash
-cat docs/src/content/docs/reference/glossary.md
-```
-
-**For each candidate term, use `search` to find documentation that describes it** — this provides authoritative context for writing accurate definitions and reveals whether any documentation page already explains the term:
-- e.g., `search("safe-outputs create-pull-request")` to find pages describing that feature
-- e.g., `search("engine configuration copilot")` to find all documentation on engines
-- e.g., `search("qmd documentation search tool")` to find documentation on the search tool itself
-- Read the returned file paths for full context before writing definitions
+**For each candidate term, use `search` as described in Available Tools above** to find documentation that describes it — this provides authoritative context for writing accurate definitions. Read the returned file paths for full context before writing definitions.
 
 **Check for:**
 - Terms that are missing from the glossary
@@ -262,46 +269,9 @@ This prevents duplicate work and helps track progress.
 
 ### 9. Create Pull Request
 
-If you made any changes to the glossary:
-
-1. **Use safe-outputs create-pull-request** to create a PR
-2. **Include in the PR description**:
-   - Whether this was an incremental (daily) or full (weekly) scan
-   - List of terms added
-   - List of terms updated
-   - Summary of recent changes that triggered the updates
-   - Links to relevant commits or PRs
-
-**PR Title Format**: 
-- Daily: `[docs] Update glossary - daily scan`
-- Weekly: `[docs] Update glossary - weekly full scan`
-
-**PR Description Template**:
-```markdown
-## Glossary Updates - [Date]
-
-### Scan Type
-- [ ] Incremental (daily - last 24 hours)
-- [ ] Full scan (weekly - last 7 days)
-
-### Terms Added
-- **Term Name**: Brief explanation of why it was added
-
-### Terms Updated
-- **Term Name**: What changed and why
-
-### Changes Analyzed
-- Reviewed X commits from [timeframe]
-- Analyzed Y merged PRs
-- Processed Z new features
-
-### Related Changes
-- Commit SHA: Brief description
-- PR #NUMBER: Brief description
-
-### Notes
-[Any additional context or terms that need manual review]
-```
+If you made any changes to the glossary, use **safe-outputs create-pull-request** with:
+- **Title**: `[docs] Update glossary - daily scan` or `[docs] Update glossary - weekly full scan`
+- **Description**: scan type (daily/weekly), terms added, terms updated, and relevant commits or PRs
 
 ### 10. Handle Edge Cases
 
@@ -310,16 +280,15 @@ If you made any changes to the glossary:
 - **Unclear terms**: If a term is ambiguous, add it with a note that it needs review
 - **Conflicting definitions**: If a term has multiple meanings, note both in the definition
 
-## Guidelines
+## Constraints
 
-- **Be Selective**: Only add terms that genuinely need explanation
-- **Be Accurate**: Ensure definitions match actual implementation
-- **Be Consistent**: Follow existing glossary style and structure
-- **Be Complete**: Don't leave terms partially defined
-- **Be Clear**: Write for users who are learning, not experts
-- **Follow Structure**: Maintain alphabetical order within sections
-- **Use Cache**: Track your work to avoid duplicates
-- **Link Appropriately**: Add references to related documentation
+To keep this workflow efficient, adhere to these hard limits:
+
+- **Do not use `search_repositories`** — it searches GitHub globally and is irrelevant to this task
+- **Do not read issues** — terminology should come from commits, PRs, and documentation files, not issue discussions
+- **Analyze at most 20 commits** — use the pre-fetched `recent-commits.txt` file and pick the most relevant ones
+- **Read at most 10 pull requests** — focus on PRs that clearly introduce new features or terminology
+- **The only repository that matters is the current one** — do not query or search other repositories
 
 ## Important Notes
 
@@ -333,8 +302,19 @@ If you made any changes to the glossary:
 
 Good luck! Your work helps users understand GitHub Agentic Workflows terminology.
 
-**Important**: If no action is needed after completing your analysis, you **MUST** call the `noop` safe-output tool with a brief explanation. Failing to call any safe-output tool is the most common cause of safe-output workflow failures.
+{{#runtime-import shared/noop-reminder.md}}
 
-```json
-{"noop": {"message": "No action needed: [brief explanation of what was analyzed and why]"}}
-```
+## agent: `discover-terms`
+---
+model: claude-haiku-4.5
+description: Scans recent commits and doc changes to identify new technical terms
+---
+Read the provided commit log and doc-change files. Fetch diffs for at most 20 commits using get_commit. For each commit, identify new technical terms introduced in user-facing docs (docs/**/*.md, docs/**/*.mdx). Look for:
+- New configuration fields in frontmatter (YAML keys)
+- New CLI commands or flags
+- New tool names or MCP servers
+- New concepts or features
+- Technical acronyms (MCP, CLI, YAML, etc.)
+- Specialized terminology (safe-outputs, frontmatter, engine, etc.)
+
+Only include terms from `docs/**/*.{md,mdx}` files, not internal code or comments. Return a JSON array: [{"term": "...", "context": "...", "source": "commit:<SHA> or pr:<N>"}]. If no new terms, return [].

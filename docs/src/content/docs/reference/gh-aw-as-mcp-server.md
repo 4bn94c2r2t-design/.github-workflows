@@ -66,16 +66,18 @@ Configure VS Code Copilot Chat to use gh-aw MCP server:
 gh aw init
 ```
 
-This creates `.vscode/mcp.json` and `.github/workflows/copilot-setup-steps.yml`. MCP server integration is enabled by default. Use `gh aw init --no-mcp` to skip MCP configuration.
+This creates `.github/mcp.json` and `.github/workflows/copilot-setup-steps.yml`. MCP server integration is enabled by default. Use `gh aw init --no-mcp` to skip MCP configuration.
 
-Alternatively, create `.vscode/mcp.json` manually:
+Alternatively, create `.github/mcp.json` manually:
 
 ```json wrap
 {
-  "servers": {
+  "mcpServers": {
     "github-agentic-workflows": {
+      "type": "local",
       "command": "gh",
-      "args": ["aw", "mcp-server"]
+      "args": ["aw", "mcp-server"],
+      "tools": ["compile", "audit", "logs", "inspect", "status", "audit-diff"]
     }
   }
 }
@@ -139,6 +141,7 @@ Download and analyze workflow logs with timeout handling and size guardrails.
 - `start_date`, `end_date` (optional): Date range filter (YYYY-MM-DD or delta like `-1w`)
 - `engine`, `firewall`, `no_firewall`, `branch` (optional): Run filters
 - `after_run_id`, `before_run_id` (optional): Pagination by run ID
+- `artifacts` (array of strings, optional): Artifact sets to download. Valid values: `all`, `activation`, `agent`, `detection`, `experiment`, `firewall`, `github-api`, `mcp`, `usage`. Defaults to `usage`.
 - `timeout` (optional): Max seconds to download (default: 50)
 - `max_tokens` (optional): Output token guardrail (default: 12000)
 - `jq` (optional): Apply jq filter to JSON output
@@ -147,12 +150,40 @@ Returns JSON with workflow run data and metrics, or continuation parameters if t
 
 ### `audit`
 
-Investigate a workflow run, job, or specific step and generate a detailed report.
+Investigate one or more workflow runs and generate a detailed report. With a single run, returns a full audit. With two or more runs, the first is the base and the rest are compared against it (diff mode).
 
-- `run_id_or_url` (required): Numeric run ID, run URL, job URL, or step URL
-- `jq` (optional): Apply jq filter to JSON output
+At least one of the following run-identifier fields must be supplied:
 
-Returns JSON with `overview`, `metrics`, `jobs`, `downloaded_files`, `missing_tools`, `mcp_failures`, `errors`, `warnings`, `tool_usage`, and `firewall_analysis`.
+- `run_ids_or_urls` (array of strings, preferred): One or more run IDs or URLs. Single item produces a detailed audit; multiple items produce a diff against the first.
+- `run_id` (string or number): Alias for a single run identifier. Use this when only one run is being audited.
+- `run_id_or_url` (string or number, deprecated): Original single-run field. Accepted for backward compatibility — prefer `run_ids_or_urls` or `run_id`.
+
+Each identifier accepts a numeric run ID, run URL, job URL, or job URL with a step anchor (for example `https://github.com/owner/repo/actions/runs/123/job/456#step:7:1`).
+
+Optional parameters:
+
+- `artifacts` (array of strings): Artifact sets to download. Valid values: `all`, `activation`, `agent`, `detection`, `firewall`, `github-api`, `mcp`. Defaults to all sets.
+- `experiment` (string): Filter to runs assigned to this experiment name.
+- `variant` (string): Filter to runs assigned this variant. Requires `experiment`.
+- `jq` (optional): Apply jq filter to JSON output.
+
+Single-run returns JSON with `overview`, `metrics`, `jobs`, `downloaded_files`, `missing_tools`, `mcp_failures`, `errors`, `warnings`, `tool_usage`, `firewall_analysis`, and (when present) `experiments`. Multi-run diff returns JSON describing the changes between the base run and each comparison run.
+
+### `checks`
+
+Classify CI check state for a pull request and return a normalized result.
+
+- `pr_number` (required): Pull request number to classify CI checks for
+- `repo` (optional): Repository in `owner/repo` format (defaults to current repository)
+
+Returns JSON with:
+- `state`: Aggregate check state across all check runs and commit statuses
+- `required_state`: State derived from check runs and policy commit statuses only (ignores optional third-party statuses like Vercel/Netlify deployments)
+- `pr_number`, `head_sha`, `check_runs`, `statuses`, `total_count`
+
+Normalized states: `success`, `failed`, `pending`, `no_checks`, `policy_blocked`.
+
+Use `required_state` as the authoritative CI verdict in repos with optional deployment integrations.
 
 ### `mcp-inspect`
 
@@ -188,7 +219,7 @@ Apply automatic codemod-style fixes to workflow files.
 - `write` (optional): Write changes to files (default is dry-run)
 - `list_codemods` (optional): List available codemods and exit
 
-Available codemods: `timeout-minutes-migration`, `network-firewall-migration`, `sandbox-agent-false-removal`, `mcp-scripts-mode-removal`.
+Available codemods: `timeout-minutes-migration`, `network-firewall-migration`, `sandbox-agent-false-removal`, `mcp-scripts-mode-removal`, `steps-run-secrets-to-env`.
 
 ## Using GH-AW as an MCP from an Agentic Workflow
 

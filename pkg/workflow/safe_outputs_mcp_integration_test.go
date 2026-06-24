@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/github/gh-aw/pkg/constants"
 	"github.com/github/gh-aw/pkg/testutil"
 )
 
@@ -53,7 +54,7 @@ Test safe outputs workflow with MCP server integration.
 	// So we don't check for cat command anymore, we just check the MCP config references it
 
 	// Check that safe-outputs configuration file is written
-	if !strings.Contains(yamlStr, "cat > ${RUNNER_TEMP}/gh-aw/safeoutputs/config.json") {
+	if !strings.Contains(yamlStr, `cat > "${RUNNER_TEMP}/gh-aw/safeoutputs/config.json"`) {
 		t.Error("Expected safe-outputs configuration to be written to config.json file")
 	}
 
@@ -62,9 +63,19 @@ Test safe outputs workflow with MCP server integration.
 		t.Error("Expected safeoutputs in MCP server configuration")
 	}
 
-	// Check that the MCP server is configured with HTTP transport (per MCP Gateway spec)
-	if !strings.Contains(yamlStr, `"type": "http"`) {
-		t.Error("Expected safeoutputs MCP server to be configured with HTTP transport")
+	// Check that the MCP server is configured as a containerized stdio MCP server
+	pinnedGhAwNodeImage := resolveMCPGatewayContainerImage(constants.DefaultGhAwNodeImage, nil)
+	if !strings.Contains(yamlStr, `"container": "`+pinnedGhAwNodeImage+`"`) {
+		t.Error("Expected safeoutputs MCP server to run in the gh-aw node container")
+	}
+	if !strings.Contains(yamlStr, `"mounts": ["\${GITHUB_WORKSPACE}:\${GITHUB_WORKSPACE}:rw", "${RUNNER_TEMP}/gh-aw/safeoutputs:${RUNNER_TEMP}/gh-aw/safeoutputs:rw", "/tmp/gh-aw:/tmp/gh-aw:rw"]`) {
+		t.Error("Expected safeoutputs MCP server mounts for workspace, runtime files, and logs")
+	}
+	if !strings.Contains(yamlStr, `"entrypoint": "sh"`) {
+		t.Error("Expected safeoutputs MCP server to override container entrypoint to sh")
+	}
+	if !strings.Contains(yamlStr, `"entrypointArgs": ["-c", "sh ${RUNNER_TEMP}/gh-aw/safeoutputs/start_safe_outputs_mcp.sh"]`) {
+		t.Error("Expected safeoutputs MCP server entrypointArgs to run the stdio MCP server script")
 	}
 
 	// Check that safe outputs config is written to file, not as environment variable
@@ -72,8 +83,12 @@ Test safe outputs workflow with MCP server integration.
 		t.Error("GH_AW_SAFE_OUTPUTS_CONFIG should NOT be in environment variables - config is now in file")
 	}
 
+	if strings.Contains(yamlStr, "Start Safe Outputs MCP HTTP Server") {
+		t.Error("Expected safeoutputs MCP server to be listed in MCP servers, not launched in a dedicated step")
+	}
+
 	// Check that config file is created
-	if !strings.Contains(yamlStr, "cat > ${RUNNER_TEMP}/gh-aw/safeoutputs/config.json") {
+	if !strings.Contains(yamlStr, `cat > "${RUNNER_TEMP}/gh-aw/safeoutputs/config.json"`) {
 		t.Error("Expected config file to be created")
 	}
 
@@ -114,17 +129,31 @@ Test workflow without safe outputs.
 	}
 	yamlStr := string(yamlContent)
 
-	// Check that safe-outputs MCP server file is NOT written (it's copied by setup.sh instead)
-	// The check is now redundant since we removed the cat command entirely
-
-	// Check that safe-outputs configuration file is NOT written
-	if strings.Contains(yamlStr, "cat > ${RUNNER_TEMP}/gh-aw/safeoutputs/config.json") {
-		t.Error("Expected safe-outputs configuration to NOT be written when safe-outputs are disabled")
+	// When no safe-outputs are user-configured, the compiler automatically injects a default
+	// create-issue safe output (applyDefaultCreateIssue). This auto-inject ensures agents can
+	// always report their results, so the safeoutputs MCP server IS expected to be present.
+	// Verify the auto-inject behaviour is active by checking for the auto-create-issue prompt.
+	if !strings.Contains(yamlStr, "safe_outputs_auto_create_issue.md") {
+		t.Error("Expected auto-injected create-issue prompt to be present when no safe-outputs are configured")
 	}
 
-	// Check that safeoutputs is NOT included in MCP configuration
-	if strings.Contains(yamlStr, `"safeoutputs": {`) {
-		t.Error("Expected safeoutputs to NOT be in MCP server configuration when disabled")
+	// The safeoutputs MCP server and config file are written because auto-inject enabled create-issue.
+	if !strings.Contains(yamlStr, `cat > "${RUNNER_TEMP}/gh-aw/safeoutputs/config.json"`) {
+		t.Error("Expected safe-outputs configuration to be written due to auto-injected create-issue")
+	}
+	if !strings.Contains(yamlStr, `"safeoutputs": {`) {
+		t.Error("Expected safeoutputs to be in MCP server configuration due to auto-injected create-issue")
+	}
+
+	// The auto-injected config should reference the create_issue tool, confirming the MCP
+	// server is configured with the correct auto-injected output definition.
+	if !strings.Contains(yamlStr, `"create_issue"`) {
+		t.Error("Expected create_issue tool to be in safeoutputs config due to auto-injected create-issue")
+	}
+
+	// Explicitly configured safe-outputs like upload_artifact or custom jobs should NOT appear.
+	if strings.Contains(yamlStr, "upload_artifact") {
+		t.Error("Expected upload_artifact to NOT be configured when safe-outputs are not user-configured")
 	}
 
 	t.Log("Safe outputs MCP server disabled test passed")
@@ -171,7 +200,7 @@ Test safe outputs workflow with Codex engine.
 	// So we don't check for cat command anymore
 
 	// Check that safe-outputs configuration file is written
-	if !strings.Contains(yamlStr, "cat > ${RUNNER_TEMP}/gh-aw/safeoutputs/config.json") {
+	if !strings.Contains(yamlStr, `cat > "${RUNNER_TEMP}/gh-aw/safeoutputs/config.json"`) {
 		t.Error("Expected safe-outputs configuration to be written to config.json file")
 	}
 
@@ -180,9 +209,19 @@ Test safe outputs workflow with Codex engine.
 		t.Error("Expected safeoutputs in Codex MCP server TOML configuration")
 	}
 
-	// Check that the MCP server is configured with HTTP transport (per MCP Gateway spec)
-	if !strings.Contains(yamlStr, `type = "http"`) {
-		t.Error("Expected safeoutputs MCP server to be configured with HTTP transport in TOML")
+	// Check that the MCP server is configured as a containerized stdio MCP server in TOML
+	pinnedGhAwNodeImage := resolveMCPGatewayContainerImage(constants.DefaultGhAwNodeImage, nil)
+	if !strings.Contains(yamlStr, `container = "`+pinnedGhAwNodeImage+`"`) {
+		t.Error("Expected safeoutputs MCP server to run in the gh-aw node container in TOML")
+	}
+	if !strings.Contains(yamlStr, `mounts = ["\${GITHUB_WORKSPACE}:\${GITHUB_WORKSPACE}:rw", "${RUNNER_TEMP}/gh-aw/safeoutputs:${RUNNER_TEMP}/gh-aw/safeoutputs:rw", "/tmp/gh-aw:/tmp/gh-aw:rw"]`) {
+		t.Error("Expected safeoutputs TOML MCP configuration to mount workspace, runtime files, and logs")
+	}
+	if !strings.Contains(yamlStr, `entrypoint = "sh"`) {
+		t.Error("Expected safeoutputs TOML MCP server to override container entrypoint to sh")
+	}
+	if !strings.Contains(yamlStr, `entrypointArgs = ["-c", "sh ${RUNNER_TEMP}/gh-aw/safeoutputs/start_safe_outputs_mcp.sh"]`) {
+		t.Error("Expected safeoutputs TOML MCP server entrypointArgs to run the stdio MCP server script")
 	}
 
 	t.Log("Safe outputs MCP server Codex integration test passed")

@@ -3,6 +3,7 @@
 package cli
 
 import (
+	"context"
 	"encoding/json"
 	"os"
 	"os/exec"
@@ -43,7 +44,7 @@ func TestInitRepository_WithMCP(t *testing.T) {
 	}
 
 	// Call the function with MCP flag (no campaign agent)
-	err = InitRepository(InitOptions{Verbose: false, MCP: true, CodespaceRepos: []string{}, CodespaceEnabled: false, Completions: false, CreatePR: false, RootCmd: nil})
+	err = InitRepository(InitOptions{Verbose: false, Skill: true, Agent: true, MCP: true, CodespaceRepos: []string{}, CodespaceEnabled: false, Completions: false, CreatePR: false, RootCmd: nil})
 	if err != nil {
 		t.Fatalf("InitRepository(, false, false, false, nil) with MCP returned error: %v", err)
 	}
@@ -77,32 +78,39 @@ func TestInitRepository_WithMCP(t *testing.T) {
 		}
 	}
 
-	// Verify .vscode/mcp.json was created
-	mcpConfigPath := filepath.Join(tempDir, ".vscode", "mcp.json")
+	// Verify .github/mcp.json was created
+	mcpConfigPath := filepath.Join(tempDir, mcpConfigFilePath)
 	if _, err := os.Stat(mcpConfigPath); os.IsNotExist(err) {
-		t.Errorf("Expected .vscode/mcp.json to exist")
+		t.Errorf("Expected .github/mcp.json to exist")
 	} else {
 		// Verify content is valid JSON with gh-aw server
 		content, err := os.ReadFile(mcpConfigPath)
 		if err != nil {
-			t.Fatalf("Failed to read .vscode/mcp.json: %v", err)
+			t.Fatalf("Failed to read .github/mcp.json: %v", err)
 		}
 
 		var config MCPConfig
 		if err := json.Unmarshal(content, &config); err != nil {
-			t.Fatalf("Failed to parse .vscode/mcp.json: %v", err)
+			t.Fatalf("Failed to parse .github/mcp.json: %v", err)
 		}
 
-		if _, exists := config.Servers["github-agentic-workflows"]; !exists {
-			t.Errorf("Expected .vscode/mcp.json to contain github-agentic-workflows server")
+		if _, exists := config.MCPServers["github-agentic-workflows"]; !exists {
+			t.Errorf("Expected .github/mcp.json to contain github-agentic-workflows server")
 		}
 
-		server := config.Servers["github-agentic-workflows"]
+		server := config.MCPServers["github-agentic-workflows"]
+		if server.Type != "local" {
+			t.Errorf("Expected type to be 'local', got %s", server.Type)
+		}
 		if server.Command != "gh" {
 			t.Errorf("Expected command to be 'gh', got %s", server.Command)
 		}
 		if len(server.Args) != 2 || server.Args[0] != "aw" || server.Args[1] != "mcp-server" {
 			t.Errorf("Expected args to be ['aw', 'mcp-server'], got %v", server.Args)
+		}
+		expectedTools := []string{"compile", "audit", "logs", "inspect", "status", "audit-diff"}
+		if len(server.Tools) != len(expectedTools) {
+			t.Errorf("Expected %d tools, got %d (%v)", len(expectedTools), len(server.Tools), server.Tools)
 		}
 	}
 }
@@ -136,13 +144,13 @@ func TestInitRepository_MCP_Idempotent(t *testing.T) {
 	}
 
 	// Call the function first time with MCP
-	err = InitRepository(InitOptions{Verbose: false, MCP: true, CodespaceRepos: []string{}, CodespaceEnabled: false, Completions: false, CreatePR: false, RootCmd: nil})
+	err = InitRepository(InitOptions{Verbose: false, Skill: true, Agent: true, MCP: true, CodespaceRepos: []string{}, CodespaceEnabled: false, Completions: false, CreatePR: false, RootCmd: nil})
 	if err != nil {
 		t.Fatalf("InitRepository(, false, false, false, nil) with MCP returned error on first call: %v", err)
 	}
 
 	// Call the function second time with MCP
-	err = InitRepository(InitOptions{Verbose: false, MCP: true, CodespaceRepos: []string{}, CodespaceEnabled: false, Completions: false, CreatePR: false, RootCmd: nil})
+	err = InitRepository(InitOptions{Verbose: false, Skill: true, Agent: true, MCP: true, CodespaceRepos: []string{}, CodespaceEnabled: false, Completions: false, CreatePR: false, RootCmd: nil})
 	if err != nil {
 		t.Fatalf("InitRepository(, false, false, false, nil) with MCP returned error on second call: %v", err)
 	}
@@ -153,9 +161,9 @@ func TestInitRepository_MCP_Idempotent(t *testing.T) {
 		t.Errorf("Expected copilot-setup-steps.yml to exist after second call")
 	}
 
-	mcpConfigPath := filepath.Join(tempDir, ".vscode", "mcp.json")
+	mcpConfigPath := filepath.Join(tempDir, mcpConfigFilePath)
 	if _, err := os.Stat(mcpConfigPath); os.IsNotExist(err) {
-		t.Errorf("Expected .vscode/mcp.json to exist after second call")
+		t.Errorf("Expected .github/mcp.json to exist after second call")
 	}
 }
 
@@ -176,14 +184,9 @@ func TestEnsureMCPConfig_RendersInstructions(t *testing.T) {
 		t.Fatalf("Failed to change directory: %v", err)
 	}
 
-	// Create .vscode directory
-	if err := os.MkdirAll(".vscode", 0755); err != nil {
-		t.Fatalf("Failed to create .vscode directory: %v", err)
-	}
-
-	// Create initial mcp.json with a different server
+	// Create initial .github/mcp.json with a different server
 	initialConfig := MCPConfig{
-		Servers: map[string]VSCodeMCPServer{
+		MCPServers: map[string]VSCodeMCPServer{
 			"other-server": {
 				Command: "other-command",
 				Args:    []string{"arg1"},
@@ -191,9 +194,12 @@ func TestEnsureMCPConfig_RendersInstructions(t *testing.T) {
 		},
 	}
 	initialData, _ := json.MarshalIndent(initialConfig, "", "  ")
-	mcpConfigPath := filepath.Join(tempDir, ".vscode", "mcp.json")
+	mcpConfigPath := filepath.Join(tempDir, mcpConfigFilePath)
+	if err := os.MkdirAll(filepath.Dir(mcpConfigPath), 0755); err != nil {
+		t.Fatalf("Failed to create MCP config directory: %v", err)
+	}
 	if err := os.WriteFile(mcpConfigPath, initialData, 0644); err != nil {
-		t.Fatalf("Failed to write initial mcp.json: %v", err)
+		t.Fatalf("Failed to write initial .github/mcp.json: %v", err)
 	}
 
 	// Call ensureMCPConfig
@@ -204,21 +210,21 @@ func TestEnsureMCPConfig_RendersInstructions(t *testing.T) {
 	// Verify the config was NOT modified (file should remain unchanged)
 	content, err := os.ReadFile(mcpConfigPath)
 	if err != nil {
-		t.Fatalf("Failed to read mcp.json: %v", err)
+		t.Fatalf("Failed to read .github/mcp.json: %v", err)
 	}
 
 	var config MCPConfig
 	if err := json.Unmarshal(content, &config); err != nil {
-		t.Fatalf("Failed to parse mcp.json: %v", err)
+		t.Fatalf("Failed to parse .github/mcp.json: %v", err)
 	}
 
 	// Check that other-server still exists
-	if _, exists := config.Servers["other-server"]; !exists {
+	if _, exists := config.MCPServers["other-server"]; !exists {
 		t.Errorf("Expected existing 'other-server' to be preserved")
 	}
 
 	// Check that github-agentic-workflows was NOT added (file should not be modified)
-	if _, exists := config.Servers["github-agentic-workflows"]; exists {
+	if _, exists := config.MCPServers["github-agentic-workflows"]; exists {
 		t.Errorf("Expected 'github-agentic-workflows' server to NOT be added (should render instructions instead)")
 	}
 }
@@ -265,8 +271,8 @@ jobs:
 	}
 
 	// Call ensureCopilotSetupSteps
-	if err := ensureCopilotSetupSteps(false, workflow.ActionModeDev, "dev"); err != nil {
-		t.Fatalf("ensureCopilotSetupSteps() returned error: %v", err)
+	if err := ensureCopilotSetupSteps(context.Background(), false, workflow.ActionModeDev, "dev"); err != nil {
+		t.Fatalf("ensureCopilotSetupSteps(context.Background()) returned error: %v", err)
 	}
 
 	// Verify the file was NOT modified (should render instructions instead)
@@ -334,8 +340,8 @@ jobs:
 	}
 
 	// Call ensureCopilotSetupSteps
-	if err := ensureCopilotSetupSteps(false, workflow.ActionModeDev, "dev"); err != nil {
-		t.Fatalf("ensureCopilotSetupSteps() returned error: %v", err)
+	if err := ensureCopilotSetupSteps(context.Background(), false, workflow.ActionModeDev, "dev"); err != nil {
+		t.Fatalf("ensureCopilotSetupSteps(context.Background()) returned error: %v", err)
 	}
 
 	// Verify the file was not modified (content should be the same)

@@ -1,4 +1,6 @@
 ---
+private: true
+emoji: "🔍"
 description: Comprehensive repository audit to identify productivity improvement opportunities using agentic workflows
 on:
   workflow_dispatch:
@@ -14,6 +16,7 @@ permissions:
   issues: read
   pull-requests: read
 tools:
+  cli-proxy: true
   github:
     toolsets: [default]
   web-fetch:
@@ -28,11 +31,12 @@ safe-outputs:
 timeout-minutes: 45
 strict: true
 imports:
-  - uses: shared/daily-audit-discussion.md
+  - uses: shared/daily-audit-base.md
     with:
       title-prefix: "[repo-audit] "
       expires: 1d
-  - shared/reporting.md
+
+  - shared/otlp.md
 ---
 # Repository Audit & Agentic Workflow Opportunity Analyzer
 
@@ -46,7 +50,7 @@ Conduct a comprehensive audit of the target repository to discover patterns, ine
 
 - **Target Repository**: ${{ inputs.repository }}
 - **Analysis Date**: $(date +%Y-%m-%d)
-- **Cache Location**: `/tmp/gh-aw/cache-memory/repo-audits/`
+- **Cache Location**: `/tmp/gh-aw/cache-memory-repo-audits/`
 
 ## Phase 0: Setup and Repository Discovery
 
@@ -56,13 +60,13 @@ Check if this repository has been analyzed before:
 
 ```bash
 # Create cache directory if it doesn't exist
-mkdir -p /tmp/gh-aw/cache-memory/repo-audits/
+mkdir -p /tmp/gh-aw/cache-memory-repo-audits/
 
 # Check for previous analysis
 REPO_SLUG=$(echo "${{ inputs.repository }}" | tr '/' '_')
-if [ -f "/tmp/gh-aw/cache-memory/repo-audits/${REPO_SLUG}.json" ]; then
+if [ -f "/tmp/gh-aw/cache-memory-repo-audits/${REPO_SLUG}.json" ]; then
   echo "Found previous analysis:"
-  cat "/tmp/gh-aw/cache-memory/repo-audits/${REPO_SLUG}.json"
+  cat "/tmp/gh-aw/cache-memory-repo-audits/${REPO_SLUG}.json"
 fi
 ```
 
@@ -105,7 +109,7 @@ Analyze the repository structure to understand the project:
 
 ```bash
 # Clone repository for deep analysis
-REPO_DIR="/tmp/repo-analysis"
+REPO_DIR="/tmp/gh-aw/agent/repo-analysis"
 git clone "https://github.com/${{ inputs.repository }}.git" "$REPO_DIR" --depth 1
 
 cd "$REPO_DIR"
@@ -228,10 +232,10 @@ gh api "repos/${{ inputs.repository }}/actions/runs?per_page=100&created=>=$(dat
   conclusion: .conclusion,
   created_at: .created_at,
   run_number: .run_number
-}' > /tmp/workflow_runs.json
+}' > /tmp/gh-aw/agent/workflow_runs.json
 
 # Success rate
-cat /tmp/workflow_runs.json | jq -s 'group_by(.name) | map({
+cat /tmp/gh-aw/agent/workflow_runs.json | jq -s 'group_by(.name) | map({
   workflow: .[0].name,
   total: length,
   success: map(select(.conclusion == "success")) | length,
@@ -240,7 +244,7 @@ cat /tmp/workflow_runs.json | jq -s 'group_by(.name) | map({
 })'
 
 # Failed runs analysis
-cat /tmp/workflow_runs.json | jq -s 'map(select(.conclusion == "failure")) | group_by(.name) | map({
+cat /tmp/gh-aw/agent/workflow_runs.json | jq -s 'map(select(.conclusion == "failure")) | group_by(.name) | map({
   workflow: .[0].name,
   failures: length
 }) | sort_by(.failures) | reverse'
@@ -289,19 +293,19 @@ gh api "repos/${{ inputs.repository }}/issues?state=all&per_page=100&since=$(dat
   created_at: .created_at,
   closed_at: .closed_at,
   comments: .comments
-}' > /tmp/issues.json
+}' > /tmp/gh-aw/agent/issues.json
 
 # Issue categories (by labels)
-cat /tmp/issues.json | jq -s 'map(.labels[]) | group_by(.) | map({label: .[0], count: length}) | sort_by(.count) | reverse'
+cat /tmp/gh-aw/agent/issues.json | jq -s 'map(.labels[]) | group_by(.) | map({label: .[0], count: length}) | sort_by(.count) | reverse'
 
 # Open vs closed ratio
-cat /tmp/issues.json | jq -s 'group_by(.state) | map({state: .[0].state, count: length})'
+cat /tmp/gh-aw/agent/issues.json | jq -s 'group_by(.state) | map({state: .[0].state, count: length})'
 
 # Issues with most comments (high engagement)
-cat /tmp/issues.json | jq -s 'sort_by(.comments) | reverse | .[0:10] | .[] | {number: .number, title: .title, comments: .comments}'
+cat /tmp/gh-aw/agent/issues.json | jq -s 'sort_by(.comments) | reverse | .[0:10] | .[] | {number: .number, title: .title, comments: .comments}'
 
 # Common words in issue titles (identify patterns)
-cat /tmp/issues.json | jq -r '.[].title' | tr '[:upper:]' '[:lower:]' | tr ' ' '\n' | sort | uniq -c | sort -rn | head -30
+cat /tmp/gh-aw/agent/issues.json | jq -r '.[].title' | tr '[:upper:]' '[:lower:]' | tr ' ' '\n' | sort | uniq -c | sort -rn | head -30
 ```
 
 ### 3.2 Identify Automation Opportunities in Issues
@@ -310,16 +314,16 @@ Look for issues that could be automated:
 
 ```bash
 # Issues about CI/CD
-cat /tmp/issues.json | jq -s 'map(select(.title | test("ci|cd|build|test|deploy"; "i"))) | length'
+cat /tmp/gh-aw/agent/issues.json | jq -s 'map(select(.title | test("ci|cd|build|test|deploy"; "i"))) | length'
 
 # Issues about documentation
-cat /tmp/issues.json | jq -s 'map(select(.title | test("doc|documentation|readme"; "i"))) | length'
+cat /tmp/gh-aw/agent/issues.json | jq -s 'map(select(.title | test("doc|documentation|readme"; "i"))) | length'
 
 # Issues about dependencies/updates
-cat /tmp/issues.json | jq -s 'map(select(.title | test("update|upgrade|dependency|dependabot"; "i"))) | length'
+cat /tmp/gh-aw/agent/issues.json | jq -s 'map(select(.title | test("update|upgrade|dependency|dependabot"; "i"))) | length'
 
 # Repetitive issues (same labels appearing frequently)
-cat /tmp/issues.json | jq -s 'map(select(.labels | length > 0)) | group_by(.labels | sort) | map({labels: .[0].labels, count: length}) | sort_by(.count) | reverse | .[0:10]'
+cat /tmp/gh-aw/agent/issues.json | jq -s 'map(select(.labels | length > 0)) | group_by(.labels | sort) | map({labels: .[0].labels, count: length}) | sort_by(.count) | reverse | .[0:10]'
 ```
 
 ## Phase 4: Identify Agentic Workflow Opportunities
@@ -655,9 +659,9 @@ safe-outputs:
 [Document what was stored in cache for future analysis]
 
 **Stored Data:**
-- Repository metadata: `/tmp/gh-aw/cache-memory/repo-audits/${REPO_SLUG}.json`
-- Workflow patterns: `/tmp/gh-aw/cache-memory/repo-audits/${REPO_SLUG}_workflows.json`
-- Issue patterns: `/tmp/gh-aw/cache-memory/repo-audits/${REPO_SLUG}_issues.json`
+- Repository metadata: `/tmp/gh-aw/cache-memory-repo-audits/${REPO_SLUG}.json`
+- Workflow patterns: `/tmp/gh-aw/cache-memory-repo-audits/${REPO_SLUG}_workflows.json`
+- Issue patterns: `/tmp/gh-aw/cache-memory-repo-audits/${REPO_SLUG}_issues.json`
 
 **Next Analysis:**
 - Recommended re-analysis: 30 days
@@ -702,7 +706,7 @@ After generating the report, save analysis data for future reference:
 # Save repository metadata
 REPO_SLUG=$(echo "${{ inputs.repository }}" | tr '/' '_')
 
-cat > "/tmp/gh-aw/cache-memory/repo-audits/${REPO_SLUG}.json" << EOF
+cat > "/tmp/gh-aw/cache-memory-repo-audits/${REPO_SLUG}.json" << EOF
 {
   "repository": "${{ inputs.repository }}",
   "analysis_date": "$(date +%Y-%m-%d)",
@@ -772,8 +776,4 @@ Your output MUST:
 
 Begin your repository audit analysis now!
 
-**Important**: If no action is needed after completing your analysis, you **MUST** call the `noop` safe-output tool with a brief explanation. Failing to call any safe-output tool is the most common cause of safe-output workflow failures.
-
-```json
-{"noop": {"message": "No action needed: [brief explanation of what was analyzed and why]"}}
-```
+{{#runtime-import shared/noop-reminder.md}}

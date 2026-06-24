@@ -44,6 +44,9 @@ func applyRuntimeOverrides(runtimes map[string]any, requirements map[string]*Run
 		// Extract if condition from config
 		ifCondition, _ := configMap["if"].(string)
 
+		// Extract cooldown flag from config (optional)
+		cooldown, hasCooldown := configMap["cooldown"].(bool)
+
 		// Find or create runtime requirement
 		if existing, exists := requirements[runtimeID]; exists {
 			// Override version for existing requirement
@@ -56,6 +59,12 @@ func applyRuntimeOverrides(runtimes map[string]any, requirements map[string]*Run
 			if ifCondition != "" {
 				runtimeSetupLog.Printf("Setting if condition for runtime %s: %s", runtimeID, ifCondition)
 				existing.IfCondition = ifCondition
+			}
+
+			// Override cooldown setting if specified
+			if hasCooldown {
+				runtimeSetupLog.Printf("Setting cooldown for runtime %s: %v", runtimeID, cooldown)
+				existing.Cooldown = cooldown
 			}
 
 			// If action-repo or action-version is specified, create a custom Runtime
@@ -85,11 +94,13 @@ func applyRuntimeOverrides(runtimes map[string]any, requirements map[string]*Run
 			}
 		} else {
 			// Check if this is a known runtime
+			runtimeSetupLog.Printf("Runtime %s not in requirements, checking known runtimes", runtimeID)
 			var runtime *Runtime
 			for _, knownRuntime := range knownRuntimes {
 				if knownRuntime.ID == runtimeID {
 					// Clone the known runtime if we need to customize it
 					if actionRepo != "" || actionVersion != "" {
+						runtimeSetupLog.Printf("Cloning known runtime %s with custom action config: repo=%s, version=%s", runtimeID, actionRepo, actionVersion)
 						runtime = &Runtime{
 							ID:              knownRuntime.ID,
 							Name:            knownRuntime.Name,
@@ -109,6 +120,7 @@ func applyRuntimeOverrides(runtimes map[string]any, requirements map[string]*Run
 							runtime.ActionVersion = actionVersion
 						}
 					} else {
+						runtimeSetupLog.Printf("Using known runtime %s as-is", runtimeID)
 						runtime = knownRuntime
 					}
 					break
@@ -117,13 +129,20 @@ func applyRuntimeOverrides(runtimes map[string]any, requirements map[string]*Run
 
 			// If runtime is known or we have custom action configuration, create a new requirement
 			if runtime != nil {
+				runtimeSetupLog.Printf("Adding new requirement for runtime %s: version=%s", runtimeID, version)
 				requirements[runtimeID] = &RuntimeRequirement{
 					Runtime:     runtime,
 					Version:     version,
 					IfCondition: ifCondition,
+					Cooldown:    true,
 				}
+				if hasCooldown {
+					requirements[runtimeID].Cooldown = cooldown
+				}
+			} else {
+				// If runtime is unknown and no action-repo specified, skip it (user might have typo)
+				runtimeSetupLog.Printf("Skipping unknown runtime %s: not in known runtimes and no action-repo specified", runtimeID)
 			}
-			// If runtime is unknown and no action-repo specified, skip it (user might have typo)
 		}
 	}
 }

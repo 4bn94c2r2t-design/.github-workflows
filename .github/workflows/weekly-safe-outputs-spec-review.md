@@ -1,4 +1,6 @@
 ---
+private: true
+emoji: "🔒"
 name: Weekly Safe Outputs Specification Review
 description: Reviews changes to the Safe Outputs specification and ensures the conformance checker script is up to date
 on:
@@ -25,11 +27,14 @@ sandbox:
 imports:
   - shared/github-guard-policy.md
 
+  - shared/otlp.md
 tools:
+  cli-proxy: true
   edit:
   bash:
     - "*"
   github:
+    mode: gh-proxy
     min-integrity: approved
     toolsets:
       - repos
@@ -45,6 +50,7 @@ safe-outputs:
     auto-merge: false
 
 timeout-minutes: 30
+
 ---
 
 # Weekly Safe Outputs Specification Review
@@ -71,7 +77,7 @@ Use git to identify changes to the Safe Outputs specification:
 
 ```bash
 # Check for changes in the last 7 days
-git log --since="7 days ago" --oneline --no-pager -- docs/src/content/docs/reference/safe-outputs-specification.md
+git log --since="7 days ago" --oneline --no-pager -- docs/src/content/docs/specs/safe-outputs-specification.md
 ```
 
 If there are no changes in the specification file:
@@ -86,7 +92,7 @@ If there are changes:
 
 Review the specification file located at:
 ```
-docs/src/content/docs/reference/safe-outputs-specification.md
+docs/src/content/docs/specs/safe-outputs-specification.md
 ```
 
 Focus on sections containing normative requirements (look for RFC 2119 keywords):
@@ -216,7 +222,7 @@ Ran the updated script successfully:
 
 ### Related Files
 
-- Specification: `docs/src/content/docs/reference/safe-outputs-specification.md`
+- Specification: `docs/src/content/docs/specs/safe-outputs-specification.md`
 - Conformance Script: `scripts/check-safe-outputs-conformance.sh`
 ```
 
@@ -259,8 +265,4 @@ You have successfully completed this task when:
 - A pull request has been created (if updates were made), OR
 - Confirmation that no updates are needed has been logged
 
-**Important**: If no action is needed after completing your analysis, you **MUST** call the `noop` safe-output tool with a brief explanation. Failing to call any safe-output tool is the most common cause of safe-output workflow failures.
-
-```json
-{"noop": {"message": "No action needed: [brief explanation of what was analyzed and why]"}}
-```
+{{#runtime-import shared/noop-reminder.md}}

@@ -46,7 +46,6 @@
 package workflow
 
 import (
-	"errors"
 	"fmt"
 	"strings"
 )
@@ -103,7 +102,12 @@ func validateFilterExclusivity(eventVal any, eventName string) error {
 
 	if hasBranches && hasBranchesIgnore {
 		filterValidationLog.Printf("ERROR: Event '%s' has both 'branches' and 'branches-ignore' filters", eventName)
-		return fmt.Errorf("%s event cannot specify both 'branches' and 'branches-ignore' - they are mutually exclusive per GitHub Actions requirements. Use either 'branches' to include specific branches, or 'branches-ignore' to exclude specific branches, but not both", eventName)
+		return NewValidationError(
+			"on."+eventName,
+			"branches + branches-ignore",
+			eventName+" event cannot specify both 'branches' and 'branches-ignore'; expected exactly one branch filter because they are mutually exclusive in GitHub Actions",
+			fmt.Sprintf("Use one branch filter for on.%s:\n\non:\n  %s:\n    branches:\n      - main\n    # OR\n    # branches-ignore:\n    #   - release/**", eventName, eventName),
+		)
 	}
 
 	// Check paths/paths-ignore
@@ -112,7 +116,12 @@ func validateFilterExclusivity(eventVal any, eventName string) error {
 
 	if hasPaths && hasPathsIgnore {
 		filterValidationLog.Printf("ERROR: Event '%s' has both 'paths' and 'paths-ignore' filters", eventName)
-		return fmt.Errorf("%s event cannot specify both 'paths' and 'paths-ignore' - they are mutually exclusive per GitHub Actions requirements. Use either 'paths' to include specific paths, or 'paths-ignore' to exclude specific paths, but not both", eventName)
+		return NewValidationError(
+			"on."+eventName,
+			"paths + paths-ignore",
+			eventName+" event cannot specify both 'paths' and 'paths-ignore'; expected exactly one path filter because they are mutually exclusive in GitHub Actions",
+			fmt.Sprintf("Use one path filter for on.%s:\n\non:\n  %s:\n    paths:\n      - src/**\n    # OR\n    # paths-ignore:\n    #   - docs/**", eventName, eventName),
+		)
 	}
 
 	filterValidationLog.Printf("Event '%s' filters are valid", eventName)
@@ -180,9 +189,11 @@ func validateGlobList(eventMap map[string]any, eventName, filterKey string, isPa
 		return nil
 	}
 
-	patterns, err := toStringSlice(val)
-	if err != nil {
-		// Non-string-list values are skipped; schema validation handles type errors separately
+	patterns := parseStringSliceAny(val, nil)
+	if len(patterns) == 0 {
+		// Skip when the value is absent, empty, or a non-list type.
+		// parseStringSliceAny returns nil for unrecognised types (e.g., int, bool);
+		// those type errors are handled separately by schema validation.
 		return nil
 	}
 
@@ -199,30 +210,13 @@ func validateGlobList(eventMap map[string]any, eventName, filterKey string, isPa
 				msgs = append(msgs, e.Message)
 			}
 			filterValidationLog.Printf("ERROR: invalid glob pattern %q in %s.%s: %s", pat, eventName, filterKey, strings.Join(msgs, "; "))
-			return fmt.Errorf("invalid glob pattern %q in on.%s.%s: %s", pat, eventName, filterKey, strings.Join(msgs, "; "))
+			return NewValidationError(
+				fmt.Sprintf("on.%s.%s", eventName, filterKey),
+				pat,
+				"expected a valid GitHub Actions glob pattern: "+strings.Join(msgs, "; "),
+				fmt.Sprintf("Use valid glob syntax for on.%s.%s:\n\non:\n  %s:\n    %s:\n      - src/**", eventName, filterKey, eventName, filterKey),
+			)
 		}
 	}
 	return nil
-}
-
-// toStringSlice converts an any value to a []string, supporting []string, []any, and string.
-func toStringSlice(val any) ([]string, error) {
-	switch v := val.(type) {
-	case []string:
-		return v, nil
-	case []any:
-		result := make([]string, 0, len(v))
-		for _, item := range v {
-			s, ok := item.(string)
-			if !ok {
-				return nil, errors.New("non-string item in list")
-			}
-			result = append(result, s)
-		}
-		return result, nil
-	case string:
-		return []string{v}, nil
-	default:
-		return nil, fmt.Errorf("unsupported type %T", val)
-	}
 }

@@ -16,7 +16,7 @@
 //   - SanitizeWorkflowIDForCacheKey: Sanitizes workflow ID for use in cache keys (removes hyphens)
 //   - sanitizeJobName: Sanitizes workflow name to a valid GitHub Actions job name
 //   - sanitizeRefForPath: Sanitizes a git ref for use in a file path
-//   - SanitizeIdentifier: Creates clean identifiers for user agents
+//   - SanitizeArtifactIdentifier: Creates clean identifiers for artifacts and user agents
 //
 // Example:
 //
@@ -79,13 +79,9 @@
 package workflow
 
 import (
-	"crypto/hmac"
-	"crypto/rand"
-	"crypto/sha256"
-	"encoding/hex"
 	"fmt"
+	"hash/fnv"
 	"regexp"
-	"slices"
 	"strings"
 
 	"github.com/github/gh-aw/pkg/logger"
@@ -94,124 +90,12 @@ import (
 
 var stringsLog = logger.New("workflow:strings")
 
-var multipleHyphens = regexp.MustCompile(`-+`)
-
 // SanitizeOptions configures the behavior of the SanitizeName function.
-type SanitizeOptions struct {
-	// PreserveSpecialChars is a list of special characters to preserve during sanitization.
-	// Common characters include '.', '_'. If nil or empty, only alphanumeric and hyphens are preserved.
-	PreserveSpecialChars []rune
-
-	// TrimHyphens controls whether leading and trailing hyphens are removed from the result.
-	// When true, hyphens at the start and end of the sanitized name are trimmed.
-	TrimHyphens bool
-
-	// DefaultValue is returned when the sanitized name is empty after all transformations.
-	// If empty string, no default is applied.
-	DefaultValue string
-}
+type SanitizeOptions = stringutil.SanitizeOptions
 
 // SanitizeName sanitizes a string for use as an identifier, file name, or similar context.
-// It provides configurable behavior through the SanitizeOptions parameter.
-//
-// The function performs the following transformations:
-//   - Converts to lowercase
-//   - Replaces common separators (colons, slashes, backslashes, spaces) with hyphens
-//   - Replaces underscores with hyphens unless preserved in opts.PreserveSpecialChars
-//   - Removes or replaces characters based on opts.PreserveSpecialChars
-//   - Consolidates multiple consecutive hyphens into a single hyphen
-//   - Optionally trims leading/trailing hyphens (controlled by opts.TrimHyphens)
-//   - Returns opts.DefaultValue if the result is empty (controlled by opts.DefaultValue)
-//
-// Example:
-//
-//	// Preserve dots and underscores (like SanitizeWorkflowName)
-//	opts := &SanitizeOptions{
-//	    PreserveSpecialChars: []rune{'.', '_'},
-//	}
-//	SanitizeName("My.Workflow_Name", opts) // returns "my.workflow_name"
-//
-//	// Trim hyphens and use default (like SanitizeIdentifier)
-//	opts := &SanitizeOptions{
-//	    TrimHyphens:  true,
-//	    DefaultValue: "default-name",
-//	}
-//	SanitizeName("@@@", opts) // returns "default-name"
 func SanitizeName(name string, opts *SanitizeOptions) string {
-	if stringsLog.Enabled() {
-		preserveCount := 0
-		trimHyphens := false
-		if opts != nil {
-			preserveCount = len(opts.PreserveSpecialChars)
-			trimHyphens = opts.TrimHyphens
-		}
-		stringsLog.Printf("Sanitizing name: input=%q, preserve_chars=%d, trim_hyphens=%t",
-			name, preserveCount, trimHyphens)
-	}
-
-	// Handle nil options
-	if opts == nil {
-		opts = &SanitizeOptions{}
-	}
-
-	// Convert to lowercase
-	result := strings.ToLower(name)
-
-	// Replace common separators with hyphens
-	result = strings.ReplaceAll(result, ":", "-")
-	result = strings.ReplaceAll(result, "\\", "-")
-	result = strings.ReplaceAll(result, "/", "-")
-	result = strings.ReplaceAll(result, " ", "-")
-
-	// Check if underscores should be preserved
-	preserveUnderscore := slices.Contains(opts.PreserveSpecialChars, '_')
-
-	// Replace underscores with hyphens if not preserved
-	if !preserveUnderscore {
-		result = strings.ReplaceAll(result, "_", "-")
-	}
-
-	// Build character preservation pattern based on options
-	var preserveChars strings.Builder
-	preserveChars.WriteString("a-z0-9-") // Always preserve alphanumeric and hyphens
-	if len(opts.PreserveSpecialChars) > 0 {
-		for _, char := range opts.PreserveSpecialChars {
-			// Escape special regex characters
-			switch char {
-			case '.', '_':
-				preserveChars.WriteRune(char)
-			}
-		}
-	}
-
-	// Create pattern for characters to remove/replace
-	pattern := regexp.MustCompile(`[^` + preserveChars.String() + `]+`)
-
-	// Replace unwanted characters with hyphens or empty based on context
-	if len(opts.PreserveSpecialChars) > 0 {
-		// Replace with hyphens (SanitizeWorkflowName behavior)
-		result = pattern.ReplaceAllString(result, "-")
-	} else {
-		// Remove completely (SanitizeIdentifier behavior)
-		result = pattern.ReplaceAllString(result, "")
-	}
-
-	// Consolidate multiple consecutive hyphens into a single hyphen
-	result = multipleHyphens.ReplaceAllString(result, "-")
-
-	// Optionally trim leading/trailing hyphens
-	if opts.TrimHyphens {
-		result = strings.Trim(result, "-")
-	}
-
-	// Return default value if result is empty
-	if result == "" && opts.DefaultValue != "" {
-		stringsLog.Printf("Sanitized name is empty, using default: %q", opts.DefaultValue)
-		return opts.DefaultValue
-	}
-
-	stringsLog.Printf("Sanitized name result: %q", result)
-	return result
+	return stringutil.SanitizeName(name, opts)
 }
 
 // SanitizeWorkflowName sanitizes a workflow name for use in artifact names and file paths.
@@ -263,37 +147,44 @@ func ShortenCommand(command string) string {
 	return shortened
 }
 
-// GenerateHeredocDelimiterFromSeed creates a stable heredoc delimiter derived from a seed
-// (typically the workflow frontmatter hash hex string) so that repeated compilations of the
-// same workflow produce identical lock files.
+// escapeYAMLSingleQuoted escapes single quotes for YAML single-quoted scalars by doubling each
+// apostrophe per YAML 1.2.
+func escapeYAMLSingleQuoted(value string) string {
+	return strings.ReplaceAll(value, "'", "''")
+}
+
+// GenerateHeredocDelimiterFromContent creates a stable heredoc delimiter derived from the
+// content it wraps. The 16-character hex tag is an FNV-1a checksum of the content and name,
+// used only for deterministic identifier generation so the delimiter stays stable across
+// builds whenever the content is unchanged and changes only when the content changes.
 //
-// When seed is non-empty, the 16-character hex tag is derived deterministically via
-// HMAC-SHA256(key=seed, data=UPPER(name)), taking the first 8 bytes of the MAC.
-// Using HMAC (with the seed as the key and the name as the message) avoids any
-// length-extension or concatenation-collision concerns. This preserves the
-// injection-resistance guarantee (an attacker who cannot control the frontmatter hash
-// cannot predict the delimiter) while also making the compiled output stable.
-//
-// When seed is empty, the function falls back to crypto/rand — the same behaviour as
-// GenerateHeredocDelimiter — so callers that lack a hash continue to work correctly.
-func GenerateHeredocDelimiterFromSeed(name string, seed string) string {
+// The name prefix (e.g. "PROMPT", "MCP_CONFIG") is included for readability and to ensure
+// that two different heredocs wrapping identical content still produce distinct delimiters.
+func GenerateHeredocDelimiterFromContent(name string, content string) string {
+	h := fnv.New64a()
+	h.Write([]byte(strings.ToUpper(name)))
+	h.Write([]byte(content))
+	tag := fmt.Sprintf("%016x", h.Sum64())
 	upperName := strings.ToUpper(name)
-	var tag string
-	if seed != "" {
-		mac := hmac.New(sha256.New, []byte(seed))
-		mac.Write([]byte(upperName))
-		tag = hex.EncodeToString(mac.Sum(nil)[:8]) // first 8 bytes → 16 hex chars
-	} else {
-		b := make([]byte, 8)
-		if _, err := rand.Read(b); err != nil {
-			panic("crypto/rand failed: " + err.Error())
-		}
-		tag = hex.EncodeToString(b)
-	}
 	if name == "" {
 		return "GH_AW_" + tag + "_EOF"
 	}
 	return "GH_AW_" + upperName + "_" + tag + "_EOF"
+}
+
+// heredocDelimiterRE matches randomized heredoc delimiters of the form GH_AW_<NAME>_<16hexchars>_EOF.
+// Used to normalize delimiters when comparing compiled output to skip unnecessary writes.
+var heredocDelimiterRE = regexp.MustCompile(`GH_AW_([A-Z0-9_]+)_[0-9a-f]{16}_EOF`)
+
+// normalizeHeredocDelimiters replaces randomized heredoc delimiter tokens with a stable
+// placeholder so that two compilations of the same workflow compare as equal even though
+// each run embeds different random tokens.
+func normalizeHeredocDelimiters(content string) string {
+	// Fast path: skip regex if content contains no heredoc delimiters
+	if !strings.Contains(content, "GH_AW_") {
+		return content
+	}
+	return heredocDelimiterRE.ReplaceAllString(content, "GH_AW_${1}_NORM_EOF")
 }
 
 // PrettifyToolName removes "mcp__" prefix and formats tool names nicely
@@ -312,7 +203,7 @@ func PrettifyToolName(toolName string) string {
 	}
 
 	// Handle bash specially - keep as "bash"
-	if strings.ToLower(toolName) == "bash" {
+	if strings.EqualFold(toolName, "bash") {
 		return "bash"
 	}
 
@@ -352,7 +243,7 @@ func sanitizeRefForPath(ref string) string {
 	return sanitized
 }
 
-// SanitizeIdentifier sanitizes a workflow name to create a safe identifier
+// SanitizeArtifactIdentifier sanitizes a workflow name to create a safe identifier
 // suitable for use as a user agent string or similar context.
 //
 // This is a SANITIZE function (character validity pattern). Use this when creating
@@ -370,17 +261,23 @@ func sanitizeRefForPath(ref string) string {
 //
 // Example inputs and outputs:
 //
-//	SanitizeIdentifier("My Workflow")         // returns "my-workflow"
-//	SanitizeIdentifier("test_workflow")       // returns "test-workflow"
-//	SanitizeIdentifier("@@@")                 // returns "github-agentic-workflow" (default)
-//	SanitizeIdentifier("Weekly v2.0")         // returns "weekly-v2-0"
+//	SanitizeArtifactIdentifier("My Workflow")         // returns "my-workflow"
+//	SanitizeArtifactIdentifier("test_workflow")       // returns "test-workflow"
+//	SanitizeArtifactIdentifier("@@@")                 // returns "github-agentic-workflow" (default)
+//	SanitizeArtifactIdentifier("Weekly v2.0")         // returns "weekly-v2-0"
 //
 // This function uses the unified SanitizeName function with options configured
 // to trim leading/trailing hyphens and return a default value for empty results.
 // Hyphens are preserved by default in SanitizeName, not via PreserveSpecialChars.
 //
+// Note: Do not confuse with stringutil.SanitizeIdentifierName, which uses
+// a different algorithm — it keeps [a-zA-Z0-9_] and replaces others with underscores,
+// making it suitable for programming language identifiers (e.g. JavaScript, Python).
+// SanitizeArtifactIdentifier instead produces hyphen-separated lowercase identifiers for
+// workflow artifacts, job names, and user agent strings.
+//
 // See package documentation for guidance on when to use sanitize vs normalize patterns.
-func SanitizeIdentifier(name string) string {
+func SanitizeArtifactIdentifier(name string) string {
 	stringsLog.Printf("Sanitizing identifier: %s", name)
 	result := SanitizeName(name, &SanitizeOptions{
 		PreserveSpecialChars: []rune{},
@@ -391,18 +288,4 @@ func SanitizeIdentifier(name string) string {
 		stringsLog.Printf("Sanitized identifier: %s -> %s", name, result)
 	}
 	return result
-}
-
-// formatList formats a list of strings as a comma-separated list with natural language conjunction
-func formatList(items []string) string {
-	if len(items) == 0 {
-		return ""
-	}
-	if len(items) == 1 {
-		return items[0]
-	}
-	if len(items) == 2 {
-		return items[0] + " and " + items[1]
-	}
-	return fmt.Sprintf("%s, and %s", formatList(items[:len(items)-1]), items[len(items)-1])
 }

@@ -7,46 +7,30 @@ import (
 	"github.com/github/gh-aw/pkg/constants"
 )
 
-func getObservabilityJobSummaryMode(data *WorkflowData) string {
-	if data == nil {
-		return ""
-	}
-
-	mode := ""
-	if data.ParsedFrontmatter != nil && data.ParsedFrontmatter.Observability != nil {
-		mode = data.ParsedFrontmatter.Observability.JobSummary
-	}
-
-	if mode == "" && data.RawFrontmatter != nil {
-		if rawObservability, ok := data.RawFrontmatter["observability"].(map[string]any); ok {
-			if rawMode, ok := rawObservability["job-summary"].(string); ok {
-				mode = rawMode
-			}
-		}
-	}
-
-	if mode == "off" {
-		return ""
-	}
-
-	return mode
-}
-
 // generateEngineExecutionSteps generates the GitHub Actions steps for executing the AI engine
 func (c *Compiler) generateEngineExecutionSteps(yaml *strings.Builder, data *WorkflowData, engine CodingAgentEngine, logFile string) {
+	// --use-samples (hidden) replaces the agent step with a deterministic driver
+	// that replays the workflow's safe-outputs `samples` frontmatter entries
+	// through the safe-outputs MCP server. The engine is never invoked.
+	if data.UseSamples {
+		compilerYamlLog.Printf("Replacing engine execution with samples replay driver: engine=%s", engine.GetID())
+		c.generateSamplesReplayStep(yaml, data, logFile)
+		return
+	}
 
 	steps := engine.GetExecutionSteps(data, logFile)
 	compilerYamlLog.Printf("Generating engine execution steps: engine=%s, steps=%d", engine.GetID(), len(steps))
 
 	for _, step := range steps {
 		for _, line := range step {
-			yaml.WriteString(line + "\n")
+			yaml.WriteString(line)
+			yaml.WriteByte('\n')
 		}
 	}
 }
 
 // generateLogParsing generates a step that parses the agent's logs and adds them to the step summary
-func (c *Compiler) generateLogParsing(yaml *strings.Builder, engine CodingAgentEngine) {
+func (c *Compiler) generateLogParsing(yaml *strings.Builder, data *WorkflowData, engine CodingAgentEngine) {
 	parserScriptName := engine.GetLogParserScriptId()
 	if parserScriptName == "" {
 		// Skip log parsing if engine doesn't provide a parser
@@ -68,7 +52,7 @@ func (c *Compiler) generateLogParsing(yaml *strings.Builder, engine CodingAgentE
 
 	yaml.WriteString("      - name: Parse agent logs for step summary\n")
 	yaml.WriteString("        if: always()\n")
-	fmt.Fprintf(yaml, "        uses: %s\n", GetActionPin("actions/github-script"))
+	fmt.Fprintf(yaml, "        uses: %s\n", getCachedActionPin("actions/github-script", data))
 	yaml.WriteString("        env:\n")
 	fmt.Fprintf(yaml, "          GH_AW_AGENT_OUTPUT: %s\n", logFileForParsing)
 	yaml.WriteString("        with:\n")
@@ -76,70 +60,79 @@ func (c *Compiler) generateLogParsing(yaml *strings.Builder, engine CodingAgentE
 
 	// Use the setup_globals helper to store GitHub Actions objects in global scope
 	yaml.WriteString("            const { setupGlobals } = require('" + SetupActionDestination + "/setup_globals.cjs');\n")
-	yaml.WriteString("            setupGlobals(core, github, context, exec, io);\n")
+	yaml.WriteString("            setupGlobals(core, github, context, exec, io, getOctokit);\n")
 	// Load log parser script from external file using require()
 	yaml.WriteString("            const { main } = require('${{ runner.temp }}/gh-aw/actions/" + parserScriptName + ".cjs');\n")
 	yaml.WriteString("            await main();\n")
 }
 
 // generateMCPScriptsLogParsing generates a step that parses mcp-scripts logs and adds them to the step summary
-func (c *Compiler) generateMCPScriptsLogParsing(yaml *strings.Builder) {
+func (c *Compiler) generateMCPScriptsLogParsing(yaml *strings.Builder, data *WorkflowData) {
 	compilerYamlLog.Print("Generating mcp-scripts log parsing step")
 
 	yaml.WriteString("      - name: Parse MCP Scripts logs for step summary\n")
 	yaml.WriteString("        if: always()\n")
-	fmt.Fprintf(yaml, "        uses: %s\n", GetActionPin("actions/github-script"))
+	fmt.Fprintf(yaml, "        uses: %s\n", getCachedActionPin("actions/github-script", data))
 	yaml.WriteString("        with:\n")
 	yaml.WriteString("          script: |\n")
 
 	// Use the setup_globals helper to store GitHub Actions objects in global scope
 	yaml.WriteString("            const { setupGlobals } = require('" + SetupActionDestination + "/setup_globals.cjs');\n")
-	yaml.WriteString("            setupGlobals(core, github, context, exec, io);\n")
+	yaml.WriteString("            setupGlobals(core, github, context, exec, io, getOctokit);\n")
 	// Load mcp-scripts log parser script from external file using require()
 	yaml.WriteString("            const { main } = require('${{ runner.temp }}/gh-aw/actions/parse_mcp_scripts_logs.cjs');\n")
 	yaml.WriteString("            await main();\n")
 }
 
 // generateMCPGatewayLogParsing generates a step that parses MCP gateway logs and adds them to the step summary
-func (c *Compiler) generateMCPGatewayLogParsing(yaml *strings.Builder) {
+func (c *Compiler) generateMCPGatewayLogParsing(yaml *strings.Builder, data *WorkflowData) {
 	compilerYamlLog.Print("Generating MCP gateway log parsing step")
 
 	yaml.WriteString("      - name: Parse MCP Gateway logs for step summary\n")
 	yaml.WriteString("        if: always()\n")
 	fmt.Fprintf(yaml, "        id: %s\n", constants.ParseMCPGatewayStepID)
-	fmt.Fprintf(yaml, "        uses: %s\n", GetActionPin("actions/github-script"))
+	fmt.Fprintf(yaml, "        uses: %s\n", getCachedActionPin("actions/github-script", data))
 	yaml.WriteString("        with:\n")
 	yaml.WriteString("          script: |\n")
 
 	// Use the setup_globals helper to store GitHub Actions objects in global scope
 	yaml.WriteString("            const { setupGlobals } = require('" + SetupActionDestination + "/setup_globals.cjs');\n")
-	yaml.WriteString("            setupGlobals(core, github, context, exec, io);\n")
+	yaml.WriteString("            setupGlobals(core, github, context, exec, io, getOctokit);\n")
 	// Load MCP gateway log parser script from external file using require()
 	yaml.WriteString("            const { main } = require('${{ runner.temp }}/gh-aw/actions/parse_mcp_gateway_log.cjs');\n")
 	yaml.WriteString("            await main();\n")
 }
 
-// generateObservabilitySummary generates an opt-in step that synthesizes a compact
+// generateObservabilitySummary generates a step that synthesizes a compact
 // observability section for the GitHub Actions step summary from existing runtime files.
+// The step is only emitted when OTLP is configured in the workflow.
 func (c *Compiler) generateObservabilitySummary(yaml *strings.Builder, data *WorkflowData) {
-	mode := getObservabilityJobSummaryMode(data)
-	if mode == "" {
+	if !isOTLPEnabled(data) {
 		return
 	}
 
-	compilerYamlLog.Printf("Generating observability step summary: mode=%s", mode)
+	compilerYamlLog.Print("Generating observability step summary")
 
 	yaml.WriteString("      - name: Generate observability summary\n")
 	yaml.WriteString("        if: always()\n")
-	fmt.Fprintf(yaml, "        uses: %s\n", GetActionPin("actions/github-script"))
-	yaml.WriteString("        env:\n")
-	fmt.Fprintf(yaml, "          GH_AW_OBSERVABILITY_JOB_SUMMARY: %q\n", mode)
+	fmt.Fprintf(yaml, "        uses: %s\n", getCachedActionPin("actions/github-script", data))
 	yaml.WriteString("        with:\n")
 	yaml.WriteString("          script: |\n")
 	yaml.WriteString("            const { setupGlobals } = require('" + SetupActionDestination + "/setup_globals.cjs');\n")
-	yaml.WriteString("            setupGlobals(core, github, context, exec, io);\n")
+	yaml.WriteString("            setupGlobals(core, github, context, exec, io, getOctokit);\n")
 	yaml.WriteString("            const { main } = require('${{ runner.temp }}/gh-aw/actions/generate_observability_summary.cjs');\n")
 	yaml.WriteString("            await main(core);\n")
+}
+
+// isOTLPEnabled returns true when OTLP has been configured in the workflow (including
+// imported frontmatter). It checks whether injectOTLPConfig has already written the
+// OTEL_EXPORTER_OTLP_ENDPOINT env var into workflowData.Env, which is the authoritative
+// result of OTLP detection after all frontmatter (main + imports) has been processed.
+func isOTLPEnabled(data *WorkflowData) bool {
+	if data == nil {
+		return false
+	}
+	return strings.Contains(data.Env, "OTEL_EXPORTER_OTLP_ENDPOINT")
 }
 
 // generateStopMCPGateway generates a step that stops the MCP gateway process using its PID from step output
@@ -160,7 +153,7 @@ func (c *Compiler) generateStopMCPGateway(yaml *strings.Builder, data *WorkflowD
 	yaml.WriteString("          GATEWAY_PID: ${{ steps.start-mcp-gateway.outputs.gateway-pid }}\n")
 
 	yaml.WriteString("        run: |\n")
-	yaml.WriteString("          bash ${RUNNER_TEMP}/gh-aw/actions/stop_mcp_gateway.sh \"$GATEWAY_PID\"\n")
+	yaml.WriteString("          bash \"${RUNNER_TEMP}/gh-aw/actions/stop_mcp_gateway.sh\" \"$GATEWAY_PID\"\n")
 }
 
 // generateAgentOutputPlaceholderStep generates a step that writes a minimal {"items":[]}
@@ -188,24 +181,66 @@ func (c *Compiler) generateAgentStepSummaryAppend(yaml *strings.Builder) {
 
 	yaml.WriteString("      - name: Append agent step summary\n")
 	yaml.WriteString("        if: always()\n")
-	yaml.WriteString("        run: bash ${RUNNER_TEMP}/gh-aw/actions/append_agent_step_summary.sh\n")
+	yaml.WriteString("        run: bash \"${RUNNER_TEMP}/gh-aw/actions/append_agent_step_summary.sh\"\n")
 }
 
 // generateTokenUsageSummary generates a step that parses the firewall proxy's
 // token-usage.jsonl and appends a markdown table to $GITHUB_STEP_SUMMARY.
 // The step also writes aggregated token totals to /tmp/gh-aw/agent_usage.json
 // so they are bundled in the agent artifact for third-party tools.
-func (c *Compiler) generateTokenUsageSummary(yaml *strings.Builder) {
+func (c *Compiler) generateTokenUsageSummary(yaml *strings.Builder, data *WorkflowData) {
 	compilerYamlLog.Print("Generating token usage summary step")
 
 	yaml.WriteString("      - name: Parse token usage for step summary\n")
 	yaml.WriteString("        if: always()\n")
 	yaml.WriteString("        continue-on-error: true\n")
-	fmt.Fprintf(yaml, "        uses: %s\n", GetActionPin("actions/github-script"))
+	fmt.Fprintf(yaml, "        uses: %s\n", getCachedActionPin("actions/github-script", data))
 	yaml.WriteString("        with:\n")
 	yaml.WriteString("          script: |\n")
 	yaml.WriteString("            const { setupGlobals } = require('" + SetupActionDestination + "/setup_globals.cjs');\n")
-	yaml.WriteString("            setupGlobals(core, github, context, exec, io);\n")
+	yaml.WriteString("            setupGlobals(core, github, context, exec, io, getOctokit);\n")
 	yaml.WriteString("            const { main } = require('" + SetupActionDestination + "/parse_token_usage.cjs');\n")
 	yaml.WriteString("            await main();\n")
+}
+
+// generateAWFReflectSummary generates a step that reads the AWF /reflect payload
+// persisted by copilot_harness.cjs and appends a provider/model table to $GITHUB_STEP_SUMMARY.
+//
+// The /reflect endpoint (served by the AWF api-proxy sidecar on port 10000) returns the
+// list of configured LLM providers together with their available model lists. The harness
+// fetches this data from inside the AWF container and writes it to /tmp/gh-aw/awf-reflect.json
+// so this step can include it in the summary after the agent has completed.
+func (c *Compiler) generateAWFReflectSummary(yaml *strings.Builder, data *WorkflowData) {
+	compilerYamlLog.Print("Generating AWF reflect summary step")
+
+	yaml.WriteString("      - name: Print AWF reflect summary\n")
+	yaml.WriteString("        if: always()\n")
+	yaml.WriteString("        continue-on-error: true\n")
+	fmt.Fprintf(yaml, "        uses: %s\n", getCachedActionPin("actions/github-script", data))
+	yaml.WriteString("        with:\n")
+	yaml.WriteString("          script: |\n")
+	yaml.WriteString("            const { setupGlobals } = require('" + SetupActionDestination + "/setup_globals.cjs');\n")
+	yaml.WriteString("            setupGlobals(core, github, context, exec, io, getOctokit);\n")
+	yaml.WriteString("            const { main } = require('" + SetupActionDestination + "/awf_reflect_summary.cjs');\n")
+	yaml.WriteString("            await main();\n")
+}
+
+// generateDetectAgentErrorsStep emits a host-runner step that runs the engine's error detection
+// script after the AWF container exits. This step must run on the host runner (not inside the
+// container) because GITHUB_OUTPUT is not mounted into the AWF sandbox.
+// The step is only emitted when the engine provides a detection script via GetErrorDetectionScriptId.
+func (c *Compiler) generateDetectAgentErrorsStep(yaml *strings.Builder, data *WorkflowData, engine CodingAgentEngine) {
+	scriptId := engine.GetErrorDetectionScriptId()
+	if scriptId == "" {
+		compilerYamlLog.Printf("Skipping error detection step: engine %s has no detection script", engine.GetID())
+		return
+	}
+
+	compilerYamlLog.Printf("Generating error detection step for engine: %s (script=%s)", engine.GetID(), scriptId)
+
+	yaml.WriteString("      - name: Detect agent errors\n")
+	yaml.WriteString("        if: always()\n")
+	fmt.Fprintf(yaml, "        id: %s\n", constants.DetectAgentErrorsStepID)
+	yaml.WriteString("        continue-on-error: true\n")
+	fmt.Fprintf(yaml, "        run: node \"${RUNNER_TEMP}/gh-aw/actions/%s.cjs\"\n", scriptId)
 }

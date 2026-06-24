@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/github/gh-aw/pkg/constants"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -209,7 +210,7 @@ func TestHasPreAgentStepsWithGHToken(t *testing.T) {
 func TestGetDIFCProxyPolicyJSON(t *testing.T) {
 	tests := []struct {
 		name             string
-		githubTool       any
+		githubTool       map[string]any
 		expectedContains []string
 		expectedAbsent   []string
 		expectEmpty      bool
@@ -220,8 +221,8 @@ func TestGetDIFCProxyPolicyJSON(t *testing.T) {
 			expectEmpty: true,
 		},
 		{
-			name:        "non-map tool",
-			githubTool:  false,
+			name:        "empty map tool",
+			githubTool:  map[string]any{},
 			expectEmpty: true,
 		},
 		{
@@ -251,6 +252,15 @@ func TestGetDIFCProxyPolicyJSON(t *testing.T) {
 			expectedAbsent:   []string{"blocked-users", "approval-labels"},
 		},
 		{
+			name: "allowed-repos github.repository expression",
+			githubTool: map[string]any{
+				"min-integrity": "approved",
+				"allowed-repos": "${{ github.repository }}",
+			},
+			expectedContains: []string{`"min-integrity":"approved"`, `"repos":"${{ github.repository }}"`},
+			expectedAbsent:   []string{"blocked-users", "approval-labels"},
+		},
+		{
 			name: "tool without guard policy fields",
 			githubTool: map[string]any{
 				"toolsets": []string{"default"},
@@ -261,7 +271,7 @@ func TestGetDIFCProxyPolicyJSON(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := getDIFCProxyPolicyJSON(tt.githubTool)
+			got := getDIFCProxyPolicyJSON(tt.githubTool, nil, nil)
 
 			if tt.expectEmpty {
 				assert.Empty(t, got, "policy JSON should be empty for: %s", tt.name)
@@ -325,7 +335,7 @@ func TestGenerateStartDIFCProxyStep(t *testing.T) {
 
 		result := yaml.String()
 		require.NotEmpty(t, result, "should generate proxy start step")
-		assert.Contains(t, result, "Start DIFC proxy for pre-agent gh calls", "step name should be present")
+		assert.Contains(t, result, "Start DIFC Proxy", "step name should be present")
 		assert.Contains(t, result, "GH_TOKEN:", "step should include GH_TOKEN env var")
 		assert.Contains(t, result, "GITHUB_SERVER_URL:", "step should include GITHUB_SERVER_URL env var")
 		assert.Contains(t, result, "DIFC_PROXY_POLICY:", "step should include policy as env var")
@@ -368,7 +378,7 @@ func TestGenerateStopDIFCProxyStep(t *testing.T) {
 
 		result := yaml.String()
 		require.NotEmpty(t, result, "should generate proxy stop step")
-		assert.Contains(t, result, "Stop DIFC proxy", "step name should be present")
+		assert.Contains(t, result, "Stop DIFC Proxy", "step name should be present")
 		assert.Contains(t, result, "stop_difc_proxy.sh", "step should call the stop script")
 	})
 }
@@ -433,37 +443,47 @@ Test that DIFC proxy is injected by default when min-integrity is set with custo
 	require.NoError(t, err, "compilation should succeed")
 
 	// Verify proxy start step is present
-	assert.Contains(t, result, "Start DIFC proxy for pre-agent gh calls",
+	assert.Contains(t, result, "Start DIFC Proxy",
 		"compiled workflow should contain proxy start step")
 
 	// Verify proxy stop step is present
-	assert.Contains(t, result, "Stop DIFC proxy",
+	assert.Contains(t, result, "Stop DIFC Proxy",
 		"compiled workflow should contain proxy stop step")
 
-	// Verify the "Set GH_REPO" step is present
-	assert.Contains(t, result, "Set GH_REPO for proxied steps",
-		"compiled workflow should contain Set GH_REPO step")
+	// Verify the standalone "Set GH_REPO" step is no longer emitted;
+	// GH_REPO is now injected as step-level env on each custom step.
+	assert.NotContains(t, result, "Set GH_REPO for proxied steps",
+		"compiled workflow should NOT contain standalone Set GH_REPO step")
+
+	// Verify proxy env vars are injected into the custom step as step-level env.
+	assert.Contains(t, result, "GH_HOST: ${{ env.GH_HOST || 'github.com' }}",
+		"custom step should have GH_HOST in step-level env")
+	assert.Contains(t, result, "GH_REPO: ${{ github.repository }}",
+		"custom step should have GH_REPO in step-level env")
+	assert.Contains(t, result, "GITHUB_API_URL: https://localhost:18443/api/v3",
+		"custom step should have GITHUB_API_URL in step-level env")
+	assert.Contains(t, result, "GITHUB_GRAPHQL_URL: https://localhost:18443/api/graphql",
+		"custom step should have GITHUB_GRAPHQL_URL in step-level env")
+	assert.Contains(t, result, "NODE_EXTRA_CA_CERTS: /tmp/gh-aw/proxy-logs/proxy-tls/ca.crt",
+		"custom step should have NODE_EXTRA_CA_CERTS in step-level env")
 
 	// Verify step ordering: Start proxy must come before Stop proxy
-	startIdx := strings.Index(result, "Start DIFC proxy for pre-agent gh calls")
-	setRepoIdx := strings.Index(result, "Set GH_REPO for proxied steps")
-	stopIdx := strings.Index(result, "Stop DIFC proxy")
+	startIdx := strings.Index(result, "Start DIFC Proxy")
+	stopIdx := strings.Index(result, "Stop DIFC Proxy")
 	require.Greater(t, startIdx, -1, "start proxy step should be in output")
-	require.Greater(t, setRepoIdx, -1, "set GH_REPO step should be in output")
 	require.Greater(t, stopIdx, -1, "stop proxy step should be in output")
-	assert.Less(t, startIdx, setRepoIdx, "Start DIFC proxy must come before Set GH_REPO")
-	assert.Less(t, startIdx, stopIdx, "Start DIFC proxy must come before Stop DIFC proxy")
+	assert.Less(t, startIdx, stopIdx, "Start DIFC Proxy must come before Stop DIFC Proxy")
 
-	// Verify "Set GH_REPO" step is before custom step ("Fetch repo data")
+	// Verify the custom step comes after proxy start and before proxy stop
 	customStepIdx := strings.Index(result, "Fetch repo data")
 	require.Greater(t, customStepIdx, -1, "custom step should be in output")
-	assert.Less(t, startIdx, customStepIdx, "Start DIFC proxy must come before custom step")
-	assert.Less(t, setRepoIdx, customStepIdx, "Set GH_REPO must come before custom step")
+	assert.Less(t, startIdx, customStepIdx, "Start DIFC Proxy must come before custom step")
+	assert.Less(t, customStepIdx, stopIdx, "custom step must come before Stop DIFC Proxy")
 
 	// Verify proxy stop is before MCP gateway start
 	gatewayIdx := strings.Index(result, "Start MCP Gateway")
 	require.Greater(t, gatewayIdx, -1, "gateway start step should be in output")
-	assert.Less(t, stopIdx, gatewayIdx, "Stop DIFC proxy must come before Start MCP Gateway")
+	assert.Less(t, stopIdx, gatewayIdx, "Stop DIFC Proxy must come before Start MCP Gateway")
 
 	// Verify start_difc_proxy.sh and stop_difc_proxy.sh are referenced
 	assert.Contains(t, result, "start_difc_proxy.sh", "should reference start script")
@@ -511,9 +531,9 @@ Test that DIFC proxy is NOT injected when min-integrity is not set.
 	result, err := compiler.CompileToYAML(data, "test-workflow.md")
 	require.NoError(t, err, "compilation should succeed")
 
-	assert.NotContains(t, result, "Start DIFC proxy",
+	assert.NotContains(t, result, "Start DIFC Proxy",
 		"compiled workflow should NOT contain proxy start step without guard policy")
-	assert.NotContains(t, result, "Stop DIFC proxy",
+	assert.NotContains(t, result, "Stop DIFC Proxy",
 		"compiled workflow should NOT contain proxy stop step without guard policy")
 }
 
@@ -547,9 +567,9 @@ Test that DIFC proxy is NOT injected when integrity-proxy: false is set.
 	result, err := compiler.CompileToYAML(data, "test-workflow.md")
 	require.NoError(t, err, "compilation should succeed")
 
-	assert.NotContains(t, result, "Start DIFC proxy",
+	assert.NotContains(t, result, "Start DIFC Proxy",
 		"compiled workflow should NOT contain proxy start step without guard policy")
-	assert.NotContains(t, result, "Stop DIFC proxy",
+	assert.NotContains(t, result, "Stop DIFC Proxy",
 		"compiled workflow should NOT contain proxy stop step without guard policy")
 }
 
@@ -634,164 +654,444 @@ func TestHasDIFCGuardsConfigured(t *testing.T) {
 	}
 }
 
-// TestDIFCProxyInjectedInIndexingJob verifies that DIFC proxy steps are injected
-// around qmd index-building steps when guard policies are configured.
-func TestDIFCProxyInjectedInIndexingJob(t *testing.T) {
+// TestProxyEnvVars verifies that all expected proxy routing env vars are returned.
+func TestProxyEnvVars(t *testing.T) {
+	vars := proxyEnvVars()
+
+	require.NotEmpty(t, vars, "proxyEnvVars should return a non-empty map")
+	// GH_HOST should use the identity host expression, not the proxy address.
+	assert.Equal(t, "${{ env.GH_HOST || 'github.com' }}", vars["GH_HOST"], "GH_HOST should use the identity host from configure_gh_for_ghe.sh, not the proxy address")
+	assert.Equal(t, "${{ github.repository }}", vars["GH_REPO"], "GH_REPO should reference github.repository")
+	assert.Equal(t, "https://localhost:18443/api/v3", vars["GITHUB_API_URL"], "GITHUB_API_URL should point to proxy")
+	assert.Equal(t, "https://localhost:18443/api/graphql", vars["GITHUB_GRAPHQL_URL"], "GITHUB_GRAPHQL_URL should point to proxy")
+	assert.Equal(t, "/tmp/gh-aw/proxy-logs/proxy-tls/ca.crt", vars["NODE_EXTRA_CA_CERTS"], "NODE_EXTRA_CA_CERTS should be the proxy CA cert")
+	assert.Len(t, vars, 5, "proxyEnvVars should return exactly 5 vars")
+}
+
+// TestInjectProxyEnvIntoCustomSteps verifies that proxy env vars are injected
+// into each custom step as step-level env, preserving existing env vars.
+func TestInjectProxyEnvIntoCustomSteps(t *testing.T) {
+	tests := []struct {
+		name             string
+		customSteps      string
+		expectedContains []string
+		expectedAbsent   []string
+		desc             string
+	}{
+		{
+			name:        "empty string returns empty",
+			customSteps: "",
+			desc:        "empty input should return empty output",
+		},
+		{
+			name:        "step without env gets proxy env block added",
+			customSteps: "steps:\n- name: Step with no env\n  run: echo hello\n",
+			expectedContains: []string{
+				"GH_HOST: ${{ env.GH_HOST || 'github.com' }}",
+				"GH_REPO: ${{ github.repository }}",
+				"GITHUB_API_URL: https://localhost:18443/api/v3",
+				"GITHUB_GRAPHQL_URL: https://localhost:18443/api/graphql",
+				"NODE_EXTRA_CA_CERTS: /tmp/gh-aw/proxy-logs/proxy-tls/ca.crt",
+			},
+			desc: "step without env should get proxy env block added",
+		},
+		{
+			name:        "step with existing env preserves existing vars",
+			customSteps: "steps:\n- name: Step with env\n  env:\n    GH_TOKEN: ${{ github.token }}\n  run: gh issue list\n",
+			expectedContains: []string{
+				"GH_TOKEN: ${{ github.token }}",
+				"GH_HOST: ${{ env.GH_HOST || 'github.com' }}",
+				"GH_REPO: ${{ github.repository }}",
+				"GITHUB_API_URL: https://localhost:18443/api/v3",
+				"GITHUB_GRAPHQL_URL: https://localhost:18443/api/graphql",
+				"NODE_EXTRA_CA_CERTS: /tmp/gh-aw/proxy-logs/proxy-tls/ca.crt",
+			},
+			desc: "existing env var GH_TOKEN should be preserved alongside proxy vars",
+		},
+		{
+			name:        "multiple steps each get proxy env",
+			customSteps: "steps:\n- name: Step 1\n  run: echo one\n- name: Step 2\n  env:\n    MY_VAR: value\n  run: echo two\n",
+			expectedContains: []string{
+				"name: Step 1",
+				"name: Step 2",
+				"MY_VAR: value",
+				"GH_HOST: ${{ env.GH_HOST || 'github.com' }}",
+				"GH_REPO: ${{ github.repository }}",
+			},
+			desc: "all steps should have proxy env injected",
+		},
+		{
+			name:        "uses step gets proxy env",
+			customSteps: "steps:\n- name: Checkout\n  uses: actions/checkout@v4\n  with:\n    token: ${{ github.token }}\n",
+			expectedContains: []string{
+				"uses: actions/checkout@v4",
+				"GH_HOST: ${{ env.GH_HOST || 'github.com' }}",
+				"GH_REPO: ${{ github.repository }}",
+			},
+			desc: "uses: steps should also get proxy env injected",
+		},
+		{
+			name:        "multiline run is preserved",
+			customSteps: "steps:\n- name: Complex step\n  env:\n    GH_TOKEN: ${{ github.token }}\n  run: |-\n    cmd1\n    cmd2\n    cmd3\n",
+			expectedContains: []string{
+				"cmd1",
+				"cmd2",
+				"cmd3",
+				"GH_TOKEN: ${{ github.token }}",
+				"GH_HOST: ${{ env.GH_HOST || 'github.com' }}",
+			},
+			desc: "multiline run content should be preserved after injection",
+		},
+		{
+			// Pinned actions carry an inline version comment ("# v4") that is stripped
+			// by YAML unmarshaling.  injectProxyEnvIntoCustomSteps must extract these
+			// comments before parsing and re-apply them after so that the compiled lock
+			// file retains "uses: actions/checkout@sha # v4" and gh-aw-manifest can
+			// record "version":"v4" instead of falling back to the bare SHA.
+			// The uses value must also remain unquoted (the YAML marshaller quotes
+			// strings that contain "#", but GitHub Actions requires bare values).
+			name: "uses version comments are preserved and unquoted",
+			customSteps: "steps:\n" +
+				"- name: Upload artifacts\n" +
+				"  uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7\n" +
+				"  with:\n" +
+				"    name: output\n" +
+				"    path: /tmp/output\n",
+			expectedContains: []string{
+				"uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7",
+				"GH_HOST: ${{ env.GH_HOST || 'github.com' }}",
+				"GH_REPO: ${{ github.repository }}",
+			},
+			expectedAbsent: []string{
+				// Must not be quoted: 'uses: "actions/upload-artifact@sha # v7"'
+				`uses: "actions/upload-artifact@`,
+			},
+			desc: "uses version comment must survive YAML round-trip and remain unquoted",
+		},
+		{
+			// Step fields should follow constants.PriorityStepFields ordering
+			// (name/uses before env) so that lock-file diffs are stable and
+			// reviewers see the step identity before the injected env block.
+			name: "step fields are ordered with name before env",
+			customSteps: "steps:\n" +
+				"- name: Run script\n" +
+				"  run: echo hello\n",
+			expectedContains: []string{
+				"name: Run script",
+				"GH_HOST: ${{ env.GH_HOST || 'github.com' }}",
+			},
+			desc: "name field should appear before env in the output",
+		},
+		{
+			// Proxy routing vars must take precedence over user-defined values for the
+			// same keys so that traffic is always routed through the proxy. Non-routing
+			// vars (e.g. GH_TOKEN) are preserved. This behavior is normative in ADR-26322.
+			name: "conflicting proxy routing env vars are overwritten by proxy values",
+			customSteps: "steps:\n" +
+				"- name: Step with conflicting proxy env\n" +
+				"  env:\n" +
+				"    GH_TOKEN: ${{ github.token }}\n" +
+				"    GH_HOST: example.com\n" +
+				"    GITHUB_API_URL: https://example.com/api/v3\n" +
+				"  run: gh issue list\n",
+			expectedContains: []string{
+				"GH_TOKEN: ${{ github.token }}",
+				"GH_HOST: ${{ env.GH_HOST || 'github.com' }}",
+				"GITHUB_API_URL: https://localhost:18443/api/v3",
+				"GH_REPO: ${{ github.repository }}",
+				"GITHUB_GRAPHQL_URL: https://localhost:18443/api/graphql",
+				"NODE_EXTRA_CA_CERTS: /tmp/gh-aw/proxy-logs/proxy-tls/ca.crt",
+			},
+			expectedAbsent: []string{
+				"GH_HOST: example.com",
+				"GITHUB_API_URL: https://example.com/api/v3",
+			},
+			desc: "proxy routing env vars should take precedence over conflicting custom values",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			result := injectProxyEnvIntoCustomSteps(tt.customSteps)
+
+			if tt.customSteps == "" {
+				assert.Empty(t, result, "empty input should produce empty output: %s", tt.desc)
+				return
+			}
+
+			require.NotEmpty(t, result, "result should not be empty: %s", tt.desc)
+
+			for _, s := range tt.expectedContains {
+				assert.Contains(t, result, s, "result should contain %q: %s", s, tt.desc)
+			}
+			for _, s := range tt.expectedAbsent {
+				assert.NotContains(t, result, s, "result should NOT contain %q: %s", s, tt.desc)
+			}
+
+			// Result should still start with "steps:" so addCustomStepsAsIs can process it
+			assert.True(t, strings.HasPrefix(result, "steps:"), "result should start with 'steps:': %s", tt.desc)
+
+			// For the ordering test: verify name appears before env in the output.
+			if tt.name == "step fields are ordered with name before env" {
+				nameIdx := strings.Index(result, "name:")
+				envIdx := strings.Index(result, "env:")
+				if nameIdx != -1 && envIdx != -1 {
+					assert.Less(t, nameIdx, envIdx, "name field should appear before env field: %s", tt.desc)
+				}
+			}
+		})
+	}
+}
+
+// TestBuildStartCliProxyStepYAML verifies that the CLI proxy step always emits
+// CLI_PROXY_POLICY, using the default permissive policy when no guard policy is
+// configured in the frontmatter.
+func TestBuildStartCliProxyStepYAML(t *testing.T) {
 	c := &Compiler{}
 
-	t.Run("no proxy when guard policy not configured", func(t *testing.T) {
+	t.Run("emits default policy when no guard policy is configured", func(t *testing.T) {
 		data := &WorkflowData{
 			Tools: map[string]any{
 				"github": map[string]any{"toolsets": []string{"default"}},
 			},
-			QmdConfig:     &QmdToolConfig{},
-			SandboxConfig: &SandboxConfig{},
 		}
-		ensureDefaultMCPGatewayConfig(data)
 
-		// hasDIFCGuardsConfigured should return false
-		assert.False(t, hasDIFCGuardsConfigured(data), "no guard policy should not need DIFC proxy")
-
-		// buildStartDIFCProxyStepYAML should return empty when no guard policy
-		// (won't be called in practice, but validate the logic)
-		data.Tools["github"] = map[string]any{"toolsets": []string{"default"}}
-		result := c.buildStartDIFCProxyStepYAML(data)
-		assert.Empty(t, result, "no guard policy → no start step")
+		result := c.buildStartCliProxyStepYAML(data)
+		require.NotEmpty(t, result, "should emit CLI proxy step even without guard policy")
+		assert.Contains(t, result, "CLI_PROXY_POLICY", "should always emit CLI_PROXY_POLICY")
+		assert.Contains(t, result, `"allow-only"`, "default policy should contain allow-only")
+		assert.Contains(t, result, `"repos":"all"`, "default policy should allow all repos")
+		assert.Contains(t, result, `"min-integrity":"none"`, "default policy should have min-integrity none")
 	})
 
-	t.Run("proxy steps present when guard policy configured", func(t *testing.T) {
+	t.Run("emits default policy when github tool is nil", func(t *testing.T) {
+		data := &WorkflowData{
+			Tools: map[string]any{},
+		}
+
+		result := c.buildStartCliProxyStepYAML(data)
+		require.NotEmpty(t, result, "should emit CLI proxy step even without github tool")
+		assert.Contains(t, result, "CLI_PROXY_POLICY", "should always emit CLI_PROXY_POLICY")
+		assert.Contains(t, result, `"min-integrity":"none"`, "should use default min-integrity")
+	})
+
+	t.Run("uses configured guard policy when present", func(t *testing.T) {
 		data := &WorkflowData{
 			Tools: map[string]any{
-				"github": map[string]any{"min-integrity": "approved"},
+				"github": map[string]any{
+					"min-integrity": "approved",
+					"allowed-repos": "owner/*",
+				},
 			},
-			QmdConfig:     &QmdToolConfig{},
-			SandboxConfig: &SandboxConfig{},
 		}
-		ensureDefaultMCPGatewayConfig(data)
 
-		assert.True(t, hasDIFCGuardsConfigured(data), "guard policy configured → DIFC proxy needed in indexing")
-
-		startStep := c.buildStartDIFCProxyStepYAML(data)
-		require.NotEmpty(t, startStep, "should generate start proxy step for indexing job")
-		assert.Contains(t, startStep, "Start DIFC proxy for pre-agent gh calls")
-		assert.Contains(t, startStep, "start_difc_proxy.sh")
-		assert.Contains(t, startStep, `"allow-only"`)
-
-		stopStep := buildStopDIFCProxyStepYAML()
-		assert.Contains(t, stopStep, "Stop DIFC proxy")
-		assert.Contains(t, stopStep, "stop_difc_proxy.sh")
+		result := c.buildStartCliProxyStepYAML(data)
+		require.NotEmpty(t, result, "should emit CLI proxy step")
+		assert.Contains(t, result, "CLI_PROXY_POLICY", "should emit CLI_PROXY_POLICY")
+		assert.Contains(t, result, `"min-integrity":"approved"`, "should use configured min-integrity")
+		assert.Contains(t, result, `"repos":"owner/*"`, "should use configured repos")
 	})
 
-	t.Run("buildQmdIndexingJob wraps steps with proxy when guard policy configured", func(t *testing.T) {
-		data := &WorkflowData{
-			Tools: map[string]any{
-				"github": map[string]any{"min-integrity": "approved"},
-			},
-			QmdConfig: &QmdToolConfig{
-				Searches: []*QmdSearchEntry{{Query: "repo:owner/repo language:Markdown"}},
-				CacheKey: "qmd-test",
-			},
-			SandboxConfig: &SandboxConfig{},
-		}
-		ensureDefaultMCPGatewayConfig(data)
-
-		job, err := c.buildQmdIndexingJob(data)
-		require.NoError(t, err, "buildQmdIndexingJob should succeed")
-		require.NotNil(t, job, "job should not be nil")
-
-		allSteps := strings.Join(job.Steps, "\n")
-		require.Contains(t, allSteps, "Start DIFC proxy for pre-agent gh calls",
-			"indexing job should include proxy start step when guard policy is configured")
-		require.Contains(t, allSteps, "Stop DIFC proxy",
-			"indexing job should include proxy stop step when guard policy is configured")
-
-		// Proxy start must come before the qmd index step and proxy stop must come after.
-		startIdx := strings.Index(allSteps, "Start DIFC proxy for pre-agent gh calls")
-		stopIdx := strings.Index(allSteps, "Stop DIFC proxy")
-		assert.Less(t, startIdx, stopIdx, "Start proxy must come before Stop proxy in indexing job")
-	})
-
-	t.Run("buildQmdIndexingJob has no proxy steps without guard policy", func(t *testing.T) {
+	t.Run("emits correct step structure", func(t *testing.T) {
 		data := &WorkflowData{
 			Tools: map[string]any{
 				"github": map[string]any{"toolsets": []string{"default"}},
 			},
-			QmdConfig: &QmdToolConfig{
-				Searches: []*QmdSearchEntry{{Query: "repo:owner/repo language:Markdown"}},
-				CacheKey: "qmd-test",
-			},
-			SandboxConfig: &SandboxConfig{},
 		}
-		ensureDefaultMCPGatewayConfig(data)
 
-		job, err := c.buildQmdIndexingJob(data)
-		require.NoError(t, err, "buildQmdIndexingJob should succeed")
-		require.NotNil(t, job, "job should not be nil")
-
-		allSteps := strings.Join(job.Steps, "\n")
-		assert.NotContains(t, allSteps, "Start DIFC proxy",
-			"indexing job should NOT include proxy start step without guard policy")
-		assert.NotContains(t, allSteps, "Stop DIFC proxy",
-			"indexing job should NOT include proxy stop step without guard policy")
+		result := c.buildStartCliProxyStepYAML(data)
+		assert.Contains(t, result, "name: Start CLI Proxy", "should have correct step name")
+		assert.Contains(t, result, "GH_TOKEN:", "should include GH_TOKEN")
+		assert.Contains(t, result, "GITHUB_SERVER_URL:", "should include GITHUB_SERVER_URL")
+		assert.Contains(t, result, "CLI_PROXY_IMAGE:", "should include CLI_PROXY_IMAGE")
+		assert.Contains(t, result, "start_cli_proxy.sh", "should reference the start script")
 	})
 }
 
-// TestBuildSetGHRepoStepYAML verifies the YAML generated for the "Set GH_REPO" step.
-func TestBuildSetGHRepoStepYAML(t *testing.T) {
-	result := buildSetGHRepoStepYAML()
+// TestResolveProxyContainerImage verifies that the helper builds the correct container
+// image reference from the gateway config, falling back to the default version when
+// no version is specified.
+func TestResolveProxyContainerImage(t *testing.T) {
+	tests := []struct {
+		name     string
+		config   *MCPGatewayRuntimeConfig
+		expected string
+	}{
+		{
+			name: "uses default version when version is empty",
+			config: &MCPGatewayRuntimeConfig{
+				Container: constants.DefaultMCPGatewayContainer,
+				Version:   "",
+			},
+			expected: constants.DefaultMCPGatewayContainer + ":" + string(constants.DefaultMCPGatewayVersion),
+		},
+		{
+			name: "uses explicit version when set",
+			config: &MCPGatewayRuntimeConfig{
+				Container: constants.DefaultMCPGatewayContainer,
+				Version:   "v1.2.3",
+			},
+			expected: constants.DefaultMCPGatewayContainer + ":v1.2.3",
+		},
+		{
+			name: "custom container with default version fallback",
+			config: &MCPGatewayRuntimeConfig{
+				Container: "ghcr.io/myorg/my-proxy",
+				Version:   "",
+			},
+			expected: "ghcr.io/myorg/my-proxy:" + string(constants.DefaultMCPGatewayVersion),
+		},
+		{
+			name: "custom container with explicit version",
+			config: &MCPGatewayRuntimeConfig{
+				Container: "ghcr.io/myorg/my-proxy",
+				Version:   "latest",
+			},
+			expected: "ghcr.io/myorg/my-proxy:latest",
+		},
+	}
 
-	assert.Contains(t, result, "Set GH_REPO for proxied steps", "step name should be present")
-	assert.Contains(t, result, "GH_REPO=${GITHUB_REPOSITORY}", "should set GH_REPO from GITHUB_REPOSITORY")
-	assert.Contains(t, result, "GITHUB_ENV", "should write GH_REPO to GITHUB_ENV")
-	assert.NotContains(t, result, "GH_HOST", "should not modify GH_HOST (proxy must keep routing)")
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := resolveProxyContainerImage(tt.config)
+			assert.Equal(t, tt.expected, got, "resolveProxyContainerImage(%+v)", tt.config)
+		})
+	}
 }
 
-// TestGenerateSetGHRepoAfterDIFCProxyStep verifies that the step is emitted only when
-// the DIFC proxy is needed (guard policies configured + pre-agent GH_TOKEN steps).
-func TestGenerateSetGHRepoAfterDIFCProxyStep(t *testing.T) {
-	c := &Compiler{}
+// TestIsCliProxyNeeded_IntegrityReactionsImplicitEnable verifies that the CLI proxy
+// is implicitly enabled when the integrity-reactions feature flag is set, even without
+// an explicit cli-proxy feature flag.
+func TestIsCliProxyNeeded_IntegrityReactionsImplicitEnable(t *testing.T) {
+	awfVersion := "0.25.20"
 
-	t.Run("no step when guard policy not configured", func(t *testing.T) {
-		var yaml strings.Builder
-		data := &WorkflowData{
-			Tools: map[string]any{
-				"github": map[string]any{"toolsets": []string{"default"}},
+	tests := []struct {
+		name     string
+		data     *WorkflowData
+		expected bool
+		desc     string
+	}{
+		{
+			name: "integrity-reactions enables cli proxy implicitly",
+			data: &WorkflowData{
+				NetworkPermissions: &NetworkPermissions{
+					Firewall: &FirewallConfig{
+						Enabled: true,
+						Version: awfVersion,
+					},
+				},
+				Features: map[string]any{"integrity-reactions": true},
 			},
-			CustomSteps:   "steps:\n  - name: Fetch\n    env:\n      GH_TOKEN: ${{ github.token }}\n    run: gh issue list",
-			SandboxConfig: &SandboxConfig{},
-		}
-		c.generateSetGHRepoAfterDIFCProxyStep(&yaml, data)
-		assert.Empty(t, yaml.String(), "should not generate step without guard policy")
-	})
-
-	t.Run("no step when no GH_TOKEN pre-agent steps", func(t *testing.T) {
-		var yaml strings.Builder
-		data := &WorkflowData{
-			Tools: map[string]any{
-				"github": map[string]any{"min-integrity": "approved"},
+			expected: true,
+			desc:     "integrity-reactions should implicitly enable the CLI proxy",
+		},
+		{
+			name: "explicit cli-proxy still works",
+			data: &WorkflowData{
+				NetworkPermissions: &NetworkPermissions{
+					Firewall: &FirewallConfig{
+						Enabled: true,
+						Version: awfVersion,
+					},
+				},
+				Features: map[string]any{"cli-proxy": true},
 			},
-			SandboxConfig: &SandboxConfig{},
-		}
-		c.generateSetGHRepoAfterDIFCProxyStep(&yaml, data)
-		assert.Empty(t, yaml.String(), "should not generate step without pre-agent GH_TOKEN steps")
-	})
-
-	t.Run("generates set GH_REPO step when guard policy and custom steps with GH_TOKEN", func(t *testing.T) {
-		var yaml strings.Builder
-		data := &WorkflowData{
-			Tools: map[string]any{
-				"github": map[string]any{"min-integrity": "approved"},
+			expected: true,
+			desc:     "explicit cli-proxy feature flag should still enable the CLI proxy",
+		},
+		{
+			name: "both flags enabled",
+			data: &WorkflowData{
+				NetworkPermissions: &NetworkPermissions{
+					Firewall: &FirewallConfig{
+						Enabled: true,
+						Version: awfVersion,
+					},
+				},
+				Features: map[string]any{"cli-proxy": true, "integrity-reactions": true},
 			},
-			CustomSteps:   "steps:\n  - name: Fetch\n    env:\n      GH_TOKEN: ${{ github.token }}\n    run: gh issue list",
-			SandboxConfig: &SandboxConfig{},
-		}
-		c.generateSetGHRepoAfterDIFCProxyStep(&yaml, data)
+			expected: true,
+			desc:     "both flags together should enable the CLI proxy",
+		},
+		{
+			name: "tools.github.mode local overrides legacy cli-proxy feature",
+			data: &WorkflowData{
+				NetworkPermissions: &NetworkPermissions{
+					Firewall: &FirewallConfig{
+						Enabled: true,
+						Version: awfVersion,
+					},
+				},
+				Tools: map[string]any{
+					"github": map[string]any{
+						"mode": "local",
+					},
+				},
+				Features: map[string]any{"cli-proxy": true},
+			},
+			expected: false,
+			desc:     "explicit tools.github.mode=local should disable cli proxy even when legacy feature is set",
+		},
+		{
+			name: "tools.github.mode gh-proxy enables cli proxy without legacy feature",
+			data: &WorkflowData{
+				NetworkPermissions: &NetworkPermissions{
+					Firewall: &FirewallConfig{
+						Enabled: true,
+						Version: awfVersion,
+					},
+				},
+				Tools: map[string]any{
+					"github": map[string]any{
+						"mode": "gh-proxy",
+					},
+				},
+			},
+			expected: true,
+			desc:     "explicit tools.github.mode=gh-proxy should enable cli proxy without legacy feature",
+		},
+		{
+			name: "neither flag set",
+			data: &WorkflowData{
+				NetworkPermissions: &NetworkPermissions{
+					Firewall: &FirewallConfig{
+						Enabled: true,
+						Version: awfVersion,
+					},
+				},
+				Features: map[string]any{},
+			},
+			expected: false,
+			desc:     "no feature flags should not enable the CLI proxy",
+		},
+		{
+			name: "integrity-reactions without firewall",
+			data: &WorkflowData{
+				Features: map[string]any{"integrity-reactions": true},
+			},
+			expected: false,
+			desc:     "integrity-reactions without firewall should not enable the CLI proxy",
+		},
+		{
+			name: "integrity-reactions with old AWF version",
+			data: &WorkflowData{
+				NetworkPermissions: &NetworkPermissions{
+					Firewall: &FirewallConfig{
+						Enabled: true,
+						Version: "v0.25.16",
+					},
+				},
+				Features: map[string]any{"integrity-reactions": true},
+			},
+			expected: false,
+			desc:     "integrity-reactions with old AWF version should not enable the CLI proxy",
+		},
+	}
 
-		result := yaml.String()
-		require.NotEmpty(t, result, "should generate set GH_REPO step")
-		assert.Contains(t, result, "Set GH_REPO for proxied steps", "step name should be present")
-		assert.Contains(t, result, "GH_REPO=${GITHUB_REPOSITORY}", "should set GH_REPO from GITHUB_REPOSITORY")
-		assert.Contains(t, result, "GITHUB_ENV", "should write to GITHUB_ENV")
-		assert.NotContains(t, result, "GH_HOST", "should not touch GH_HOST")
-	})
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := isCliProxyNeeded(tt.data)
+			assert.Equal(t, tt.expected, got, tt.desc)
+		})
+	}
 }

@@ -3,9 +3,12 @@
 package console
 
 import (
+	"io"
 	"os"
 	"testing"
 	"time"
+
+	tea "charm.land/bubbletea/v2"
 )
 
 func TestNewSpinner(t *testing.T) {
@@ -138,6 +141,16 @@ func TestSpinnerBubbleTeaModel(t *testing.T) {
 		t.Error("Update should return spinnerModel")
 	}
 
+	// With tea.WithInput(nil) configured in NewSpinner, key messages are not expected
+	// in normal execution and should not trigger quit behavior in this model.
+	newModel, cmd = model.Update(tea.KeyPressMsg{})
+	if cmd != nil {
+		t.Error("Update should not return a command for keypress messages")
+	}
+	if _, ok := newModel.(spinnerModel); !ok {
+		t.Error("Update should return spinnerModel for keypress messages")
+	}
+
 	// Note: View() returns an empty View with WithoutRenderer() mode
 	// because rendering is done manually in Update() via render()
 	view := model.View()
@@ -198,6 +211,58 @@ func TestSpinnerStopWithoutStart(t *testing.T) {
 	// Stop without start should not panic
 	spinner.Stop()
 	spinner.StopWithMessage("Message")
+}
+
+type panicInitModel struct{}
+
+func (panicInitModel) Init() tea.Cmd {
+	panic("spinner test panic")
+}
+
+func (m panicInitModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	return m, nil
+}
+
+func (panicInitModel) View() tea.View { return tea.View{} }
+
+func TestSpinnerStartRecoversFromProgramPanic(t *testing.T) {
+	newPanicProgram := func() *tea.Program {
+		return tea.NewProgram(
+			panicInitModel{},
+			tea.WithOutput(io.Discard),
+			tea.WithoutRenderer(),
+			tea.WithInput(nil),
+		)
+	}
+
+	spinner := &SpinnerWrapper{
+		enabled: true,
+		program: newPanicProgram(),
+	}
+
+	spinner.Start()
+	waitForSpinnerStopped(t, spinner)
+
+	spinner.program = newPanicProgram()
+	spinner.Start()
+	waitForSpinnerStopped(t, spinner)
+}
+
+func waitForSpinnerStopped(t *testing.T, spinner *SpinnerWrapper) {
+	t.Helper()
+
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		spinner.mu.Lock()
+		if !spinner.running {
+			spinner.mu.Unlock()
+			return
+		}
+		spinner.mu.Unlock()
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	t.Fatal("spinner did not reset running state after panic")
 }
 
 // TestSpinnerStopBeforeStartRaceCondition tests that calling Stop immediately

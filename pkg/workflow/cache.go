@@ -2,7 +2,9 @@ package workflow
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"math"
 	"os"
 	"slices"
 	"sort"
@@ -15,8 +17,81 @@ import (
 
 var cacheLog = logger.New("workflow:cache")
 
+// defaultCacheMemoryDir is the canonical runtime path for the default cache-memory.
+// Backward-compatible: workflows that were compiled before multi-cache support was added
+// continue to use this exact path.
+const defaultCacheMemoryDir = "/tmp/gh-aw/cache-memory"
+
+// cacheMemoryDirPrefix is the path prefix for non-default cache-memory directories.
+// The full path is formed by appending the cache ID: cacheMemoryDirPrefix + cacheID.
+const cacheMemoryDirPrefix = "/tmp/gh-aw/cache-memory-"
+
+// cacheMemoryDirFor returns the canonical runtime directory for the given cache ID.
+// Default cache → /tmp/gh-aw/cache-memory
+// Named cache   → /tmp/gh-aw/cache-memory-{id}
+//
+// The returned path has no trailing slash. Callers that display the path as a directory
+// (e.g. in LLM prompt context) should append "/" explicitly.
+//
+// An empty cacheID is treated the same as "default" as a safety net, though callers
+// should always provide a non-empty ID.
+//
+// Non-default IDs must have already been validated by isValidCacheID before reaching
+// this function. This function panics on invalid IDs as a defence-in-depth measure
+// (the parser should have rejected them first).
+func cacheMemoryDirFor(cacheID string) string {
+	if cacheID == "default" || cacheID == "" {
+		return defaultCacheMemoryDir
+	}
+	if !isValidCacheID(cacheID) {
+		// This should never happen: parseCacheMemoryEntry validates IDs at parse time.
+		// Panic here to surface a clear programming error rather than silently producing
+		// a dangerous path.
+		panic(fmt.Sprintf("cacheMemoryDirFor called with invalid cache ID %q; IDs must match [A-Za-z0-9_-]{1,64}", cacheID))
+	}
+	return cacheMemoryDirPrefix + cacheID
+}
+
 // validCacheMemoryScopes defines the allowed values for cache-memory scope
 var validCacheMemoryScopes = []string{"workflow", "repo"}
+
+// isValidCacheID reports whether id is a safe cache identifier.
+// Allowed pattern: ^[A-Za-z0-9_-]{1,64}$ (1-64 characters).
+// This prevents path-traversal attacks (e.g. "../../etc") when the ID is
+// appended to cacheMemoryDirPrefix to form a filesystem path.
+func isValidCacheID(id string) bool {
+	if id == "" || len(id) > 64 {
+		return false
+	}
+	for _, c := range id {
+		isLower := c >= 'a' && c <= 'z'
+		isUpper := c >= 'A' && c <= 'Z'
+		isDigit := c >= '0' && c <= '9'
+		isAllowed := c == '_' || c == '-'
+		if !isLower && !isUpper && !isDigit && !isAllowed {
+			return false
+		}
+	}
+	return true
+}
+
+// isValidFileExtension reports whether s is a valid file extension of the form ^\.[A-Za-z0-9]+$
+// (e.g. ".json", ".md"). This strict pattern prevents YAML injection when extensions are
+// embedded in generated workflow YAML as single-quoted scalars.
+func isValidFileExtension(s string) bool {
+	if len(s) < 2 || s[0] != '.' {
+		return false
+	}
+	for _, c := range s[1:] {
+		isLower := c >= 'a' && c <= 'z'
+		isUpper := c >= 'A' && c <= 'Z'
+		isDigit := c >= '0' && c <= '9'
+		if !isLower && !isUpper && !isDigit {
+			return false
+		}
+	}
+	return true
+}
 
 // CacheMemoryConfig holds configuration for cache-memory functionality
 type CacheMemoryConfig struct {
@@ -45,40 +120,6 @@ func generateDefaultCacheKey(cacheID string) string {
 	return fmt.Sprintf("memory-%s-${{ env.GH_AW_WORKFLOW_ID_SANITIZED }}-${{ github.run_id }}", cacheID)
 }
 
-// computeIntegrityCacheKey returns the effective cache key for a cache entry, incorporating
-// the integrity level and policy hash prefix. The key always starts with
-// "memory-{integrityLevel}-{policyHash}-" to ensure cache isolation across integrity levels
-// and guard policies, even when the user has specified a custom key suffix.
-//
-// When no custom key is set the full key is:
-//
-//	memory-{integrityLevel}-{policyHash}-[{cacheID}-]{workflowID}-{runID}
-//
-// When a custom key is set, it is used as the suffix:
-//
-//	memory-{integrityLevel}-{policyHash}-{customKey}-{runID}
-//
-// githubConfig may be nil for workflows without a GitHub guard policy, in which case the
-// sentinel value "nopolicy" and the default integrity level "none" are used.
-func computeIntegrityCacheKey(cache CacheMemoryEntry, githubConfig *GitHubToolConfig) string {
-	integrityLevel := cacheIntegrityLevel(githubConfig)
-	policyHash := computePolicyHash(githubConfig)
-	integrityPrefix := fmt.Sprintf("memory-%s-%s-", integrityLevel, policyHash)
-
-	// If a custom key was explicitly set, prefix it with the integrity/policy namespace
-	// to prevent cross-integrity or cross-policy cache sharing.
-	if cache.Key != "" && cache.Key != generateDefaultCacheKey(cache.ID) {
-		customKey := cache.Key
-		runIdSuffix := "-${{ github.run_id }}"
-		if !strings.HasSuffix(customKey, runIdSuffix) {
-			customKey = customKey + runIdSuffix
-		}
-		return integrityPrefix + customKey
-	}
-
-	return generateIntegrityAwareCacheKey(cache.ID, integrityLevel, policyHash)
-}
-
 // parseCacheMemoryEntry parses a single cache-memory entry from a map
 func parseCacheMemoryEntry(cacheMap map[string]any, defaultID string) (CacheMemoryEntry, error) {
 	cacheLog.Printf("Parsing cache-memory entry: defaultID=%s", defaultID)
@@ -86,164 +127,191 @@ func parseCacheMemoryEntry(cacheMap map[string]any, defaultID string) (CacheMemo
 		ID:  defaultID,
 		Key: generateDefaultCacheKey(defaultID),
 	}
-
-	// Parse ID (for array notation)
-	if id, exists := cacheMap["id"]; exists {
-		if idStr, ok := id.(string); ok {
-			entry.ID = idStr
-		}
+	if err := parseCacheMemoryIdentity(cacheMap, defaultID, &entry); err != nil {
+		return entry, err
 	}
-	// Update key if ID changed
+	parseCacheMemoryDescription(cacheMap, &entry)
+	if err := parseCacheMemoryRetentionDays(cacheMap, &entry); err != nil {
+		return entry, err
+	}
+	parseCacheMemoryRestoreOnly(cacheMap, &entry)
+	if err := parseCacheMemoryScope(cacheMap, &entry); err != nil {
+		return entry, err
+	}
+	if err := parseCacheMemoryAllowedExtensions(cacheMap, &entry); err != nil {
+		return entry, err
+	}
+	applyDefaultAllowedExtensions(&entry)
+	cacheLog.Printf("Parsed cache-memory entry: id=%s, scope=%s, restore-only=%v, retention-days=%v", entry.ID, entry.Scope, entry.RestoreOnly, entry.RetentionDays)
+	return entry, nil
+}
+
+func parseCacheMemoryIdentity(cacheMap map[string]any, defaultID string, entry *CacheMemoryEntry) error {
+	if idStr, ok := cacheMap["id"].(string); ok {
+		if idStr != "default" && !isValidCacheID(idStr) {
+			return fmt.Errorf("invalid cache-memory id %q: must contain only letters, digits, underscores, or hyphens (1-64 characters)", idStr)
+		}
+		entry.ID = idStr
+	}
 	if entry.ID != defaultID {
 		entry.Key = generateDefaultCacheKey(entry.ID)
 	}
-
-	// Parse custom key
-	if key, exists := cacheMap["key"]; exists {
-		if keyStr, ok := key.(string); ok {
-			entry.Key = keyStr
-			// Automatically append -${{ github.run_id }} if the key doesn't already end with it
-			runIdSuffix := "-${{ github.run_id }}"
-			if !strings.HasSuffix(entry.Key, runIdSuffix) {
-				entry.Key = entry.Key + runIdSuffix
-			}
-		}
+	keyStr, ok := cacheMap["key"].(string)
+	if !ok {
+		return nil
 	}
-
-	// Parse description
-	if description, exists := cacheMap["description"]; exists {
-		if descStr, ok := description.(string); ok {
-			entry.Description = descStr
-		}
+	if err := validateNoCacheKeyRunID(keyStr); err != nil {
+		return err
 	}
+	entry.Key = ensureCacheRunIDSuffix(keyStr)
+	return nil
+}
 
-	// Parse retention days
-	if retentionDays, exists := cacheMap["retention-days"]; exists {
-		if retentionDaysInt, ok := retentionDays.(int); ok {
-			entry.RetentionDays = &retentionDaysInt
-		} else if retentionDaysFloat, ok := retentionDays.(float64); ok {
-			retentionDaysIntValue := int(retentionDaysFloat)
-			entry.RetentionDays = &retentionDaysIntValue
-		} else if retentionDaysUint64, ok := retentionDays.(uint64); ok {
-			retentionDaysIntValue := int(retentionDaysUint64)
-			entry.RetentionDays = &retentionDaysIntValue
-		}
-		// Validate retention-days bounds
-		if entry.RetentionDays != nil {
-			if err := validateIntRange(*entry.RetentionDays, 1, 90, "retention-days"); err != nil {
-				return entry, err
-			}
-		}
+func ensureCacheRunIDSuffix(key string) string {
+	runIdSuffix := "-${{ github.run_id }}"
+	if strings.HasSuffix(key, runIdSuffix) {
+		return key
 	}
+	return key + runIdSuffix
+}
 
-	// Parse restore-only flag
-	if restoreOnly, exists := cacheMap["restore-only"]; exists {
-		if restoreOnlyBool, ok := restoreOnly.(bool); ok {
-			entry.RestoreOnly = restoreOnlyBool
-		}
+func parseCacheMemoryDescription(cacheMap map[string]any, entry *CacheMemoryEntry) {
+	if descStr, ok := cacheMap["description"].(string); ok {
+		entry.Description = descStr
 	}
+}
 
-	// Parse scope field
-	if scope, exists := cacheMap["scope"]; exists {
-		if scopeStr, ok := scope.(string); ok {
-			entry.Scope = scopeStr
-		}
+func parseCacheMemoryRetentionDays(cacheMap map[string]any, entry *CacheMemoryEntry) error {
+	retentionDays, exists := cacheMap["retention-days"]
+	if !exists {
+		return nil
 	}
-	// Default to "workflow" scope if not specified
+	entry.RetentionDays = parseOptionalInt(retentionDays)
+	if entry.RetentionDays == nil {
+		return nil
+	}
+	return validateIntRange(*entry.RetentionDays, 1, 90, "retention-days")
+}
+
+// parseOptionalInt safely converts YAML numeric values (int, float64, uint64) to *int.
+//
+// It returns nil when the input cannot be represented as an integer for the current
+// architecture, including:
+//   - NaN/Inf float64 values
+//   - fractional float64 values
+//   - float64 values outside the exact-integer range [-2^53, 2^53]
+//   - float64 values outside the current architecture int range
+//   - uint64 values larger than math.MaxInt
+//   - unsupported types
+func parseOptionalInt(value any) *int {
+	// YAML unmarshaling can yield int, float64, or uint64 depending on parser/input.
+	if intValue, ok := value.(int); ok {
+		return &intValue
+	}
+	if floatValue, ok := value.(float64); ok {
+		if math.IsNaN(floatValue) || math.IsInf(floatValue, 0) {
+			return nil
+		}
+		if floatValue != math.Trunc(floatValue) {
+			return nil
+		}
+		if floatValue < float64(math.MinInt) || floatValue > float64(math.MaxInt) {
+			return nil
+		}
+		// float64 can exactly represent integers only in [-2^53, 2^53].
+		const maxExactFloatInt = float64(1 << 53)
+		if floatValue < -maxExactFloatInt || floatValue > maxExactFloatInt {
+			return nil
+		}
+		intValue := int(floatValue)
+		return &intValue
+	}
+	if uintValue, ok := value.(uint64); ok {
+		// Guard int conversion on 32-bit/64-bit architectures.
+		if uintValue > uint64(math.MaxInt) {
+			return nil
+		}
+		intValue := int(uintValue)
+		return &intValue
+	}
+	return nil
+}
+
+func parseCacheMemoryRestoreOnly(cacheMap map[string]any, entry *CacheMemoryEntry) {
+	if restoreOnlyBool, ok := cacheMap["restore-only"].(bool); ok {
+		entry.RestoreOnly = restoreOnlyBool
+	}
+}
+
+func parseCacheMemoryScope(cacheMap map[string]any, entry *CacheMemoryEntry) error {
+	if scopeStr, ok := cacheMap["scope"].(string); ok {
+		entry.Scope = scopeStr
+	}
 	if entry.Scope == "" {
 		entry.Scope = "workflow"
 	}
-	// Validate scope value
-	if !slices.Contains(validCacheMemoryScopes, entry.Scope) {
-		return entry, fmt.Errorf("invalid cache-memory scope %q: must be one of %v", entry.Scope, validCacheMemoryScopes)
+	if slices.Contains(validCacheMemoryScopes, entry.Scope) {
+		return nil
 	}
+	return fmt.Errorf("invalid cache-memory scope %q: must be one of %v", entry.Scope, validCacheMemoryScopes)
+}
 
-	// Parse allowed-extensions field
-	if allowedExts, exists := cacheMap["allowed-extensions"]; exists {
-		if extArray, ok := allowedExts.([]any); ok {
-			entry.AllowedExtensions = make([]string, 0, len(extArray))
-			for _, ext := range extArray {
-				if extStr, ok := ext.(string); ok {
-					entry.AllowedExtensions = append(entry.AllowedExtensions, extStr)
-				}
-			}
-		}
+func parseCacheMemoryAllowedExtensions(cacheMap map[string]any, entry *CacheMemoryEntry) error {
+	allowedExts, exists := cacheMap["allowed-extensions"]
+	if !exists {
+		return nil
 	}
-	// Default to standard allowed extensions if not specified
+	extArray, ok := allowedExts.([]any)
+	if !ok {
+		return nil
+	}
+	entry.AllowedExtensions = make([]string, 0, len(extArray))
+	for _, ext := range extArray {
+		extStr, ok := ext.(string)
+		if !ok {
+			continue
+		}
+		if !isValidFileExtension(extStr) {
+			return fmt.Errorf("invalid allowed-extension %q: must start with '.' followed by alphanumeric characters only (e.g. .json)", extStr)
+		}
+		entry.AllowedExtensions = append(entry.AllowedExtensions, extStr)
+	}
+	return nil
+}
+
+func applyDefaultAllowedExtensions(entry *CacheMemoryEntry) {
 	if len(entry.AllowedExtensions) == 0 {
 		entry.AllowedExtensions = constants.DefaultAllowedMemoryExtensions
 	}
-
-	cacheLog.Printf("Parsed cache-memory entry: id=%s, scope=%s, restore-only=%v, retention-days=%v", entry.ID, entry.Scope, entry.RestoreOnly, entry.RetentionDays)
-	return entry, nil
 }
 
 // extractCacheMemoryConfig extracts cache-memory configuration from tools section
 // Updated to use ToolsConfig instead of map[string]any
 func (c *Compiler) extractCacheMemoryConfig(toolsConfig *ToolsConfig) (*CacheMemoryConfig, error) {
-	// Check if cache-memory tool is configured
 	if toolsConfig == nil || toolsConfig.CacheMemory == nil {
 		return nil, nil
 	}
-
 	cacheLog.Print("Extracting cache-memory configuration from ToolsConfig")
-
 	config := &CacheMemoryConfig{}
 	cacheMemoryValue := toolsConfig.CacheMemory.Raw
-
-	// Handle nil value (simple enable with defaults) - same as true
-	// This handles the case where cache-memory: is specified without a value
 	if cacheMemoryValue == nil {
-		config.Caches = []CacheMemoryEntry{
-			{
-				ID:                "default",
-				Key:               generateDefaultCacheKey("default"),
-				AllowedExtensions: constants.DefaultAllowedMemoryExtensions,
-			},
-		}
+		config.Caches = defaultCacheMemoryEntries()
 		return config, nil
 	}
-
-	// Handle boolean value (simple enable/disable)
 	if boolValue, ok := cacheMemoryValue.(bool); ok {
 		if boolValue {
-			// Create a single default cache entry
-			config.Caches = []CacheMemoryEntry{
-				{
-					ID:                "default",
-					Key:               generateDefaultCacheKey("default"),
-					AllowedExtensions: constants.DefaultAllowedMemoryExtensions,
-				},
-			}
+			config.Caches = defaultCacheMemoryEntries()
 		}
-		// If false, return empty config (empty array means disabled)
 		return config, nil
 	}
-
-	// Handle array of cache configurations
 	if cacheArray, ok := cacheMemoryValue.([]any); ok {
-		cacheLog.Printf("Processing cache array with %d entries", len(cacheArray))
-		config.Caches = make([]CacheMemoryEntry, 0, len(cacheArray))
-		for _, item := range cacheArray {
-			if cacheMap, ok := item.(map[string]any); ok {
-				entry, err := parseCacheMemoryEntry(cacheMap, "default")
-				if err != nil {
-					return nil, err
-				}
-				config.Caches = append(config.Caches, entry)
-			}
-		}
-
-		// Check for duplicate cache IDs
-		if err := validateNoDuplicateCacheIDs(config.Caches); err != nil {
+		entries, err := parseCacheMemoryEntries(cacheArray)
+		if err != nil {
 			return nil, err
 		}
-
+		config.Caches = entries
 		return config, nil
 	}
-
-	// Handle object configuration (single cache, backward compatible)
-	// Convert to array with single entry
 	if configMap, ok := cacheMemoryValue.(map[string]any); ok {
 		entry, err := parseCacheMemoryEntry(configMap, "default")
 		if err != nil {
@@ -254,6 +322,36 @@ func (c *Compiler) extractCacheMemoryConfig(toolsConfig *ToolsConfig) (*CacheMem
 	}
 
 	return nil, nil
+}
+
+func defaultCacheMemoryEntries() []CacheMemoryEntry {
+	return []CacheMemoryEntry{
+		{
+			ID:                "default",
+			Key:               generateDefaultCacheKey("default"),
+			AllowedExtensions: constants.DefaultAllowedMemoryExtensions,
+		},
+	}
+}
+
+func parseCacheMemoryEntries(cacheArray []any) ([]CacheMemoryEntry, error) {
+	cacheLog.Printf("Processing cache array with %d entries", len(cacheArray))
+	entries := make([]CacheMemoryEntry, 0, len(cacheArray))
+	for _, item := range cacheArray {
+		cacheMap, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		entry, err := parseCacheMemoryEntry(cacheMap, "default")
+		if err != nil {
+			return nil, err
+		}
+		entries = append(entries, entry)
+	}
+	if err := validateNoDuplicateCacheIDs(entries); err != nil {
+		return nil, err
+	}
+	return entries, nil
 }
 
 // extractCacheMemoryConfigFromMap is a backward compatibility wrapper for extractCacheMemoryConfig
@@ -274,101 +372,107 @@ func generateCacheSteps(builder *strings.Builder, data *WorkflowData, verbose bo
 	}
 
 	cacheLog.Print("Generating cache steps from frontmatter cache configuration")
-
-	// Add comment indicating cache configuration was processed
 	builder.WriteString("      # Cache configuration from frontmatter processed below\n")
-
-	// Parse cache configuration to determine if it's a single cache or array
-	var caches []map[string]any
-
-	// Try to parse the cache YAML string back to determine structure
-	var topLevel map[string]any
-	if err := yaml.Unmarshal([]byte(data.Cache), &topLevel); err != nil {
+	caches, err := parseCacheStepConfigs(data.Cache)
+	if err != nil {
 		if verbose {
 			fmt.Fprintf(os.Stderr, "Warning: Failed to parse cache configuration: %v\n", err)
 		}
 		return
 	}
+	for i, cache := range caches {
+		writeCacheStep(builder, cache, i, len(caches))
+	}
+}
 
-	// Extract the cache section from the top-level map
+func parseCacheStepConfigs(cacheYAML string) ([]map[string]any, error) {
+	var topLevel map[string]any
+	if err := yaml.Unmarshal([]byte(cacheYAML), &topLevel); err != nil {
+		return nil, err
+	}
 	cacheConfig, exists := topLevel["cache"]
 	if !exists {
-		if verbose {
-			fmt.Fprintf(os.Stderr, "Warning: No cache key found in parsed configuration\n")
+		return nil, errors.New("no cache key found in parsed configuration")
+	}
+	if cacheArray, isArray := cacheConfig.([]any); isArray {
+		cacheLog.Printf("Processing %d cache entries (array format)", len(cacheArray))
+		return normalizeCacheStepArray(cacheArray), nil
+	}
+	if cacheMap, isMap := cacheConfig.(map[string]any); isMap {
+		cacheLog.Print("Processing single cache entry (object format)")
+		return []map[string]any{cacheMap}, nil
+	}
+	return nil, nil
+}
+
+func normalizeCacheStepArray(cacheArray []any) []map[string]any {
+	caches := make([]map[string]any, 0, len(cacheArray))
+	for _, cacheItem := range cacheArray {
+		if cacheMap, ok := cacheItem.(map[string]any); ok {
+			caches = append(caches, cacheMap)
+		}
+	}
+	return caches
+}
+
+func writeCacheStep(builder *strings.Builder, cache map[string]any, idx int, total int) {
+	stepName := resolveCacheStepName(cache, idx, total)
+	fmt.Fprintf(builder, "      - name: %s\n", stepName)
+	fmt.Fprintf(builder, "        uses: %s\n", getActionPin("actions/cache"))
+	builder.WriteString("        with:\n")
+	writeCacheStepValue(builder, "key", cache["key"])
+	writeCachePath(builder, cache["path"])
+	writeCacheRestoreKeys(builder, cache["restore-keys"])
+	writeCacheStepValue(builder, "upload-chunk-size", cache["upload-chunk-size"])
+	writeCacheStepValue(builder, "fail-on-cache-miss", cache["fail-on-cache-miss"])
+	writeCacheStepValue(builder, "lookup-only", cache["lookup-only"])
+}
+
+func resolveCacheStepName(cache map[string]any, idx int, total int) string {
+	stepName := "Cache"
+	if total > 1 {
+		stepName = fmt.Sprintf("Cache %d", idx+1)
+	}
+	if nameStr, ok := cache["name"].(string); ok && nameStr != "" {
+		return nameStr
+	}
+	if keyStr, ok := cache["key"].(string); ok && keyStr != "" {
+		return fmt.Sprintf("Cache (%s)", keyStr)
+	}
+	return stepName
+}
+
+func writeCachePath(builder *strings.Builder, path any) {
+	if path == nil {
+		return
+	}
+	if pathArray, isArray := path.([]any); isArray {
+		builder.WriteString("          path: |\n")
+		for _, p := range pathArray {
+			fmt.Fprintf(builder, "            %v\n", p)
 		}
 		return
 	}
+	fmt.Fprintf(builder, "          path: %v\n", path)
+}
 
-	// Handle both single cache object and array of caches
-	if cacheArray, isArray := cacheConfig.([]any); isArray {
-		// Multiple caches
-		cacheLog.Printf("Processing %d cache entries (array format)", len(cacheArray))
-		for _, cacheItem := range cacheArray {
-			if cacheMap, ok := cacheItem.(map[string]any); ok {
-				caches = append(caches, cacheMap)
-			}
-		}
-	} else if cacheMap, isMap := cacheConfig.(map[string]any); isMap {
-		// Single cache
-		cacheLog.Print("Processing single cache entry (object format)")
-		caches = append(caches, cacheMap)
+func writeCacheRestoreKeys(builder *strings.Builder, restoreKeys any) {
+	if restoreKeys == nil {
+		return
 	}
+	if restoreArray, isArray := restoreKeys.([]any); isArray {
+		builder.WriteString("          restore-keys: |\n")
+		for _, key := range restoreArray {
+			fmt.Fprintf(builder, "            %v\n", key)
+		}
+		return
+	}
+	fmt.Fprintf(builder, "          restore-keys: %v\n", restoreKeys)
+}
 
-	// Generate cache steps
-	for i, cache := range caches {
-		stepName := "Cache"
-		if len(caches) > 1 {
-			stepName = fmt.Sprintf("Cache %d", i+1)
-		}
-		if nameVal, hasName := cache["name"]; hasName {
-			if nameStr, ok := nameVal.(string); ok && nameStr != "" {
-				stepName = nameStr
-			}
-		} else if key, hasKey := cache["key"]; hasKey {
-			if keyStr, ok := key.(string); ok && keyStr != "" {
-				stepName = fmt.Sprintf("Cache (%s)", keyStr)
-			}
-		}
-
-		fmt.Fprintf(builder, "      - name: %s\n", stepName)
-		fmt.Fprintf(builder, "        uses: %s\n", GetActionPin("actions/cache"))
-		builder.WriteString("        with:\n")
-
-		// Add required cache parameters
-		if key, hasKey := cache["key"]; hasKey {
-			fmt.Fprintf(builder, "          key: %v\n", key)
-		}
-		if path, hasPath := cache["path"]; hasPath {
-			if pathArray, isArray := path.([]any); isArray {
-				builder.WriteString("          path: |\n")
-				for _, p := range pathArray {
-					fmt.Fprintf(builder, "            %v\n", p)
-				}
-			} else {
-				fmt.Fprintf(builder, "          path: %v\n", path)
-			}
-		}
-
-		// Add optional cache parameters
-		if restoreKeys, hasRestoreKeys := cache["restore-keys"]; hasRestoreKeys {
-			if restoreArray, isArray := restoreKeys.([]any); isArray {
-				builder.WriteString("          restore-keys: |\n")
-				for _, key := range restoreArray {
-					fmt.Fprintf(builder, "            %v\n", key)
-				}
-			} else {
-				fmt.Fprintf(builder, "          restore-keys: %v\n", restoreKeys)
-			}
-		}
-		if uploadChunkSize, hasSize := cache["upload-chunk-size"]; hasSize {
-			fmt.Fprintf(builder, "          upload-chunk-size: %v\n", uploadChunkSize)
-		}
-		if failOnMiss, hasFail := cache["fail-on-cache-miss"]; hasFail {
-			fmt.Fprintf(builder, "          fail-on-cache-miss: %v\n", failOnMiss)
-		}
-		if lookupOnly, hasLookup := cache["lookup-only"]; hasLookup {
-			fmt.Fprintf(builder, "          lookup-only: %v\n", lookupOnly)
-		}
+func writeCacheStepValue(builder *strings.Builder, key string, value any) {
+	if value != nil {
+		fmt.Fprintf(builder, "          %s: %v\n", key, value)
 	}
 }
 
@@ -394,22 +498,15 @@ func generateCacheMemorySteps(builder *strings.Builder, data *WorkflowData) {
 		githubConfig = data.ParsedTools.GitHub
 	}
 	integrityLevel := cacheIntegrityLevel(githubConfig)
-
-	for _, cache := range data.CacheMemoryConfig.Caches {
-		// Default cache uses /tmp/gh-aw/cache-memory/ for backward compatibility
-		// Other caches use /tmp/gh-aw/cache-memory-{id}/ to prevent overlaps
-		var cacheDir string
-		if cache.ID == "default" {
-			cacheDir = "/tmp/gh-aw/cache-memory"
-		} else {
-			cacheDir = "/tmp/gh-aw/cache-memory-" + cache.ID
-		}
+	for i, cache := range data.CacheMemoryConfig.Caches {
+		cacheDir := cacheMemoryDirFor(cache.ID)
+		restoreStepID := fmt.Sprintf("restore_cache_memory_%d", i)
 
 		// Add step to create cache-memory directory for this cache
 		if useBackwardCompatiblePaths {
 			// For single default cache, use the original directory for backward compatibility
 			builder.WriteString("      - name: Create cache-memory directory\n")
-			builder.WriteString("        run: bash ${RUNNER_TEMP}/gh-aw/actions/create_cache_memory_dir.sh\n")
+			builder.WriteString("        run: bash \"${RUNNER_TEMP}/gh-aw/actions/create_cache_memory_dir.sh\"\n")
 		} else {
 			fmt.Fprintf(builder, "      - name: Create cache-memory directory (%s)\n", cache.ID)
 			builder.WriteString("        run: |\n")
@@ -471,25 +568,21 @@ func generateCacheMemorySteps(builder *strings.Builder, data *WorkflowData) {
 		threatDetectionEnabled := IsDetectionJobEnabled(data.SafeOutputs)
 		useRestoreOnly := cache.RestoreOnly || threatDetectionEnabled
 
-		var actionName string
-		if useRestoreOnly {
-			actionName = "Restore cache-memory file share data"
-		} else {
-			actionName = "Cache cache-memory file share data"
-		}
+		actionName := "Restore cache-memory file share data"
 
 		if useBackwardCompatiblePaths {
 			fmt.Fprintf(builder, "      - name: %s\n", actionName)
 		} else {
 			fmt.Fprintf(builder, "      - name: %s (%s)\n", actionName, cache.ID)
 		}
+		fmt.Fprintf(builder, "        id: %s\n", restoreStepID)
 
 		// Use actions/cache/restore@v4 when restore-only or threat detection enabled
 		// Use actions/cache@v4 for normal caches
 		if useRestoreOnly {
-			fmt.Fprintf(builder, "        uses: %s\n", GetActionPin("actions/cache/restore"))
+			fmt.Fprintf(builder, "        uses: %s\n", getActionPin("actions/cache/restore"))
 		} else {
-			fmt.Fprintf(builder, "        uses: %s\n", GetActionPin("actions/cache"))
+			fmt.Fprintf(builder, "        uses: %s\n", getActionPin("actions/cache"))
 		}
 		builder.WriteString("        with:\n")
 		fmt.Fprintf(builder, "          key: %s\n", cacheKey)
@@ -507,11 +600,15 @@ func generateCacheMemorySteps(builder *strings.Builder, data *WorkflowData) {
 		// checks out the current integrity branch, and merges down from higher-integrity branches.
 		generateCacheMemoryGitSetupStep(builder, cache, cacheDir, integrityLevel, useBackwardCompatiblePaths)
 	}
+
 }
 
 // generateCacheMemoryGitSetupStep emits a pre-agent step that sets up the git-backed integrity
 // repository inside the given cache directory. It must run after the cache is restored so that
 // any previous git history is available for the merge-down step.
+// The step also performs pre-agent security sanitization: it strips execute bits from all
+// working-tree files and, when allowed extensions are configured, removes files with
+// disallowed extensions before the agent can access them.
 func generateCacheMemoryGitSetupStep(builder *strings.Builder, cache CacheMemoryEntry, cacheDir, integrityLevel string, useBackwardCompatiblePaths bool) {
 	if useBackwardCompatiblePaths {
 		builder.WriteString("      - name: Setup cache-memory git repository\n")
@@ -521,7 +618,15 @@ func generateCacheMemoryGitSetupStep(builder *strings.Builder, cache CacheMemory
 	builder.WriteString("        env:\n")
 	fmt.Fprintf(builder, "          GH_AW_CACHE_DIR: %s\n", cacheDir)
 	fmt.Fprintf(builder, "          GH_AW_MIN_INTEGRITY: %s\n", integrityLevel)
-	builder.WriteString("        run: bash ${RUNNER_TEMP}/gh-aw/actions/setup_cache_memory_git.sh\n")
+	// Pass colon-separated allowed extensions so the setup script can remove disallowed files
+	// before the agent runs (pre-agent sanitization). Skip when the list is empty (allow all).
+	// Single quotes in the value are escaped ('' in YAML single-quoted scalars) as defense-in-depth,
+	// even though isValidFileExtension already rejects values containing single quotes at parse time.
+	if len(cache.AllowedExtensions) > 0 {
+		escaped := strings.ReplaceAll(strings.Join(cache.AllowedExtensions, ":"), "'", "''")
+		fmt.Fprintf(builder, "          GH_AW_ALLOWED_EXTENSIONS: '%s'\n", escaped)
+	}
+	builder.WriteString("        run: bash \"${RUNNER_TEMP}/gh-aw/actions/setup_cache_memory_git.sh\"\n")
 }
 
 // generateCacheMemoryGitCommitSteps emits post-agent steps that commit agent-written changes
@@ -542,12 +647,7 @@ func generateCacheMemoryGitCommitSteps(builder *strings.Builder, data *WorkflowD
 			continue
 		}
 
-		var cacheDir string
-		if cache.ID == "default" {
-			cacheDir = "/tmp/gh-aw/cache-memory"
-		} else {
-			cacheDir = "/tmp/gh-aw/cache-memory-" + cache.ID
-		}
+		cacheDir := cacheMemoryDirFor(cache.ID)
 
 		if useBackwardCompatiblePaths {
 			builder.WriteString("      - name: Commit cache-memory changes\n")
@@ -558,7 +658,7 @@ func generateCacheMemoryGitCommitSteps(builder *strings.Builder, data *WorkflowD
 		builder.WriteString("        if: always()\n")
 		builder.WriteString("        env:\n")
 		fmt.Fprintf(builder, "          GH_AW_CACHE_DIR: %s\n", cacheDir)
-		builder.WriteString("        run: bash ${RUNNER_TEMP}/gh-aw/actions/commit_cache_memory_git.sh\n")
+		builder.WriteString("        run: bash \"${RUNNER_TEMP}/gh-aw/actions/commit_cache_memory_git.sh\"\n")
 	}
 }
 
@@ -586,22 +686,15 @@ func generateCacheMemoryValidation(builder *strings.Builder, data *WorkflowData)
 			continue
 		}
 
-		// Default cache uses /tmp/gh-aw/cache-memory/ for backward compatibility
-		// Other caches use /tmp/gh-aw/cache-memory-{id}/ to prevent overlaps
-		var cacheDir string
-		if cache.ID == "default" {
-			cacheDir = "/tmp/gh-aw/cache-memory"
-		} else {
-			cacheDir = "/tmp/gh-aw/cache-memory-" + cache.ID
-		}
+		cacheDir := cacheMemoryDirFor(cache.ID)
 
 		// Prepare allowed extensions array for JavaScript
-		allowedExtsJSON, _ := json.Marshal(cache.AllowedExtensions)
+		allowedExtsJSON, _ := json.Marshal(cache.AllowedExtensions) //nolint:jsonmarshalignoredeerror // marshaling a string slice cannot fail
 
 		// Build validation script
 		var validationScript strings.Builder
 		validationScript.WriteString("            const { setupGlobals } = require('${{ runner.temp }}/gh-aw/actions/setup_globals.cjs');\n")
-		validationScript.WriteString("            setupGlobals(core, github, context, exec, io);\n")
+		validationScript.WriteString("            setupGlobals(core, github, context, exec, io, getOctokit);\n")
 		validationScript.WriteString("            const { validateMemoryFiles } = require('${{ runner.temp }}/gh-aw/actions/validate_memory_files.cjs');\n")
 		fmt.Fprintf(&validationScript, "            const allowedExtensions = %s;\n", allowedExtsJSON)
 		fmt.Fprintf(&validationScript, "            const result = validateMemoryFiles('%s', 'cache', allowedExtensions);\n", cacheDir)
@@ -614,13 +707,14 @@ func generateCacheMemoryValidation(builder *strings.Builder, data *WorkflowData)
 		if !useBackwardCompatiblePaths {
 			stepName = fmt.Sprintf("Validate cache-memory file types (%s)", cache.ID)
 		}
-		builder.WriteString(generateInlineGitHubScriptStep(stepName, validationScript.String(), "always()"))
+		builder.WriteString(generateInlineGitHubScriptStep(stepName, validationScript.String(), "always()", data))
 	}
 }
 
-// generateCacheMemoryArtifactUpload generates artifact upload steps for cache-memory
-// This should be called after agent execution steps to ensure cache is uploaded after the agent has finished
-func generateCacheMemoryArtifactUpload(builder *strings.Builder, data *WorkflowData) {
+// generateCacheMemoryArtifactUpload generates artifact upload steps for cache-memory.
+// This should be called after agent execution steps to ensure cache is uploaded after the agent has finished.
+// pinAction resolves the upload-artifact action reference; pass c.getActionPin from Compiler methods.
+func generateCacheMemoryArtifactUpload(builder *strings.Builder, data *WorkflowData, pinAction func(string) string) {
 	if data.CacheMemoryConfig == nil || len(data.CacheMemoryConfig.Caches) == 0 {
 		return
 	}
@@ -647,14 +741,20 @@ func generateCacheMemoryArtifactUpload(builder *strings.Builder, data *WorkflowD
 			continue
 		}
 
-		// Default cache uses /tmp/gh-aw/cache-memory/ for backward compatibility
-		// Other caches use /tmp/gh-aw/cache-memory-{id}/ to prevent overlaps
-		var cacheDir string
-		if cache.ID == "default" {
-			cacheDir = "/tmp/gh-aw/cache-memory"
+		cacheDir := cacheMemoryDirFor(cache.ID)
+
+		// Add a best-effort git integrity check and reseed step before upload.
+		// This prevents upload-artifact from failing on torn/corrupt .git object stores.
+		if useBackwardCompatiblePaths {
+			builder.WriteString("      - name: Check cache-memory git integrity\n")
 		} else {
-			cacheDir = "/tmp/gh-aw/cache-memory-" + cache.ID
+			fmt.Fprintf(builder, "      - name: Check cache-memory git integrity (%s)\n", cache.ID)
 		}
+		builder.WriteString("        if: always()\n")
+		builder.WriteString("        continue-on-error: true\n")
+		builder.WriteString("        env:\n")
+		fmt.Fprintf(builder, "          GH_AW_CACHE_DIR: %s\n", cacheDir)
+		builder.WriteString("        run: bash \"${RUNNER_TEMP}/gh-aw/actions/check_cache_memory_git_integrity.sh\"\n")
 
 		// Add upload-artifact step for each cache (runs always)
 		if useBackwardCompatiblePaths {
@@ -662,7 +762,7 @@ func generateCacheMemoryArtifactUpload(builder *strings.Builder, data *WorkflowD
 		} else {
 			fmt.Fprintf(builder, "      - name: Upload cache-memory data as artifact (%s)\n", cache.ID)
 		}
-		fmt.Fprintf(builder, "        uses: %s\n", GetActionPin("actions/upload-artifact"))
+		fmt.Fprintf(builder, "        uses: %s\n", pinAction("actions/upload-artifact"))
 		builder.WriteString("        if: always()\n")
 		builder.WriteString("        with:\n")
 		// Always use the new artifact name and path format, with prefix in workflow_call context
@@ -671,6 +771,7 @@ func generateCacheMemoryArtifactUpload(builder *strings.Builder, data *WorkflowD
 		} else {
 			fmt.Fprintf(builder, "          name: %scache-memory-%s\n", prefix, cache.ID)
 		}
+		builder.WriteString("          include-hidden-files: true\n")
 		fmt.Fprintf(builder, "          path: %s\n", cacheDir)
 		// Add retention-days if configured
 		if cache.RetentionDays != nil {
@@ -689,16 +790,22 @@ func buildCacheMemoryPromptSection(config *CacheMemoryConfig) *PromptSection {
 	// Check if there's only one cache with ID "default" to use singular template
 	if len(config.Caches) == 1 && config.Caches[0].ID == "default" {
 		cache := config.Caches[0]
-		cacheDir := "/tmp/gh-aw/cache-memory/"
+		// Trailing slash makes the path look like a directory in prompt context.
+		cacheDir := cacheMemoryDirFor(cache.ID) + "/"
 
 		// Build description text
 		descriptionText := ""
 		if cache.Description != "" {
-			descriptionText = " " + cache.Description
+			descriptionText = cache.Description
 		}
 
-		// Build allowed extensions text
-		allowedExtsText := strings.Join(cache.AllowedExtensions, ", ")
+		// Build allowed extensions text.
+		// When non-empty, add a compact plain-text restriction line.
+		// When empty (all extensions allowed), the placeholder is replaced with nothing.
+		var allowedExtsText string
+		if len(cache.AllowedExtensions) > 0 {
+			allowedExtsText = "\nAllowed file extensions: " + strings.Join(cache.AllowedExtensions, ", ") + "."
+		}
 
 		cacheLog.Printf("Building cache memory prompt section with env vars: cache_dir=%s, description=%s, allowed_extensions=%v", cacheDir, descriptionText, cache.AllowedExtensions)
 
@@ -720,12 +827,8 @@ func buildCacheMemoryPromptSection(config *CacheMemoryConfig) *PromptSection {
 	// Build cache list
 	var cacheList strings.Builder
 	for _, cache := range config.Caches {
-		var cacheDir string
-		if cache.ID == "default" {
-			cacheDir = "/tmp/gh-aw/cache-memory/"
-		} else {
-			cacheDir = fmt.Sprintf("/tmp/gh-aw/cache-memory-%s/", cache.ID)
-		}
+		// Trailing slash makes the path look like a directory in prompt context.
+		cacheDir := cacheMemoryDirFor(cache.ID) + "/"
 		if cache.Description != "" {
 			fmt.Fprintf(&cacheList, "- **%s**: `%s` - %s\n", cache.ID, cacheDir, cache.Description)
 		} else {
@@ -733,9 +836,10 @@ func buildCacheMemoryPromptSection(config *CacheMemoryConfig) *PromptSection {
 		}
 	}
 
-	// Build allowed extensions text
-	// Check if all caches have the same allowed extensions
-	allowedExtsText := strings.Join(config.Caches[0].AllowedExtensions, ", ")
+	// Build allowed extensions text.
+	// Compute the union of all allowed extensions across all caches.
+	// When non-empty, add a compact plain-text restriction line.
+	// When empty (all extensions allowed for all caches), the placeholder is replaced with nothing.
 	allSame := true
 	for i := 1; i < len(config.Caches); i++ {
 		if len(config.Caches[i].AllowedExtensions) != len(config.Caches[0].AllowedExtensions) {
@@ -753,32 +857,33 @@ func buildCacheMemoryPromptSection(config *CacheMemoryConfig) *PromptSection {
 		}
 	}
 
-	// If not all the same, build a union of all extensions
-	if !allSame {
-		extensionSet := make(map[string]bool)
+	var extsUnion []string
+	if allSame {
+		extsUnion = config.Caches[0].AllowedExtensions
+	} else {
+		extensionSet := make(map[string]struct {
+		})
 		for _, cache := range config.Caches {
 			for _, ext := range cache.AllowedExtensions {
-				extensionSet[ext] = true
+				extensionSet[ext] = struct {
+				}{}
 			}
 		}
-		// Convert set to sorted slice for consistent output
-		var allExtensions []string
 		for ext := range extensionSet {
-			allExtensions = append(allExtensions, ext)
+			extsUnion = append(extsUnion, ext)
 		}
-		sort.Strings(allExtensions)
-		allowedExtsText = strings.Join(allExtensions, ", ")
+		sort.Strings(extsUnion)
+	}
+
+	var allowedExtsText string
+	if len(extsUnion) > 0 {
+		allowedExtsText = "\nAllowed file extensions: " + strings.Join(extsUnion, ", ") + "."
 	}
 
 	// Build cache examples
 	var cacheExamples strings.Builder
 	for _, cache := range config.Caches {
-		var cacheDir string
-		if cache.ID == "default" {
-			cacheDir = "/tmp/gh-aw/cache-memory"
-		} else {
-			cacheDir = "/tmp/gh-aw/cache-memory-" + cache.ID
-		}
+		cacheDir := cacheMemoryDirFor(cache.ID)
 		fmt.Fprintf(&cacheExamples, "- `%s/notes.txt` - general notes and observations\n", cacheDir)
 		fmt.Fprintf(&cacheExamples, "- `%s/notes.md` - markdown formatted notes\n", cacheDir)
 		fmt.Fprintf(&cacheExamples, "- `%s/preferences.json` - user preferences and settings\n", cacheDir)
@@ -827,13 +932,12 @@ func (c *Compiler) buildUpdateCacheMemoryJob(data *WorkflowData, threatDetection
 
 		// Determine artifact name and cache directory.
 		// Apply the workflow_call prefix to ensure we download the correct invocation's artifact.
-		var artifactName, cacheDir string
+		cacheDir := cacheMemoryDirFor(cache.ID)
+		var artifactName string
 		if cache.ID == "default" {
 			artifactName = cacheArtifactPrefix + "cache-memory"
-			cacheDir = "/tmp/gh-aw/cache-memory"
 		} else {
 			artifactName = cacheArtifactPrefix + "cache-memory-" + cache.ID
-			cacheDir = "/tmp/gh-aw/cache-memory-" + cache.ID
 		}
 
 		// Download artifact step
@@ -842,7 +946,7 @@ func (c *Compiler) buildUpdateCacheMemoryJob(data *WorkflowData, threatDetection
 		downloadStepID := strings.ReplaceAll("download_cache_"+cache.ID, "-", "_")
 		fmt.Fprintf(&downloadStep, "      - name: Download cache-memory artifact (%s)\n", cache.ID)
 		fmt.Fprintf(&downloadStep, "        id: %s\n", downloadStepID)
-		fmt.Fprintf(&downloadStep, "        uses: %s\n", GetActionPin("actions/download-artifact"))
+		fmt.Fprintf(&downloadStep, "        uses: %s\n", c.getActionPin("actions/download-artifact"))
 		downloadStep.WriteString("        continue-on-error: true\n")
 		downloadStep.WriteString("        with:\n")
 		fmt.Fprintf(&downloadStep, "          name: %s\n", artifactName)
@@ -868,12 +972,12 @@ func (c *Compiler) buildUpdateCacheMemoryJob(data *WorkflowData, threatDetection
 			cacheLog.Printf("Skipping validation step for cache %s in update job (empty allowed-extensions means all files are allowed)", cache.ID)
 		} else {
 			// Prepare allowed extensions array for JavaScript
-			allowedExtsJSON, _ := json.Marshal(cache.AllowedExtensions)
+			allowedExtsJSON, _ := json.Marshal(cache.AllowedExtensions) //nolint:jsonmarshalignoredeerror // marshaling a string slice cannot fail
 
 			// Build validation script
 			var validationScript strings.Builder
 			validationScript.WriteString("            const { setupGlobals } = require('${{ runner.temp }}/gh-aw/actions/setup_globals.cjs');\n")
-			validationScript.WriteString("            setupGlobals(core, github, context, exec, io);\n")
+			validationScript.WriteString("            setupGlobals(core, github, context, exec, io, getOctokit);\n")
 			validationScript.WriteString("            const { validateMemoryFiles } = require('${{ runner.temp }}/gh-aw/actions/validate_memory_files.cjs');\n")
 			fmt.Fprintf(&validationScript, "            const allowedExtensions = %s;\n", allowedExtsJSON)
 			fmt.Fprintf(&validationScript, "            const result = validateMemoryFiles('%s', 'cache', allowedExtensions);\n", cacheDir)
@@ -884,7 +988,7 @@ func (c *Compiler) buildUpdateCacheMemoryJob(data *WorkflowData, threatDetection
 			// Generate validation step using helper with condition to only run if cache has content
 			stepName := fmt.Sprintf("Validate cache-memory file types (%s)", cache.ID)
 			condition := fmt.Sprintf("steps.%s.outputs.has_content == 'true'", checkStepID)
-			steps = append(steps, generateInlineGitHubScriptStep(stepName, validationScript.String(), condition))
+			steps = append(steps, generateInlineGitHubScriptStep(stepName, validationScript.String(), condition, data))
 		}
 
 		// Generate cache key using integrity-aware format (matches generateCacheMemorySteps)
@@ -904,7 +1008,7 @@ func (c *Compiler) buildUpdateCacheMemoryJob(data *WorkflowData, threatDetection
 		var saveStep strings.Builder
 		fmt.Fprintf(&saveStep, "      - name: Save cache-memory to cache (%s)\n", cache.ID)
 		fmt.Fprintf(&saveStep, "        if: steps.%s.outputs.has_content == 'true'\n", checkStepID)
-		fmt.Fprintf(&saveStep, "        uses: %s\n", GetActionPin("actions/cache/save"))
+		fmt.Fprintf(&saveStep, "        uses: %s\n", getActionPin("actions/cache/save"))
 		saveStep.WriteString("        with:\n")
 		fmt.Fprintf(&saveStep, "          key: %s\n", cacheKey)
 		fmt.Fprintf(&saveStep, "          path: %s\n", cacheDir)
@@ -926,20 +1030,23 @@ func (c *Compiler) buildUpdateCacheMemoryJob(data *WorkflowData, threatDetection
 		// Cache restore job doesn't need project support
 		// Cache job depends on agent job; reuse the agent's trace ID so all jobs share one OTLP trace
 		cacheTraceID := fmt.Sprintf("${{ needs.%s.outputs.setup-trace-id }}", constants.ActivationJobName)
-		setupSteps = append(setupSteps, c.generateSetupStep(setupActionRef, SetupActionDestination, false, cacheTraceID)...)
+		cacheParentSpanID := setupParentSpanNeedsExpr(constants.ActivationJobName)
+		setupSteps = append(setupSteps, c.generateSetupStep(data, setupActionRef, SetupActionDestination, false, cacheTraceID, cacheParentSpanID)...)
 	}
 
 	// Prepend setup steps to all cache steps
 	steps = append(setupSteps, steps...)
 
-	// Job condition: run if detection job succeeded (no threats found) or was skipped (no outputs to detect),
+	// Job condition: run only if detection job succeeded (no threats found),
 	// AND the agent job succeeded (do not persist cache when agent failed or was skipped).
-	// Using always() so the job runs even when detection is skipped (which sets result = 'skipped').
+	// Using always() so this condition is evaluated even if an upstream job is skipped/failed.
+	// Detection always runs when the agent ran (even for noop), so detection.result == 'success'
+	// is sufficient — detection short-circuits with success=true when there is nothing to analyze.
 	agentSucceeded := BuildEquals(
 		BuildPropertyAccess(fmt.Sprintf("needs.%s.result", constants.AgentJobName)),
 		BuildStringLiteral("success"),
 	)
-	jobCondition := RenderCondition(BuildAnd(BuildAnd(BuildFunctionCall("always"), buildDetectionPassedCondition()), agentSucceeded))
+	jobCondition := RenderCondition(BuildAnd(BuildAnd(BuildFunctionCall("always"), buildDetectionSuccessCondition()), agentSucceeded))
 
 	// Set up permissions for the cache update job
 	// If using local actions (dev mode without action-tag), we need contents: read to checkout the actions folder
@@ -959,7 +1066,7 @@ func (c *Compiler) buildUpdateCacheMemoryJob(data *WorkflowData, threatDetection
 	}
 
 	job := &Job{
-		Name:        "update_cache_memory",
+		Name:        updateCacheMemoryJobName,
 		DisplayName: "", // No display name - job ID is sufficient
 		RunsOn:      c.formatFrameworkJobRunsOn(data),
 		If:          jobCondition,

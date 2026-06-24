@@ -3,6 +3,46 @@ import * as fs from "fs";
 import * as path from "path";
 import * as os from "os";
 
+const { getPatchPathForBranch, getPatchPathForBranchInRepo } = require("./git_patch_utils.cjs");
+const { getBundlePathForBranch, getBundlePathForBranchInRepo } = require("./generate_git_bundle.cjs");
+
+// The privileged handler derives patch/bundle paths from `branch` (and `repo`)
+// via resolveTransportPaths, so tests must write transport files at the
+// canonical derived location and let the handler discover them.
+//
+// `/tmp/gh-aw` is a process-global path shared by every test file. Vitest runs
+// test files in parallel processes, so a cleanup that globbed the whole
+// directory would delete another file's in-flight transport files mid-test.
+// Track only the paths this file created and delete just those.
+const createdTransportPaths = new Set();
+function canonicalPatchPath(branch, repo) {
+  fs.mkdirSync("/tmp/gh-aw", { recursive: true });
+  const p = repo ? getPatchPathForBranchInRepo(branch, repo) : getPatchPathForBranch(branch);
+  createdTransportPaths.add(p);
+  return p;
+}
+function canonicalBundlePath(branch, repo) {
+  fs.mkdirSync("/tmp/gh-aw", { recursive: true });
+  const p = repo ? getBundlePathForBranchInRepo(branch, repo) : getBundlePathForBranch(branch);
+  createdTransportPaths.add(p);
+  return p;
+}
+function cleanupCanonicalTransports() {
+  for (const p of createdTransportPaths) {
+    try {
+      fs.rmSync(p, { force: true });
+    } catch {}
+  }
+  createdTransportPaths.clear();
+}
+
+beforeEach(() => {
+  cleanupCanonicalTransports();
+});
+afterEach(() => {
+  cleanupCanonicalTransports();
+});
+
 /**
  * Test Matrix for push_to_pull_request_branch.cjs
  *
@@ -144,12 +184,26 @@ describe("push_to_pull_request_branch.cjs", () => {
               labels: [],
             },
           }),
+          create: vi.fn().mockResolvedValue({
+            data: {
+              number: 999,
+              html_url: "https://github.com/test-owner/test-repo/pull/999",
+            },
+          }),
         },
         repos: {
           get: vi.fn().mockResolvedValue({
             data: { default_branch: "main" },
           }),
           getBranchProtection: vi.fn().mockRejectedValue(Object.assign(new Error("Branch not protected"), { status: 404 })),
+        },
+        issues: {
+          create: vi.fn().mockResolvedValue({
+            data: {
+              number: 456,
+              html_url: "https://github.com/test-owner/test-repo/issues/456",
+            },
+          }),
         },
       },
       graphql: vi.fn(),
@@ -200,10 +254,12 @@ describe("push_to_pull_request_branch.cjs", () => {
   }
 
   /**
-   * Helper to create a valid patch file
+   * Helper to create a valid patch file at the canonical path derived from the
+   * message branch. The privileged handler always re-derives the patch path
+   * from the validated branch, so tests must write at that canonical location.
    */
-  function createPatchFile(content = null) {
-    const patchPath = path.join(tempDir, "test.patch");
+  function createPatchFile(branch, content = null) {
+    const patchPath = canonicalPatchPath(branch);
     const defaultPatch = `From abc123 Mon Sep 17 00:00:00 2001
 From: Test Author <test@example.com>
 Date: Mon, 1 Jan 2024 00:00:00 +0000
@@ -251,6 +307,13 @@ index 0000000..abc1234
       expect(mockCore.info).toHaveBeenCalledWith("Target: 456");
     });
 
+    it("should accept disabling signed commits", async () => {
+      const module = await loadModule();
+      await module.main({ signed_commits: false });
+
+      expect(mockCore.info).toHaveBeenCalledWith("Push signed commits: false");
+    });
+
     it('should default if_no_changes to "warn"', async () => {
       const module = await loadModule();
       const handler = await module.main({});
@@ -279,11 +342,25 @@ index 0000000..abc1234
       expect(mockCore.info).toHaveBeenCalledWith("Required labels: automated, bot");
     });
 
-    it("should default max_patch_size to 1024 KB", async () => {
+    it("should accept required_labels configuration and prefer it over labels", async () => {
+      const module = await loadModule();
+      const handler = await module.main({ required_labels: ["approved"], labels: ["legacy"] });
+
+      expect(mockCore.info).toHaveBeenCalledWith("Required labels: approved");
+    });
+
+    it("should fall back to labels when required_labels is undefined", async () => {
+      const module = await loadModule();
+      const handler = await module.main({ labels: ["fallback-label"] });
+
+      expect(mockCore.info).toHaveBeenCalledWith("Required labels: fallback-label");
+    });
+
+    it("should default max_patch_size to 4096 KB", async () => {
       const module = await loadModule();
       const handler = await module.main({});
 
-      expect(mockCore.info).toHaveBeenCalledWith("Max patch size: 1024 KB");
+      expect(mockCore.info).toHaveBeenCalledWith("Max patch size: 4096 KB");
     });
   });
 
@@ -294,14 +371,14 @@ index 0000000..abc1234
   describe("GitHub Actions context scenarios", () => {
     it('should handle pull_request event with target "triggering"', async () => {
       mockContext.eventName = "pull_request";
-      const patchPath = createPatchFile();
+      const patchPath = createPatchFile("should-handle-pull-request-event-with-target-triggering");
 
       // Mock git commands
       mockExec.getExecOutput.mockResolvedValue({ exitCode: 0, stdout: "abc123\n", stderr: "" });
 
       const module = await loadModule();
       const handler = await module.main({ target: "triggering" });
-      const result = await handler({ patch_path: patchPath }, {});
+      const result = await handler({ branch: "should-handle-pull-request-event-with-target-triggering" }, {});
 
       expect(result.success).toBe(true);
       expect(mockGithub.rest.pulls.get).toHaveBeenCalledWith({
@@ -314,13 +391,13 @@ index 0000000..abc1234
     it("should handle issue_comment event (comment on PR)", async () => {
       mockContext.eventName = "issue_comment";
       mockContext.payload.issue = { number: 123 };
-      const patchPath = createPatchFile();
+      const patchPath = createPatchFile("should-handle-issue-comment-event-comment-on-pr");
 
       mockExec.getExecOutput.mockResolvedValue({ exitCode: 0, stdout: "abc123\n", stderr: "" });
 
       const module = await loadModule();
       const handler = await module.main({ target: "triggering" });
-      const result = await handler({ patch_path: patchPath }, {});
+      const result = await handler({ branch: "should-handle-issue-comment-event-comment-on-pr" }, {});
 
       expect(result.success).toBe(true);
     });
@@ -330,11 +407,11 @@ index 0000000..abc1234
       delete mockContext.payload.pull_request;
       delete mockContext.payload.issue;
 
-      const patchPath = createPatchFile();
+      const patchPath = createPatchFile("should-fail-for-schedule-event-with-target-triggering");
 
       const module = await loadModule();
       const handler = await module.main({ target: "triggering" });
-      const result = await handler({ patch_path: patchPath }, {});
+      const result = await handler({ branch: "should-fail-for-schedule-event-with-target-triggering" }, {});
 
       expect(result.success).toBe(false);
       expect(result.error).toContain("pull request context");
@@ -343,11 +420,11 @@ index 0000000..abc1234
     it('should fail gracefully with target "triggering" when context is undefined (MCP daemon mode)', async () => {
       delete global.context;
 
-      const patchPath = createPatchFile();
+      const patchPath = createPatchFile("should-fail-gracefully-with-target-triggering-when-context-i");
 
       const module = await loadModule();
       const handler = await module.main({ target: "triggering" });
-      const result = await handler({ patch_path: patchPath }, {});
+      const result = await handler({ branch: "should-fail-gracefully-with-target-triggering-when-context-i" }, {});
 
       expect(result.success).toBe(false);
       expect(result.error).toContain("pull request context");
@@ -356,13 +433,13 @@ index 0000000..abc1234
     it('should handle schedule event with target "*" and explicit PR number', async () => {
       mockContext.eventName = "schedule";
       delete mockContext.payload.pull_request;
-      const patchPath = createPatchFile();
+      const patchPath = createPatchFile("should-handle-schedule-event-with-target-and-explicit-pr-num");
 
       mockExec.getExecOutput.mockResolvedValue({ exitCode: 0, stdout: "abc123\n", stderr: "" });
 
       const module = await loadModule();
       const handler = await module.main({ target: "*" });
-      const result = await handler({ patch_path: patchPath, pull_request_number: 456 }, {});
+      const result = await handler({ pull_request_number: 456, branch: "should-handle-schedule-event-with-target-and-explicit-pr-num" }, {});
 
       expect(result.success).toBe(true);
       expect(mockGithub.rest.pulls.get).toHaveBeenCalledWith({
@@ -375,13 +452,13 @@ index 0000000..abc1234
     it("should handle workflow_dispatch event with explicit PR number", async () => {
       mockContext.eventName = "workflow_dispatch";
       delete mockContext.payload.pull_request;
-      const patchPath = createPatchFile();
+      const patchPath = createPatchFile("should-handle-workflow-dispatch-event-with-explicit-pr-numbe");
 
       mockExec.getExecOutput.mockResolvedValue({ exitCode: 0, stdout: "abc123\n", stderr: "" });
 
       const module = await loadModule();
       const handler = await module.main({ target: "789" });
-      const result = await handler({ patch_path: patchPath }, {});
+      const result = await handler({ branch: "should-handle-workflow-dispatch-event-with-explicit-pr-numbe" }, {});
 
       expect(result.success).toBe(true);
       expect(mockGithub.rest.pulls.get).toHaveBeenCalledWith({
@@ -389,6 +466,52 @@ index 0000000..abc1234
         repo: "test-repo",
         pull_number: 789,
       });
+    });
+
+    it('should resolve target "triggering" from workflow_dispatch aw_context pull_request metadata', async () => {
+      mockContext.eventName = "workflow_dispatch";
+      delete mockContext.payload.pull_request;
+      delete mockContext.payload.issue;
+      mockContext.payload.inputs = {
+        aw_context: JSON.stringify({
+          item_type: "pull_request",
+          item_number: "456",
+        }),
+      };
+      const patchPath = createPatchFile("should-resolve-target-triggering-from-workflow-dispatch-aw-c");
+
+      mockExec.getExecOutput.mockResolvedValue({ exitCode: 0, stdout: "abc123\n", stderr: "" });
+
+      const module = await loadModule();
+      const handler = await module.main({ target: "triggering" });
+      const result = await handler({ branch: "should-resolve-target-triggering-from-workflow-dispatch-aw-c" }, {});
+
+      expect(result.success).toBe(true);
+      expect(mockGithub.rest.pulls.get).toHaveBeenCalledWith({
+        owner: "test-owner",
+        repo: "test-repo",
+        pull_number: 456,
+      });
+    });
+
+    it('should fail when workflow_dispatch aw_context item_number is not a positive integer for target "triggering"', async () => {
+      mockContext.eventName = "workflow_dispatch";
+      delete mockContext.payload.pull_request;
+      delete mockContext.payload.issue;
+      mockContext.payload.inputs = {
+        aw_context: JSON.stringify({
+          item_type: "pull_request",
+          item_number: "0",
+        }),
+      };
+      const patchPath = createPatchFile("should-fail-when-workflow-dispatch-aw-context-item-number-is");
+
+      const module = await loadModule();
+      const handler = await module.main({ target: "triggering" });
+      const result = await handler({ branch: "should-fail-when-workflow-dispatch-aw-context-item-number-is" }, {});
+
+      expect(result.success).toBe(false);
+      expect(result.error).toContain("pull request context");
     });
   });
 
@@ -421,11 +544,11 @@ index 0000000..abc1234
         },
       });
 
-      const patchPath = createPatchFile();
+      const patchPath = createPatchFile("should-detect-fork-pr-via-different-repository-names-and-fai");
 
       const module = await loadModule();
       const handler = await module.main({ target: "triggering" });
-      const result = await handler({ patch_path: patchPath }, {});
+      const result = await handler({ branch: "should-detect-fork-pr-via-different-repository-names-and-fai" }, {});
 
       // Fork PRs should fail early with a clear error
       expect(result.success).toBe(false);
@@ -459,11 +582,11 @@ index 0000000..abc1234
         },
       });
 
-      const patchPath = createPatchFile();
+      const patchPath = createPatchFile("should-not-treat-same-repo-pr-as-fork-even-when-repo-has-for");
 
       const module = await loadModule();
       const handler = await module.main({ target: "triggering" });
-      const result = await handler({ patch_path: patchPath }, {});
+      const result = await handler({ branch: "should-not-treat-same-repo-pr-as-fork-even-when-repo-has-for" }, {});
 
       // Same full_name means same repo — push should proceed, not fail
       expect(result.success).toBe(true);
@@ -488,11 +611,11 @@ index 0000000..abc1234
         },
       });
 
-      const patchPath = createPatchFile();
+      const patchPath = createPatchFile("should-handle-deleted-head-repo-likely-a-fork-and-fail-early");
 
       const module = await loadModule();
       const handler = await module.main({ target: "triggering" });
-      const result = await handler({ patch_path: patchPath }, {});
+      const result = await handler({ branch: "should-handle-deleted-head-repo-likely-a-fork-and-fail-early" }, {});
 
       // When head.repo is null, this is likely a deleted fork
       // The handler should give a clear error about the fork
@@ -522,10 +645,10 @@ index 0000000..abc1234
       });
       mockGithub.rest.repos.get.mockResolvedValue({ data: { default_branch: "main" } });
 
-      const patchPath = createPatchFile();
+      const patchPath = createPatchFile("main");
       const module = await loadModule();
       const handler = await module.main({ target: "triggering" });
-      const result = await handler({ patch_path: patchPath }, {});
+      const result = await handler({ branch: "main" }, {});
 
       expect(result.success).toBe(false);
       expect(result.error).toContain("default branch");
@@ -538,10 +661,10 @@ index 0000000..abc1234
       // Branch has protection rules - getBranchProtection resolves successfully
       mockGithub.rest.repos.getBranchProtection.mockResolvedValue({ data: {} });
 
-      const patchPath = createPatchFile();
+      const patchPath = createPatchFile("should-block-push-to-a-branch-with-protection-rules");
       const module = await loadModule();
       const handler = await module.main({ target: "triggering" });
-      const result = await handler({ patch_path: patchPath }, {});
+      const result = await handler({ branch: "should-block-push-to-a-branch-with-protection-rules" }, {});
 
       expect(result.success).toBe(false);
       expect(result.error).toContain("protection rules");
@@ -553,12 +676,12 @@ index 0000000..abc1234
     it("should allow push when branch is not default and has no protection rules", async () => {
       // Default mock: repos.get returns "main", getBranchProtection returns 404
       // PR head is "feature-branch" (not the default)
-      const patchPath = createPatchFile();
+      const patchPath = createPatchFile("should-allow-push-when-branch-is-not-default-and-has-no-prot");
       mockExec.getExecOutput.mockResolvedValue({ exitCode: 0, stdout: "abc123\n", stderr: "" });
 
       const module = await loadModule();
       const handler = await module.main({});
-      const result = await handler({ patch_path: patchPath }, {});
+      const result = await handler({ branch: "should-allow-push-when-branch-is-not-default-and-has-no-prot" }, {});
 
       expect(result.success).toBe(true);
       expect(result.branch_name).toBe("feature-branch");
@@ -567,12 +690,12 @@ index 0000000..abc1234
     it("should warn and continue when repos.get fails", async () => {
       // repos.get fails - cannot determine default branch, warn and continue
       mockGithub.rest.repos.get.mockRejectedValue(new Error("API unavailable"));
-      const patchPath = createPatchFile();
+      const patchPath = createPatchFile("should-warn-and-continue-when-repos-get-fails");
       mockExec.getExecOutput.mockResolvedValue({ exitCode: 0, stdout: "abc123\n", stderr: "" });
 
       const module = await loadModule();
       const handler = await module.main({});
-      const result = await handler({ patch_path: patchPath }, {});
+      const result = await handler({ branch: "should-warn-and-continue-when-repos-get-fails" }, {});
 
       // Should warn but still allow the push since we can't confirm it's the default branch
       expect(mockCore.warning).toHaveBeenCalledWith(expect.stringContaining("Could not check repository default branch"));
@@ -583,12 +706,12 @@ index 0000000..abc1234
       // getBranchProtection returns 403 (no permission to read protection)
       // Platform will still enforce protection at push time, so we warn and allow
       mockGithub.rest.repos.getBranchProtection.mockRejectedValue(Object.assign(new Error("Forbidden"), { status: 403 }));
-      const patchPath = createPatchFile();
+      const patchPath = createPatchFile("should-warn-and-continue-when-getbranchprotection-returns-40");
       mockExec.getExecOutput.mockResolvedValue({ exitCode: 0, stdout: "abc123\n", stderr: "" });
 
       const module = await loadModule();
       const handler = await module.main({});
-      const result = await handler({ patch_path: patchPath }, {});
+      const result = await handler({ branch: "should-warn-and-continue-when-getbranchprotection-returns-40" }, {});
 
       // Should warn but allow push since the platform still enforces protection at push time
       expect(mockCore.warning).toHaveBeenCalledWith(expect.stringContaining("Could not check branch protection rules"));
@@ -598,11 +721,11 @@ index 0000000..abc1234
     it("should block push when getBranchProtection returns an unexpected error (fail closed)", async () => {
       // getBranchProtection returns 500 - unexpected error, fail closed for security
       mockGithub.rest.repos.getBranchProtection.mockRejectedValue(Object.assign(new Error("Internal Server Error"), { status: 500 }));
-      const patchPath = createPatchFile();
+      const patchPath = createPatchFile("should-block-push-when-getbranchprotection-returns-an-unexpe");
 
       const module = await loadModule();
       const handler = await module.main({});
-      const result = await handler({ patch_path: patchPath }, {});
+      const result = await handler({ branch: "should-block-push-when-getbranchprotection-returns-an-unexpe" }, {});
 
       // Should block the push when branch protection status cannot be verified
       expect(result.success).toBe(false);
@@ -619,34 +742,210 @@ index 0000000..abc1234
 
   describe("repository state scenarios", () => {
     it("should handle successful normal push", async () => {
-      const patchPath = createPatchFile();
-      mockExec.getExecOutput.mockResolvedValue({ exitCode: 0, stdout: "abc123\n", stderr: "" });
+      const patchPath = createPatchFile("should-handle-successful-normal-push");
+      mockExec.getExecOutput
+        .mockResolvedValueOnce({ exitCode: 0, stdout: "preflight-sha\trefs/heads/feature-branch\n", stderr: "" })
+        .mockResolvedValueOnce({ exitCode: 0, stdout: "remote-head-before\n", stderr: "" })
+        .mockResolvedValueOnce({ exitCode: 0, stdout: "abc123\n", stderr: "" })
+        .mockResolvedValue({ exitCode: 0, stdout: "abc123\n", stderr: "" });
 
       const module = await loadModule();
       const handler = await module.main({});
-      const result = await handler({ patch_path: patchPath }, {});
+      const result = await handler({ branch: "should-handle-successful-normal-push" }, {});
 
       expect(result.success).toBe(true);
       expect(result.branch_name).toBe("feature-branch");
       expect(result.commit_url).toContain("test-owner/test-repo/commit/");
+      expect(result.before_state).toEqual({ head_sha: "remote-head-before" });
+      expect(result.after_state).toEqual({ head_sha: "abc123" });
+    });
+
+    it("should reset to message.base_commit before applying patch transport", async () => {
+      const patchPath = createPatchFile("should-reset-to-message-base-commit-before-applying-patch-tr");
+      const recordedBaseCommit = "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef";
+      mockExec.getExecOutput.mockResolvedValue({ exitCode: 0, stdout: "abc123\n", stderr: "" });
+      const pushSignedCommitsModule = require("./push_signed_commits.cjs");
+      const pushSignedSpy = vi.spyOn(pushSignedCommitsModule, "pushSignedCommits").mockResolvedValue("abc123");
+
+      try {
+        const module = await loadModule();
+        const handler = await module.main({});
+        const result = await handler({ base_commit: recordedBaseCommit, branch: "should-reset-to-message-base-commit-before-applying-patch-tr" }, {});
+
+        expect(result.success).toBe(true);
+        expect(mockExec.exec).toHaveBeenCalledWith("git", ["cat-file", "-e", recordedBaseCommit], expect.any(Object));
+        expect(mockExec.exec).toHaveBeenCalledWith("git", ["reset", "--hard", recordedBaseCommit], expect.any(Object));
+        expect(pushSignedSpy).toHaveBeenCalledWith(expect.objectContaining({ baseRef: recordedBaseCommit }));
+      } finally {
+        pushSignedSpy.mockRestore();
+      }
+    });
+
+    it("should fall back to current HEAD when base_commit is unavailable for patch transport", async () => {
+      const patchPath = createPatchFile("should-fall-back-to-current-head-when-base-commit-is-unavail");
+      const recordedBaseCommit = "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef";
+      mockExec.getExecOutput.mockResolvedValue({ exitCode: 0, stdout: "abc123\n", stderr: "" });
+      mockExec.exec.mockImplementation(async (cmd, args) => {
+        if (cmd === "git" && Array.isArray(args) && args[0] === "cat-file" && args[1] === "-e" && args[2] === recordedBaseCommit) {
+          throw new Error("not in object store");
+        }
+        return 0;
+      });
+
+      const pushSignedCommitsModule = require("./push_signed_commits.cjs");
+      const pushSignedSpy = vi.spyOn(pushSignedCommitsModule, "pushSignedCommits").mockResolvedValue("abc123");
+
+      try {
+        const module = await loadModule();
+        const handler = await module.main({});
+        const result = await handler({ base_commit: recordedBaseCommit, branch: "should-fall-back-to-current-head-when-base-commit-is-unavail" }, {});
+
+        expect(result.success).toBe(true);
+        expect(mockExec.exec).not.toHaveBeenCalledWith("git", ["reset", "--hard", recordedBaseCommit], expect.any(Object));
+        expect(pushSignedSpy).toHaveBeenCalledWith(expect.objectContaining({ baseRef: "abc123" }));
+      } finally {
+        pushSignedSpy.mockRestore();
+      }
+    });
+
+    it("should ignore invalid message.base_commit for patch transport", async () => {
+      const patchPath = createPatchFile("should-ignore-invalid-message-base-commit-for-patch-transpor");
+      mockExec.getExecOutput.mockResolvedValue({ exitCode: 0, stdout: "abc123\n", stderr: "" });
+
+      const module = await loadModule();
+      const handler = await module.main({});
+      const result = await handler({ base_commit: "not-a-sha --bad", branch: "should-ignore-invalid-message-base-commit-for-patch-transpor" }, {});
+
+      expect(result.success).toBe(true);
+      expect(mockExec.exec).not.toHaveBeenCalledWith("git", ["cat-file", "-e", "not-a-sha --bad"], expect.any(Object));
+      expect(mockExec.exec).not.toHaveBeenCalledWith("git", ["reset", "--hard", "not-a-sha --bad"], expect.any(Object));
+      expect(mockCore.warning).toHaveBeenCalledWith("Ignoring invalid base_commit value for patch apply: not-a-sha --bad");
+    });
+
+    it("should use pushed commit SHA returned by pushSignedCommits for activation comment commit link", async () => {
+      const patchPath = createPatchFile("should-use-pushed-commit-sha-returned-by-pushsignedcommits-f");
+      const updateActivationCommentModule = require("./update_activation_comment.cjs");
+      const updateCommitSpy = vi.spyOn(updateActivationCommentModule, "updateActivationCommentWithCommit").mockResolvedValue(undefined);
+      const pushSignedCommitsModule = require("./push_signed_commits.cjs");
+      const pushSignedSpy = vi.spyOn(pushSignedCommitsModule, "pushSignedCommits").mockResolvedValue("remote-head-after");
+
+      try {
+        mockExec.getExecOutput
+          .mockResolvedValueOnce({ exitCode: 0, stdout: "preflight-sha\trefs/heads/feature-branch\n", stderr: "" }) // preflight ls-remote
+          .mockResolvedValueOnce({ exitCode: 0, stdout: "local-head-before\n", stderr: "" }) // rev-parse HEAD before patch
+          .mockResolvedValueOnce({ exitCode: 0, stdout: "test.txt\n", stderr: "" }) // post-apply git diff --name-only --no-renames
+          .mockResolvedValueOnce({ exitCode: 0, stdout: "0\n", stderr: "" }) // rev-list --merges --count (no merge commits)
+          .mockResolvedValueOnce({ exitCode: 0, stdout: "1\n", stderr: "" }) // rev-list --count (new commits)
+          .mockResolvedValueOnce({ exitCode: 0, stdout: " file.txt | 1 +\n 1 file changed, 1 insertion(+)\n", stderr: "" }); // git diff --stat (non-empty = has file changes)
+
+        const module = await loadModule();
+        const handler = await module.main({});
+        const result = await handler({ branch: "should-use-pushed-commit-sha-returned-by-pushsignedcommits-f" }, {});
+
+        expect(result.success).toBe(true);
+        expect(result.commit_sha).toBe("remote-head-after");
+        expect(result.commit_url).toContain("/commit/remote-head-after");
+        expect(updateCommitSpy).toHaveBeenCalledWith(mockGithub, mockContext, mockCore, "remote-head-after", "https://github.com/test-owner/test-repo/commit/remote-head-after", {
+          targetIssueNumber: 123,
+          targetRepo: "test-owner/test-repo",
+          targetGithubClient: expect.anything(),
+        });
+      } finally {
+        pushSignedSpy.mockRestore();
+        updateCommitSpy.mockRestore();
+      }
+    });
+
+    it("should skip activation comment for empty commits (no file changes)", async () => {
+      const patchPath = createPatchFile("should-skip-activation-comment-for-empty-commits-no-file-cha");
+      const updateActivationCommentModule = require("./update_activation_comment.cjs");
+      const updateCommitSpy = vi.spyOn(updateActivationCommentModule, "updateActivationCommentWithCommit").mockResolvedValue(undefined);
+      const pushSignedCommitsModule = require("./push_signed_commits.cjs");
+      const pushSignedSpy = vi.spyOn(pushSignedCommitsModule, "pushSignedCommits").mockResolvedValue("remote-head-after");
+
+      try {
+        mockExec.getExecOutput
+          .mockResolvedValueOnce({ exitCode: 0, stdout: "preflight-sha\trefs/heads/feature-branch\n", stderr: "" }) // preflight ls-remote
+          .mockResolvedValueOnce({ exitCode: 0, stdout: "local-head-before\n", stderr: "" }) // rev-parse HEAD before patch
+          .mockResolvedValueOnce({ exitCode: 0, stdout: "0\n", stderr: "" }) // rev-list --merges --count (no merge commits)
+          .mockResolvedValueOnce({ exitCode: 0, stdout: "1\n", stderr: "" }) // rev-list --count (new commits)
+          .mockResolvedValueOnce({ exitCode: 0, stdout: "", stderr: "" }); // git diff --stat (empty = no file changes)
+
+        const module = await loadModule();
+        const handler = await module.main({});
+        const result = await handler({ branch: "should-skip-activation-comment-for-empty-commits-no-file-cha" }, {});
+
+        expect(result.success).toBe(true);
+        expect(result.commit_sha).toBe("remote-head-after");
+        expect(mockCore.info).toHaveBeenCalledWith("Skipping activation comment: pushed commit has no file changes (empty commit)");
+        expect(updateCommitSpy).not.toHaveBeenCalled();
+      } finally {
+        pushSignedSpy.mockRestore();
+        updateCommitSpy.mockRestore();
+      }
+    });
+
+    it("should detect deleted branch before fetch", async () => {
+      const patchPath = createPatchFile("should-detect-deleted-branch-before-fetch");
+
+      mockExec.getExecOutput.mockResolvedValueOnce({ exitCode: 2, stdout: "", stderr: "fatal: couldn't find remote ref feature-branch" });
+
+      const module = await loadModule();
+      const handler = await module.main({});
+      const result = await handler({ branch: "should-detect-deleted-branch-before-fetch" }, {});
+
+      expect(result.success).toBe(false);
+      expect(result.error).toContain("no longer exists on origin");
+      expect(mockExec.exec).not.toHaveBeenCalled();
+    });
+
+    it("should skip deleted branch failure when ignore_missing_branch_failure is enabled", async () => {
+      const patchPath = createPatchFile("should-skip-deleted-branch-failure-when-ignore-missing-branc");
+
+      mockExec.getExecOutput.mockResolvedValueOnce({ exitCode: 2, stdout: "", stderr: "fatal: couldn't find remote ref feature-branch" });
+
+      const module = await loadModule();
+      const handler = await module.main({ ignore_missing_branch_failure: true });
+      const result = await handler({ branch: "should-skip-deleted-branch-failure-when-ignore-missing-branc" }, {});
+
+      expect(result.success).toBe(false);
+      expect(result.skipped).toBe(true);
+      expect(result.error).toContain("no longer exists on origin");
+      expect(mockCore.warning).toHaveBeenCalledWith(expect.stringContaining("ignore-missing-branch-failure"));
+      expect(mockExec.exec).not.toHaveBeenCalled();
+    });
+
+    it("should fail with diagnostic error when branch existence check fails for other reasons", async () => {
+      const patchPath = createPatchFile("should-fail-with-diagnostic-error-when-branch-existence-chec");
+
+      mockExec.getExecOutput.mockResolvedValueOnce({ exitCode: 128, stdout: "", stderr: "fatal: Authentication failed" });
+
+      const module = await loadModule();
+      const handler = await module.main({});
+      const result = await handler({ branch: "should-fail-with-diagnostic-error-when-branch-existence-chec" }, {});
+
+      expect(result.success).toBe(false);
+      expect(result.error).toContain("Failed to verify branch");
+      expect(result.error).toContain("Authentication failed");
+      expect(mockExec.exec).not.toHaveBeenCalled();
     });
 
     it("should handle git fetch failure", async () => {
-      const patchPath = createPatchFile();
+      const patchPath = createPatchFile("should-handle-git-fetch-failure");
 
       // First exec call (git fetch) fails
       mockExec.exec.mockRejectedValueOnce(new Error("Failed to fetch: network error"));
 
       const module = await loadModule();
       const handler = await module.main({});
-      const result = await handler({ patch_path: patchPath }, {});
+      const result = await handler({ branch: "should-handle-git-fetch-failure" }, {});
 
       expect(result.success).toBe(false);
       expect(result.error).toContain("Failed to fetch branch");
     });
 
     it("should handle branch not existing on origin", async () => {
-      const patchPath = createPatchFile();
+      const patchPath = createPatchFile("should-handle-branch-not-existing-on-origin");
 
       // git fetch succeeds, but git rev-parse fails
       mockExec.exec.mockResolvedValueOnce(0); // fetch
@@ -654,14 +953,31 @@ index 0000000..abc1234
 
       const module = await loadModule();
       const handler = await module.main({});
-      const result = await handler({ patch_path: patchPath }, {});
+      const result = await handler({ branch: "should-handle-branch-not-existing-on-origin" }, {});
 
       expect(result.success).toBe(false);
       expect(result.error).toContain("does not exist on origin");
     });
 
+    it("should skip rev-parse missing branch failure when ignore_missing_branch_failure is enabled", async () => {
+      const patchPath = createPatchFile("should-skip-rev-parse-missing-branch-failure-when-ignore-mis");
+
+      // git fetch succeeds, but git rev-parse fails
+      mockExec.exec.mockResolvedValueOnce(0); // fetch
+      mockExec.exec.mockRejectedValueOnce(new Error("fatal: Needed a single revision"));
+
+      const module = await loadModule();
+      const handler = await module.main({ ignore_missing_branch_failure: true });
+      const result = await handler({ branch: "should-skip-rev-parse-missing-branch-failure-when-ignore-mis" }, {});
+
+      expect(result.success).toBe(false);
+      expect(result.skipped).toBe(true);
+      expect(result.error).toContain("no longer exists on origin");
+      expect(mockCore.warning).toHaveBeenCalledWith(expect.stringContaining("ignore-missing-branch-failure"));
+    });
+
     it("should handle git checkout failure", async () => {
-      const patchPath = createPatchFile();
+      const patchPath = createPatchFile("should-handle-git-checkout-failure");
 
       mockExec.exec.mockResolvedValueOnce(0); // fetch
       mockExec.exec.mockResolvedValueOnce(0); // rev-parse
@@ -669,14 +985,14 @@ index 0000000..abc1234
 
       const module = await loadModule();
       const handler = await module.main({});
-      const result = await handler({ patch_path: patchPath }, {});
+      const result = await handler({ branch: "should-handle-git-checkout-failure" }, {});
 
       expect(result.success).toBe(false);
       expect(result.error).toContain("Failed to checkout branch");
     });
 
     it("should handle git am (patch apply) failure with investigation", async () => {
-      const patchPath = createPatchFile();
+      const patchPath = createPatchFile("should-handle-git-am-patch-apply-failure-with-investigation");
 
       // Set up successful fetch, rev-parse, checkout
       mockExec.exec.mockResolvedValueOnce(0); // fetch
@@ -689,6 +1005,9 @@ index 0000000..abc1234
       // git am fails
       mockExec.exec.mockRejectedValueOnce(new Error("Patch does not apply"));
 
+      // No unresolved conflicts for automatic add/add recovery
+      mockExec.getExecOutput.mockResolvedValueOnce({ exitCode: 0, stdout: "", stderr: "" }); // git diff --name-only --diff-filter=U
+
       // Investigation commands succeed
       mockExec.getExecOutput.mockResolvedValueOnce({ exitCode: 0, stdout: "M file.txt\n", stderr: "" }); // git status
       mockExec.getExecOutput.mockResolvedValueOnce({ exitCode: 0, stdout: "abc123 commit 1\n", stderr: "" }); // git log
@@ -698,15 +1017,69 @@ index 0000000..abc1234
 
       const module = await loadModule();
       const handler = await module.main({});
-      const result = await handler({ patch_path: patchPath }, {});
+      const result = await handler({ branch: "should-handle-git-am-patch-apply-failure-with-investigation" }, {});
 
       expect(result.success).toBe(false);
       expect(result.error).toContain("Failed to apply patch");
       expect(mockCore.info).toHaveBeenCalledWith("Investigating patch failure...");
     });
 
-    it("should handle git push rejection (concurrent changes)", async () => {
-      const patchPath = createPatchFile();
+    it("should resolve add/add conflicts by preferring patch version and continuing git am", async () => {
+      const patchPath = createPatchFile("should-resolve-add-add-conflicts-by-preferring-patch-version");
+      const pushSignedCommitsModule = require("./push_signed_commits.cjs");
+      const pushSignedSpy = vi.spyOn(pushSignedCommitsModule, "pushSignedCommits").mockResolvedValue("pushed-sha");
+
+      try {
+        mockExec.getExecOutput = vi.fn().mockImplementation(async (cmd, args) => {
+          const argList = Array.isArray(args) ? args : [];
+
+          if (argList[0] === "ls-remote" && argList[1] === "--exit-code") {
+            return { exitCode: 0, stdout: "before-sha\trefs/heads/feature-branch\n", stderr: "" };
+          }
+          if (argList[0] === "rev-parse" && argList[1] === "HEAD") {
+            return { exitCode: 0, stdout: "before-sha\n", stderr: "" };
+          }
+          if (argList[0] === "diff" && argList[1] === "--name-only") {
+            return { exitCode: 0, stdout: "docs/findings.md\n", stderr: "" };
+          }
+          if (argList[0] === "status" && argList[1] === "--porcelain") {
+            return { exitCode: 0, stdout: "AA docs/findings.md\n", stderr: "" };
+          }
+          if (argList[0] === "rev-list" && argList[1] === "--count") {
+            return { exitCode: 0, stdout: "1\n", stderr: "" };
+          }
+
+          return { exitCode: 0, stdout: "", stderr: "" };
+        });
+
+        // Set up successful fetch, rev-parse, checkout
+        mockExec.exec.mockResolvedValueOnce(0); // fetch
+        mockExec.exec.mockResolvedValueOnce(0); // rev-parse
+        mockExec.exec.mockResolvedValueOnce(0); // checkout
+
+        // git am fails first with conflict
+        mockExec.exec.mockRejectedValueOnce(new Error("Patch does not apply"));
+
+        mockExec.exec.mockResolvedValueOnce(0); // git checkout --theirs -- docs/findings.md
+        mockExec.exec.mockResolvedValueOnce(0); // git add -- docs/findings.md
+        mockExec.exec.mockResolvedValueOnce(0); // git am --continue
+
+        const module = await loadModule();
+        const handler = await module.main({});
+        const result = await handler({ branch: "should-resolve-add-add-conflicts-by-preferring-patch-version" }, {});
+
+        expect(result.success).toBe(true);
+        expect(mockCore.info).toHaveBeenCalledWith("Patch applied successfully after resolving add/add conflict(s)");
+        expect(mockExec.exec).toHaveBeenCalledWith("git", ["checkout", "--theirs", "--", "docs/findings.md"], expect.any(Object));
+        expect(mockExec.exec).toHaveBeenCalledWith("git", ["add", "--", "docs/findings.md"], expect.any(Object));
+        expect(mockExec.exec).toHaveBeenCalledWith("git", ["am", "--continue"], expect.any(Object));
+      } finally {
+        pushSignedSpy.mockRestore();
+      }
+    });
+
+    it("should create fallback pull request on non-fast-forward push rejection by default", async () => {
+      const patchPath = createPatchFile("should-create-fallback-pull-request-on-non-fast-forward-push");
 
       // Set up successful operations until push
       mockExec.exec.mockResolvedValueOnce(0); // fetch
@@ -717,14 +1090,33 @@ index 0000000..abc1234
 
       mockExec.exec.mockResolvedValueOnce(0); // git am
 
-      // pushSignedCommits: git rev-list returns one SHA so the push is attempted
-      mockExec.getExecOutput.mockResolvedValueOnce({ exitCode: 0, stdout: "abc123\n", stderr: "" }); // git rev-list
-      // pushSignedCommits: git ls-remote returns remote HEAD OID
-      mockExec.getExecOutput.mockResolvedValueOnce({ exitCode: 0, stdout: "remote-oid\trefs/heads/feature-branch\n", stderr: "" }); // git ls-remote
-      // pushSignedCommits: git log -1 returns commit message
-      mockExec.getExecOutput.mockResolvedValueOnce({ exitCode: 0, stdout: "Test commit\n", stderr: "" }); // git log -1
-      // pushSignedCommits: git diff --name-status returns file changes
-      mockExec.getExecOutput.mockResolvedValueOnce({ exitCode: 0, stdout: "", stderr: "" }); // git diff --name-status (empty - no files)
+      const originalGetExecOutput = mockExec.getExecOutput;
+      mockExec.getExecOutput = vi.fn().mockImplementation(async (cmd, args) => {
+        const argList = Array.isArray(args) ? args : [];
+        if (argList[0] === "rev-parse" && argList[1] === "origin/feature-branch^{commit}") {
+          return { exitCode: 0, stdout: "1111111111111111111111111111111111111111\n", stderr: "" };
+        }
+        if (argList[0] === "rev-list" && argList[1] === "--merges") {
+          return { exitCode: 0, stdout: "0\n", stderr: "" };
+        }
+        if (argList[0] === "rev-list" && argList[1] === "--parents") {
+          return {
+            exitCode: 0,
+            stdout: "2222222222222222222222222222222222222222 1111111111111111111111111111111111111111\n",
+            stderr: "",
+          };
+        }
+        if (argList[0] === "ls-remote" && argList[2] === "refs/heads/feature-branch") {
+          return { exitCode: 0, stdout: "1111111111111111111111111111111111111111\trefs/heads/feature-branch\n", stderr: "" };
+        }
+        if (argList[0] === "log") {
+          return { exitCode: 0, stdout: "Test commit\n", stderr: "" };
+        }
+        if (argList[0] === "diff-tree") {
+          return { exitCode: 0, stdout: "", stderr: "" };
+        }
+        return originalGetExecOutput(cmd, args);
+      });
 
       // GraphQL call fails, triggering fallback to git push
       mockGithub.graphql.mockRejectedValueOnce(new Error("GraphQL error: branch protection"));
@@ -734,14 +1126,130 @@ index 0000000..abc1234
 
       const module = await loadModule();
       const handler = await module.main({});
-      const result = await handler({ patch_path: patchPath }, {});
+      const result = await handler({ branch: "should-create-fallback-pull-request-on-non-fast-forward-push" }, {});
 
-      // The error happens during push
+      expect(result.success).toBe(true);
+      expect(result.fallback_used).toBe(true);
+      expect(result.fallback_type).toBe("pull_request");
+      expect(result.pull_request_number).toBe(999);
+      expect(mockGithub.rest.pulls.create).toHaveBeenCalled();
+    });
+
+    it("should not create fallback pull request when fallback-as-pull-request is disabled", async () => {
+      const patchPath = createPatchFile("should-not-create-fallback-pull-request-when-fallback-as-pul");
+
+      mockExec.exec.mockResolvedValueOnce(0); // fetch
+      mockExec.exec.mockResolvedValueOnce(0); // rev-parse
+      mockExec.exec.mockResolvedValueOnce(0); // checkout
+
+      mockExec.getExecOutput.mockResolvedValueOnce({ exitCode: 0, stdout: "before-sha\n", stderr: "" }); // git rev-parse HEAD (before patch)
+
+      mockExec.exec.mockResolvedValueOnce(0); // git am
+
+      const originalGetExecOutput = mockExec.getExecOutput;
+      mockExec.getExecOutput = vi.fn().mockImplementation(async (cmd, args) => {
+        const argList = Array.isArray(args) ? args : [];
+        if (argList[0] === "rev-parse" && argList[1] === "origin/feature-branch^{commit}") {
+          return { exitCode: 0, stdout: "1111111111111111111111111111111111111111\n", stderr: "" };
+        }
+        if (argList[0] === "rev-list" && argList[1] === "--merges") {
+          return { exitCode: 0, stdout: "0\n", stderr: "" };
+        }
+        if (argList[0] === "rev-list" && argList[1] === "--parents") {
+          return {
+            exitCode: 0,
+            stdout: "2222222222222222222222222222222222222222 1111111111111111111111111111111111111111\n",
+            stderr: "",
+          };
+        }
+        if (argList[0] === "ls-remote" && argList[2] === "refs/heads/feature-branch") {
+          return { exitCode: 0, stdout: "1111111111111111111111111111111111111111\trefs/heads/feature-branch\n", stderr: "" };
+        }
+        if (argList[0] === "log") {
+          return { exitCode: 0, stdout: "Test commit\n", stderr: "" };
+        }
+        if (argList[0] === "diff-tree") {
+          return { exitCode: 0, stdout: "", stderr: "" };
+        }
+        return originalGetExecOutput(cmd, args);
+      });
+
+      mockGithub.graphql.mockRejectedValueOnce(new Error("GraphQL error: branch protection"));
+      mockExec.exec.mockRejectedValueOnce(new Error("! [rejected] feature-branch -> feature-branch (non-fast-forward)"));
+
+      const module = await loadModule();
+      const handler = await module.main({ fallback_as_pull_request: false });
+      const result = await handler({ branch: "should-not-create-fallback-pull-request-when-fallback-as-pul" }, {});
+
       expect(result.success).toBe(false);
+      expect(result.error_type).toBe("push_failed");
+      expect(result.error).toContain("non-fast-forward");
+      expect(mockGithub.rest.pulls.create).not.toHaveBeenCalled();
+    });
+
+    it("should diagnose deleted branch when push fails", async () => {
+      const patchPath = createPatchFile("should-diagnose-deleted-branch-when-push-fails");
+
+      // Set up successful operations until push
+      mockExec.exec.mockResolvedValueOnce(0); // fetch
+      mockExec.exec.mockResolvedValueOnce(0); // rev-parse
+      mockExec.exec.mockResolvedValueOnce(0); // checkout
+
+      mockExec.getExecOutput.mockResolvedValueOnce({ exitCode: 0, stdout: "before-sha\n", stderr: "" }); // git rev-parse HEAD (before patch)
+
+      mockExec.exec.mockResolvedValueOnce(0); // git am
+
+      // pushSignedCommits + post-failure diagnosis responses
+      const originalGetExecOutput = mockExec.getExecOutput;
+      let exitCodeLsRemoteCallCount = 0;
+      mockExec.getExecOutput = vi.fn().mockImplementation(async (cmd, args) => {
+        const argList = Array.isArray(args) ? args : [];
+        if (argList[0] === "rev-parse" && argList[1] === "HEAD") {
+          return { exitCode: 0, stdout: "before-sha\n", stderr: "" };
+        }
+        if (argList[0] === "rev-list") {
+          return { exitCode: 0, stdout: "abc123\n", stderr: "" };
+        }
+        if (argList[0] === "diff-tree") {
+          return { exitCode: 0, stdout: "", stderr: "" };
+        }
+        if (argList[0] === "ls-remote" && argList[1] === "--exit-code") {
+          exitCodeLsRemoteCallCount += 1;
+          if (exitCodeLsRemoteCallCount === 1) {
+            // Initial preflight check before fetch
+            return { exitCode: 0, stdout: "remote-oid\trefs/heads/feature-branch\n", stderr: "" };
+          }
+          // Post-push diagnosis call from push_to_pull_request_branch catch block
+          return { exitCode: 2, stdout: "", stderr: "fatal: couldn't find remote ref feature-branch" };
+        }
+        if (argList[0] === "ls-remote") {
+          return { exitCode: 0, stdout: "remote-oid\trefs/heads/feature-branch\n", stderr: "" };
+        }
+        if (argList[0] === "log") {
+          return { exitCode: 0, stdout: "Test commit\n", stderr: "" };
+        }
+        if (argList[0] === "diff" && argList[1] === "--name-status") {
+          return { exitCode: 0, stdout: "", stderr: "" };
+        }
+        return originalGetExecOutput(cmd, args);
+      });
+
+      // GraphQL call fails, triggering fallback to git push
+      mockGithub.graphql.mockRejectedValueOnce(new Error("GraphQL error: branch protection"));
+      // Fallback git push fails
+      mockExec.exec.mockRejectedValueOnce(new Error("remote: Internal Server Error"));
+
+      const module = await loadModule();
+      const handler = await module.main({});
+      const result = await handler({ branch: "should-diagnose-deleted-branch-when-push-fails" }, {});
+
+      expect(result.success).toBe(false);
+      expect(result.error_type).toBe("push_failed");
+      expect(result.error).toContain("appears to have been deleted");
     });
 
     it("should detect force-pushed branch via ref mismatch", async () => {
-      const patchPath = createPatchFile();
+      const patchPath = createPatchFile("should-detect-force-pushed-branch-via-ref-mismatch");
 
       // This tests the scenario where the branch SHA we have doesn't match remote
       // The current implementation doesn't explicitly detect this, but git operations would fail
@@ -769,7 +1277,7 @@ index 0000000..abc1234
 
       const module = await loadModule();
       const handler = await module.main({});
-      const result = await handler({ patch_path: patchPath }, {});
+      const result = await handler({ branch: "should-detect-force-pushed-branch-via-ref-mismatch" }, {});
 
       // The push proceeds - force-push detection would need to be added
       expect(mockGithub.rest.pulls.get).toHaveBeenCalled();
@@ -782,11 +1290,11 @@ index 0000000..abc1234
 
   describe("empty commit / no changes handling", () => {
     it("should warn when patch is empty and if-no-changes is warn", async () => {
-      const patchPath = createPatchFile(""); // Empty patch
+      const patchPath = createPatchFile("should-warn-when-patch-is-empty-and-if-no-changes-is-warn", ""); // Empty patch
 
       const module = await loadModule();
       const handler = await module.main({ if_no_changes: "warn" });
-      const result = await handler({ patch_path: patchPath }, {});
+      const result = await handler({ branch: "should-warn-when-patch-is-empty-and-if-no-changes-is-warn" }, {});
 
       expect(result.success).toBe(false);
       expect(result.skipped).toBe(true);
@@ -794,22 +1302,22 @@ index 0000000..abc1234
     });
 
     it("should error when patch is empty and if-no-changes is error", async () => {
-      const patchPath = createPatchFile(""); // Empty patch
+      const patchPath = createPatchFile("should-error-when-patch-is-empty-and-if-no-changes-is-error", ""); // Empty patch
 
       const module = await loadModule();
       const handler = await module.main({ if_no_changes: "error" });
-      const result = await handler({ patch_path: patchPath }, {});
+      const result = await handler({ branch: "should-error-when-patch-is-empty-and-if-no-changes-is-error" }, {});
 
       expect(result.success).toBe(false);
       expect(result.error).toContain("No changes");
     });
 
     it("should silently skip when patch is empty and if-no-changes is ignore", async () => {
-      const patchPath = createPatchFile(""); // Empty patch
+      const patchPath = createPatchFile("should-silently-skip-when-patch-is-empty-and-if-no-changes-i", ""); // Empty patch
 
       const module = await loadModule();
       const handler = await module.main({ if_no_changes: "ignore" });
-      const result = await handler({ patch_path: patchPath }, {});
+      const result = await handler({ branch: "should-silently-skip-when-patch-is-empty-and-if-no-changes-i" }, {});
 
       expect(result.success).toBe(false);
       expect(result.skipped).toBe(true);
@@ -818,18 +1326,18 @@ index 0000000..abc1234
     it("should handle missing patch file", async () => {
       const module = await loadModule();
       const handler = await module.main({});
-      const result = await handler({ patch_path: "/nonexistent/path.patch" }, {});
+      const result = await handler({ branch: "should-handle-missing-patch-file" }, {});
 
       expect(result.success).toBe(false);
       expect(result.error).toContain("No patch file");
     });
 
     it("should handle patch file with error message", async () => {
-      const patchPath = createPatchFile("Failed to generate patch: some error");
+      const patchPath = createPatchFile("should-handle-patch-file-with-error-message", "Failed to generate patch: some error");
 
       const module = await loadModule();
       const handler = await module.main({});
-      const result = await handler({ patch_path: patchPath }, {});
+      const result = await handler({ branch: "should-handle-patch-file-with-error-message" }, {});
 
       expect(result.success).toBe(false);
       expect(result.error).toContain("error message");
@@ -844,27 +1352,507 @@ index 0000000..abc1234
     it("should reject patches exceeding max size", async () => {
       // Create a patch larger than 1KB
       const largePatch = "x".repeat(2 * 1024 * 1024); // 2MB
-      const patchPath = createPatchFile(largePatch);
+      const patchPath = createPatchFile("should-reject-patches-exceeding-max-size", largePatch);
 
       const module = await loadModule();
       const handler = await module.main({ max_patch_size: 1024 }); // 1MB max
-      const result = await handler({ patch_path: patchPath }, {});
+      const result = await handler({ branch: "should-reject-patches-exceeding-max-size" }, {});
 
       expect(result.success).toBe(false);
       expect(result.error).toContain("exceeds maximum");
     });
 
     it("should accept patches within max size", async () => {
-      const patchPath = createPatchFile(); // Small valid patch
+      const patchPath = createPatchFile("should-accept-patches-within-max-size"); // Small valid patch
 
       mockExec.getExecOutput.mockResolvedValue({ exitCode: 0, stdout: "abc123\n", stderr: "" });
 
       const module = await loadModule();
       const handler = await module.main({ max_patch_size: 1024 });
-      const result = await handler({ patch_path: patchPath }, {});
+      const result = await handler({ branch: "should-accept-patches-within-max-size" }, {});
 
       expect(result.success).toBe(true);
       expect(mockCore.info).toHaveBeenCalledWith("Patch size validation passed");
+    });
+
+    it("should prefer message.diff_size (incremental net diff) over patch file size", async () => {
+      // Simulate the long-running branch case: a large format-patch file
+      // (e.g. 2 MB of cumulative commit metadata + per-commit diffs) but a
+      // tiny incremental net diff (e.g. 5 KB of actual changes since
+      // origin/<branch>). The size check must use diff_size and accept the push.
+      const largePatch = "x".repeat(2 * 1024 * 1024); // 2 MB format-patch file
+      const patchPath = createPatchFile("should-prefer-message-diff-size-incremental-net-diff-over-pa", largePatch);
+
+      mockExec.getExecOutput.mockResolvedValue({ exitCode: 0, stdout: "abc123\n", stderr: "" });
+
+      const module = await loadModule();
+      const handler = await module.main({ max_patch_size: 1024 }); // 1 MB max
+      const result = await handler({ diff_size: 5 * 1024, branch: "should-prefer-message-diff-size-incremental-net-diff-over-pa" }, {});
+
+      expect(result.success).toBe(true);
+      expect(mockCore.info).toHaveBeenCalledWith("Patch size validation passed");
+      // Verify the size check used the incremental (diff_size) value, not the
+      // 2 MB file size.
+      expect(mockCore.info).toHaveBeenCalledWith(expect.stringContaining("Incremental diff size: 5 KB"));
+    });
+
+    it("should reject when message.diff_size exceeds max size even if file size is small", async () => {
+      // Inverse case: small file (defensive — shouldn't happen in practice)
+      // but a recorded large diff_size should still cause rejection. This
+      // proves diff_size is the source of truth for the size check.
+      const patchPath = createPatchFile("should-reject-when-message-diff-size-exceeds-max-size-even-i"); // small valid patch
+
+      const module = await loadModule();
+      const handler = await module.main({ max_patch_size: 1024 }); // 1 MB max
+      const result = await handler({ diff_size: 2 * 1024 * 1024, branch: "should-reject-when-message-diff-size-exceeds-max-size-even-i" }, {});
+
+      expect(result.success).toBe(false);
+      expect(result.error).toContain("exceeds maximum");
+    });
+
+    it("should fall back to patch file size when message.diff_size is not provided", async () => {
+      // Backward-compat: older MCP servers (or non-incremental code paths)
+      // do not set diff_size. The check must continue to work using the patch
+      // file size as the measurement.
+      const largePatch = "x".repeat(2 * 1024 * 1024); // 2 MB
+      const patchPath = createPatchFile("should-fall-back-to-patch-file-size-when-message-diff-size-i", largePatch);
+
+      const module = await loadModule();
+      const handler = await module.main({ max_patch_size: 1024 }); // 1 MB max
+      const result = await handler({ branch: "should-fall-back-to-patch-file-size-when-message-diff-size-i" }, {});
+
+      expect(result.success).toBe(false);
+      expect(result.error).toContain("exceeds maximum");
+    });
+
+    it("should enforce max_patch_size against bundle size when bundle transport is used", async () => {
+      // Bundle transport still includes a patch for policy checks, but the size
+      // guard falls back to bundle size when diff_size is not provided.
+      const bundlePath = canonicalBundlePath("should-enforce-max-patch-size-against-bundle-size-when-bundl");
+      const patchPath = createPatchFile("should-enforce-max-patch-size-against-bundle-size-when-bundl", "small patch content");
+      // 2 MB dummy bundle file (contents don't matter; only size is checked)
+      fs.writeFileSync(bundlePath, Buffer.alloc(2 * 1024 * 1024));
+
+      const module = await loadModule();
+      const handler = await module.main({ max_patch_size: 1024 }); // 1 MB max
+      const result = await handler({ branch: "should-enforce-max-patch-size-against-bundle-size-when-bundl" }, {});
+
+      expect(result.success).toBe(false);
+      expect(result.error).toContain("exceeds maximum");
+      expect(result.error).toMatch(/Bundle size|Incremental diff size/);
+    });
+
+    it("should prefer diff_size over bundle file size for the limit check", async () => {
+      // Bundle is 2 MB on disk, but the incremental net diff is only 5 KB:
+      // the check must accept the push (limit reflects the real change, not the
+      // compressed transport size).
+      const bundlePath = canonicalBundlePath("should-prefer-diff-size-over-bundle-file-size-for-the-limit-");
+      const patchPath = createPatchFile("should-prefer-diff-size-over-bundle-file-size-for-the-limit-", "small patch content");
+      fs.writeFileSync(bundlePath, Buffer.alloc(2 * 1024 * 1024));
+
+      mockExec.getExecOutput.mockResolvedValue({ exitCode: 0, stdout: "abc123\n", stderr: "" });
+
+      const module = await loadModule();
+      const handler = await module.main({ max_patch_size: 1024 }); // 1 MB max
+      const result = await handler({ diff_size: 5 * 1024, branch: "should-prefer-diff-size-over-bundle-file-size-for-the-limit-" }, {});
+
+      expect(result.success).toBe(true);
+      expect(mockCore.info).toHaveBeenCalledWith("Patch size validation passed");
+      expect(mockCore.info).toHaveBeenCalledWith(expect.stringContaining("Incremental diff size: 5 KB"));
+    });
+  });
+
+  // ──────────────────────────────────────────────────────
+  // Bundle Transport Application
+  // ──────────────────────────────────────────────────────
+
+  describe("bundle transport application", () => {
+    it("should apply bundle transport by updating the branch ref instead of merging", async () => {
+      const bundlePath = canonicalBundlePath("feature-branch");
+      const patchPath = createPatchFile("feature-branch", "small patch content");
+      fs.writeFileSync(bundlePath, "bundle content");
+
+      const pushSignedCommitsModule = require("./push_signed_commits.cjs");
+      const pushSignedSpy = vi.spyOn(pushSignedCommitsModule, "pushSignedCommits").mockResolvedValue("bundle-tip");
+
+      try {
+        const prereqSha = "a".repeat(40);
+        let prereqFetched = false;
+        mockExec.getExecOutput.mockImplementation((cmd, args, options) => {
+          if (cmd === "git" && args[0] === "ls-remote") {
+            return Promise.resolve({ exitCode: 0, stdout: "remote-head\trefs/heads/feature-branch\n", stderr: "" });
+          }
+          if (cmd === "git" && args[0] === "rev-parse" && args[1] === "HEAD") {
+            return Promise.resolve({ exitCode: 0, stdout: "remote-head\n", stderr: "" });
+          }
+          if (cmd === "git" && args[0] === "rev-parse" && args[1] === "--is-shallow-repository") {
+            return Promise.resolve({ exitCode: 0, stdout: "true\n", stderr: "" });
+          }
+          if (cmd === "git" && args[0] === "config") {
+            return Promise.resolve({ exitCode: 1, stdout: "", stderr: "" });
+          }
+          if (cmd === "git" && args[0] === "bundle" && args[1] === "verify") {
+            return Promise.resolve({ exitCode: 1, stdout: "", stderr: `The bundle requires this ref:\n${prereqSha}\n` });
+          }
+          if (cmd === "git" && args[0] === "cat-file" && args[1] === "-e") {
+            // Missing until the direct SHA fetch brings it in.
+            return Promise.resolve({ exitCode: prereqFetched ? 0 : 1, stdout: "", stderr: "" });
+          }
+          if (cmd === "git" && args[0] === "rev-list") {
+            return Promise.resolve({ exitCode: 0, stdout: "2\n", stderr: "" });
+          }
+          return Promise.resolve({ exitCode: 0, stdout: "", stderr: "" });
+        });
+        mockExec.exec.mockImplementation((cmd, args) => {
+          if (cmd === "git" && Array.isArray(args) && args[0] === "fetch" && args.includes("origin") && args.includes(prereqSha)) {
+            prereqFetched = true;
+          }
+          return Promise.resolve(0);
+        });
+
+        const module = await loadModule();
+        const handler = await module.main({});
+        const result = await handler({ branch: "feature-branch", diff_size: 5 * 1024 }, {});
+
+        expect(result.success).toBe(true);
+        // Initial bundle fetch is via getExecOutput (with ignoreReturnCode: true), not exec.exec
+        const bundleFetchCall = mockExec.getExecOutput.mock.calls.find(([, args, options]) => Array.isArray(args) && args[0] === "fetch" && args[1] === bundlePath && options && options.ignoreReturnCode);
+        expect(bundleFetchCall).toBeDefined();
+        expect(bundleFetchCall[1]).toEqual(["fetch", bundlePath, "refs/heads/feature-branch:refs/bundles/push-feature-branch"]);
+        expect(mockExec.exec).toHaveBeenCalledWith("git", ["update-ref", "refs/heads/feature-branch", "refs/bundles/push-feature-branch", "remote-head"], expect.any(Object));
+        expect(mockExec.exec).toHaveBeenCalledWith("git", ["reset", "--hard"], expect.any(Object));
+        expect(mockExec.exec).not.toHaveBeenCalledWith("git", ["merge", "--ff-only", "refs/bundles/push-feature-branch"], expect.any(Object));
+        // Primary path: the exact prerequisite SHA is fetched directly from origin; no broad deepen.
+        const directFetch = mockExec.exec.mock.calls.find(([, args]) => Array.isArray(args) && args[0] === "fetch" && args.includes("origin") && args.includes(prereqSha));
+        expect(directFetch).toBeTruthy();
+        const deepenCallIndex = mockExec.exec.mock.calls.findIndex(([, args]) => Array.isArray(args) && args[0] === "fetch" && typeof args[1] === "string" && args[1].startsWith("--deepen="));
+        expect(deepenCallIndex).toBe(-1);
+      } finally {
+        pushSignedSpy.mockRestore();
+      }
+    });
+
+    it("should use sanitized branch name (not agent-supplied message.branch) in bundle fetch refspec", async () => {
+      // The agent may supply a message.branch value; the bundle fetch must use the
+      // sanitized branchName from the GitHub API — never the raw agent input.
+      const bundlePath = canonicalBundlePath("feature-branch; rm -rf /");
+      const patchPath = createPatchFile("feature-branch; rm -rf /", "small patch content");
+      fs.writeFileSync(bundlePath, "bundle content");
+
+      const pushSignedCommitsModule = require("./push_signed_commits.cjs");
+      const pushSignedSpy = vi.spyOn(pushSignedCommitsModule, "pushSignedCommits").mockResolvedValue("bundle-tip");
+
+      try {
+        mockExec.getExecOutput.mockImplementation((cmd, args, options) => {
+          if (cmd === "git" && args[0] === "ls-remote") {
+            return Promise.resolve({ exitCode: 0, stdout: "remote-head\trefs/heads/feature-branch\n", stderr: "" });
+          }
+          if (cmd === "git" && args[0] === "rev-parse" && args[1] === "HEAD") {
+            return Promise.resolve({ exitCode: 0, stdout: "remote-head\n", stderr: "" });
+          }
+          if (cmd === "git" && args[0] === "rev-parse" && args[1] === "--is-shallow-repository") {
+            return Promise.resolve({ exitCode: 0, stdout: "false\n", stderr: "" });
+          }
+          if (cmd === "git" && args[0] === "rev-list") {
+            return Promise.resolve({ exitCode: 0, stdout: "2\n", stderr: "" });
+          }
+          return Promise.resolve({ exitCode: 0, stdout: "", stderr: "" });
+        });
+
+        const module = await loadModule();
+        const handler = await module.main({});
+        // message.branch contains shell metacharacters; branchName from the GitHub API is "feature-branch"
+        const result = await handler({ branch: "feature-branch; rm -rf /", diff_size: 5 * 1024 }, {});
+
+        expect(result.success).toBe(true);
+
+        // Bundle fetch must use the sanitized API branch name, not the agent-supplied message.branch
+        const bundleFetchCall = mockExec.getExecOutput.mock.calls.find(([, args, opts]) => Array.isArray(args) && args[0] === "fetch" && args[1] === bundlePath && opts && opts.ignoreReturnCode);
+        expect(bundleFetchCall).toBeDefined();
+        // Refspec must use the sanitized name "feature-branch", not "feature-branch; rm -rf /"
+        expect(bundleFetchCall[1][2]).toMatch(/^refs\/heads\/feature-branch:/);
+        expect(bundleFetchCall[1][2]).not.toContain(";");
+        expect(bundleFetchCall[1][2]).not.toContain("rm");
+      } finally {
+        pushSignedSpy.mockRestore();
+      }
+    });
+
+    it("should fetch prerequisite commits and retry bundle fetch when bundle lacks prerequisites", async () => {
+      const bundlePath = canonicalBundlePath("feature-branch");
+      const patchPath = createPatchFile("feature-branch", "small patch content");
+      fs.writeFileSync(bundlePath, "bundle content");
+      const missingSha = "172f87a830f57a29470efe7646d141069434a893";
+
+      const pushSignedCommitsModule = require("./push_signed_commits.cjs");
+      const pushSignedSpy = vi.spyOn(pushSignedCommitsModule, "pushSignedCommits").mockResolvedValue("bundle-tip");
+
+      try {
+        mockExec.getExecOutput.mockImplementation((cmd, args, options) => {
+          if (cmd === "git" && args[0] === "ls-remote") {
+            return Promise.resolve({ exitCode: 0, stdout: "remote-head\trefs/heads/feature-branch\n", stderr: "" });
+          }
+          if (cmd === "git" && args[0] === "rev-parse" && args[1] === "HEAD") {
+            return Promise.resolve({ exitCode: 0, stdout: "remote-head\n", stderr: "" });
+          }
+          if (cmd === "git" && args[0] === "rev-parse" && args[1] === "--is-shallow-repository") {
+            return Promise.resolve({ exitCode: 0, stdout: "false\n", stderr: "" });
+          }
+          if (cmd === "git" && args[0] === "fetch" && args[1] === bundlePath && options && options.ignoreReturnCode) {
+            // Initial bundle fetch fails with prerequisite error (the real race condition scenario)
+            return Promise.resolve({ exitCode: 1, stderr: `error: Repository lacks these prerequisite commits:\nerror: ${missingSha}`, stdout: "" });
+          }
+          return Promise.resolve({ exitCode: 0, stdout: "", stderr: "" });
+        });
+
+        const module = await loadModule();
+        const handler = await module.main({});
+        const result = await handler({ branch: "feature-branch", diff_size: 5 * 1024 }, {});
+
+        expect(result.success).toBe(true);
+        // Repo is not shallow and not sparse in this scenario, so no --filter=blob:none is used:
+        // the local clone already has all blobs and we must not convert it to a partial clone.
+        expect(mockExec.exec).toHaveBeenCalledWith("git", ["fetch", "origin", missingSha], expect.any(Object));
+        // Should have retried the bundle fetch via exec after fetching prerequisites
+        const bundleRetryFetch = mockExec.exec.mock.calls.find(([, args]) => Array.isArray(args) && args[0] === "fetch" && args[1] === bundlePath);
+        expect(bundleRetryFetch).toBeDefined();
+        expect(bundleRetryFetch[1]).toEqual(["fetch", bundlePath, "refs/heads/feature-branch:refs/bundles/push-feature-branch"]);
+      } finally {
+        pushSignedSpy.mockRestore();
+      }
+    });
+
+    it("should squash merge commits into a single regular commit before pushSignedCommits", async () => {
+      // Scenario: agent ran `git merge origin/main` producing a merge commit.
+      // The handler must detect the merge commit in the range and perform a
+      // soft-reset + recommit to linearize it, then call pushSignedCommits with
+      // the linearized history.
+      const bundlePath = canonicalBundlePath("feature-branch");
+      const patchPath = createPatchFile("feature-branch", "small patch content");
+      fs.writeFileSync(bundlePath, "bundle content");
+
+      const pushSignedCommitsModule = require("./push_signed_commits.cjs");
+      const pushSignedSpy = vi.spyOn(pushSignedCommitsModule, "pushSignedCommits").mockResolvedValue("linearized-tip");
+
+      try {
+        mockExec.getExecOutput.mockImplementation((cmd, args, options) => {
+          if (cmd === "git" && args[0] === "ls-remote") {
+            return Promise.resolve({ exitCode: 0, stdout: "remote-head\trefs/heads/feature-branch\n", stderr: "" });
+          }
+          if (cmd === "git" && args[0] === "rev-parse" && args[1] === "HEAD") {
+            return Promise.resolve({ exitCode: 0, stdout: "remote-head\n", stderr: "" });
+          }
+          if (cmd === "git" && args[0] === "rev-parse" && args[1] === "--is-shallow-repository") {
+            return Promise.resolve({ exitCode: 0, stdout: "false\n", stderr: "" });
+          }
+          if (cmd === "git" && args[0] === "rev-list" && args[1] === "--merges" && args[2] === "--count") {
+            // Report 1 merge commit in the range
+            return Promise.resolve({ exitCode: 0, stdout: "1\n", stderr: "" });
+          }
+          // First non-merge commit message lookup (--no-merges --format=%B --reverse <base>..HEAD)
+          if (cmd === "git" && args[0] === "log" && args.includes("--no-merges")) {
+            return Promise.resolve({ exitCode: 0, stdout: "Fix typo in README\n", stderr: "" });
+          }
+          // Staged-changes validation after soft reset
+          if (cmd === "git" && args[0] === "diff" && args[1] === "--cached" && args[2] === "--name-only") {
+            return Promise.resolve({ exitCode: 0, stdout: "README.md\n", stderr: "" });
+          }
+          if (cmd === "git" && args[0] === "rev-list") {
+            return Promise.resolve({ exitCode: 0, stdout: "2\n", stderr: "" });
+          }
+          return Promise.resolve({ exitCode: 0, stdout: "", stderr: "" });
+        });
+
+        const module = await loadModule();
+        const handler = await module.main({});
+        const result = await handler({ branch: "feature-branch", diff_size: 5 * 1024 }, {});
+
+        expect(result.success).toBe(true);
+
+        // Should have detected the merge commit count with the correct range
+        const mergeCountCall = mockExec.getExecOutput.mock.calls.find(([, args]) => Array.isArray(args) && args[0] === "rev-list" && args[1] === "--merges" && args[2] === "--count");
+        expect(mergeCountCall).toBeDefined();
+        // Verify the range parameter: squashBase (= remoteHeadBeforePatch = "remote-head") to HEAD
+        expect(mergeCountCall[1]).toEqual(["rev-list", "--merges", "--count", "remote-head..HEAD"]);
+
+        // Verify only the first non-merge commit message is fetched (--max-count=1)
+        const firstNonMergeCall = mockExec.getExecOutput.mock.calls.find(([, args]) => Array.isArray(args) && args[0] === "log" && args.includes("--no-merges"));
+        expect(firstNonMergeCall).toBeDefined();
+        expect(firstNonMergeCall[1]).toContain("--max-count=1");
+
+        // Should have performed the soft-reset to squash the merge commit
+        expect(mockExec.exec).toHaveBeenCalledWith("git", ["reset", "--soft", "remote-head"], expect.any(Object));
+
+        // Should have used the first non-merge commit's message for the squash commit
+        expect(mockExec.exec).toHaveBeenCalledWith("git", ["commit", "--allow-empty", "--no-verify", "-m", "Fix typo in README"], expect.any(Object));
+
+        // pushSignedCommits should still be called after linearization
+        expect(pushSignedSpy).toHaveBeenCalled();
+      } finally {
+        pushSignedSpy.mockRestore();
+      }
+    });
+
+    it("should fall back to merge commit message when no non-merge commits exist in range", async () => {
+      // Scenario: the only commit in the range is the merge commit itself (agent only ran
+      // `git merge origin/main`, no additional work commits).
+      const bundlePath = canonicalBundlePath("feature-branch");
+      const patchPath = createPatchFile("feature-branch", "small patch content");
+      fs.writeFileSync(bundlePath, "bundle content");
+
+      const pushSignedCommitsModule = require("./push_signed_commits.cjs");
+      const pushSignedSpy = vi.spyOn(pushSignedCommitsModule, "pushSignedCommits").mockResolvedValue("linearized-tip");
+
+      try {
+        mockExec.getExecOutput.mockImplementation((cmd, args, options) => {
+          if (cmd === "git" && args[0] === "ls-remote") {
+            return Promise.resolve({ exitCode: 0, stdout: "remote-head\trefs/heads/feature-branch\n", stderr: "" });
+          }
+          if (cmd === "git" && args[0] === "rev-parse" && args[1] === "HEAD") {
+            return Promise.resolve({ exitCode: 0, stdout: "remote-head\n", stderr: "" });
+          }
+          if (cmd === "git" && args[0] === "rev-parse" && args[1] === "--is-shallow-repository") {
+            return Promise.resolve({ exitCode: 0, stdout: "false\n", stderr: "" });
+          }
+          if (cmd === "git" && args[0] === "rev-list" && args[1] === "--merges" && args[2] === "--count") {
+            return Promise.resolve({ exitCode: 0, stdout: "1\n", stderr: "" });
+          }
+          // No non-merge commits exist → return empty string
+          if (cmd === "git" && args[0] === "log" && args.includes("--no-merges")) {
+            return Promise.resolve({ exitCode: 0, stdout: "", stderr: "" });
+          }
+          // Fall back: last commit message is the merge commit's message
+          if (cmd === "git" && args[0] === "log" && args[1] === "-1" && args[2] === "--format=%B") {
+            return Promise.resolve({ exitCode: 0, stdout: "Merge branch 'main' into feature-branch\n", stderr: "" });
+          }
+          // Staged-changes validation after soft reset
+          if (cmd === "git" && args[0] === "diff" && args[1] === "--cached" && args[2] === "--name-only") {
+            return Promise.resolve({ exitCode: 0, stdout: "src/index.js\n", stderr: "" });
+          }
+          if (cmd === "git" && args[0] === "rev-list") {
+            return Promise.resolve({ exitCode: 0, stdout: "2\n", stderr: "" });
+          }
+          return Promise.resolve({ exitCode: 0, stdout: "", stderr: "" });
+        });
+
+        const module = await loadModule();
+        const handler = await module.main({});
+        const result = await handler({ branch: "feature-branch", diff_size: 5 * 1024 }, {});
+
+        expect(result.success).toBe(true);
+
+        // Should have fallen back to the merge commit's message
+        expect(mockExec.exec).toHaveBeenCalledWith("git", ["commit", "--allow-empty", "--no-verify", "-m", "Merge branch 'main' into feature-branch"], expect.any(Object));
+      } finally {
+        pushSignedSpy.mockRestore();
+      }
+    });
+
+    it("should skip linearization when no merge commits are present", async () => {
+      const bundlePath = canonicalBundlePath("feature-branch");
+      const patchPath = createPatchFile("feature-branch", "small patch content");
+      fs.writeFileSync(bundlePath, "bundle content");
+
+      const pushSignedCommitsModule = require("./push_signed_commits.cjs");
+      const pushSignedSpy = vi.spyOn(pushSignedCommitsModule, "pushSignedCommits").mockResolvedValue("tip-sha");
+
+      try {
+        mockExec.getExecOutput.mockImplementation((cmd, args, options) => {
+          if (cmd === "git" && args[0] === "ls-remote") {
+            return Promise.resolve({ exitCode: 0, stdout: "remote-head\trefs/heads/feature-branch\n", stderr: "" });
+          }
+          if (cmd === "git" && args[0] === "rev-parse" && args[1] === "HEAD") {
+            return Promise.resolve({ exitCode: 0, stdout: "remote-head\n", stderr: "" });
+          }
+          if (cmd === "git" && args[0] === "rev-parse" && args[1] === "--is-shallow-repository") {
+            return Promise.resolve({ exitCode: 0, stdout: "false\n", stderr: "" });
+          }
+          if (cmd === "git" && args[0] === "rev-list" && args[1] === "--merges" && args[2] === "--count") {
+            // No merge commits in range
+            return Promise.resolve({ exitCode: 0, stdout: "0\n", stderr: "" });
+          }
+          if (cmd === "git" && args[0] === "rev-list") {
+            return Promise.resolve({ exitCode: 0, stdout: "2\n", stderr: "" });
+          }
+          return Promise.resolve({ exitCode: 0, stdout: "", stderr: "" });
+        });
+
+        const module = await loadModule();
+        const handler = await module.main({});
+        const result = await handler({ branch: "feature-branch", diff_size: 5 * 1024 }, {});
+
+        expect(result.success).toBe(true);
+
+        // soft-reset should NOT have been called (no merge commits to squash)
+        expect(mockExec.exec).not.toHaveBeenCalledWith("git", ["reset", "--soft", expect.any(String)], expect.any(Object));
+
+        // pushSignedCommits should still be called
+        expect(pushSignedSpy).toHaveBeenCalled();
+      } finally {
+        pushSignedSpy.mockRestore();
+      }
+    });
+
+    it("should roll back to original HEAD and emit warning when staged-changes validation fails after soft reset", async () => {
+      // Scenario: merge commit detected, soft reset succeeds, but no staged changes are
+      // found afterwards (e.g. the range was already empty / only no-op commits).
+      // The handler should roll back to the originalHead and warn, then let
+      // pushSignedCommits proceed (and potentially surface its own error).
+      const bundlePath = canonicalBundlePath("feature-branch");
+      const patchPath = createPatchFile("feature-branch", "small patch content");
+      fs.writeFileSync(bundlePath, "bundle content");
+
+      const pushSignedCommitsModule = require("./push_signed_commits.cjs");
+      const pushSignedSpy = vi.spyOn(pushSignedCommitsModule, "pushSignedCommits").mockResolvedValue("tip-sha");
+      const warningSpy = vi.spyOn(core, "warning");
+
+      try {
+        mockExec.getExecOutput.mockImplementation((cmd, args, options) => {
+          if (cmd === "git" && args[0] === "ls-remote") {
+            return Promise.resolve({ exitCode: 0, stdout: "remote-head\trefs/heads/feature-branch\n", stderr: "" });
+          }
+          if (cmd === "git" && args[0] === "rev-parse" && args[1] === "HEAD") {
+            return Promise.resolve({ exitCode: 0, stdout: "original-sha\n", stderr: "" });
+          }
+          if (cmd === "git" && args[0] === "rev-parse" && args[1] === "--is-shallow-repository") {
+            return Promise.resolve({ exitCode: 0, stdout: "false\n", stderr: "" });
+          }
+          if (cmd === "git" && args[0] === "rev-list" && args[1] === "--merges" && args[2] === "--count") {
+            return Promise.resolve({ exitCode: 0, stdout: "1\n", stderr: "" });
+          }
+          if (cmd === "git" && args[0] === "log" && args.includes("--no-merges")) {
+            return Promise.resolve({ exitCode: 0, stdout: "Fix something\n", stderr: "" });
+          }
+          // No staged changes after soft reset → triggers validation error
+          if (cmd === "git" && args[0] === "diff" && args[1] === "--cached" && args[2] === "--name-only") {
+            return Promise.resolve({ exitCode: 0, stdout: "", stderr: "" });
+          }
+          if (cmd === "git" && args[0] === "rev-list") {
+            return Promise.resolve({ exitCode: 0, stdout: "2\n", stderr: "" });
+          }
+          return Promise.resolve({ exitCode: 0, stdout: "", stderr: "" });
+        });
+
+        const module = await loadModule();
+        const handler = await module.main({});
+        const result = await handler({ branch: "feature-branch", diff_size: 5 * 1024 }, {});
+
+        // The overall push should still succeed (warning path, not fatal error)
+        expect(result.success).toBe(true);
+
+        // Should have attempted rollback to originalHead
+        expect(mockExec.exec).toHaveBeenCalledWith("git", ["reset", "--hard", "original-sha"], expect.any(Object));
+
+        // Should have emitted the outer warning mentioning linearization failure
+        const outerWarning = warningSpy.mock.calls.find(([msg]) => typeof msg === "string" && msg.includes("failed to linearize merge commits"));
+        expect(outerWarning).toBeDefined();
+
+        // pushSignedCommits should still be called after the failed linearization
+        expect(pushSignedSpy).toHaveBeenCalled();
+      } finally {
+        pushSignedSpy.mockRestore();
+        warningSpy.mockRestore();
+      }
     });
   });
 
@@ -886,11 +1874,11 @@ index 0000000..abc1234
         },
       });
 
-      const patchPath = createPatchFile();
+      const patchPath = createPatchFile("should-reject-pr-without-required-title-prefix");
 
       const module = await loadModule();
       const handler = await module.main({ title_prefix: "[bot] " });
-      const result = await handler({ patch_path: patchPath }, {});
+      const result = await handler({ branch: "should-reject-pr-without-required-title-prefix" }, {});
 
       expect(result.success).toBe(false);
       expect(result.error).toContain("does not start with required prefix");
@@ -909,12 +1897,12 @@ index 0000000..abc1234
         },
       });
 
-      const patchPath = createPatchFile();
+      const patchPath = createPatchFile("should-accept-pr-with-required-title-prefix");
       mockExec.getExecOutput.mockResolvedValue({ exitCode: 0, stdout: "abc123\n", stderr: "" });
 
       const module = await loadModule();
       const handler = await module.main({ title_prefix: "[bot] " });
-      const result = await handler({ patch_path: patchPath }, {});
+      const result = await handler({ branch: "should-accept-pr-with-required-title-prefix" }, {});
 
       expect(result.success).toBe(true);
       expect(mockCore.info).toHaveBeenCalledWith('✓ Title prefix validation passed: "[bot] "');
@@ -933,11 +1921,11 @@ index 0000000..abc1234
         },
       });
 
-      const patchPath = createPatchFile();
+      const patchPath = createPatchFile("should-reject-pr-without-required-labels");
 
       const module = await loadModule();
       const handler = await module.main({ labels: ["automated", "enhancement"] });
-      const result = await handler({ patch_path: patchPath }, {});
+      const result = await handler({ branch: "should-reject-pr-without-required-labels" }, {});
 
       expect(result.success).toBe(false);
       expect(result.error).toContain("missing required labels");
@@ -956,12 +1944,12 @@ index 0000000..abc1234
         },
       });
 
-      const patchPath = createPatchFile();
+      const patchPath = createPatchFile("should-accept-pr-with-all-required-labels");
       mockExec.getExecOutput.mockResolvedValue({ exitCode: 0, stdout: "abc123\n", stderr: "" });
 
       const module = await loadModule();
       const handler = await module.main({ labels: ["automated", "enhancement"] });
-      const result = await handler({ patch_path: patchPath }, {});
+      const result = await handler({ branch: "should-accept-pr-with-all-required-labels" }, {});
 
       expect(result.success).toBe(true);
       expect(mockCore.info).toHaveBeenCalledWith("✓ Labels validation passed: automated, enhancement");
@@ -974,12 +1962,12 @@ index 0000000..abc1234
 
   describe("commit title suffix", () => {
     it("should append suffix to commit messages in patch", async () => {
-      const patchPath = createPatchFile();
+      const patchPath = createPatchFile("should-append-suffix-to-commit-messages-in-patch");
       mockExec.getExecOutput.mockResolvedValue({ exitCode: 0, stdout: "abc123\n", stderr: "" });
 
       const module = await loadModule();
       const handler = await module.main({ commit_title_suffix: " [skip ci]" });
-      const result = await handler({ patch_path: patchPath }, {});
+      const result = await handler({ branch: "should-append-suffix-to-commit-messages-in-patch" }, {});
 
       expect(result.success).toBe(true);
       expect(mockCore.info).toHaveBeenCalledWith('Appending commit title suffix: " [skip ci]"');
@@ -997,14 +1985,14 @@ index 0000000..abc1234
   describe("staged mode", () => {
     it("should generate preview instead of pushing in staged mode", async () => {
       process.env.GH_AW_SAFE_OUTPUTS_STAGED = "true";
-      const patchPath = createPatchFile();
+      const patchPath = createPatchFile("should-generate-preview-instead-of-pushing-in-staged-mode");
 
       // Re-import the module to pick up env var
       delete require.cache[require.resolve("./push_to_pull_request_branch.cjs")];
 
       const module = require("./push_to_pull_request_branch.cjs");
       const handler = await module.main({});
-      const result = await handler({ patch_path: patchPath }, {});
+      const result = await handler({ branch: "should-generate-preview-instead-of-pushing-in-staged-mode" }, {});
 
       expect(result.success).toBe(true);
       expect(result.staged).toBe(true);
@@ -1019,18 +2007,18 @@ index 0000000..abc1234
 
   describe("max count limiting", () => {
     it("should skip messages after max count reached", async () => {
-      const patchPath = createPatchFile();
+      const patchPath = createPatchFile("should-skip-messages-after-max-count-reached");
       mockExec.getExecOutput.mockResolvedValue({ exitCode: 0, stdout: "abc123\n", stderr: "" });
 
       const module = await loadModule();
       const handler = await module.main({ max: 1 });
 
       // First call succeeds
-      const result1 = await handler({ patch_path: patchPath }, {});
+      const result1 = await handler({ branch: "should-skip-messages-after-max-count-reached" }, {});
       expect(result1.success).toBe(true);
 
       // Second call is skipped
-      const result2 = await handler({ patch_path: patchPath }, {});
+      const result2 = await handler({ branch: "should-skip-messages-after-max-count-reached" }, {});
       expect(result2.success).toBe(false);
       expect(result2.skipped).toBe(true);
       expect(result2.error).toContain("Max count");
@@ -1055,11 +2043,11 @@ index 0000000..abc1234
         },
       });
 
-      const patchPath = createPatchFile();
+      const patchPath = createPatchFile("should-sanitize-branch-names-with-shell-metacharacters");
 
       const module = await loadModule();
       const handler = await module.main({});
-      const result = await handler({ patch_path: patchPath }, {});
+      const result = await handler({ branch: "should-sanitize-branch-names-with-shell-metacharacters" }, {});
 
       // The normalizeBranchName should sanitize dangerous characters
       expect(mockCore.info).toHaveBeenCalledWith(expect.stringContaining("Branch name sanitized"));
@@ -1078,11 +2066,11 @@ index 0000000..abc1234
         },
       });
 
-      const patchPath = createPatchFile();
+      const patchPath = createPatchFile("should-reject-empty-branch-name-after-sanitization");
 
       const module = await loadModule();
       const handler = await module.main({});
-      const result = await handler({ patch_path: patchPath }, {});
+      const result = await handler({ branch: "should-reject-empty-branch-name-after-sanitization" }, {});
 
       expect(result.success).toBe(false);
       expect(result.error).toContain("Invalid branch name");
@@ -1097,11 +2085,11 @@ index 0000000..abc1234
     it("should handle PR not found error", async () => {
       mockGithub.rest.pulls.get.mockRejectedValue(new Error("Not Found"));
 
-      const patchPath = createPatchFile();
+      const patchPath = createPatchFile("should-handle-pr-not-found-error");
 
       const module = await loadModule();
       const handler = await module.main({});
-      const result = await handler({ patch_path: patchPath }, {});
+      const result = await handler({ branch: "should-handle-pr-not-found-error" }, {});
 
       expect(result.success).toBe(false);
       expect(result.error).toContain("Failed to determine branch name");
@@ -1110,11 +2098,11 @@ index 0000000..abc1234
     it("should handle network error fetching PR", async () => {
       mockGithub.rest.pulls.get.mockRejectedValue(new Error("Network timeout"));
 
-      const patchPath = createPatchFile();
+      const patchPath = createPatchFile("should-handle-network-error-fetching-pr");
 
       const module = await loadModule();
       const handler = await module.main({});
-      const result = await handler({ patch_path: patchPath }, {});
+      const result = await handler({ branch: "should-handle-network-error-fetching-pr" }, {});
 
       expect(result.success).toBe(false);
       expect(result.error).toContain("Failed to determine branch name");
@@ -1133,7 +2121,7 @@ index 0000000..abc1234
       delete require.cache[require.resolve("./push_to_pull_request_branch.cjs")];
       delete require.cache[require.resolve("./extra_empty_commit.cjs")];
 
-      const patchPath = createPatchFile();
+      const patchPath = createPatchFile("should-push-extra-empty-commit-when-ci-trigger-token-is-set");
 
       // Mock successful commands
       mockExec.exec.mockResolvedValue(0);
@@ -1152,7 +2140,7 @@ index 0000000..abc1234
 
       const module = require("./push_to_pull_request_branch.cjs");
       const handler = await module.main({});
-      const result = await handler({ patch_path: patchPath }, {});
+      const result = await handler({ branch: "should-push-extra-empty-commit-when-ci-trigger-token-is-set" }, {});
 
       expect(result.success).toBe(true);
       // The extra empty commit should have been attempted
@@ -1212,11 +2200,11 @@ ${diffs}
     }
 
     it("should reject files outside the allowed-files allowlist", async () => {
-      const patchPath = createPatchFile(createPatchWithFiles("src/index.js"));
+      const patchPath = createPatchFile("should-reject-files-outside-the-allowed-files-allowlist", createPatchWithFiles("src/index.js"));
 
       const module = await loadModule();
       const handler = await module.main({ allowed_files: [".changeset/**"] });
-      const result = await handler({ patch_path: patchPath }, {});
+      const result = await handler({ branch: "should-reject-files-outside-the-allowed-files-allowlist" }, {});
 
       expect(result.success).toBe(false);
       expect(result.error).toContain("outside the allowed-files list");
@@ -1224,12 +2212,17 @@ ${diffs}
     });
 
     it("should accept files that match the allowed-files pattern", async () => {
-      const patchPath = createPatchFile(createPatchWithFiles(".changeset/my-feature-fix.md"));
-      mockExec.getExecOutput.mockResolvedValue({ exitCode: 0, stdout: "abc123\n", stderr: "" });
+      const patchPath = createPatchFile("should-accept-files-that-match-the-allowed-files-pattern", createPatchWithFiles(".changeset/my-feature-fix.md"));
+      mockExec.getExecOutput.mockImplementation(async (cmd, args) => {
+        if (cmd === "git" && Array.isArray(args) && args[0] === "diff" && args[1] === "--name-only" && args[2] === "--no-renames") {
+          return { exitCode: 0, stdout: ".changeset/my-feature-fix.md\n", stderr: "" };
+        }
+        return { exitCode: 0, stdout: "abc123\n", stderr: "" };
+      });
 
       const module = await loadModule();
       const handler = await module.main({ allowed_files: [".changeset/**"] });
-      const result = await handler({ patch_path: patchPath }, {});
+      const result = await handler({ branch: "should-accept-files-that-match-the-allowed-files-pattern" }, {});
 
       expect(result.success).toBe(true);
     });
@@ -1237,7 +2230,7 @@ ${diffs}
     it("should still block a protected file when it is in the allowlist but protected-files: allowed is not set", async () => {
       // allowed-files and protected-files are orthogonal: both checks must pass.
       // Matching the allowlist does NOT bypass the protected-files policy.
-      const patchPath = createPatchFile(createPatchWithFiles("package.json"));
+      const patchPath = createPatchFile("should-still-block-a-protected-file-when-it-is-in-the-allowl", createPatchWithFiles("package.json"));
 
       const module = await loadModule();
       const handler = await module.main({
@@ -1245,7 +2238,7 @@ ${diffs}
         protected_files: ["package.json"],
         protected_files_policy: "blocked",
       });
-      const result = await handler({ patch_path: patchPath }, {});
+      const result = await handler({ branch: "should-still-block-a-protected-file-when-it-is-in-the-allowl" }, {});
 
       expect(result.success).toBe(false);
       expect(result.error).toContain("protected files");
@@ -1254,8 +2247,13 @@ ${diffs}
 
     it("should allow a protected file when both allowed-files matches and protected-files: allowed is set", async () => {
       // Both checks are satisfied explicitly: allowlist scope + protected-files permission.
-      const patchPath = createPatchFile(createPatchWithFiles("package.json"));
-      mockExec.getExecOutput.mockResolvedValue({ exitCode: 0, stdout: "abc123\n", stderr: "" });
+      const patchPath = createPatchFile("should-allow-a-protected-file-when-both-allowed-files-matche", createPatchWithFiles("package.json"));
+      mockExec.getExecOutput.mockImplementation(async (cmd, args) => {
+        if (cmd === "git" && Array.isArray(args) && args[0] === "diff" && args[1] === "--name-only" && args[2] === "--no-renames") {
+          return { exitCode: 0, stdout: "package.json\n", stderr: "" };
+        }
+        return { exitCode: 0, stdout: "abc123\n", stderr: "" };
+      });
 
       const module = await loadModule();
       const handler = await module.main({
@@ -1263,20 +2261,60 @@ ${diffs}
         protected_files: ["package.json"],
         protected_files_policy: "allowed",
       });
-      const result = await handler({ patch_path: patchPath }, {});
+      const result = await handler({ branch: "should-allow-a-protected-file-when-both-allowed-files-matche" }, {});
 
       expect(result.success).toBe(true);
     });
 
+    it("should create a fallback issue instead of pushing when post-apply detects protected files", async () => {
+      const patchPath = createPatchFile("should-create-a-fallback-issue-instead-of-pushing-when-post-", createPatchWithFiles("README.md"));
+      const pushSignedCommitsModule = require("./push_signed_commits.cjs");
+      const pushSignedSpy = vi.spyOn(pushSignedCommitsModule, "pushSignedCommits").mockResolvedValue("remote-head-after");
+      const promptsDir = path.join(tempDir, "prompts");
+      fs.mkdirSync(promptsDir, { recursive: true });
+      fs.writeFileSync(path.join(promptsDir, "manifest_protection_push_to_pr_fallback.md"), "Protected files: {{files}}", "utf8");
+      process.env.GH_AW_PROMPTS_DIR = promptsDir;
+      mockExec.getExecOutput.mockImplementation(async (cmd, args) => {
+        if (cmd === "git" && Array.isArray(args) && args[0] === "ls-remote") {
+          return { exitCode: 0, stdout: "preflight-sha\trefs/heads/feature-branch\n", stderr: "" };
+        }
+        if (cmd === "git" && Array.isArray(args) && args[0] === "rev-parse") {
+          return { exitCode: 0, stdout: "local-head-before\n", stderr: "" };
+        }
+        if (cmd === "git" && Array.isArray(args) && args[0] === "diff" && args[1] === "--name-only" && args[2] === "--no-renames") {
+          return { exitCode: 0, stdout: ".github/CODEOWNERS\n", stderr: "" };
+        }
+        return { exitCode: 0, stdout: "", stderr: "" };
+      });
+
+      const module = await loadModule();
+      const handler = await module.main({
+        protected_path_prefixes: [".github/"],
+        protected_files_policy: "fallback-to-issue",
+      });
+      try {
+        const result = await handler({ branch: "should-create-a-fallback-issue-instead-of-pushing-when-post-" }, {});
+
+        expect(result.success).toBe(true);
+        expect(result.fallback_used).toBe(true);
+        expect(result.issue_number).toBe(456);
+        expect(mockExec.exec).toHaveBeenCalledWith("git", ["reset", "--hard", "local-head-before"], expect.any(Object));
+        expect(mockGithub.rest.issues.create).toHaveBeenCalledTimes(1);
+        expect(pushSignedSpy).not.toHaveBeenCalled();
+      } finally {
+        pushSignedSpy.mockRestore();
+      }
+    });
+
     it("should block a protected file when no allowed-files list is configured", async () => {
-      const patchPath = createPatchFile(createPatchWithFiles("package.json"));
+      const patchPath = createPatchFile("should-block-a-protected-file-when-no-allowed-files-list-is-", createPatchWithFiles("package.json"));
 
       const module = await loadModule();
       const handler = await module.main({
         protected_files: ["package.json"],
         protected_files_policy: "blocked",
       });
-      const result = await handler({ patch_path: patchPath }, {});
+      const result = await handler({ branch: "should-block-a-protected-file-when-no-allowed-files-list-is-" }, {});
 
       expect(result.success).toBe(false);
       expect(result.error).toContain("protected files");
@@ -1284,11 +2322,11 @@ ${diffs}
     });
 
     it("should reject a mixed patch where at least one file is outside the allowlist", async () => {
-      const patchPath = createPatchFile(createPatchWithFiles(".changeset/my-fix.md", "src/index.js"));
+      const patchPath = createPatchFile("should-reject-a-mixed-patch-where-at-least-one-file-is-outsi", createPatchWithFiles(".changeset/my-fix.md", "src/index.js"));
 
       const module = await loadModule();
       const handler = await module.main({ allowed_files: [".changeset/**"] });
-      const result = await handler({ patch_path: patchPath }, {});
+      const result = await handler({ branch: "should-reject-a-mixed-patch-where-at-least-one-file-is-outsi" }, {});
 
       expect(result.success).toBe(false);
       expect(result.error).toContain("outside the allowed-files list");
@@ -1331,7 +2369,7 @@ ${diffs}
     it("should ignore files matching excluded-files patterns (not blocked by allowed-files)", async () => {
       // excluded-files are excluded at patch generation time via git :(exclude) pathspecs.
       // Simulate post-generation: the patch already contains only the non-ignored file.
-      const patchPath = createPatchFile(createPatchWithFiles("src/index.js"));
+      const patchPath = createPatchFile("should-ignore-files-matching-excluded-files-patterns-not-blo", createPatchWithFiles("src/index.js"));
       mockExec.getExecOutput.mockResolvedValue({ exitCode: 0, stdout: "abc123\n", stderr: "" });
 
       const module = await loadModule();
@@ -1339,20 +2377,20 @@ ${diffs}
         excluded_files: ["auto-generated/**"],
         allowed_files: ["src/**"],
       });
-      const result = await handler({ patch_path: patchPath }, {});
+      const result = await handler({ branch: "should-ignore-files-matching-excluded-files-patterns-not-blo" }, {});
 
       expect(result.error || "").not.toContain("outside the allowed-files list");
     });
 
     it("should still block non-ignored files that violate the allowed-files list", async () => {
-      const patchPath = createPatchFile(createPatchWithFiles("src/index.js", "other/file.txt"));
+      const patchPath = createPatchFile("should-still-block-non-ignored-files-that-violate-the-allowe", createPatchWithFiles("src/index.js", "other/file.txt"));
 
       const module = await loadModule();
       const handler = await module.main({
         excluded_files: ["auto-generated/**"],
         allowed_files: ["src/**"],
       });
-      const result = await handler({ patch_path: patchPath }, {});
+      const result = await handler({ branch: "should-still-block-non-ignored-files-that-violate-the-allowe" }, {});
 
       expect(result.success).toBe(false);
       expect(result.error).toContain("outside the allowed-files list");
@@ -1363,7 +2401,7 @@ ${diffs}
     it("should ignore files matching excluded-files patterns (not blocked by protected-files)", async () => {
       // excluded-files are excluded at patch generation time via git :(exclude) pathspecs.
       // Simulate post-generation: the patch already contains only the non-ignored file.
-      const patchPath = createPatchFile(createPatchWithFiles("src/index.js"));
+      const patchPath = createPatchFile("should-ignore-files-matching-excluded-files-patterns-not-blo", createPatchWithFiles("src/index.js"));
       mockExec.getExecOutput.mockResolvedValue({ exitCode: 0, stdout: "abc123\n", stderr: "" });
 
       const module = await loadModule();
@@ -1372,7 +2410,7 @@ ${diffs}
         protected_files: ["package.json"],
         protected_files_policy: "blocked",
       });
-      const result = await handler({ patch_path: patchPath }, {});
+      const result = await handler({ branch: "should-ignore-files-matching-excluded-files-patterns-not-blo" }, {});
 
       expect(result.error || "").not.toContain("protected files");
     });
@@ -1380,17 +2418,100 @@ ${diffs}
     it("should allow when all patch files are ignored (even with allowed-files set)", async () => {
       // excluded-files are excluded at patch generation time via git :(exclude) pathspecs.
       // Simulate post-generation: all files were excluded so no patch file is produced.
-      const nonexistentPath = path.join(tempDir, "nonexistent.patch");
+      const nonexistentPath = canonicalPatchPath("should-allow-when-all-patch-files-are-ignored-even-with-allo");
 
       const module = await loadModule();
       const handler = await module.main({
         excluded_files: ["dist/**"],
         allowed_files: ["src/**"],
       });
-      const result = await handler({ patch_path: nonexistentPath }, {});
+      const result = await handler({ branch: "should-allow-when-all-patch-files-are-ignored-even-with-allo" }, {});
 
       // No patch → treated as no changes, not an allowlist violation
       expect(result.error || "").not.toContain("outside the allowed-files list");
+    });
+  });
+
+  // ──────────────────────────────────────────────────────
+  // Cross-Repo Checkout Scenarios
+  // ──────────────────────────────────────────────────────
+
+  describe("cross-repo checkout", () => {
+    it("should return error when target repo differs from workflow repo and is not found in workspace", async () => {
+      // GITHUB_REPOSITORY is set to "test-owner/test-repo" in beforeEach
+      // Targeting "other-owner/other-repo" - different repo, not checked out
+      mockGithub.rest.pulls.get = vi.fn().mockResolvedValue({
+        data: {
+          head: {
+            ref: "feature-branch",
+            repo: { full_name: "other-owner/other-repo", fork: false, owner: { login: "other-owner" } },
+          },
+          base: {
+            repo: { full_name: "other-owner/other-repo", owner: { login: "other-owner" } },
+          },
+          title: "Cross-repo PR",
+          labels: [],
+        },
+      });
+
+      const patchPath = createPatchFile("should-return-error-when-target-repo-differs-from-workflow-r");
+      const module = await loadModule();
+      const handler = await module.main({ "target-repo": "other-owner/other-repo" });
+
+      const result = await handler({ pull_request_number: 42, branch: "should-return-error-when-target-repo-differs-from-workflow-r" }, {});
+
+      expect(result.success).toBe(false);
+      expect(result.error).toContain("other-owner/other-repo");
+      expect(result.error).toContain("not found in workspace");
+    });
+
+    it("should pass cwd to git commands when target repo is checked out in a subdirectory", async () => {
+      // Create a subdirectory checkout with a remote that matches "other-owner/other-repo"
+      const subRepoDir = path.join(tempDir, "other-repo");
+      fs.mkdirSync(subRepoDir, { recursive: true });
+      const { execSync } = await import("child_process");
+      execSync("git init -b main", { cwd: subRepoDir, stdio: "pipe" });
+      execSync("git config user.email 'test@example.com'", { cwd: subRepoDir, stdio: "pipe" });
+      execSync("git config user.name 'Test User'", { cwd: subRepoDir, stdio: "pipe" });
+      execSync("git remote add origin https://github.com/other-owner/other-repo.git", { cwd: subRepoDir, stdio: "pipe" });
+
+      // Set workspace to tempDir so findRepoCheckout scans it
+      process.env.GITHUB_WORKSPACE = tempDir;
+
+      mockGithub.rest.pulls.get = vi.fn().mockResolvedValue({
+        data: {
+          head: {
+            ref: "feature-branch",
+            repo: { full_name: "other-owner/other-repo", fork: false, owner: { login: "other-owner" } },
+          },
+          base: {
+            repo: { full_name: "other-owner/other-repo", owner: { login: "other-owner" } },
+          },
+          title: "Cross-repo PR",
+          labels: [],
+        },
+      });
+      mockGithub.rest.repos.get = vi.fn().mockResolvedValue({ data: { default_branch: "main" } });
+      mockGithub.rest.repos.getBranchProtection = vi.fn().mockRejectedValue(Object.assign(new Error("not protected"), { status: 404 }));
+
+      mockExec.getExecOutput.mockResolvedValue({ exitCode: 0, stdout: "abc123\n", stderr: "" });
+
+      const patchPath = createPatchFile("main");
+      const module = await loadModule();
+      const handler = await module.main({ "target-repo": "other-owner/other-repo" });
+
+      await handler({ pull_request_number: 42, branch: "main" }, {});
+
+      // Verify git ls-remote was called with cwd pointing at the subdirectory
+      expect(mockCore.info).toHaveBeenCalledWith(expect.stringContaining(`Found checkout for other-owner/other-repo at: ${subRepoDir}`));
+
+      // Verify at least one exec call received cwd pointing at the subdirectory
+      const allExecCalls = [...mockExec.exec.mock.calls, ...mockExec.getExecOutput.mock.calls];
+      const cwdCalls = allExecCalls.filter(call => {
+        const opts = call.find(arg => arg && typeof arg === "object" && !Array.isArray(arg) && "cwd" in arg);
+        return opts && opts.cwd === subRepoDir;
+      });
+      expect(cwdCalls.length).toBeGreaterThan(0);
     });
   });
 });

@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/github/gh-aw/pkg/constants"
 	"github.com/stretchr/testify/assert"
 )
 
@@ -385,6 +386,7 @@ func TestThreatDetectionDomains(t *testing.T) {
 		"api.individual.githubcopilot.com",
 		"github.com",
 		"host.docker.internal",
+		"registry.npmjs.org",
 		"telemetry.enterprise.githubcopilot.com",
 	}
 	detectionMap := make(map[string]bool)
@@ -397,7 +399,6 @@ func TestThreatDetectionDomains(t *testing.T) {
 
 	// Detection domains must NOT include the domains excluded for supply-chain reduction
 	excludedDomains := []string{
-		"registry.npmjs.org",
 		"raw.githubusercontent.com",
 	}
 	for _, excluded := range excludedDomains {
@@ -417,8 +418,10 @@ func TestGetThreatDetectionAllowedDomains(t *testing.T) {
 	// Must include essential Copilot API domain
 	assert.Contains(t, result, "api.githubcopilot.com", "Detection domains must include Copilot API domain")
 
-	// Must NOT include npm registry or raw GitHub downloads
-	assert.NotContains(t, result, "registry.npmjs.org", "Detection domains must not include npm registry")
+	// Must include npm registry for read-only package validation
+	assert.Contains(t, result, "registry.npmjs.org", "Detection domains must include npm registry for read-only package validation")
+
+	// Must NOT include raw GitHub downloads
 	assert.NotContains(t, result, "raw.githubusercontent.com", "Detection domains must not include raw.githubusercontent.com")
 
 	// Must NOT include ecosystem-expansion domains (no tools/runtimes passed for detection)
@@ -431,6 +434,7 @@ func TestCodexDefaultDomains(t *testing.T) {
 	expectedDomains := []string{
 		"172.30.0.1", // AWF gateway IP - Codex resolves host.docker.internal to this IP
 		"api.openai.com",
+		"chatgpt.com", // Codex CLI connects to chatgpt.com (and subdomains e.g. ab.chatgpt.com) for auth/telemetry
 		"host.docker.internal",
 		"openai.com",
 	}
@@ -933,7 +937,7 @@ func TestGetCopilotAllowedDomainsWithToolsAndRuntimes(t *testing.T) {
 			"go": map[string]any{"version": "1.22"},
 		}
 
-		result := GetCopilotAllowedDomainsWithToolsAndRuntimes(network, nil, runtimes)
+		result := GetAllowedDomainsForEngine(constants.CopilotEngine, network, nil, runtimes)
 
 		// Should contain Copilot defaults
 		if !strings.Contains(result, "api.githubcopilot.com") {
@@ -959,7 +963,7 @@ func TestGetCopilotAllowedDomainsWithToolsAndRuntimes(t *testing.T) {
 			"node": map[string]any{"version": "20"},
 		}
 
-		result := GetCopilotAllowedDomainsWithToolsAndRuntimes(network, tools, runtimes)
+		result := GetAllowedDomainsForEngine(constants.CopilotEngine, network, tools, runtimes)
 
 		// Should contain Copilot defaults
 		if !strings.Contains(result, "api.githubcopilot.com") {
@@ -980,7 +984,7 @@ func TestGetCopilotAllowedDomainsWithToolsAndRuntimes(t *testing.T) {
 	})
 
 	t.Run("nil runtimes works correctly", func(t *testing.T) {
-		result := GetCopilotAllowedDomainsWithToolsAndRuntimes(nil, nil, nil)
+		result := GetAllowedDomainsForEngine(constants.CopilotEngine, nil, nil, nil)
 
 		// Should still contain Copilot defaults
 		if !strings.Contains(result, "api.githubcopilot.com") {
@@ -996,7 +1000,7 @@ func TestGetClaudeAllowedDomainsWithToolsAndRuntimes(t *testing.T) {
 			"python": map[string]any{"version": "3.11"},
 		}
 
-		result := GetClaudeAllowedDomainsWithToolsAndRuntimes(nil, nil, runtimes)
+		result := GetAllowedDomainsForEngine(constants.ClaudeEngine, nil, nil, runtimes)
 
 		// Should contain Claude defaults
 		if !strings.Contains(result, "api.anthropic.com") {
@@ -1016,7 +1020,7 @@ func TestGetCodexAllowedDomainsWithToolsAndRuntimes(t *testing.T) {
 			"java": map[string]any{"version": "21"},
 		}
 
-		result := GetCodexAllowedDomainsWithToolsAndRuntimes(nil, nil, runtimes)
+		result := GetAllowedDomainsForEngine(constants.CodexEngine, nil, nil, runtimes)
 
 		// Should contain Codex defaults
 		if !strings.Contains(result, "api.openai.com") {
@@ -1094,7 +1098,10 @@ func TestComputeExpandedAllowedDomainsForSanitization(t *testing.T) {
 				AllowedDomains: []string{"extra-domain.com"},
 			},
 		}
-		result := compiler.computeExpandedAllowedDomainsForSanitization(data)
+		result, err := compiler.computeExpandedAllowedDomainsForSanitization(data)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
 		if !strings.Contains(result, "extra-domain.com") {
 			t.Error("Expected extra-domain.com in result")
 		}
@@ -1113,7 +1120,10 @@ func TestComputeExpandedAllowedDomainsForSanitization(t *testing.T) {
 				AllowedDomains: []string{"extra-domain.com"},
 			},
 		}
-		result := compiler.computeExpandedAllowedDomainsForSanitization(data)
+		result, err := compiler.computeExpandedAllowedDomainsForSanitization(data)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
 		if !strings.Contains(result, "localhost") {
 			t.Error("Expected localhost to always be in allowed-domains result")
 		}
@@ -1126,7 +1136,10 @@ func TestComputeExpandedAllowedDomainsForSanitization(t *testing.T) {
 				AllowedDomains: []string{"extra-domain.com"},
 			},
 		}
-		result := compiler.computeExpandedAllowedDomainsForSanitization(data)
+		result, err := compiler.computeExpandedAllowedDomainsForSanitization(data)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
 		if !strings.Contains(result, "github.com") {
 			t.Error("Expected github.com to always be in allowed-domains result")
 		}
@@ -1139,7 +1152,10 @@ func TestComputeExpandedAllowedDomainsForSanitization(t *testing.T) {
 				AllowedDomains: []string{"python", "dev-tools"},
 			},
 		}
-		result := compiler.computeExpandedAllowedDomainsForSanitization(data)
+		result, err := compiler.computeExpandedAllowedDomainsForSanitization(data)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
 		if !strings.Contains(result, "pypi.org") {
 			t.Error("Expected pypi.org from python ecosystem in result")
 		}
@@ -1279,17 +1295,17 @@ func TestMergeAPITargetDomains(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			result := mergeAPITargetDomains(tt.domainsStr, tt.apiTarget)
 			domains := strings.Split(result, ",")
-			domainSet := make(map[string]bool)
+			domainSet := make(map[string]struct{})
 			for _, d := range domains {
-				domainSet[d] = true
+				domainSet[d] = struct{}{}
 			}
 			for _, want := range tt.wantIn {
-				if !domainSet[want] {
+				if _, ok := domainSet[want]; !ok {
 					t.Errorf("Expected domain %q in result %q, but not found", want, result)
 				}
 			}
 			for _, notWant := range tt.wantNotIn {
-				if domainSet[notWant] {
+				if _, ok := domainSet[notWant]; ok {
 					t.Errorf("Did not expect domain %q in result %q", notWant, result)
 				}
 			}

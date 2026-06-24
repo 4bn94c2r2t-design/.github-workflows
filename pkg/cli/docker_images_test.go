@@ -4,6 +4,7 @@ package cli
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -14,7 +15,7 @@ func TestCheckAndPrepareDockerImages_NoToolsRequested(t *testing.T) {
 	ResetDockerPullState()
 
 	// When no tools are requested, should return nil
-	err := CheckAndPrepareDockerImages(context.Background(), false, false, false)
+	err := CheckAndPrepareDockerImages(context.Background(), false, false, false, false)
 	if err != nil {
 		t.Errorf("Expected no error when no tools requested, got: %v", err)
 	}
@@ -30,7 +31,7 @@ func TestCheckAndPrepareDockerImages_ImageAlreadyDownloading(t *testing.T) {
 	SetDockerImageDownloading(ZizmorImage, true)
 
 	// Should return an error indicating to retry
-	err := CheckAndPrepareDockerImages(context.Background(), true, false, false)
+	err := CheckAndPrepareDockerImages(context.Background(), true, false, false, false)
 	if err == nil {
 		t.Error("Expected error when image is downloading, got nil")
 	}
@@ -100,12 +101,16 @@ func TestDockerImageConstants(t *testing.T) {
 	if ActionlintImage == "" {
 		t.Error("ActionlintImage constant should not be empty")
 	}
+	if RunnerGuardImage == "" {
+		t.Error("RunnerGuardImage constant should not be empty")
+	}
 
 	// Verify they are docker image references
 	expectedImages := map[string]string{
-		"zizmor":     ZizmorImage,
-		"poutine":    PoutineImage,
-		"actionlint": ActionlintImage,
+		"zizmor":       ZizmorImage,
+		"poutine":      PoutineImage,
+		"actionlint":   ActionlintImage,
+		"runner-guard": RunnerGuardImage,
 	}
 
 	for name, image := range expectedImages {
@@ -129,7 +134,7 @@ func TestCheckAndPrepareDockerImages_MultipleImages(t *testing.T) {
 	SetDockerImageDownloading(PoutineImage, true)
 
 	// Request all tools
-	err := CheckAndPrepareDockerImages(context.Background(), true, true, true)
+	err := CheckAndPrepareDockerImages(context.Background(), true, true, true, false)
 	if err == nil {
 		t.Error("Expected error when images are downloading, got nil")
 	}
@@ -155,7 +160,7 @@ func TestCheckAndPrepareDockerImages_RetryMessageFormat(t *testing.T) {
 	// Simulate zizmor downloading
 	SetDockerImageDownloading(ZizmorImage, true)
 
-	err := CheckAndPrepareDockerImages(context.Background(), true, false, false)
+	err := CheckAndPrepareDockerImages(context.Background(), true, false, false, false)
 	if err == nil {
 		t.Fatal("Expected error when image is downloading")
 	}
@@ -190,7 +195,7 @@ func TestCheckAndPrepareDockerImages_StartedDownloadingMessage(t *testing.T) {
 	// when the image is marked as downloading
 	SetDockerImageDownloading(ZizmorImage, true)
 
-	err := CheckAndPrepareDockerImages(context.Background(), true, false, false)
+	err := CheckAndPrepareDockerImages(context.Background(), true, false, false, false)
 	if err == nil {
 		t.Fatal("Expected error when image is downloading")
 	}
@@ -214,7 +219,7 @@ func TestCheckAndPrepareDockerImages_ImageAlreadyAvailable(t *testing.T) {
 	SetMockImageAvailable(ZizmorImage, true)
 
 	// Should not return an error since the image is available
-	err := CheckAndPrepareDockerImages(context.Background(), true, false, false)
+	err := CheckAndPrepareDockerImages(context.Background(), true, false, false, false)
 	if err != nil {
 		t.Errorf("Expected no error when image is available, got: %v", err)
 	}
@@ -251,17 +256,65 @@ func TestMockImageAvailability(t *testing.T) {
 
 	// Mock the image as available
 	SetMockImageAvailable(testImage, true)
-	if !IsDockerImageAvailable(testImage) {
+	if !IsDockerImageAvailable(context.Background(), testImage) {
 		t.Error("Mocked image should be reported as available")
 	}
 
 	// Mock the same image as not available
 	SetMockImageAvailable(testImage, false)
-	if IsDockerImageAvailable(testImage) {
+	if IsDockerImageAvailable(context.Background(), testImage) {
 		t.Error("Mocked image should be reported as not available")
 	}
 
 	// Clean up
+	ResetDockerPullState()
+}
+
+func TestNormalizeDockerContext_NilContextReturnsTODO(t *testing.T) {
+	//nolint:staticcheck // Intentionally validating nil context normalization behavior.
+	ctx := normalizeDockerContext(nil)
+
+	if ctx == nil {
+		t.Fatal("Expected nil context to be replaced")
+	}
+
+	if err := ctx.Err(); err != nil {
+		t.Fatalf("Expected replacement context to be active, got err: %v", err)
+	}
+}
+
+func TestNormalizeDockerContext_PreservesNonNilContext(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	if normalizeDockerContext(ctx) != ctx {
+		t.Fatal("Expected non-nil context to be preserved")
+	}
+}
+
+func TestIsDockerAvailable_NilContext(t *testing.T) {
+	ResetDockerPullState()
+	SetMockDockerAvailable(true)
+
+	//nolint:staticcheck // Intentionally validating nil context handling behavior.
+	if !IsDockerAvailable(nil) {
+		t.Error("Expected IsDockerAvailable to handle nil context")
+	}
+
+	ResetDockerPullState()
+}
+
+func TestIsDockerImageAvailable_NilContext(t *testing.T) {
+	ResetDockerPullState()
+
+	testImage := "test/nil-context-image:v1.0.0"
+	SetMockImageAvailable(testImage, true)
+
+	//nolint:staticcheck // Intentionally validating nil context handling behavior.
+	if !IsDockerImageAvailable(nil, testImage) {
+		t.Error("Expected IsDockerImageAvailable to handle nil context")
+	}
+
 	ResetDockerPullState()
 }
 
@@ -451,6 +504,20 @@ func TestStartDockerImageDownload_ContextCancellation(t *testing.T) {
 	ResetDockerPullState()
 }
 
+func TestStartDockerImageDownload_NilContext(t *testing.T) {
+	ResetDockerPullState()
+
+	testImage := "test/nil-context-download:v1.0.0"
+	SetMockImageAvailable(testImage, true)
+
+	//nolint:staticcheck // Intentionally validating nil context handling behavior.
+	if StartDockerImageDownload(nil, testImage) {
+		t.Error("Expected download not to start for available image with nil context")
+	}
+
+	ResetDockerPullState()
+}
+
 func TestCheckAndPrepareDockerImages_DockerUnavailable(t *testing.T) {
 	// Reset state before test
 	ResetDockerPullState()
@@ -459,7 +526,7 @@ func TestCheckAndPrepareDockerImages_DockerUnavailable(t *testing.T) {
 	SetMockDockerAvailable(false)
 
 	// Should return a clear error about Docker not being available
-	err := CheckAndPrepareDockerImages(context.Background(), true, false, false)
+	err := CheckAndPrepareDockerImages(context.Background(), true, false, false, false)
 	if err == nil {
 		t.Fatal("Expected error when Docker is unavailable, got nil")
 	}
@@ -497,7 +564,7 @@ func TestCheckAndPrepareDockerImages_DockerUnavailable_MultipleTools(t *testing.
 	SetMockDockerAvailable(false)
 
 	// Request multiple tools
-	err := CheckAndPrepareDockerImages(context.Background(), true, false, true)
+	err := CheckAndPrepareDockerImages(context.Background(), true, false, true, false)
 	if err == nil {
 		t.Fatal("Expected error when Docker is unavailable, got nil")
 	}
@@ -536,7 +603,7 @@ func TestCheckAndPrepareDockerImages_DockerUnavailable_NoTools(t *testing.T) {
 	SetMockDockerAvailable(false)
 
 	// When no tools requested, should return nil even if Docker is unavailable
-	err := CheckAndPrepareDockerImages(context.Background(), false, false, false)
+	err := CheckAndPrepareDockerImages(context.Background(), false, false, false, false)
 	if err != nil {
 		t.Errorf("Expected no error when no tools requested (even with Docker unavailable), got: %v", err)
 	}
@@ -548,7 +615,7 @@ func TestCheckAndPrepareDockerImages_DockerUnavailable_NoTools(t *testing.T) {
 func TestIsDockerAvailable_MockTrue(t *testing.T) {
 	ResetDockerPullState()
 	SetMockDockerAvailable(true)
-	if !IsDockerAvailable() {
+	if !IsDockerAvailable(context.Background()) {
 		t.Error("Expected IsDockerAvailable to return true when mocked as available")
 	}
 	ResetDockerPullState()
@@ -557,8 +624,62 @@ func TestIsDockerAvailable_MockTrue(t *testing.T) {
 func TestIsDockerAvailable_MockFalse(t *testing.T) {
 	ResetDockerPullState()
 	SetMockDockerAvailable(false)
-	if IsDockerAvailable() {
+	if IsDockerAvailable(context.Background()) {
 		t.Error("Expected IsDockerAvailable to return false when mocked as unavailable")
 	}
+	ResetDockerPullState()
+}
+
+func TestCheckAndPrepareDockerImages_DockerUnavailable_ReturnsTypedError(t *testing.T) {
+	// Reset state before test
+	ResetDockerPullState()
+	SetMockDockerAvailable(false)
+
+	err := CheckAndPrepareDockerImages(context.Background(), false, false, true, false)
+	if err == nil {
+		t.Fatal("Expected error when Docker is unavailable, got nil")
+	}
+
+	// Verify the error is the typed DockerUnavailableError so callers can distinguish
+	// it from transient errors (e.g., images downloading).
+	var dockerUnavailableErr *DockerUnavailableError
+	if !errors.As(err, &dockerUnavailableErr) {
+		t.Errorf("Expected error to be *DockerUnavailableError, got %T: %v", err, err)
+	}
+
+	// Clean up
+	ResetDockerPullState()
+}
+
+func TestCheckAndPrepareDockerImages_RunnerGuardImageDownloading(t *testing.T) {
+	// Reset state before test
+	ResetDockerPullState()
+
+	// Mock runner-guard image as not available
+	SetMockImageAvailable(RunnerGuardImage, false)
+
+	// Simulate multiple images already downloading
+	SetDockerImageDownloading(ZizmorImage, true)
+	SetDockerImageDownloading(PoutineImage, true)
+	SetDockerImageDownloading(RunnerGuardImage, true)
+
+	// Request all tools, including runner-guard
+	err := CheckAndPrepareDockerImages(context.Background(), true, true, true, true)
+	if err == nil {
+		t.Error("Expected error when images are downloading, got nil")
+	}
+
+	// Error should mention downloading images and runner-guard
+	if err != nil {
+		errMsg := err.Error()
+		if !strings.Contains(errMsg, "downloading") && !strings.Contains(errMsg, "retry") {
+			t.Errorf("Expected error to mention downloading and retry, got: %s", errMsg)
+		}
+		if !strings.Contains(errMsg, RunnerGuardImage) && !strings.Contains(errMsg, "runner-guard") {
+			t.Errorf("Expected error to mention runner-guard image %q or \"runner-guard\", got: %s", RunnerGuardImage, errMsg)
+		}
+	}
+
+	// Clean up
 	ResetDockerPullState()
 }

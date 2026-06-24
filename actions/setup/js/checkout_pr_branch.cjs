@@ -12,12 +12,12 @@
  *
  * 2. pull_request_target: Runs in BASE repository context (not PR head)
  *    - CRITICAL: For fork PRs, the head branch doesn't exist in base repo
- *    - Must use `gh pr checkout` to fetch from the fork
+ *    - Uses refs/pull/N/head to fetch from origin (works for forks too)
  *    - Has write permissions (be cautious with untrusted code)
  *
  * 3. Other PR events (issue_comment, pull_request_review, etc.):
  *    - Also run in base repository context
- *    - Must use `gh pr checkout` to get PR branch
+ *    - Uses refs/pull/N/head to fetch PR branch
  *
  * NOTE: This handler operates within the PR context from the workflow event
  * and does not support cross-repository operations or target-repo parameters.
@@ -26,9 +26,10 @@
  */
 
 const { getErrorMessage } = require("./error_helpers.cjs");
-const { renderTemplateFromFile } = require("./messages_core.cjs");
+const { renderTemplateFromFile, getPromptPath } = require("./messages_core.cjs");
 const { detectForkPR } = require("./pr_helpers.cjs");
 const { ERR_API } = require("./error_codes.cjs");
+const TRUSTED_CHECKOUT_PERMISSIONS = ["write", "maintain", "admin"];
 
 /**
  * Log detailed PR context information for debugging
@@ -64,9 +65,18 @@ function logPRContext(eventName, pullRequest) {
     }
   }
 
-  // Determine if this is a fork PR using the helper function
-  const { isFork, reason: forkReason } = detectForkPR(pullRequest);
-  core.info(`Is fork PR: ${isFork} (${forkReason})`);
+  // Determine if this is a fork PR using the helper function.
+  // Only call detectForkPR when head/base data is present (pull_request and
+  // pull_request_target payloads). For minimal PR objects (e.g. issue_comment)
+  // fork status is unknown until we fetch full PR details from the API.
+  let isFork = null;
+  if (pullRequest.head?.repo && pullRequest.base?.repo) {
+    const { isFork: detected, reason: forkReason } = detectForkPR(pullRequest);
+    isFork = detected;
+    core.info(`Is fork PR: ${isFork} (${forkReason})`);
+  } else {
+    core.info("Is fork PR: unknown (head/base repo details not available in event payload)");
+  }
 
   // Log current repository context
   core.info(`Current repository: ${context.repo.owner}/${context.repo.repo}`);
@@ -78,16 +88,16 @@ function logPRContext(eventName, pullRequest) {
 }
 
 /**
- * Fetch full PR commit count from the GitHub API.
- * Used when the commit count is not available in the webhook payload.
+ * Fetch PR details from the GitHub API.
+ * Returns head ref and commit count needed for checkout.
  */
-async function fetchPRCommitCount(prNumber) {
+async function fetchPRDetails(prNumber) {
   const { data } = await github.rest.pulls.get({
     owner: context.repo.owner,
     repo: context.repo.repo,
     pull_number: prNumber,
   });
-  return { commitCount: data.commits, headRef: data.head.ref };
+  return { commitCount: data.commits, headRef: data.head.ref, pullRequest: data };
 }
 
 /**
@@ -99,6 +109,68 @@ function logCheckoutStrategy(eventName, strategy, reason) {
   core.info(`Strategy: ${strategy}`);
   core.info(`Reason: ${reason}`);
   core.endGroup();
+}
+
+/**
+ * Ensure checkout step only runs in trusted runtime contexts.
+ * - repository must not be a fork
+ * - triggering actor must have write-or-higher repository permission
+ */
+async function assertTrustedCheckoutRuntime() {
+  const repository = context.payload.repository;
+  if (repository?.fork === true) {
+    throw new Error("Refusing PR checkout in forked repository runtime context");
+  }
+
+  // context.actor is preferred when available; sender.login and GITHUB_ACTOR
+  // are retained as event/runtime-compatible fallbacks.
+  const actor = context.actor || context.payload.sender?.login || process.env.GITHUB_ACTOR;
+  if (!actor) {
+    throw new Error("Refusing PR checkout: unable to determine triggering actor");
+  }
+
+  // Bot and app actors (e.g. Copilot, dependabot[bot]) are not regular GitHub
+  // users and cannot be resolved via the collaborators API (returns 404).
+  // Trust them implicitly: the non-fork repository check above already ensures
+  // the workflow is running in a controlled context.
+  const senderType = context.payload.sender?.type;
+  if (senderType === "Bot") {
+    core.info(`Runtime safety check passed for bot/app actor '${actor}' (sender type: ${senderType})`);
+    return;
+  }
+
+  try {
+    const { data: permissionData } = await github.rest.repos.getCollaboratorPermissionLevel({
+      owner: context.repo.owner,
+      repo: context.repo.repo,
+      username: actor,
+    });
+
+    const permission = permissionData?.permission || "none";
+    const hasWriteOrHigher = TRUSTED_CHECKOUT_PERMISSIONS.includes(permission);
+    if (!hasWriteOrHigher) {
+      throw new Error(`Refusing PR checkout: actor '${actor}' has '${permission}' permission (requires write or higher)`);
+    }
+
+    core.info(`Runtime safety check passed for actor '${actor}' with '${permission}' permission`);
+  } catch (err) {
+    // A 404 here is ambiguous: it can indicate either a non-user app/bot actor
+    // or a real user that is not a collaborator. Disambiguate via users API.
+    // Real users resolve via users.getByUsername; app/bot actors return 404.
+    if (err.status === 404) {
+      try {
+        await github.rest.users.getByUsername({ username: actor });
+        throw new Error(`Refusing PR checkout: actor '${actor}' is not a collaborator (requires write or higher)`);
+      } catch (userErr) {
+        if (userErr.status === 404) {
+          core.info(`Runtime safety check passed for app actor '${actor}' (not a regular user)`);
+          return;
+        }
+        throw userErr;
+      }
+    }
+    throw err;
+  }
 }
 
 async function main() {
@@ -114,7 +186,7 @@ async function main() {
       number: context.payload.issue.number,
       state: context.payload.issue.state || "open",
     };
-    core.info(`Detected ${eventName} event on PR #${pullRequest.number}, will use gh pr checkout`);
+    core.info(`Detected ${eventName} event on PR #${pullRequest.number}, will fetch PR ref`);
   }
 
   if (!pullRequest) {
@@ -133,10 +205,12 @@ async function main() {
   }
 
   try {
+    await assertTrustedCheckoutRuntime();
+
     // Log detailed context for debugging
     const { isFork } = logPRContext(eventName, pullRequest);
 
-    if (eventName === "pull_request" && !isFork) {
+    if (eventName === "pull_request" && isFork === false) {
       // For non-fork pull_request events, we run in the merge commit context.
       // The PR branch is in the same repo as origin, so we can use direct git commands.
       // Fork PRs cannot use git fetch because their head branch only exists in the fork
@@ -158,54 +232,45 @@ async function main() {
     } else {
       // For pull_request_target, fork pull_request events, and other PR events,
       // we run in base repository context.
-      // IMPORTANT: For fork PRs, the head branch doesn't exist in the base repo
-      // We must use `gh pr checkout` which handles fetching from forks
+      // Use refs/pull/N/head which GitHub makes available for all PRs (including forks)
+      // so we don't need `gh pr checkout` and avoid GH_HOST / DIFC proxy issues.
       const prNumber = pullRequest.number;
+
+      // Get PR details from API to determine head ref name and commit count.
+      // This also gives us the full PR object for accurate fork detection
+      // when the event payload only had a minimal PR (e.g. issue_comment).
+      const { commitCount, headRef, pullRequest: fullPR } = await fetchPRDetails(prNumber);
+
+      // Re-evaluate fork status with full PR data when it was unknown
+      const fullPRForkDetection = detectForkPR(fullPR);
+      const actualIsFork = isFork ?? fullPRForkDetection.isFork;
+      if (isFork === null) {
+        core.info(`Is fork PR (from API): ${actualIsFork} (${fullPRForkDetection.reason})`);
+      }
 
       const strategyReason =
         eventName === "pull_request_target"
-          ? "pull_request_target runs in base repo context; for fork PRs, head branch doesn't exist in origin"
-          : eventName === "pull_request" && isFork
-            ? "pull_request event from fork repository; head branch exists only in fork, not in origin"
-            : `${eventName} event runs in base repo context; must fetch PR branch`;
+          ? "pull_request_target runs in base repo context; fetching via refs/pull/N/head"
+          : eventName === "pull_request" && actualIsFork
+            ? "pull_request event from fork repository; fetching via refs/pull/N/head"
+            : `${eventName} event runs in base repo context; fetching via refs/pull/N/head`;
 
-      logCheckoutStrategy(eventName, "gh pr checkout", strategyReason);
+      logCheckoutStrategy(eventName, "git fetch refs/pull + checkout", strategyReason);
 
-      if (isFork) {
-        core.warning("⚠️ Fork PR detected - gh pr checkout will fetch from fork repository");
+      if (actualIsFork) {
+        core.warning("⚠️ Fork PR detected - fetching via refs/pull/N/head from origin");
       }
+      const fetchDepth = (commitCount || 1) + 1; // +1 to include the merge base
 
-      core.info(`Checking out PR #${prNumber} using gh CLI`);
-      await exec.exec("gh", ["pr", "checkout", prNumber.toString()]);
+      core.info(`Fetching PR #${prNumber} head via refs/pull/${prNumber}/head (depth: ${fetchDepth} for ${commitCount} PR commit(s))`);
+      await exec.exec("git", ["fetch", "origin", `+refs/pull/${prNumber}/head:refs/remotes/origin/pr-head`, `--depth=${fetchDepth}`]);
 
-      // Log the resulting branch after checkout
-      let currentBranch = "";
-      await exec.exec("git", ["branch", "--show-current"], {
-        listeners: {
-          stdout: data => {
-            currentBranch += data.toString();
-          },
-        },
-      });
-      currentBranch = currentBranch.trim();
-
-      // Deepen history to cover all PR commits (gh pr checkout fetches --depth=1 by default)
-      try {
-        const { commitCount, headRef } = await fetchPRCommitCount(prNumber);
-        const fetchDepth = commitCount + 1; // +1 to include the merge base
-        const branchRef = headRef || currentBranch;
-        core.info(`Deepening history for PR #${prNumber}: fetching ${fetchDepth} commits (${commitCount} PR commit(s) + merge base)`);
-        if (branchRef) {
-          await exec.exec("git", ["fetch", "origin", branchRef, `--depth=${fetchDepth}`]);
-        } else {
-          await exec.exec("git", ["fetch", `--depth=${fetchDepth}`]);
-        }
-      } catch (depthError) {
-        core.warning(`Could not deepen PR history: ${getErrorMessage(depthError)}`);
-      }
+      const branchName = headRef || `pr-${prNumber}`;
+      core.info(`Checking out branch: ${branchName}`);
+      await exec.exec("git", ["checkout", "-B", branchName, "origin/pr-head"]);
 
       core.info(`✅ Successfully checked out PR #${prNumber}`);
-      core.info(`Current branch: ${currentBranch || "detached HEAD"}`);
+      core.info(`Current branch: ${branchName}`);
     }
 
     // Set output to indicate successful checkout
@@ -244,6 +309,54 @@ Pull request #${pullRequest.number} is closed. The checkout failed because the b
       return;
     }
 
+    // Re-check current PR state via API to handle race conditions where
+    // the PR was merged/closed after the webhook payload was captured but
+    // before the agent job ran (e.g. PR merged within seconds of triggering).
+    let isNowClosed = false;
+    try {
+      const { data: currentPR } = await github.rest.pulls.get({
+        owner: context.repo.owner,
+        repo: context.repo.repo,
+        pull_number: pullRequest.number,
+      });
+      isNowClosed = currentPR.state === "closed";
+      if (isNowClosed) {
+        core.info(`ℹ️ PR #${pullRequest.number} is now closed (was '${pullRequest.state}' in webhook payload) — treating checkout failure as expected`);
+      }
+    } catch (apiError) {
+      const apiErrorMsg = getErrorMessage(apiError);
+      const statusCode = /** @type {any} */ apiError?.status;
+      const statusSuffix = statusCode ? ` (HTTP ${statusCode})` : "";
+      core.warning(`Could not fetch current PR state${statusSuffix}: ${apiErrorMsg}`);
+    }
+
+    if (isNowClosed) {
+      core.startGroup("⚠️ Closed PR Checkout Warning");
+      core.warning(`Event type: ${eventName}`);
+      core.warning(`PR number: ${pullRequest.number}`);
+      core.warning(`PR state: closed (merged after workflow was triggered)`);
+      core.warning(`Checkout failed (expected for closed PR): ${errorMsg}`);
+
+      if (pullRequest.head?.ref) {
+        core.warning(`Branch likely deleted: ${pullRequest.head.ref}`);
+      }
+
+      core.warning("This is expected behavior when a PR is closed - the branch may have been deleted.");
+      core.endGroup();
+
+      // Set output to indicate successful handling of closed PR
+      core.setOutput("checkout_pr_success", "true");
+
+      const warningMessage = `## ⚠️ Closed Pull Request
+
+Pull request #${pullRequest.number} was merged after this workflow was triggered. The checkout failed because the branch has been deleted, which is expected behavior.
+
+**This is not an error** - workflows targeting closed PRs will continue normally.`;
+
+      await core.summary.addRaw(warningMessage).write();
+      return;
+    }
+
     // For open PRs, treat checkout failure as an error
     // Log detailed error context
     core.startGroup("❌ Checkout Error Details");
@@ -275,7 +388,7 @@ Pull request #${pullRequest.number} is closed. The checkout failed because the b
     core.setOutput("checkout_pr_success", "false");
 
     // Load and render step summary template
-    const templatePath = `${process.env.RUNNER_TEMP}/gh-aw/prompts/pr_checkout_failure.md`;
+    const templatePath = getPromptPath("pr_checkout_failure.md");
     const summaryContent = renderTemplateFromFile(templatePath, {
       error_message: errorMsg,
     });

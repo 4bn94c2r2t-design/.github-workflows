@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/github/gh-aw/pkg/testutil"
 )
@@ -251,6 +252,93 @@ func TestActionCacheEmptySaveDeletesExistingFile(t *testing.T) {
 	// Verify file is now deleted
 	if _, err := os.Stat(cachePath); !os.IsNotExist(err) {
 		t.Error("Empty cache should delete existing file")
+	}
+}
+
+// TestActionCacheSaveWithContainerPinsOnly verifies that a cache with no Entries
+// but with ContainerPins is still written to disk (not treated as "empty").
+func TestActionCacheSaveWithContainerPinsOnly(t *testing.T) {
+	tmpDir := testutil.TempDir(t, "test-*")
+	cache := NewActionCache(tmpDir)
+
+	// Add a container pin without any action entries
+	cache.SetContainerPin("node:lts-alpine", "sha256:abc123", "node:lts-alpine@sha256:abc123")
+
+	if err := cache.Save(); err != nil {
+		t.Fatalf("Failed to save cache with container pins only: %v", err)
+	}
+
+	// File should exist because ContainerPins is non-empty
+	cachePath := filepath.Join(tmpDir, ".github", "aw", CacheFileName)
+	if _, err := os.Stat(cachePath); os.IsNotExist(err) {
+		t.Error("Cache file should exist when ContainerPins is non-empty, even if Entries is empty")
+	}
+
+	// Reload and confirm the pin round-trips correctly
+	reloaded := NewActionCache(tmpDir)
+	if err := reloaded.Load(); err != nil {
+		t.Fatalf("Failed to reload cache: %v", err)
+	}
+	pin, ok := reloaded.GetContainerPin("node:lts-alpine")
+	if !ok {
+		t.Fatal("Container pin should have been reloaded")
+	}
+	if pin.Digest != "sha256:abc123" {
+		t.Errorf("Expected digest sha256:abc123, got %s", pin.Digest)
+	}
+}
+
+// TestSetContainerPinEdgeCases verifies SetContainerPin behaviour with edge case inputs.
+func TestSetContainerPinEdgeCases(t *testing.T) {
+	tests := []struct {
+		name        string
+		image       string
+		digest      string
+		pinnedImage string
+		wantOK      bool // whether GetContainerPin should find it
+	}{
+		{
+			name:        "valid pin",
+			image:       "node:lts-alpine",
+			digest:      "sha256:abc123",
+			pinnedImage: "node:lts-alpine@sha256:abc123",
+			wantOK:      true,
+		},
+		{
+			name:        "empty digest stored as-is",
+			image:       "myimage:tag",
+			digest:      "",
+			pinnedImage: "myimage:tag@",
+			wantOK:      true,
+		},
+		{
+			name:        "empty pinned_image stored as-is",
+			image:       "myimage:v1",
+			digest:      "sha256:deadbeef",
+			pinnedImage: "",
+			wantOK:      true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tmpDir := testutil.TempDir(t, "test-*")
+			cache := NewActionCache(tmpDir)
+			cache.SetContainerPin(tt.image, tt.digest, tt.pinnedImage)
+
+			pin, ok := cache.GetContainerPin(tt.image)
+			if ok != tt.wantOK {
+				t.Errorf("GetContainerPin returned ok=%v, want %v", ok, tt.wantOK)
+			}
+			if ok {
+				if pin.Digest != tt.digest {
+					t.Errorf("Digest: got %q, want %q", pin.Digest, tt.digest)
+				}
+				if pin.PinnedImage != tt.pinnedImage {
+					t.Errorf("PinnedImage: got %q, want %q", pin.PinnedImage, tt.pinnedImage)
+				}
+			}
+		})
 	}
 }
 
@@ -513,24 +601,24 @@ func TestActionCacheFindEntryBySHA(t *testing.T) {
 	cache := NewActionCache(tmpDir)
 
 	// Add entries with same SHA
-	cache.Set("actions/github-script", "v8", "ed597411d8f924073f98dfc5c65a23a2325f34cd")
-	cache.Set("actions/github-script", "v8.0.0", "ed597411d8f924073f98dfc5c65a23a2325f34cd")
+	cache.Set("actions/github-script", "v9", "3a2844b7e9c422d3c10d287c895573f7108da1b3")
+	cache.Set("actions/github-script", "v9.0.0", "3a2844b7e9c422d3c10d287c895573f7108da1b3")
 
 	// Find entry by SHA
-	entry, found := cache.FindEntryBySHA("actions/github-script", "ed597411d8f924073f98dfc5c65a23a2325f34cd")
+	entry, found := cache.FindEntryBySHA("actions/github-script", "3a2844b7e9c422d3c10d287c895573f7108da1b3")
 	if !found {
 		t.Fatal("Expected to find entry by SHA")
 	}
 
-	// Should find one of the entries (either v8 or v8.0.0)
+	// Should find one of the entries (either v9 or v9.0.0)
 	if entry.Repo != "actions/github-script" {
 		t.Errorf("Expected repo 'actions/github-script', got '%s'", entry.Repo)
 	}
-	if entry.SHA != "ed597411d8f924073f98dfc5c65a23a2325f34cd" {
+	if entry.SHA != "3a2844b7e9c422d3c10d287c895573f7108da1b3" {
 		t.Errorf("Expected SHA to match")
 	}
-	if entry.Version != "v8" && entry.Version != "v8.0.0" {
-		t.Errorf("Expected version 'v8' or 'v8.0.0', got '%s'", entry.Version)
+	if entry.Version != "v9" && entry.Version != "v9.0.0" {
+		t.Errorf("Expected version 'v9' or 'v9.0.0', got '%s'", entry.Version)
 	}
 
 	// Test not found case
@@ -540,7 +628,7 @@ func TestActionCacheFindEntryBySHA(t *testing.T) {
 	}
 
 	// Test different repo with same SHA
-	_, found = cache.FindEntryBySHA("actions/checkout", "ed597411d8f924073f98dfc5c65a23a2325f34cd")
+	_, found = cache.FindEntryBySHA("actions/checkout", "3a2844b7e9c422d3c10d287c895573f7108da1b3")
 	if found {
 		t.Error("Expected not to find entry for different repo")
 	}
@@ -610,5 +698,349 @@ func TestActionCacheInputs(t *testing.T) {
 	}
 	if len(inputs) != 1 || inputs["x"] == nil {
 		t.Error("Expected created entry to have the given inputs")
+	}
+}
+
+// TestPruneStaleGHAWEntries tests that stale gh-aw-actions entries are pruned
+func TestPruneStaleGHAWEntries(t *testing.T) {
+	tmpDir := testutil.TempDir(t, "test-*")
+	cache := NewActionCache(tmpDir)
+
+	// Set up a scenario that mirrors the bug:
+	// - An old setup action entry from a previous compiler version
+	// - A current setup action entry from the current compiler version
+	// - A non-gh-aw-actions entry that should be preserved
+	cache.Set("github/gh-aw-actions/setup", "v0.67.1", "sha_old")
+	cache.Set("github/gh-aw-actions/setup", "v0.67.3", "sha_new")
+	cache.Set("actions/checkout", "v5", "sha_checkout")
+
+	if len(cache.Entries) != 3 {
+		t.Fatalf("Expected 3 entries before pruning, got %d", len(cache.Entries))
+	}
+
+	// Prune stale entries for version v0.67.3
+	cache.PruneStaleGHAWEntries("v0.67.3", "github/gh-aw-actions")
+
+	// Should have 2 entries: current setup + checkout
+	if len(cache.Entries) != 2 {
+		t.Errorf("Expected 2 entries after pruning, got %d", len(cache.Entries))
+	}
+
+	// The old setup entry should be gone
+	if _, exists := cache.Entries["github/gh-aw-actions/setup@v0.67.1"]; exists {
+		t.Error("Expected stale setup@v0.67.1 to be pruned")
+	}
+
+	// The current setup entry should remain
+	if _, exists := cache.Entries["github/gh-aw-actions/setup@v0.67.3"]; !exists {
+		t.Error("Expected current setup@v0.67.3 to remain")
+	}
+
+	// Non-gh-aw-actions entries should remain
+	if _, exists := cache.Entries["actions/checkout@v5"]; !exists {
+		t.Error("Expected actions/checkout@v5 to remain")
+	}
+}
+
+// TestPruneStaleGHAWEntriesMultipleActions tests pruning with multiple gh-aw-actions
+func TestPruneStaleGHAWEntriesMultipleActions(t *testing.T) {
+	tmpDir := testutil.TempDir(t, "test-*")
+	cache := NewActionCache(tmpDir)
+
+	// Multiple gh-aw-actions at the old version, plus one at the current version
+	cache.Set("github/gh-aw-actions/setup", "v0.67.1", "sha1")
+	cache.Set("github/gh-aw-actions/setup", "v0.67.3", "sha2")
+	cache.Set("github/gh-aw-actions/create-issue", "v0.67.1", "sha3")
+	cache.Set("github/gh-aw-actions/create-issue", "v0.67.3", "sha4")
+	cache.Set("actions/checkout", "v5", "sha5")
+
+	cache.PruneStaleGHAWEntries("v0.67.3", "github/gh-aw-actions")
+
+	// Should keep only the v0.67.3 entries + checkout
+	if len(cache.Entries) != 3 {
+		t.Errorf("Expected 3 entries after pruning, got %d", len(cache.Entries))
+	}
+
+	if _, exists := cache.Entries["github/gh-aw-actions/setup@v0.67.1"]; exists {
+		t.Error("Expected stale setup@v0.67.1 to be pruned")
+	}
+	if _, exists := cache.Entries["github/gh-aw-actions/create-issue@v0.67.1"]; exists {
+		t.Error("Expected stale create-issue@v0.67.1 to be pruned")
+	}
+}
+
+// TestPruneStaleGHAWEntriesNoOp tests that pruning is a no-op for non-release or empty versions
+func TestPruneStaleGHAWEntriesNoOp(t *testing.T) {
+	tmpDir := testutil.TempDir(t, "test-*")
+	cache := NewActionCache(tmpDir)
+
+	cache.Set("github/gh-aw-actions/setup", "v0.67.1", "sha1")
+	cache.Set("actions/checkout", "v5", "sha2")
+
+	// Should be a no-op for "dev" version (not a release)
+	cache.PruneStaleGHAWEntries("dev", "github/gh-aw-actions")
+	if len(cache.Entries) != 2 {
+		t.Errorf("Expected 2 entries (no pruning for dev), got %d", len(cache.Entries))
+	}
+
+	// Should be a no-op for empty version
+	cache.PruneStaleGHAWEntries("", "github/gh-aw-actions")
+	if len(cache.Entries) != 2 {
+		t.Errorf("Expected 2 entries (no pruning for empty version), got %d", len(cache.Entries))
+	}
+
+	// Should be a no-op for empty prefix
+	cache.PruneStaleGHAWEntries("v0.67.3", "")
+	if len(cache.Entries) != 2 {
+		t.Errorf("Expected 2 entries (no pruning for empty prefix), got %d", len(cache.Entries))
+	}
+
+	// Should be a no-op for dirty dev builds (e.g., "abc123-dirty")
+	cache.PruneStaleGHAWEntries("abc123-dirty", "github/gh-aw-actions")
+	if len(cache.Entries) != 2 {
+		t.Errorf("Expected 2 entries (no pruning for dirty build), got %d", len(cache.Entries))
+	}
+
+	// Should be a no-op for dirty release builds (e.g., "v0.67.3-dirty")
+	cache.PruneStaleGHAWEntries("v0.67.3-dirty", "github/gh-aw-actions")
+	if len(cache.Entries) != 2 {
+		t.Errorf("Expected 2 entries (no pruning for dirty release build), got %d", len(cache.Entries))
+	}
+}
+
+// TestActionCacheReleasedAt verifies that GetReleasedAt / SetReleasedAt
+// round-trip correctly and are preserved across a Save/Load cycle.
+func TestActionCacheReleasedAt(t *testing.T) {
+	tmpDir := testutil.TempDir(t, "test-*")
+	cache := NewActionCache(tmpDir)
+	cache.Set("owner/action", "v1", "sha1234567890123456789012345678901234567890")
+
+	// No date cached yet
+	_, ok := cache.GetReleasedAt("owner/action", "v1")
+	if ok {
+		t.Error("Expected no release date before SetReleasedAt")
+	}
+
+	// Store a date
+	ts := time.Date(2024, 3, 15, 12, 0, 0, 0, time.UTC)
+	cache.SetReleasedAt("owner/action", "v1", ts)
+
+	got, ok := cache.GetReleasedAt("owner/action", "v1")
+	if !ok {
+		t.Fatal("Expected release date after SetReleasedAt")
+	}
+	if !got.Equal(ts) {
+		t.Errorf("GetReleasedAt() = %v, want %v", got, ts)
+	}
+
+	// Persist to disk and reload
+	if err := cache.Save(); err != nil {
+		t.Fatalf("Failed to save: %v", err)
+	}
+	cache2 := NewActionCache(tmpDir)
+	if err := cache2.Load(); err != nil {
+		t.Fatalf("Failed to load: %v", err)
+	}
+	got2, ok2 := cache2.GetReleasedAt("owner/action", "v1")
+	if !ok2 {
+		t.Fatal("Expected release date to survive save/load")
+	}
+	if !got2.Equal(ts) {
+		t.Errorf("After reload: GetReleasedAt() = %v, want %v", got2, ts)
+	}
+}
+
+// TestActionCacheReleasedAtPreservedOnSHAMatch verifies that ReleasedAt is
+// preserved by Set when the SHA does not change.
+func TestActionCacheReleasedAtPreservedOnSHAMatch(t *testing.T) {
+	cache := NewActionCache(t.TempDir())
+	ts := time.Date(2024, 5, 1, 0, 0, 0, 0, time.UTC)
+	cache.Set("owner/action", "v2", "samesha1234567890123456789012345678901234")
+	cache.SetReleasedAt("owner/action", "v2", ts)
+
+	// Set again with the same SHA — ReleasedAt must be preserved.
+	cache.Set("owner/action", "v2", "samesha1234567890123456789012345678901234")
+	got, ok := cache.GetReleasedAt("owner/action", "v2")
+	if !ok || !got.Equal(ts) {
+		t.Errorf("ReleasedAt should be preserved when SHA unchanged; got %v, ok=%v", got, ok)
+	}
+}
+
+// TestActionCacheReleasedAtClearedOnSHAChange verifies that ReleasedAt is
+// cleared by Set when the SHA changes (stale date no longer valid).
+func TestActionCacheReleasedAtClearedOnSHAChange(t *testing.T) {
+	cache := NewActionCache(t.TempDir())
+	ts := time.Date(2024, 5, 1, 0, 0, 0, 0, time.UTC)
+	cache.Set("owner/action", "v2", "oldsha1234567890123456789012345678901234a")
+	cache.SetReleasedAt("owner/action", "v2", ts)
+
+	// Set with a different SHA — ReleasedAt must be cleared.
+	cache.Set("owner/action", "v2", "newsha1234567890123456789012345678901234b")
+	_, ok := cache.GetReleasedAt("owner/action", "v2")
+	if ok {
+		t.Error("ReleasedAt should be cleared when SHA changes")
+	}
+}
+
+// TestPruneOrphanedEntries verifies that PruneOrphanedEntries removes entries
+// whose keys are absent from the referenced set, while preserving referenced ones.
+func TestPruneOrphanedEntries(t *testing.T) {
+	tmpDir := testutil.TempDir(t, "test-*")
+	cache := NewActionCache(tmpDir)
+
+	// Simulate a version bump: v1.7.2 was old, v1.9.1 is now used.
+	cache.Set("microsoft/apm-action", "v1.7.2", "sha_old")
+	cache.Set("microsoft/apm-action", "v1.9.1", "sha_new")
+	cache.Set("actions/checkout", "v4", "sha_checkout")
+
+	if len(cache.Entries) != 3 {
+		t.Fatalf("Expected 3 entries before pruning, got %d", len(cache.Entries))
+	}
+
+	// Only v1.9.1 and checkout are referenced by compiled workflows.
+	referenced := map[string]bool{
+		"microsoft/apm-action@v1.9.1": true,
+		"actions/checkout@v4":         true,
+	}
+	pruned := cache.PruneOrphanedEntries(referenced)
+
+	if pruned != 1 {
+		t.Errorf("Expected 1 pruned entry, got %d", pruned)
+	}
+	if len(cache.Entries) != 2 {
+		t.Errorf("Expected 2 entries after pruning, got %d", len(cache.Entries))
+	}
+	if _, exists := cache.Entries["microsoft/apm-action@v1.7.2"]; exists {
+		t.Error("Expected orphaned entry microsoft/apm-action@v1.7.2 to be removed")
+	}
+	if _, exists := cache.Entries["microsoft/apm-action@v1.9.1"]; !exists {
+		t.Error("Expected referenced entry microsoft/apm-action@v1.9.1 to remain")
+	}
+	if _, exists := cache.Entries["actions/checkout@v4"]; !exists {
+		t.Error("Expected referenced entry actions/checkout@v4 to remain")
+	}
+}
+
+// TestPruneOrphanedEntries_EmptyReferenced verifies that passing an empty
+// referenced set is a no-op (safe guard: an empty set most likely means no
+// compilation happened, not that all entries are orphaned).
+func TestPruneOrphanedEntries_EmptyReferenced(t *testing.T) {
+	tmpDir := testutil.TempDir(t, "test-*")
+	cache := NewActionCache(tmpDir)
+
+	cache.Set("actions/checkout", "v4", "sha1")
+	cache.Set("actions/setup-node", "v4", "sha2")
+
+	pruned := cache.PruneOrphanedEntries(map[string]bool{})
+
+	if pruned != 0 {
+		t.Errorf("Expected 0 pruned entries (empty referenced set is a no-op), got %d", pruned)
+	}
+	if len(cache.Entries) != 2 {
+		t.Errorf("Expected 2 entries (unchanged), got %d", len(cache.Entries))
+	}
+}
+
+// TestPruneOrphanedEntries_NoneOrphaned verifies that no entries are removed
+// when all cached entries are referenced.
+func TestPruneOrphanedEntries_NoneOrphaned(t *testing.T) {
+	tmpDir := testutil.TempDir(t, "test-*")
+	cache := NewActionCache(tmpDir)
+
+	cache.Set("actions/checkout", "v4", "sha1")
+	cache.Set("actions/setup-node", "v4", "sha2")
+
+	referenced := map[string]bool{
+		"actions/checkout@v4":   true,
+		"actions/setup-node@v4": true,
+	}
+	pruned := cache.PruneOrphanedEntries(referenced)
+
+	if pruned != 0 {
+		t.Errorf("Expected 0 pruned entries, got %d", pruned)
+	}
+	if len(cache.Entries) != 2 {
+		t.Errorf("Expected 2 entries (unchanged), got %d", len(cache.Entries))
+	}
+}
+
+// TestPruneOrphanedEntries_AllOrphaned verifies that all entries are removed
+// when none are referenced (but referenced set is non-empty).
+func TestPruneOrphanedEntries_AllOrphaned(t *testing.T) {
+	tmpDir := testutil.TempDir(t, "test-*")
+	cache := NewActionCache(tmpDir)
+
+	// Use actions that are NOT runtime-managed or compiler-generated
+	cache.Set("microsoft/apm-action", "v1.7.2", "sha1")
+	cache.Set("cli/gh-extension-precompile", "v2.1.0", "sha2")
+
+	// Referenced set is non-empty but contains neither of the cached entries.
+	referenced := map[string]bool{
+		"some/other-action@v1": true,
+	}
+	pruned := cache.PruneOrphanedEntries(referenced)
+
+	// Both entries should be pruned (neither is compiler-generated or runtime-managed)
+	if pruned != 2 {
+		t.Errorf("Expected 2 pruned entries, got %d", pruned)
+	}
+	if len(cache.Entries) != 0 {
+		t.Errorf("Expected 0 entries after pruning all orphans, got %d", len(cache.Entries))
+	}
+}
+
+// TestPruneOrphanedEntries_PreservesCompilerGenerated verifies that compiler-generated
+// actions are never pruned, even when not in the referenced set.
+func TestPruneOrphanedEntries_PreservesCompilerGenerated(t *testing.T) {
+	tmpDir := testutil.TempDir(t, "test-*")
+	cache := NewActionCache(tmpDir)
+
+	// Add compiler-generated actions, runtime-managed actions, and a regular action
+	cache.Set("actions/cache/save", "v4", "sha_cache_save")
+	cache.Set("actions/checkout", "v4", "sha_checkout")
+	cache.Set("github/codeql-action/upload-sarif", "v4", "sha_codeql")
+	cache.Set("actions/setup-node", "v6", "sha_node")     // runtime-managed
+	cache.Set("actions/setup-python", "v5", "sha_python") // runtime-managed
+	cache.Set("ruby/setup-ruby", "v1", "sha_ruby")        // runtime-managed
+	cache.Set("microsoft/apm-action", "v1.7.2", "sha_old")
+
+	if len(cache.Entries) != 7 {
+		t.Fatalf("Expected 7 entries before pruning, got %d", len(cache.Entries))
+	}
+
+	// Only reference microsoft/apm-action, but not the compiler-generated or runtime-managed ones
+	referenced := map[string]bool{
+		"microsoft/apm-action@v1.7.2": true,
+	}
+	pruned := cache.PruneOrphanedEntries(referenced)
+
+	// Should not prune compiler-generated or runtime-managed actions
+	if pruned != 0 {
+		t.Errorf("Expected 0 pruned entries (compiler-generated and runtime-managed actions preserved), got %d", pruned)
+	}
+	if len(cache.Entries) != 7 {
+		t.Errorf("Expected 7 entries after pruning (all preserved), got %d", len(cache.Entries))
+	}
+
+	// Verify compiler-generated actions are preserved
+	if _, exists := cache.Entries["actions/cache/save@v4"]; !exists {
+		t.Error("Expected compiler-generated actions/cache/save@v4 to be preserved")
+	}
+	if _, exists := cache.Entries["actions/checkout@v4"]; !exists {
+		t.Error("Expected compiler-generated actions/checkout@v4 to be preserved")
+	}
+	if _, exists := cache.Entries["github/codeql-action/upload-sarif@v4"]; !exists {
+		t.Error("Expected compiler-generated github/codeql-action/upload-sarif@v4 to be preserved")
+	}
+
+	// Verify runtime-managed actions are preserved
+	if _, exists := cache.Entries["actions/setup-node@v6"]; !exists {
+		t.Error("Expected runtime-managed actions/setup-node@v6 to be preserved")
+	}
+	if _, exists := cache.Entries["actions/setup-python@v5"]; !exists {
+		t.Error("Expected runtime-managed actions/setup-python@v5 to be preserved")
+	}
+	if _, exists := cache.Entries["ruby/setup-ruby@v1"]; !exists {
+		t.Error("Expected runtime-managed ruby/setup-ruby@v1 to be preserved")
 	}
 }

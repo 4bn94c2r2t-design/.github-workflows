@@ -37,7 +37,7 @@ This prevents parallel execution explosions and AI resource exhaustion. See [Con
 
 ## Timeouts
 
-The agent execution step has a default timeout of 20 minutes, controlled by the top-level `timeout-minutes` field. Other jobs (custom jobs, safe-output jobs) use the GitHub Actions platform default of 360 minutes unless explicitly set:
+The agent execution step has a default timeout of 20 minutes, controlled by the top-level `timeout-minutes` field. Other jobs (custom jobs, safe-output jobs) use the GitHub Actions platform default of 360 minutes unless explicitly set. Custom runners support longer timeouts beyond the GitHub-hosted runner limit:
 
 ```yaml wrap
 timeout-minutes: 120  # Apply 120-minute timeout to the agent execution step
@@ -111,11 +111,11 @@ Configure environments in repository Settings → Environments, add reviewers, t
 
 ## Rate Limiting Per User
 
-The `rate-limit` frontmatter field prevents users from triggering workflows too frequently:
+The `user-rate-limit` frontmatter field prevents users from triggering workflows too frequently:
 
 ```yaml wrap
-rate-limit:
-  max: 5        # Required: Maximum runs per window (1-10)
+user-rate-limit:
+  max-runs-per-window: 5        # Required: Maximum runs per window (1-10)
   window: 60    # Optional: Time window in minutes (default: 60, max: 180)
   events: [workflow_dispatch, issue_comment]  # Optional: Specific events (auto-inferred if omitted)
   ignored-roles: [admin, maintain]  # Optional: Roles exempt from rate limiting (default: [admin, maintain, write])
@@ -124,6 +124,27 @@ rate-limit:
 The pre-activation job checks recent runs and cancels the current run if the limit is exceeded.
 
 **Role exemptions**: By default, users with `admin`, `maintain`, or `write` roles are exempt from rate limiting. To apply rate limiting to all users including admins, set `ignored-roles: []`.
+
+## Daily AI Credits Guardrail
+
+The `max-daily-ai-credits` frontmatter field caps the total AI Credits a workflow can consume across all runs in a rolling 24-hour window:
+
+```yaml wrap
+max-daily-ai-credits: 5000  # Block new runs once this workflow
+                            # exceeds 5000 AIC in the last 24 hours
+```
+
+When a run starts and the workflow has already consumed more than the threshold in the last 24 hours, the run fails before the agent executes. The default threshold is **5000 AIC** (approximately $50 USD). Set the value to `-1` to disable the guardrail for a specific workflow.
+
+> [!NOTE]
+> You can raise or lower the default threshold organization-wide by setting the `GH_AW_DEFAULT_MAX_DAILY_AI_CREDITS` organization variable. The per-workflow `max-daily-ai-credits` field always takes precedence.
+
+**Bypass exceptions**: The daily guardrail is automatically skipped for user-initiated and command-driven runs. This ensures the guardrail never blocks intentional user actions:
+
+- **Manual triggers**: A human-initiated `workflow_dispatch` from the GitHub UI or CLI always bypasses the guardrail.
+- **Slash commands**: Runs triggered by slash commands — whether routed through the centralized dispatcher or compiled directly into the workflow — bypass the guardrail.
+- **Label commands**: Runs triggered by label commands bypass the guardrail in the same way.
+- **Centralized invocations**: `workflow_call` and `repository_dispatch` events always bypass the guardrail; the calling workflow manages its own budget.
 
 ## Example: Multiple Protection Layers
 
@@ -136,8 +157,8 @@ timeout-minutes: 60  # Job timeout
 on:
   issues:
     types: [opened]
-rate-limit:
-  max: 5
+user-rate-limit:
+  max-runs-per-window: 5
   window: 60
 stop-after: +2h  # Workflow time limit
 safe-outputs:

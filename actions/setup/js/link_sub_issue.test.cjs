@@ -55,7 +55,10 @@ const mockCore = {
         fs.rmSync(tempDir, { recursive: true });
       }
     });
-    it("should skip sub-issue that already has a parent", async () => {
+    it("should succeed (skip) when sub-issue already has a different parent", async () => {
+      // Previously this returned failure; it now returns success/skipped to be idempotent —
+      // if a sub-issue is already tracked in any group, we warn and move on rather than
+      // failing the safe-output job.
       const message = { type: "link_sub_issue", parent_issue_number: 100, sub_issue_number: 50 };
       mockGithub.rest.issues.get
         .mockResolvedValueOnce({ data: { number: 100, title: "Parent Issue", node_id: "I_parent_100", labels: [] } })
@@ -64,11 +67,27 @@ const mockCore = {
 
       const result = await handler(message, {});
 
-      expect(result.success).toBe(false);
-      expect(result.error).toContain("Sub-issue is already a sub-issue of #99");
+      expect(result.success).toBe(true);
+      expect(result.skipped).toBe(true);
       expect(mockCore.warning).toHaveBeenCalledWith(expect.stringContaining('Sub-issue #50 is already a sub-issue of #99 ("Existing Parent Issue"). Skipping.'));
       expect(mockGithub.graphql).toHaveBeenCalledTimes(1);
       expect(mockGithub.graphql).toHaveBeenCalledWith(expect.stringContaining("parent {"), expect.any(Object));
+    });
+    it("should succeed when sub-issue is already linked to the requested parent", async () => {
+      const message = { type: "link_sub_issue", parent_issue_number: 99, sub_issue_number: 50 };
+      mockGithub.rest.issues.get
+        .mockResolvedValueOnce({ data: { number: 99, title: "Parent Issue", node_id: "I_parent_99", labels: [] } })
+        .mockResolvedValueOnce({ data: { number: 50, title: "Sub Issue", node_id: "I_sub_50", labels: [] } });
+      mockGithub.graphql.mockResolvedValueOnce({ repository: { issue: { parent: { number: 99, title: "Parent Issue" } } } });
+
+      const result = await handler(message, {});
+
+      expect(result.success).toBe(true);
+      expect(result.skipped).toBe(true);
+      expect(mockCore.warning).toHaveBeenCalledWith(expect.stringContaining('Sub-issue #50 is already a sub-issue of #99 ("Parent Issue"). Skipping.'));
+      expect(mockGithub.graphql).toHaveBeenCalledTimes(1);
+      expect(mockGithub.graphql).toHaveBeenCalledWith(expect.stringContaining("parent {"), expect.any(Object));
+      expect(mockGithub.graphql).not.toHaveBeenCalledWith(expect.stringContaining("addSubIssue"), expect.any(Object));
     });
     it("should proceed with linking when sub-issue has no parent", async () => {
       const message = { type: "link_sub_issue", parent_issue_number: 100, sub_issue_number: 50 };
@@ -100,6 +119,21 @@ const mockCore = {
       expect(mockGithub.graphql).toHaveBeenCalledTimes(2);
       expect(mockGithub.graphql).toHaveBeenLastCalledWith(expect.stringContaining("addSubIssue"), expect.any(Object));
       expect(mockCore.info).toHaveBeenCalledWith("Successfully linked issue #50 as sub-issue of #100");
+    });
+    it("should succeed (skip) when mutation fails because sub-issue is already a sub-issue", async () => {
+      const message = { type: "link_sub_issue", parent_issue_number: 100, sub_issue_number: 50 };
+      mockGithub.rest.issues.get
+        .mockResolvedValueOnce({ data: { number: 100, title: "Parent Issue", node_id: "I_parent_100", labels: [] } })
+        .mockResolvedValueOnce({ data: { number: 50, title: "Sub Issue", node_id: "I_sub_50", labels: [] } });
+      // Pre-flight check says no parent (e.g. parent field not yet populated), but mutation fails
+      mockGithub.graphql.mockResolvedValueOnce({ repository: { issue: { parent: null } } }).mockRejectedValueOnce(new Error("Issue is already a sub-issue of the specified issue."));
+
+      const result = await handler(message, {});
+
+      expect(result.success).toBe(true);
+      expect(result.skipped).toBe(true);
+      expect(mockCore.warning).toHaveBeenCalledWith(expect.stringContaining("Sub-issue #50 is already linked as a sub-issue"));
+      expect(mockGithub.graphql).toHaveBeenCalledTimes(2);
     });
     it("should handle max count limit", async () => {
       // Create handler with max=1
@@ -176,5 +210,49 @@ const mockCore = {
       expect(result.error).toContain("must be in the same repository");
       expect(mockGithub.rest.issues.get).not.toHaveBeenCalled();
       expect(mockGithub.graphql).not.toHaveBeenCalled();
+    });
+
+    it("should use target-repo config as default for issue resolution", async () => {
+      const { main } = require(path.join(process.cwd(), "link_sub_issue.cjs"));
+      const handlerWithTarget = await main({
+        max: 5,
+        "target-repo": "external-org/external-repo",
+      });
+
+      mockGithub.rest.issues.get
+        .mockResolvedValueOnce({ data: { number: 100, title: "Parent Issue", node_id: "I_parent_100", labels: [] } })
+        .mockResolvedValueOnce({ data: { number: 50, title: "Sub Issue", node_id: "I_sub_50", labels: [] } });
+      mockGithub.graphql.mockResolvedValueOnce({ repository: { issue: { parent: null } } }).mockResolvedValueOnce({ addSubIssue: { issue: { id: "I_parent_100", number: 100 }, subIssue: { id: "I_sub_50", number: 50 } } });
+
+      const result = await handlerWithTarget({ type: "link_sub_issue", parent_issue_number: 100, sub_issue_number: 50 }, {});
+
+      expect(result.success).toBe(true);
+      expect(mockGithub.rest.issues.get).toHaveBeenCalledWith(expect.objectContaining({ owner: "external-org", repo: "external-repo", issue_number: 100 }));
+    });
+
+    it("should use context.repo as default when no target-repo configured", async () => {
+      mockGithub.rest.issues.get
+        .mockResolvedValueOnce({ data: { number: 100, title: "Parent Issue", node_id: "I_parent_100", labels: [] } })
+        .mockResolvedValueOnce({ data: { number: 50, title: "Sub Issue", node_id: "I_sub_50", labels: [] } });
+      mockGithub.graphql.mockResolvedValueOnce({ repository: { issue: { parent: null } } }).mockResolvedValueOnce({ addSubIssue: { issue: { id: "I_parent_100", number: 100 }, subIssue: { id: "I_sub_50", number: 50 } } });
+
+      const result = await handler({ type: "link_sub_issue", parent_issue_number: 100, sub_issue_number: 50 }, {});
+
+      expect(result.success).toBe(true);
+      expect(mockGithub.rest.issues.get).toHaveBeenCalledWith(expect.objectContaining({ owner: "testowner", repo: "testrepo", issue_number: 100 }));
+    });
+
+    it("should reject item.repo not in allowed_repos", async () => {
+      const { main } = require(path.join(process.cwd(), "link_sub_issue.cjs"));
+      const handlerWithAllowed = await main({
+        max: 5,
+        "target-repo": "default-org/default-repo",
+        allowed_repos: ["default-org/default-repo"],
+      });
+
+      const result = await handlerWithAllowed({ type: "link_sub_issue", parent_issue_number: 100, sub_issue_number: 50, repo: "evil-org/evil-repo" }, {});
+
+      expect(result.success).toBe(false);
+      expect(result.error).toMatch(/not allowed|evil-org\/evil-repo/);
     });
   }));

@@ -6,6 +6,7 @@ import (
 	"archive/zip"
 	"context"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -13,6 +14,8 @@ import (
 
 	"github.com/github/gh-aw/pkg/fileutil"
 	"github.com/github/gh-aw/pkg/testutil"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestDownloadWorkflowLogs(t *testing.T) {
@@ -21,7 +24,11 @@ func TestDownloadWorkflowLogs(t *testing.T) {
 	// Test the DownloadWorkflowLogs function
 	// This should either fail with auth error (if not authenticated)
 	// or succeed with no results (if authenticated but no workflows match)
-	err := DownloadWorkflowLogs(context.Background(), "", 1, "", "", "./test-logs", "", "", 0, 0, "", false, false, false, false, false, false, false, 0, "summary.json", "", false, false, "")
+	err := DownloadWorkflowLogs(context.Background(), LogsDownloadOptions{
+		Count:       1,
+		OutputDir:   "./test-logs",
+		SummaryFile: "summary.json",
+	})
 
 	// If GitHub CLI is authenticated, the function may succeed but find no results
 	// If not authenticated, it should return an auth error
@@ -130,9 +137,9 @@ func TestIsNonZipArtifactError(t *testing.T) {
 			expected: true,
 		},
 		{
-			name:     "error extracting zip archive",
+			name:     "generic extraction error without zip signature",
 			output:   "error downloading some-artifact: error extracting zip archive: unexpected EOF",
-			expected: true,
+			expected: false,
 		},
 		{
 			name:     "both patterns present",
@@ -161,6 +168,39 @@ func TestIsNonZipArtifactError(t *testing.T) {
 			result := isNonZipArtifactError([]byte(tt.output))
 			if result != tt.expected {
 				t.Errorf("isNonZipArtifactError(%q) = %v, want %v", tt.output, result, tt.expected)
+			}
+		})
+	}
+}
+
+func TestIsCaseCollisionArtifactError(t *testing.T) {
+	tests := []struct {
+		name     string
+		output   string
+		expected bool
+	}{
+		{
+			name:     "case-collision file exists error",
+			output:   "error downloading repo-memory-default: error extracting zip archive: error extracting \"memory.md\": open /tmp/artifacts/repo-memory-default/memory.md: file exists",
+			expected: true,
+		},
+		{
+			name:     "generic extraction error without file exists",
+			output:   "error downloading some-artifact: error extracting zip archive: unexpected EOF",
+			expected: false,
+		},
+		{
+			name:     "file exists without extraction context",
+			output:   "open /tmp/out/file.txt: file exists",
+			expected: false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			result := isCaseCollisionArtifactError([]byte(tt.output))
+			if result != tt.expected {
+				t.Errorf("isCaseCollisionArtifactError(%q) = %v, want %v", tt.output, result, tt.expected)
 			}
 		})
 	}
@@ -222,9 +262,8 @@ func TestIsDockerBuildArtifact(t *testing.T) {
 func TestCriticalArtifactNames(t *testing.T) {
 	// Verify the list of critical artifacts includes the expected names
 	expected := map[string]bool{
-		"activation":          true,
-		"agent":               true,
-		"firewall-audit-logs": true,
+		"activation": true,
+		"agent":      true,
 	}
 
 	if len(criticalArtifactNames) != len(expected) {
@@ -259,7 +298,7 @@ func TestRetryCriticalArtifactsSkipsExisting(t *testing.T) {
 	}
 
 	// Should complete without panic or error — all dirs exist so no gh CLI calls are made
-	retryCriticalArtifacts(12345, tmpDir, false, "owner", "repo", "")
+	retryCriticalArtifacts(context.Background(), 12345, tmpDir, false, "owner", "repo", "", nil)
 
 	// Verify the directories are still intact
 	for _, name := range criticalArtifactNames {
@@ -268,6 +307,97 @@ func TestRetryCriticalArtifactsSkipsExisting(t *testing.T) {
 			t.Errorf("expected directory %s to still exist after retry", name)
 		}
 	}
+}
+
+func TestDownloadArtifactsByName_LogsArtifactNamesInCI(t *testing.T) {
+	fakeBinDir := testutil.TempDir(t, "fake-gh-*")
+	fakeGH := filepath.Join(fakeBinDir, "gh")
+	argsLogPath := filepath.Join(fakeBinDir, "gh-args.log")
+	fakeGHScript := "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"" + argsLogPath + "\"\nexit 0\n"
+	require.NoError(t, os.WriteFile(fakeGH, []byte(fakeGHScript), 0o755))
+
+	originalPath := os.Getenv("PATH")
+	t.Setenv("PATH", fakeBinDir+string(os.PathListSeparator)+originalPath)
+	t.Setenv("GITHUB_ACTIONS", "true")
+
+	reader, writer, err := os.Pipe()
+	require.NoError(t, err)
+	originalStderr := os.Stderr
+	os.Stderr = writer
+	t.Cleanup(func() {
+		os.Stderr = originalStderr
+	})
+
+	err = downloadArtifactsByName(context.Background(), 12345, t.TempDir(), []string{"usage"}, false, "", "", "")
+	require.NoError(t, err)
+
+	require.NoError(t, writer.Close())
+	output, err := io.ReadAll(reader)
+	require.NoError(t, err)
+	assert.Contains(t, string(output), "Downloading artifact: usage")
+
+	argsLog, err := os.ReadFile(argsLogPath)
+	require.NoError(t, err)
+	assert.Contains(t, string(argsLog), "run download 12345 --name usage")
+}
+
+func TestDownloadRunArtifacts_CachedUsageFallbackToActivation(t *testing.T) {
+	tmpDir := testutil.TempDir(t, "usage-fallback-*")
+
+	usageDir := filepath.Join(tmpDir, "usage")
+	require.NoError(t, os.MkdirAll(usageDir, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(usageDir, "usage.jsonl"), []byte("{}\n"), 0o644))
+
+	fakeBinDir := testutil.TempDir(t, "fake-gh-*")
+	fakeGH := filepath.Join(fakeBinDir, "gh")
+	argsLogPath := filepath.Join(fakeBinDir, "gh-args.log")
+	fakeGHScript := "#!/bin/sh\n" +
+		"printf '%s\\n' \"$*\" >> \"" + argsLogPath + "\"\n" +
+		"if [ \"$1\" = \"api\" ]; then\n" +
+		"  printf '%s\\n' \"abc123-activation\"\n" +
+		"  exit 0\n" +
+		"fi\n" +
+		"if [ \"$1\" = \"run\" ] && [ \"$2\" = \"download\" ]; then\n" +
+		"  name=\"\"\n" +
+		"  dir=\"\"\n" +
+		"  while [ $# -gt 0 ]; do\n" +
+		"    if [ \"$1\" = \"--name\" ]; then\n" +
+		"      name=\"$2\"\n" +
+		"      shift 2\n" +
+		"      continue\n" +
+		"    fi\n" +
+		"    if [ \"$1\" = \"--dir\" ]; then\n" +
+		"      dir=\"$2\"\n" +
+		"      shift 2\n" +
+		"      continue\n" +
+		"    fi\n" +
+		"    shift\n" +
+		"  done\n" +
+		"  mkdir -p \"$dir/$name\"\n" +
+		"  printf '%s' '{\"engine_id\":\"claude\"}' > \"$dir/$name/aw_info.json\"\n" +
+		"  : > \"$dir/.fallback-download-$name\"\n" +
+		"  exit 0\n" +
+		"fi\n" +
+		"exit 1\n"
+	require.NoError(t, os.WriteFile(fakeGH, []byte(fakeGHScript), 0o755))
+
+	originalPath := os.Getenv("PATH")
+	t.Setenv("PATH", fakeBinDir+string(os.PathListSeparator)+originalPath)
+
+	err := downloadRunArtifacts(context.Background(), 12345, tmpDir, false, "github", "gh-aw", "", []string{"usage"})
+	require.NoError(t, err)
+
+	assert.FileExists(t, filepath.Join(tmpDir, "aw_info.json"))
+	assert.FileExists(t, filepath.Join(tmpDir, ".fallback-download-abc123-activation"))
+	assert.NoDirExists(t, filepath.Join(tmpDir, "abc123-activation"))
+	awInfo, err := os.ReadFile(filepath.Join(tmpDir, "aw_info.json"))
+	require.NoError(t, err)
+	assert.JSONEq(t, `{"engine_id":"claude"}`, string(awInfo))
+
+	argsLog, err := os.ReadFile(argsLogPath)
+	require.NoError(t, err)
+	assert.Contains(t, string(argsLog), "api --paginate repos/github/gh-aw/actions/runs/12345/artifacts")
+	assert.Contains(t, string(argsLog), "run download 12345 --name abc123-activation")
 }
 
 func TestListWorkflowRunsWithPagination(t *testing.T) {
@@ -361,7 +491,12 @@ func TestDownloadWorkflowLogsWithEngineFilter(t *testing.T) {
 			if !tt.expectError {
 				// For valid engines, test that the function can be called without panic
 				// It may still fail with auth errors, which is expected
-				err := DownloadWorkflowLogs(context.Background(), "", 1, "", "", "./test-logs", tt.engine, "", 0, 0, "", false, false, false, false, false, false, false, 0, "summary.json", "", false, false, "")
+				err := DownloadWorkflowLogs(context.Background(), LogsDownloadOptions{
+					Count:       1,
+					OutputDir:   "./test-logs",
+					Engine:      tt.engine,
+					SummaryFile: "summary.json",
+				})
 
 				// Clean up any created directories
 				os.RemoveAll("./test-logs")
@@ -457,6 +592,18 @@ func TestUnzipFile(t *testing.T) {
 
 	if string(content) != "Job 1 logs" {
 		t.Errorf("Extracted subdirectory content mismatch: got %q, want %q", string(content), "Job 1 logs")
+	}
+
+	// Verify that extracted subdirectories have world-readable permissions (0755, not 0750)
+	// so that non-root users (e.g., runner uid=1001) can browse the logs
+	subdirPath := filepath.Join(destDir, "logs")
+	info, err := os.Stat(subdirPath)
+	if err != nil {
+		t.Fatalf("Failed to stat extracted subdirectory: %v", err)
+	}
+	perm := info.Mode().Perm()
+	if perm&0o005 == 0 {
+		t.Errorf("Extracted subdirectory has restrictive permissions %04o (world-read/execute bits not set); expected 0755", perm)
 	}
 }
 

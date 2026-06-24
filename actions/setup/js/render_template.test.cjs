@@ -7,10 +7,8 @@ const __filename = fileURLToPath(import.meta.url),
   core = { info: vi.fn(), warning: vi.fn(), setFailed: vi.fn(), summary: { addHeading: vi.fn().mockReturnThis(), addRaw: vi.fn().mockReturnThis(), write: vi.fn() } };
 global.core = core;
 const { isTruthy } = require("./is_truthy.cjs"),
-  renderTemplateScript = fs.readFileSync(path.join(__dirname, "render_template.cjs"), "utf8"),
-  renderMarkdownTemplateMatch = renderTemplateScript.match(/function renderMarkdownTemplate\(markdown\)\s*{[\s\S]*?return result;[\s\S]*?}/);
-if (!renderMarkdownTemplateMatch) throw new Error("Could not extract renderMarkdownTemplate function from render_template.cjs");
-const renderMarkdownTemplate = eval(`(${renderMarkdownTemplateMatch[0]})`);
+  { selectBranch } = require("./template_branch.cjs"),
+  { renderMarkdownTemplate } = require("./render_template.cjs");
 describe("renderMarkdownTemplate", () => {
   (it("should keep content in truthy blocks", () => {
     const output = renderMarkdownTemplate("{{#if true}}\nHello\n{{/if}}");
@@ -86,4 +84,105 @@ describe("renderMarkdownTemplate", () => {
       const output = renderMarkdownTemplate("  {{#if true}}\n  Content\n  {{/if}}\nNext line");
       expect(output).toBe("  Content\nNext line");
     }));
+  describe("fenced code blocks", () => {
+    it("should preserve {{#if false}} markers inside a fenced code block (regression)", () => {
+      const input = "```js\n{{#if false}}\nHidden\n{{/if}}\n```";
+      const output = renderMarkdownTemplate(input);
+      expect(output).toBe(input);
+    });
+    it("should preserve {{#if true}} markers inside a fenced code block", () => {
+      const input = "```js\n{{#if true}}\nVisible\n{{/if}}\n```";
+      const output = renderMarkdownTemplate(input);
+      expect(output).toBe(input);
+    });
+    it("should process conditionals outside fenced blocks while preserving inside", () => {
+      const input = "{{#if false}}\nRemove this\n{{/if}}\n```js\n{{#if false}}\nKeep this\n{{/if}}\n```";
+      const output = renderMarkdownTemplate(input);
+      expect(output).toBe("```js\n{{#if false}}\nKeep this\n{{/if}}\n```");
+    });
+    it("should preserve fence count (no fence markers lost or gained)", () => {
+      const input = "```js\n{{#if false}}\nHidden\n{{/if}}\n```";
+      const output = renderMarkdownTemplate(input);
+      expect((output.match(/`{3,}/g) || []).length).toBe((input.match(/`{3,}/g) || []).length);
+    });
+    it("should not warn about fence count when a fenced code block inside a false conditional is removed", () => {
+      core.warning.mockClear();
+      const input = "{{#if false}}\n```js\ncode\n```\n{{/if}}\nOther content";
+      renderMarkdownTemplate(input);
+      expect(core.warning).not.toHaveBeenCalledWith(expect.stringContaining("Fence count mismatch"));
+    });
+    it("should not warn about fence count when multiple fenced blocks inside a false conditional are removed", () => {
+      core.warning.mockClear();
+      const input = "{{#if false}}\n```js\ncode1\n```\n\n```py\ncode2\n```\n{{/if}}\nOther content";
+      renderMarkdownTemplate(input);
+      expect(core.warning).not.toHaveBeenCalledWith(expect.stringContaining("Fence count mismatch"));
+    });
+    it("should not warn when kept block contains fenced code but removed block also contained fenced code", () => {
+      core.warning.mockClear();
+      const input = "{{#if false}}\n```js\nremoved\n```\n{{/if}}\n```py\nkept\n```";
+      renderMarkdownTemplate(input);
+      expect(core.warning).not.toHaveBeenCalledWith(expect.stringContaining("Fence count mismatch"));
+    });
+    it("should preserve multiple fenced code blocks unchanged", () => {
+      const input = "```js\ncode 1\n```\n\n```py\ncode 2\n```";
+      const output = renderMarkdownTemplate(input);
+      expect(output).toBe(input);
+    });
+    it("should handle fenced blocks with language tag and conditional outside", () => {
+      const input = "{{#if true}}\nKeep\n{{/if}}\n```python\nprint('hello')\n```";
+      const output = renderMarkdownTemplate(input);
+      expect(output).toBe("Keep\n```python\nprint('hello')\n```");
+    });
+  });
+  describe("elseif support", () => {
+    it("should keep elseif branch when if is false and elseif is true", () => {
+      const output = renderMarkdownTemplate("{{#if false}}\nBranch A\n{{#elseif true}}\nBranch B\n{{/if}}");
+      expect(output).toContain("Branch B");
+      expect(output).not.toContain("Branch A");
+    });
+    it("should keep if branch and skip elseif when if is true", () => {
+      const output = renderMarkdownTemplate("{{#if true}}\nFirst\n{{#elseif true}}\nSecond\n{{/if}}");
+      expect(output).toContain("First");
+      expect(output).not.toContain("Second");
+    });
+    it("should fall through to else when no if/elseif matches", () => {
+      const output = renderMarkdownTemplate("{{#if false}}\nA\n{{#elseif false}}\nB\n{{#else}}\nFallback\n{{/if}}");
+      expect(output).toContain("Fallback");
+      expect(output).not.toContain("Branch A");
+      expect(output).not.toContain("Branch B");
+    });
+    it("should support else-if hyphen variant", () => {
+      const output = renderMarkdownTemplate("{{#if false}}\nA\n{{#else-if true}}\nB\n{{/if}}");
+      expect(output).toContain("B");
+      expect(output).not.toContain("A");
+    });
+    it("should support else_if underscore variant", () => {
+      const output = renderMarkdownTemplate("{{#if false}}\nA\n{{#else_if true}}\nB\n{{/if}}");
+      expect(output).toContain("B");
+      expect(output).not.toContain("A");
+    });
+    it("should support elseif without hash prefix", () => {
+      const output = renderMarkdownTemplate("{{#if false}}\nA\n{{elseif true}}\nB\n{{/if}}");
+      expect(output).toContain("B");
+      expect(output).not.toContain("A");
+    });
+    it("should remove entire block when no branch matches", () => {
+      const output = renderMarkdownTemplate("{{#if false}}\nA\n{{#elseif false}}\nB\n{{/if}}");
+      expect(output).toBe("");
+    });
+    it("should select first matching branch among multiple elseif", () => {
+      const output = renderMarkdownTemplate("{{#if false}}\nA\n{{#elseif false}}\nB\n{{#elseif true}}\nC\n{{#elseif true}}\nD\n{{/if}}");
+      expect(output).toContain("C");
+      expect(output).not.toContain("A");
+      expect(output).not.toContain("B");
+      expect(output).not.toContain("D");
+    });
+    it("should support equality condition in elseif", () => {
+      // 'something' != "concise" and 'something' != "verbose" so else branch is selected
+      const output = renderMarkdownTemplate('{{#if something == "concise"}}\nConcise\n{{#elseif something == "verbose"}}\nVerbose\n{{#else}}\nDefault\n{{/if}}');
+      expect(output).toContain("Default");
+      expect(output).not.toContain("Concise");
+      expect(output).not.toContain("Verbose");
+    });
+  });
 });

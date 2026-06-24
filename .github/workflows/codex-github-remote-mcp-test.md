@@ -1,17 +1,26 @@
 ---
+private: true
+emoji: "🧪"
 description: Test Codex engine with GitHub remote MCP server
 on:
   workflow_dispatch:
+max-daily-ai-credits: 10000
 permissions:
   contents: read
   issues: read
 engine: codex
+imports:
+  - shared/otlp.md
 tools:
+  cli-proxy: true
   github:
     mode: remote
     toolsets: [repos, issues]
 timeout-minutes: 5
 strict: true
+
+features:
+  gh-aw-detection: true
 ---
 
 # Codex GitHub Remote MCP Test

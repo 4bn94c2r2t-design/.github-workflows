@@ -1,10 +1,6 @@
 package workflow
 
 import (
-	"encoding/json"
-	"fmt"
-	"strconv"
-
 	"github.com/github/gh-aw/pkg/logger"
 )
 
@@ -12,10 +8,12 @@ var frontmatterTypesLog = logger.New("workflow:frontmatter_types")
 
 // RuntimeConfig represents the configuration for a single runtime
 type RuntimeConfig struct {
-	Version       string `json:"version,omitempty"`        // Version of the runtime (e.g., "20" for Node, "3.11" for Python)
-	If            string `json:"if,omitempty"`             // Optional GitHub Actions if condition (e.g., "hashFiles('go.mod') != ''")
-	ActionRepo    string `json:"action-repo,omitempty"`    // Override the GitHub Actions repository (e.g., "actions/setup-node")
-	ActionVersion string `json:"action-version,omitempty"` // Override the action version (e.g., "v4")
+	Version           string `json:"version,omitempty"`             // Version of the runtime (e.g., "20" for Node, "3.11" for Python)
+	If                string `json:"if,omitempty"`                  // Optional GitHub Actions if condition (e.g., "hashFiles('go.mod') != ''")
+	ActionRepo        string `json:"action-repo,omitempty"`         // Override the GitHub Actions repository (e.g., "actions/setup-node")
+	ActionVersion     string `json:"action-version,omitempty"`      // Override the action version (e.g., "v4")
+	Cooldown          *bool  `json:"cooldown,omitempty"`            // If false, disable the default dependency cooldown for installs associated with this runtime
+	RunInstallScripts *bool  `json:"run-install-scripts,omitempty"` // If true, allow pre/post install scripts for this runtime (supply chain risk; emits warning or error in strict mode)
 }
 
 // RuntimesConfig represents the configuration for all runtime environments
@@ -29,6 +27,7 @@ type RuntimesConfig struct {
 	Deno    *RuntimeConfig `json:"deno,omitempty"`    // Deno runtime
 	Dotnet  *RuntimeConfig `json:"dotnet,omitempty"`  // .NET runtime
 	Elixir  *RuntimeConfig `json:"elixir,omitempty"`  // Elixir runtime
+	GhAw    *RuntimeConfig `json:"gh-aw,omitempty"`   // gh-aw CLI runtime
 	Haskell *RuntimeConfig `json:"haskell,omitempty"` // Haskell runtime
 	Java    *RuntimeConfig `json:"java,omitempty"`    // Java runtime
 	Ruby    *RuntimeConfig `json:"ruby,omitempty"`    // Ruby runtime
@@ -38,19 +37,20 @@ type RuntimesConfig struct {
 // These scopes can be declared in the workflow's top-level permissions block and are enforced
 // natively by GitHub Actions.
 type GitHubActionsPermissionsConfig struct {
-	Actions            string `json:"actions,omitempty"`
-	Checks             string `json:"checks,omitempty"`
-	Contents           string `json:"contents,omitempty"`
-	Deployments        string `json:"deployments,omitempty"`
-	IDToken            string `json:"id-token,omitempty"`
-	Issues             string `json:"issues,omitempty"`
-	Discussions        string `json:"discussions,omitempty"`
-	Packages           string `json:"packages,omitempty"`
-	Pages              string `json:"pages,omitempty"`
-	PullRequests       string `json:"pull-requests,omitempty"`
-	RepositoryProjects string `json:"repository-projects,omitempty"`
-	SecurityEvents     string `json:"security-events,omitempty"`
-	Statuses           string `json:"statuses,omitempty"`
+	Actions             string `json:"actions,omitempty"`
+	Checks              string `json:"checks,omitempty"`
+	Contents            string `json:"contents,omitempty"`
+	Deployments         string `json:"deployments,omitempty"`
+	IDToken             string `json:"id-token,omitempty"`
+	Issues              string `json:"issues,omitempty"`
+	Discussions         string `json:"discussions,omitempty"`
+	Packages            string `json:"packages,omitempty"`
+	Pages               string `json:"pages,omitempty"`
+	PullRequests        string `json:"pull-requests,omitempty"`
+	RepositoryProjects  string `json:"repository-projects,omitempty"`
+	SecurityEvents      string `json:"security-events,omitempty"`
+	Statuses            string `json:"statuses,omitempty"`
+	VulnerabilityAlerts string `json:"vulnerability-alerts,omitempty"`
 }
 
 // GitHubAppPermissionsConfig holds permission scopes that are exclusive to GitHub App
@@ -81,7 +81,6 @@ type GitHubAppPermissionsConfig struct {
 	Administration             string `json:"administration,omitempty"`
 	Environments               string `json:"environments,omitempty"`
 	GitSigning                 string `json:"git-signing,omitempty"`
-	VulnerabilityAlerts        string `json:"vulnerability-alerts,omitempty"`
 	Workflows                  string `json:"workflows,omitempty"`
 	RepositoryHooks            string `json:"repository-hooks,omitempty"`
 	SingleFile                 string `json:"single-file,omitempty"`
@@ -108,34 +107,181 @@ type PermissionsConfig struct {
 	GitHubAppPermissionsConfig
 }
 
+// GuardrailMetric defines a metric threshold that must not degrade during an experiment.
+// If the threshold is violated the experiment should be aborted regardless of primary metric outcome.
+type GuardrailMetric struct {
+	// Name is the metric to guard (e.g. "success_rate", "empty_output_rate").
+	Name string `json:"name"`
+
+	// Direction declares whether lower or higher values are preferred ("min" or "max").
+	Direction string `json:"direction,omitempty"`
+
+	// Threshold is a comparison expression (e.g. ">=0.95", "==0").
+	Threshold string `json:"threshold"`
+}
+
+// ExperimentNotify specifies where to post significance alerts when an experiment reaches
+// statistical significance.
+type ExperimentNotify struct {
+	// Discussion is a GitHub discussion number to post a significance comment to.
+	Discussion int `json:"discussion,omitempty"`
+
+	// Issue is a GitHub issue number to post a significance comment to.
+	Issue int `json:"issue,omitempty"`
+}
+
+// ExperimentConfig represents the rich metadata for a single A/B experiment.
+// The bare-array form (e.g. prompt_style: [concise, verbose]) is normalized to this
+// struct with only the Variants field populated.
+type ExperimentConfig struct {
+	// Variants is the ordered list of variant strings for this experiment (required, ≥ 2).
+	Variants []string `json:"variants"`
+
+	// Description is a human-readable explanation of what the experiment tests.
+	Description string `json:"description,omitempty"`
+
+	// Hypothesis states the null and alternative hypotheses for the experiment.
+	// e.g. "H0: no change in effective_tokens. H1: concise reduces tokens by >=15%"
+	Hypothesis string `json:"hypothesis,omitempty"`
+
+	// Metric names the primary metric that should be observed (e.g. "effective_tokens").
+	Metric string `json:"metric,omitempty"`
+
+	// SecondaryMetrics lists additional metrics to track alongside the primary metric.
+	SecondaryMetrics []string `json:"secondary_metrics,omitempty"`
+
+	// GuardrailMetrics defines thresholds that must not degrade during the experiment.
+	// If any guardrail is violated the experiment should be aborted.
+	GuardrailMetrics []GuardrailMetric `json:"guardrail_metrics,omitempty"`
+
+	// MinSamples is the minimum number of runs required per variant before
+	// statistical analysis is considered reliable.
+	MinSamples int `json:"min_samples,omitempty"`
+
+	// Weight holds an optional per-variant probability weight.  When provided its length
+	// must equal the length of Variants.  Values are relative (they need not sum to 100).
+	Weight []int `json:"weight,omitempty"`
+
+	// Issue is an optional GitHub issue number that tracks this experiment.
+	Issue int `json:"issue,omitempty"`
+
+	// StartDate is an optional ISO-8601 date (YYYY-MM-DD) before which the experiment
+	// is not active.  When today is before this date the control variant (first variant)
+	// is used.
+	StartDate string `json:"start_date,omitempty"`
+
+	// EndDate is an optional ISO-8601 date (YYYY-MM-DD) after which the experiment is
+	// no longer active.  When today is after this date the control variant is used.
+	EndDate string `json:"end_date,omitempty"`
+
+	// AnalysisType declares the statistical test used by automated reporting tooling.
+	// Valid values: t_test, mann_whitney, proportion_test, bayesian_ab.
+	AnalysisType string `json:"analysis_type,omitempty"`
+
+	// Tags are free-form labels for filtering experiments in dashboards.
+	Tags []string `json:"tags,omitempty"`
+
+	// Notify specifies where to post significance alerts when the experiment concludes.
+	Notify *ExperimentNotify `json:"notify,omitempty"`
+}
+
 // RateLimitConfig represents rate limiting configuration for workflow triggers
 // Limits how many times a user can trigger a workflow within a time window
 type RateLimitConfig struct {
-	Max          int      `json:"max,omitempty"`           // Maximum number of runs allowed per time window (default: 5)
-	Window       int      `json:"window,omitempty"`        // Time window in minutes (default: 60)
-	Events       []string `json:"events,omitempty"`        // Event types to apply rate limiting to (e.g., ["workflow_dispatch", "issue_comment"])
-	IgnoredRoles []string `json:"ignored-roles,omitempty"` // Roles that are exempt from rate limiting (e.g., ["admin", "maintainer"])
+	Max          int      `json:"max-runs-per-window,omitempty"` // Maximum runs allowed per user per time window (default: 5)
+	Window       int      `json:"window,omitempty"`              // Time window in minutes (default: 60)
+	Events       []string `json:"events,omitempty"`              // Event types to apply rate limiting to (e.g., ["workflow_dispatch", "issue_comment"])
+	IgnoredRoles []string `json:"ignored-roles,omitempty"`       // Roles that are exempt from rate limiting (e.g., ["admin", "maintainer"])
+}
+
+// OTLPEndpointConfig holds configuration for a single OTLP endpoint entry
+// used when the `endpoint` field is an object or an element of an array.
+type OTLPEndpointConfig struct {
+	// URL is the OTLP collector endpoint URL (e.g. "https://traces.example.com:4317").
+	// Supports GitHub Actions expressions such as ${{ secrets.OTLP_ENDPOINT }}.
+	// When a static URL is provided, its hostname is automatically added to the
+	// network firewall allowlist.
+	URL string `json:"url,omitempty"`
+
+	// Headers holds HTTP headers to include with every OTLP export request for this endpoint.
+	// Same format as OTLPConfig.Headers: preferred map form or deprecated comma-separated string.
+	Headers any `json:"headers,omitempty"`
+}
+
+// OTLPGitHubAppConfig holds optional runtime GitHub app auth configuration for OTLP export.
+// GitHub Actions OIDC token minting is implied when this block is present.
+type OTLPGitHubAppConfig struct {
+	// Audience is an optional OIDC audience passed to core.getIDToken(audience).
+	Audience string `json:"audience,omitempty"`
 }
 
 // OTLPConfig holds configuration for OTLP (OpenTelemetry Protocol) trace export.
 type OTLPConfig struct {
-	// Endpoint is the OTLP collector endpoint URL (e.g. "https://traces.example.com:4317").
+	// Endpoint accepts one of three forms:
+	//   - string:        backward-compat URL  (e.g. "https://traces.example.com:4317")
+	//   - object:        single endpoint with URL and optional headers
+	//                    (e.g. {url: "https://...", headers: {Authorization: "Bearer ${{ secrets.TOKEN }}"}})
+	//   - array:         multiple endpoints for concurrent fan-out
+	//                    (e.g. [{url: "https://primary:4317", headers: {...}}, {url: "https://backup:4317"}])
 	// Supports GitHub Actions expressions such as ${{ secrets.OTLP_ENDPOINT }}.
 	// When a static URL is provided, its hostname is automatically added to the
 	// network firewall allowlist.
-	Endpoint string `json:"endpoint,omitempty"`
+	Endpoint any `json:"endpoint,omitempty"`
 
-	// Headers is a comma-separated list of key=value HTTP headers to include with
-	// every OTLP export request (e.g. "Authorization=Bearer <token>").
-	// Supports GitHub Actions expressions such as ${{ secrets.OTLP_HEADERS }}.
-	// Injected as the standard OTEL_EXPORTER_OTLP_HEADERS environment variable.
-	Headers string `json:"headers,omitempty"`
+	// Headers holds HTTP headers for the backward-compat string endpoint form.
+	// Only used when Endpoint is a plain string; object/array endpoint entries
+	// carry their own per-endpoint headers.
+	// Supported forms:
+	//   - a map of header name to value (e.g. {"Authorization": "Bearer ${{ secrets.TOKEN }}"})
+	//   - a comma-separated list of key=value pairs (e.g. "Authorization=Bearer <token>")
+	// Both forms are injected as the standard OTEL_EXPORTER_OTLP_HEADERS environment variable.
+	Headers any `json:"headers,omitempty"`
+
+	// IfMissing controls runtime behavior when OTLP endpoint/header values are
+	// missing (for example because a referenced secret is unset). Supported values:
+	//   - "error" (default): fail workflow startup
+	//   - "warn": log a warning and skip MCP gateway OTLP config
+	//   - "ignore": skip MCP gateway OTLP config without warning
+	// This setting affects MCP gateway setup only. Other OTLP-aware steps still
+	// receive workflow-level OTEL_* environment variables.
+	IfMissing string `json:"if-missing,omitempty"`
+
+	// Attributes defines additional custom key-value string attributes to attach
+	// to every OTLP span emitted by this workflow (setup, agent, and conclusion).
+	// Values support template variables using {{ variable }} syntax, where the
+	// variable name is any OTLP attribute key already computed for the span
+	// (e.g. {{ gh-aw.episode.id }}, {{ github.actor }}).
+	//
+	// Example – emit Langfuse session/user attributes alongside the standard ones:
+	//   attributes:
+	//     langfuse.session.id: "{{ gh-aw.episode.id }}"
+	//     session.id:          "{{ gh-aw.episode.id }}"
+	//     langfuse.user.id:    "{{ github.actor }}"
+	//     user.id:             "{{ github.actor }}"
+	Attributes map[string]string `json:"attributes,omitempty"`
+
+	// ResourceAttributes defines additional OTEL_RESOURCE_ATTRIBUTES entries to
+	// append to the standard gh-aw/GitHub resource attributes.
+	//
+	// Values may be static strings or GitHub Actions expressions such as
+	// ${{ github.repository }}. Do not use secrets.* or vars.* expressions here:
+	// resource attributes are exported to external tracing backends and are not
+	// treated as secret values.
+	ResourceAttributes map[string]string `json:"resource-attributes,omitempty"`
+
+	// GitHubApp configures runtime OTLP authentication via the `github-app` key.
+	// Supported values:
+	//   github-app:
+	//     audience: "api://AzureADTokenExchange" # optional
+	//
+	// When configured, gh-aw mints an OIDC token before actions/setup and passes
+	// it to setup so OTLP requests can include an Authorization bearer token.
+	GitHubApp *OTLPGitHubAppConfig `json:"github-app,omitempty"`
 }
 
 // ObservabilityConfig represents workflow observability options.
 type ObservabilityConfig struct {
-	JobSummary string      `json:"job-summary,omitempty"`
-	OTLP       *OTLPConfig `json:"otlp,omitempty"`
+	OTLP *OTLPConfig `json:"otlp,omitempty"`
 }
 
 // FrontmatterConfig represents the structured configuration from workflow frontmatter
@@ -144,18 +290,24 @@ type FrontmatterConfig struct {
 	// Core workflow fields
 	Name        string `json:"name,omitempty"`
 	Description string `json:"description,omitempty"`
+	Emoji       string `json:"emoji,omitempty"` // Optional emoji to represent the workflow visually
 	// Engine accepts both a plain string engine name (e.g. "copilot") and an object-style
 	// configuration (e.g. {id: copilot, max-continuations: 2}).  Using any prevents
 	// JSON unmarshal failures when the engine is an object, which would otherwise cause
 	// ParseFrontmatterConfig to return nil and break features that depend on it (e.g. OTLP).
-	Engine         any               `json:"engine,omitempty"`
-	Source         string            `json:"source,omitempty"`
-	TrackerID      string            `json:"tracker-id,omitempty"`
-	Version        string            `json:"version,omitempty"`
-	TimeoutMinutes *TemplatableInt32 `json:"timeout-minutes,omitempty"`
-	Strict         *bool             `json:"strict,omitempty"`  // Pointer to distinguish unset from false
-	Private        *bool             `json:"private,omitempty"` // If true, workflow cannot be added to other repositories
-	Labels         []string          `json:"labels,omitempty"`
+	Engine             any               `json:"engine,omitempty"`
+	Source             string            `json:"source,omitempty"`
+	Redirect           string            `json:"redirect,omitempty"`
+	TrackerID          string            `json:"tracker-id,omitempty"`
+	Version            string            `json:"version,omitempty"`
+	TimeoutMinutes     *TemplatableInt32 `json:"timeout-minutes,omitempty"`
+	MaxAICredits       *TemplatableInt32 `json:"max-ai-credits,omitempty"`
+	MaxTurnCacheMisses *int32            `json:"max-turn-cache-misses,omitempty"`
+	MaxDailyAICredits  *TemplatableInt32 `json:"max-daily-ai-credits,omitempty"`
+	MaxToolDenials     *TemplatableInt32 `json:"max-tool-denials,omitempty"`
+	Strict             *bool             `json:"strict,omitempty"`  // Pointer to distinguish unset from false
+	Private            *bool             `json:"private,omitempty"` // If true, workflow cannot be added to other repositories
+	Labels             []string          `json:"labels,omitempty"`
 
 	// Configuration sections - using strongly-typed structs
 	Tools            *ToolsConfig       `json:"tools,omitempty"`
@@ -169,6 +321,7 @@ type FrontmatterConfig struct {
 
 	// Event and trigger configuration
 	On          map[string]any `json:"on,omitempty"`          // Complex trigger config with many variants (too dynamic to type)
+	OnNeeds     []string       `json:"-"`                     // New typed field extracted from on.needs (not in JSON to avoid conflict)
 	Permissions map[string]any `json:"permissions,omitempty"` // Deprecated: use PermissionsTyped (can be string or map)
 	Concurrency map[string]any `json:"concurrency,omitempty"`
 	If          string         `json:"if,omitempty"`
@@ -183,15 +336,17 @@ type FrontmatterConfig struct {
 	Secrets  map[string]any    `json:"secrets,omitempty"`
 
 	// Workflow execution settings
-	RunsOn      string         `json:"runs-on,omitempty"`
-	RunsOnSlim  string         `json:"runs-on-slim,omitempty"` // Runner for all framework/generated jobs (activation, safe-outputs, unlock, etc.)
-	RunName     string         `json:"run-name,omitempty"`
-	Steps       []any          `json:"steps,omitempty"`       // Custom workflow steps
-	PostSteps   []any          `json:"post-steps,omitempty"`  // Post-workflow steps
-	Environment map[string]any `json:"environment,omitempty"` // GitHub environment
-	Container   map[string]any `json:"container,omitempty"`
-	Services    map[string]any `json:"services,omitempty"`
-	Cache       map[string]any `json:"cache,omitempty"`
+	RunsOn        any            `json:"runs-on,omitempty"`      // Supports string, array, or object GitHub Actions runner forms
+	RunsOnSlim    any            `json:"runs-on-slim,omitempty"` // Runner for all framework/generated jobs; supports the same forms as runs-on
+	RunName       string         `json:"run-name,omitempty"`
+	PreSteps      []any          `json:"pre-steps,omitempty"`       // Pre-workflow steps (run before checkout)
+	Steps         []any          `json:"steps,omitempty"`           // Custom workflow steps
+	PreAgentSteps []any          `json:"pre-agent-steps,omitempty"` // Steps run immediately before agent execution
+	PostSteps     []any          `json:"post-steps,omitempty"`      // Post-workflow steps
+	Environment   map[string]any `json:"environment,omitempty"`     // GitHub environment
+	Container     map[string]any `json:"container,omitempty"`
+	Services      map[string]any `json:"services,omitempty"`
+	Cache         map[string]any `json:"cache,omitempty"`
 
 	// Import and inclusion
 	Imports        any            `json:"imports,omitempty"`         // Can be string or array
@@ -205,8 +360,25 @@ type FrontmatterConfig struct {
 	SecretMasking *SecretMaskingConfig `json:"secret-masking,omitempty"`
 	Observability *ObservabilityConfig `json:"observability,omitempty"`
 
+	// A/B testing experiments: maps experiment name to either a bare variant array or an
+	// object-form ExperimentConfig.  Typed as map[string]any so JSON unmarshaling succeeds
+	// for both the legacy bare-array form and the new object form; use ExperimentConfigs for
+	// typed access.  See ExperimentConfig and extractExperimentConfigsFromFrontmatter.
+	Experiments map[string]any `json:"experiments,omitempty"`
+
+	// ExperimentConfigs holds the fully-typed experiment metadata, populated alongside
+	// Experiments during frontmatter parsing.  Keys match those of Experiments.
+	ExperimentConfigs map[string]*ExperimentConfig `json:"-"`
+
+	// ModelCosts holds model pricing data in the same structure as models.json.
+	// Declared in frontmatter as the `models` field (json:"models,omitempty") using a top-level
+	// `providers` key. At runtime the activation job merges this with the built-in models.json
+	// so that custom or adjusted cost values are reflected in effective-token accounting.
+	// Structure: {"providers": {"<provider>": {"models": {"<model>": {"cost": {...}}}}}}
+	ModelCosts map[string]any `json:"models,omitempty"`
+
 	// Rate limiting configuration
-	RateLimit *RateLimitConfig `json:"rate-limit,omitempty"`
+	RateLimit *RateLimitConfig `json:"user-rate-limit,omitempty"`
 
 	// Update check configuration.
 	// When set to false, the version update check step is skipped in the activation job.
@@ -220,724 +392,4 @@ type FrontmatterConfig struct {
 	Checkout         any               `json:"checkout,omitempty"` // Raw value (object, array, or false)
 	CheckoutConfigs  []*CheckoutConfig `json:"-"`                  // Parsed checkout configs (not in JSON)
 	CheckoutDisabled bool              `json:"-"`                  // true when checkout: false is set in frontmatter
-}
-
-// ParseFrontmatterConfig creates a FrontmatterConfig from a raw frontmatter map
-// This provides a single entry point for converting untyped frontmatter into
-// a structured configuration with better error handling.
-func ParseFrontmatterConfig(frontmatter map[string]any) (*FrontmatterConfig, error) {
-	frontmatterTypesLog.Printf("Parsing frontmatter config with %d fields", len(frontmatter))
-	var config FrontmatterConfig
-
-	// Use JSON marshaling for the entire frontmatter conversion.
-	// TemplatableInt32.UnmarshalJSON transparently handles both integer literals
-	// (e.g. timeout-minutes: 30) and GitHub Actions expressions
-	// (e.g. timeout-minutes: ${{ inputs.timeout }}) during unmarshaling.
-	jsonBytes, err := json.Marshal(frontmatter)
-	if err != nil {
-		frontmatterTypesLog.Printf("Failed to marshal frontmatter: %v", err)
-		return nil, fmt.Errorf("failed to marshal frontmatter to JSON: %w", err)
-	}
-
-	if err := json.Unmarshal(jsonBytes, &config); err != nil {
-		frontmatterTypesLog.Printf("Failed to unmarshal frontmatter: %v", err)
-		return nil, fmt.Errorf("failed to unmarshal frontmatter into config: %w", err)
-	}
-
-	// Parse typed Runtimes field if runtimes exist
-	if len(config.Runtimes) > 0 {
-		runtimesTyped, err := parseRuntimesConfig(config.Runtimes)
-		if err == nil {
-			config.RuntimesTyped = runtimesTyped
-			frontmatterTypesLog.Printf("Parsed typed runtimes config with %d runtimes", countRuntimes(runtimesTyped))
-		}
-	}
-
-	// Parse typed Permissions field if permissions exist
-	if len(config.Permissions) > 0 {
-		permissionsTyped, err := parsePermissionsConfig(config.Permissions)
-		if err == nil {
-			config.PermissionsTyped = permissionsTyped
-			frontmatterTypesLog.Print("Parsed typed permissions config")
-		}
-	}
-
-	// Parse checkout field - supports single object, array of objects, or false to disable
-	if config.Checkout != nil {
-		if checkoutValue, ok := config.Checkout.(bool); ok && !checkoutValue {
-			config.CheckoutDisabled = true
-			frontmatterTypesLog.Print("Checkout disabled via checkout: false")
-		} else {
-			checkoutConfigs, err := ParseCheckoutConfigs(config.Checkout)
-			if err == nil {
-				config.CheckoutConfigs = checkoutConfigs
-				frontmatterTypesLog.Printf("Parsed checkout config: %d entries", len(checkoutConfigs))
-			}
-		}
-	}
-
-	frontmatterTypesLog.Printf("Successfully parsed frontmatter config: name=%s, engine=%v", config.Name, config.Engine)
-	return &config, nil
-}
-
-// parseRuntimesConfig converts a map[string]any to RuntimesConfig
-func parseRuntimesConfig(runtimes map[string]any) (*RuntimesConfig, error) {
-	config := &RuntimesConfig{}
-
-	for runtimeID, configAny := range runtimes {
-		configMap, ok := configAny.(map[string]any)
-		if !ok {
-			continue
-		}
-
-		// Extract version (optional)
-		var version string
-		if versionAny, hasVersion := configMap["version"]; hasVersion {
-			// Convert version to string
-			switch v := versionAny.(type) {
-			case string:
-				version = v
-			case int:
-				version = strconv.Itoa(v)
-			case float64:
-				if v == float64(int(v)) {
-					version = strconv.Itoa(int(v))
-				} else {
-					version = fmt.Sprintf("%g", v)
-				}
-			default:
-				continue
-			}
-		}
-
-		// Extract if condition (optional)
-		var ifCondition string
-		if ifAny, hasIf := configMap["if"]; hasIf {
-			if ifStr, ok := ifAny.(string); ok {
-				ifCondition = ifStr
-			}
-		}
-
-		// Extract action-repo and action-version overrides (optional)
-		actionRepo, _ := configMap["action-repo"].(string)
-		actionVersion, _ := configMap["action-version"].(string)
-
-		// Create runtime config with all fields
-		runtimeConfig := &RuntimeConfig{
-			Version:       version,
-			If:            ifCondition,
-			ActionRepo:    actionRepo,
-			ActionVersion: actionVersion,
-		}
-
-		// Map to specific runtime field
-		switch runtimeID {
-		case "node":
-			config.Node = runtimeConfig
-		case "python":
-			config.Python = runtimeConfig
-		case "go":
-			config.Go = runtimeConfig
-		case "uv":
-			config.UV = runtimeConfig
-		case "bun":
-			config.Bun = runtimeConfig
-		case "deno":
-			config.Deno = runtimeConfig
-		case "dotnet":
-			config.Dotnet = runtimeConfig
-		case "elixir":
-			config.Elixir = runtimeConfig
-		case "haskell":
-			config.Haskell = runtimeConfig
-		case "java":
-			config.Java = runtimeConfig
-		case "ruby":
-			config.Ruby = runtimeConfig
-		}
-	}
-
-	return config, nil
-}
-
-// parsePermissionsConfig converts a map[string]any to PermissionsConfig
-func parsePermissionsConfig(permissions map[string]any) (*PermissionsConfig, error) {
-	config := &PermissionsConfig{}
-
-	// Check if it's a shorthand permission (single string value)
-	if len(permissions) == 1 {
-		for key, value := range permissions {
-			if strValue, ok := value.(string); ok {
-				shorthandPerms := []string{"read-all", "write-all", "read", "write", "none"}
-				for _, shorthand := range shorthandPerms {
-					if key == shorthand || strValue == shorthand {
-						config.Shorthand = shorthand
-						return config, nil
-					}
-				}
-			}
-		}
-	}
-
-	// Parse detailed permissions
-	for scope, level := range permissions {
-		if levelStr, ok := level.(string); ok {
-			switch scope {
-			// GitHub Actions permission scopes
-			case "actions":
-				config.Actions = levelStr
-			case "checks":
-				config.Checks = levelStr
-			case "contents":
-				config.Contents = levelStr
-			case "deployments":
-				config.Deployments = levelStr
-			case "id-token":
-				config.IDToken = levelStr
-			case "issues":
-				config.Issues = levelStr
-			case "discussions":
-				config.Discussions = levelStr
-			case "packages":
-				config.Packages = levelStr
-			case "pages":
-				config.Pages = levelStr
-			case "pull-requests":
-				config.PullRequests = levelStr
-			case "repository-projects":
-				config.RepositoryProjects = levelStr
-			case "security-events":
-				config.SecurityEvents = levelStr
-			case "statuses":
-				config.Statuses = levelStr
-			case "organization-projects":
-				config.OrganizationProjects = levelStr
-			// GitHub App-only permission scopes
-			case "administration":
-				config.Administration = levelStr
-			case "environments":
-				config.Environments = levelStr
-			case "git-signing":
-				config.GitSigning = levelStr
-			case "vulnerability-alerts":
-				config.VulnerabilityAlerts = levelStr
-			case "workflows":
-				config.Workflows = levelStr
-			case "repository-hooks":
-				config.RepositoryHooks = levelStr
-			case "single-file":
-				config.SingleFile = levelStr
-			case "codespaces":
-				config.Codespaces = levelStr
-			case "repository-custom-properties":
-				config.RepositoryCustomProperties = levelStr
-			case "members":
-				config.Members = levelStr
-			case "organization-administration":
-				config.OrganizationAdministration = levelStr
-			case "team-discussions":
-				config.TeamDiscussions = levelStr
-			case "organization-hooks":
-				config.OrganizationHooks = levelStr
-			case "organization-members":
-				config.OrganizationMembers = levelStr
-			case "organization-packages":
-				config.OrganizationPackages = levelStr
-			case "organization-self-hosted-runners":
-				config.OrganizationSelfHostedRunners = levelStr
-			case "organization-custom-org-roles":
-				config.OrganizationCustomOrgRoles = levelStr
-			case "organization-custom-properties":
-				config.OrganizationCustomProperties = levelStr
-			case "organization-custom-repository-roles":
-				config.OrganizationCustomRepositoryRoles = levelStr
-			case "organization-announcement-banners":
-				config.OrganizationAnnouncementBanners = levelStr
-			case "organization-events":
-				config.OrganizationEvents = levelStr
-			case "organization-plan":
-				config.OrganizationPlan = levelStr
-			case "organization-user-blocking":
-				config.OrganizationUserBlocking = levelStr
-			case "organization-personal-access-token-requests":
-				config.OrganizationPersonalAccessTokenReqs = levelStr
-			case "organization-personal-access-tokens":
-				config.OrganizationPersonalAccessTokens = levelStr
-			case "organization-copilot":
-				config.OrganizationCopilot = levelStr
-			case "organization-codespaces":
-				config.OrganizationCodespaces = levelStr
-			case "email-addresses":
-				config.EmailAddresses = levelStr
-			case "codespaces-lifecycle-admin":
-				config.CodespacesLifecycleAdmin = levelStr
-			case "codespaces-metadata":
-				config.CodespacesMetadata = levelStr
-			}
-		}
-	}
-
-	return config, nil
-}
-
-// countRuntimes counts the number of non-nil runtimes in RuntimesConfig
-func countRuntimes(config *RuntimesConfig) int {
-	if config == nil {
-		return 0
-	}
-	count := 0
-	if config.Node != nil {
-		count++
-	}
-	if config.Python != nil {
-		count++
-	}
-	if config.Go != nil {
-		count++
-	}
-	if config.UV != nil {
-		count++
-	}
-	if config.Bun != nil {
-		count++
-	}
-	if config.Deno != nil {
-		count++
-	}
-	return count
-}
-
-// ExtractMapField is a convenience wrapper for extracting map[string]any fields
-// from frontmatter. This maintains backward compatibility with existing extraction
-// patterns while preserving original types (avoiding JSON conversion which would
-// convert all numbers to float64).
-//
-// Returns an empty map if the key doesn't exist (for backward compatibility).
-func ExtractMapField(frontmatter map[string]any, key string) map[string]any {
-	// Check if key exists and value is not nil
-	value, exists := frontmatter[key]
-	if !exists || value == nil {
-		frontmatterTypesLog.Printf("Field '%s' not found in frontmatter, returning empty map", key)
-		return make(map[string]any)
-	}
-
-	// Direct type assertion to preserve original types (especially integers)
-	// This avoids JSON marshaling which would convert integers to float64
-	if valueMap, ok := value.(map[string]any); ok {
-		frontmatterTypesLog.Printf("Extracted map field '%s' with %d entries", key, len(valueMap))
-		return valueMap
-	}
-
-	// For backward compatibility, return empty map if not a map
-	frontmatterTypesLog.Printf("Field '%s' is not a map type, returning empty map", key)
-	return make(map[string]any)
-}
-
-// ToMap converts FrontmatterConfig back to map[string]any for backward compatibility
-// This allows gradual migration from map[string]any to strongly-typed config
-func (fc *FrontmatterConfig) ToMap() map[string]any {
-	result := make(map[string]any)
-
-	// Core fields
-	if fc.Name != "" {
-		result["name"] = fc.Name
-	}
-	if fc.Description != "" {
-		result["description"] = fc.Description
-	}
-	if fc.Engine != nil {
-		result["engine"] = fc.Engine
-	}
-	if fc.Source != "" {
-		result["source"] = fc.Source
-	}
-	if fc.TrackerID != "" {
-		result["tracker-id"] = fc.TrackerID
-	}
-	if fc.Version != "" {
-		result["version"] = fc.Version
-	}
-	if fc.TimeoutMinutes != nil {
-		result["timeout-minutes"] = fc.TimeoutMinutes.ToValue()
-	}
-	if fc.Strict != nil {
-		result["strict"] = *fc.Strict
-	}
-	if len(fc.Labels) > 0 {
-		result["labels"] = fc.Labels
-	}
-
-	// Configuration sections
-	if fc.Tools != nil {
-		result["tools"] = fc.Tools.ToMap()
-	}
-	if fc.MCPServers != nil {
-		result["mcp-servers"] = fc.MCPServers
-	}
-	// Prefer RuntimesTyped over Runtimes for conversion
-	if fc.RuntimesTyped != nil {
-		result["runtimes"] = runtimesConfigToMap(fc.RuntimesTyped)
-	} else if fc.Runtimes != nil {
-		result["runtimes"] = fc.Runtimes
-	}
-	if fc.Jobs != nil {
-		result["jobs"] = fc.Jobs
-	}
-	if fc.SafeOutputs != nil {
-		// Convert SafeOutputsConfig to map - would need a ToMap method
-		result["safe-outputs"] = fc.SafeOutputs
-	}
-	if fc.MCPScripts != nil {
-		// Convert MCPScriptsConfig to map - would need a ToMap method
-		result["mcp-scripts"] = fc.MCPScripts
-	}
-
-	// Event and trigger configuration
-	if fc.On != nil {
-		result["on"] = fc.On
-	}
-	// Prefer PermissionsTyped over Permissions for conversion
-	if fc.PermissionsTyped != nil {
-		result["permissions"] = permissionsConfigToMap(fc.PermissionsTyped)
-	} else if fc.Permissions != nil {
-		result["permissions"] = fc.Permissions
-	}
-	if fc.Concurrency != nil {
-		result["concurrency"] = fc.Concurrency
-	}
-	if fc.If != "" {
-		result["if"] = fc.If
-	}
-
-	// Network and sandbox
-	if fc.Network != nil {
-		// Convert NetworkPermissions to map format
-		// If allowed list is just ["defaults"], convert to string format "defaults"
-		if len(fc.Network.Allowed) == 1 && fc.Network.Allowed[0] == "defaults" && fc.Network.Firewall == nil && len(fc.Network.Blocked) == 0 {
-			result["network"] = "defaults"
-		} else {
-			networkMap := make(map[string]any)
-			if len(fc.Network.Allowed) > 0 {
-				networkMap["allowed"] = fc.Network.Allowed
-			}
-			if len(fc.Network.Blocked) > 0 {
-				networkMap["blocked"] = fc.Network.Blocked
-			}
-			if fc.Network.Firewall != nil {
-				networkMap["firewall"] = fc.Network.Firewall
-			}
-			if len(networkMap) > 0 {
-				result["network"] = networkMap
-			}
-		}
-	}
-	if fc.Sandbox != nil {
-		result["sandbox"] = fc.Sandbox
-	}
-
-	// Features and environment
-	if fc.Features != nil {
-		result["features"] = fc.Features
-	}
-	if fc.Env != nil {
-		result["env"] = fc.Env
-	}
-	if fc.Secrets != nil {
-		result["secrets"] = fc.Secrets
-	}
-
-	// Execution settings
-	if fc.RunsOn != "" {
-		result["runs-on"] = fc.RunsOn
-	}
-	if fc.RunsOnSlim != "" {
-		result["runs-on-slim"] = fc.RunsOnSlim
-	}
-	if fc.RunName != "" {
-		result["run-name"] = fc.RunName
-	}
-	if fc.Steps != nil {
-		result["steps"] = fc.Steps
-	}
-	if fc.PostSteps != nil {
-		result["post-steps"] = fc.PostSteps
-	}
-	if fc.Environment != nil {
-		result["environment"] = fc.Environment
-	}
-	if fc.Container != nil {
-		result["container"] = fc.Container
-	}
-	if fc.Services != nil {
-		result["services"] = fc.Services
-	}
-	if fc.Cache != nil {
-		result["cache"] = fc.Cache
-	}
-
-	// Import and inclusion
-	if fc.Imports != nil {
-		result["imports"] = fc.Imports
-	}
-	if fc.Include != nil {
-		result["include"] = fc.Include
-	}
-
-	// Metadata
-	if fc.Metadata != nil {
-		result["metadata"] = fc.Metadata
-	}
-	if fc.SecretMasking != nil {
-		result["secret-masking"] = fc.SecretMasking
-	}
-
-	return result
-}
-
-// runtimesConfigToMap converts RuntimesConfig back to map[string]any
-func runtimesConfigToMap(config *RuntimesConfig) map[string]any {
-	if config == nil {
-		return nil
-	}
-
-	result := make(map[string]any)
-
-	if config.Node != nil {
-		nodeMap := map[string]any{}
-		if config.Node.Version != "" {
-			nodeMap["version"] = config.Node.Version
-		}
-		if config.Node.If != "" {
-			nodeMap["if"] = config.Node.If
-		}
-		if len(nodeMap) > 0 {
-			result["node"] = nodeMap
-		}
-	}
-	if config.Python != nil {
-		pythonMap := map[string]any{}
-		if config.Python.Version != "" {
-			pythonMap["version"] = config.Python.Version
-		}
-		if config.Python.If != "" {
-			pythonMap["if"] = config.Python.If
-		}
-		if len(pythonMap) > 0 {
-			result["python"] = pythonMap
-		}
-	}
-	if config.Go != nil {
-		goMap := map[string]any{}
-		if config.Go.Version != "" {
-			goMap["version"] = config.Go.Version
-		}
-		if config.Go.If != "" {
-			goMap["if"] = config.Go.If
-		}
-		if len(goMap) > 0 {
-			result["go"] = goMap
-		}
-	}
-	if config.UV != nil {
-		uvMap := map[string]any{}
-		if config.UV.Version != "" {
-			uvMap["version"] = config.UV.Version
-		}
-		if config.UV.If != "" {
-			uvMap["if"] = config.UV.If
-		}
-		if len(uvMap) > 0 {
-			result["uv"] = uvMap
-		}
-	}
-	if config.Bun != nil {
-		bunMap := map[string]any{}
-		if config.Bun.Version != "" {
-			bunMap["version"] = config.Bun.Version
-		}
-		if config.Bun.If != "" {
-			bunMap["if"] = config.Bun.If
-		}
-		if len(bunMap) > 0 {
-			result["bun"] = bunMap
-		}
-	}
-	if config.Deno != nil {
-		denoMap := map[string]any{}
-		if config.Deno.Version != "" {
-			denoMap["version"] = config.Deno.Version
-		}
-		if config.Deno.If != "" {
-			denoMap["if"] = config.Deno.If
-		}
-		if len(denoMap) > 0 {
-			result["deno"] = denoMap
-		}
-	}
-
-	if len(result) == 0 {
-		return nil
-	}
-
-	return result
-}
-
-// permissionsConfigToMap converts PermissionsConfig back to map[string]any
-func permissionsConfigToMap(config *PermissionsConfig) map[string]any {
-	if config == nil {
-		return nil
-	}
-
-	// If shorthand is set, return it directly
-	if config.Shorthand != "" {
-		return map[string]any{config.Shorthand: config.Shorthand}
-	}
-
-	result := make(map[string]any)
-
-	// GitHub Actions permission scopes
-	if config.Actions != "" {
-		result["actions"] = config.Actions
-	}
-	if config.Checks != "" {
-		result["checks"] = config.Checks
-	}
-	if config.Contents != "" {
-		result["contents"] = config.Contents
-	}
-	if config.Deployments != "" {
-		result["deployments"] = config.Deployments
-	}
-	if config.IDToken != "" {
-		result["id-token"] = config.IDToken
-	}
-	if config.Issues != "" {
-		result["issues"] = config.Issues
-	}
-	if config.Discussions != "" {
-		result["discussions"] = config.Discussions
-	}
-	if config.Packages != "" {
-		result["packages"] = config.Packages
-	}
-	if config.Pages != "" {
-		result["pages"] = config.Pages
-	}
-	if config.PullRequests != "" {
-		result["pull-requests"] = config.PullRequests
-	}
-	if config.RepositoryProjects != "" {
-		result["repository-projects"] = config.RepositoryProjects
-	}
-	if config.SecurityEvents != "" {
-		result["security-events"] = config.SecurityEvents
-	}
-	if config.Statuses != "" {
-		result["statuses"] = config.Statuses
-	}
-	if config.OrganizationProjects != "" {
-		result["organization-projects"] = config.OrganizationProjects
-	}
-
-	// GitHub App-only permission scopes - repository-level
-	if config.Administration != "" {
-		result["administration"] = config.Administration
-	}
-	if config.Environments != "" {
-		result["environments"] = config.Environments
-	}
-	if config.GitSigning != "" {
-		result["git-signing"] = config.GitSigning
-	}
-	if config.VulnerabilityAlerts != "" {
-		result["vulnerability-alerts"] = config.VulnerabilityAlerts
-	}
-	if config.Workflows != "" {
-		result["workflows"] = config.Workflows
-	}
-	if config.RepositoryHooks != "" {
-		result["repository-hooks"] = config.RepositoryHooks
-	}
-	if config.SingleFile != "" {
-		result["single-file"] = config.SingleFile
-	}
-	if config.Codespaces != "" {
-		result["codespaces"] = config.Codespaces
-	}
-	if config.RepositoryCustomProperties != "" {
-		result["repository-custom-properties"] = config.RepositoryCustomProperties
-	}
-
-	// GitHub App-only permission scopes - organization-level
-	if config.Members != "" {
-		result["members"] = config.Members
-	}
-	if config.OrganizationAdministration != "" {
-		result["organization-administration"] = config.OrganizationAdministration
-	}
-	if config.TeamDiscussions != "" {
-		result["team-discussions"] = config.TeamDiscussions
-	}
-	if config.OrganizationHooks != "" {
-		result["organization-hooks"] = config.OrganizationHooks
-	}
-	if config.OrganizationMembers != "" {
-		result["organization-members"] = config.OrganizationMembers
-	}
-	if config.OrganizationPackages != "" {
-		result["organization-packages"] = config.OrganizationPackages
-	}
-	if config.OrganizationSelfHostedRunners != "" {
-		result["organization-self-hosted-runners"] = config.OrganizationSelfHostedRunners
-	}
-	if config.OrganizationCustomOrgRoles != "" {
-		result["organization-custom-org-roles"] = config.OrganizationCustomOrgRoles
-	}
-	if config.OrganizationCustomProperties != "" {
-		result["organization-custom-properties"] = config.OrganizationCustomProperties
-	}
-	if config.OrganizationCustomRepositoryRoles != "" {
-		result["organization-custom-repository-roles"] = config.OrganizationCustomRepositoryRoles
-	}
-	if config.OrganizationAnnouncementBanners != "" {
-		result["organization-announcement-banners"] = config.OrganizationAnnouncementBanners
-	}
-	if config.OrganizationEvents != "" {
-		result["organization-events"] = config.OrganizationEvents
-	}
-	if config.OrganizationPlan != "" {
-		result["organization-plan"] = config.OrganizationPlan
-	}
-	if config.OrganizationUserBlocking != "" {
-		result["organization-user-blocking"] = config.OrganizationUserBlocking
-	}
-	if config.OrganizationPersonalAccessTokenReqs != "" {
-		result["organization-personal-access-token-requests"] = config.OrganizationPersonalAccessTokenReqs
-	}
-	if config.OrganizationPersonalAccessTokens != "" {
-		result["organization-personal-access-tokens"] = config.OrganizationPersonalAccessTokens
-	}
-	if config.OrganizationCopilot != "" {
-		result["organization-copilot"] = config.OrganizationCopilot
-	}
-	if config.OrganizationCodespaces != "" {
-		result["organization-codespaces"] = config.OrganizationCodespaces
-	}
-
-	// GitHub App-only permission scopes - user-level
-	if config.EmailAddresses != "" {
-		result["email-addresses"] = config.EmailAddresses
-	}
-	if config.CodespacesLifecycleAdmin != "" {
-		result["codespaces-lifecycle-admin"] = config.CodespacesLifecycleAdmin
-	}
-	if config.CodespacesMetadata != "" {
-		result["codespaces-metadata"] = config.CodespacesMetadata
-	}
-
-	if len(result) == 0 {
-		return nil
-	}
-
-	return result
 }

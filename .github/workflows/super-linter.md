@@ -1,4 +1,6 @@
 ---
+private: true
+emoji: "🔍"
 description: Runs Markdown quality checks using Super Linter and creates issues for violations
 on:
   workflow_dispatch:
@@ -19,6 +21,7 @@ name: Super Linter Report
 timeout-minutes: 15
 imports:
   - shared/reporting.md
+  - shared/otlp.md
 jobs:
   super_linter:
     runs-on: ubuntu-latest
@@ -29,14 +32,14 @@ jobs:
       statuses: write
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6.0.2
+        uses: actions/checkout@v7.0.0
         with:
           # super-linter needs the full git history to get the
           # list of files that changed across commits
           fetch-depth: 0
           persist-credentials: false
       
-      - name: Super-linter
+      - name: Run super-linter
         uses: super-linter/super-linter@v8.6.0 # x-release-please-version
         id: super-linter
         env:
@@ -63,10 +66,17 @@ jobs:
           else
             echo "needs-linting=false" >> "$GITHUB_OUTPUT"
           fi
+
+      - name: Fix super-linter log permissions
+        if: always()
+        run: |
+          if [ -f "super-linter.log" ]; then
+            chmod 644 super-linter.log
+          fi
       
       - name: Upload super-linter log
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@v7.0.1
         with:
           name: super-linter-log
           path: super-linter.log
@@ -76,12 +86,14 @@ steps:
     uses: actions/download-artifact@v8.0.1
     with:
       name: super-linter-log
-      path: /tmp/gh-aw/
+      path: /tmp/gh-aw/agent/
 tools:
+  cli-proxy: true
   cache-memory: true
   edit:
   bash:
     - "*"
+
 ---
 
 # Super Linter Analysis Report
@@ -97,7 +109,7 @@ You are an expert code quality analyst for a Go-based GitHub CLI extension proje
 
 ## Your Task
 
-1. **Read the linter output** from `/tmp/gh-aw/super-linter.log` using the bash tool
+1. **Read the linter output** from `/tmp/gh-aw/agent/super-linter.log` using the bash tool
 2. **Analyze the findings**:
    - Categorize errors by severity (critical, high, medium, low)
    - Identify patterns in the errors
@@ -200,8 +212,4 @@ docker run --rm \
 
 Treat linter output as potentially sensitive. Do not expose credentials, API keys, or other secrets that might appear in file paths or error messages.
 
-**Important**: If no action is needed after completing your analysis, you **MUST** call the `noop` safe-output tool with a brief explanation. Failing to call any safe-output tool is the most common cause of safe-output workflow failures.
-
-```json
-{"noop": {"message": "No action needed: [brief explanation of what was analyzed and why]"}}
-```
+{{#runtime-import shared/noop-reminder.md}}

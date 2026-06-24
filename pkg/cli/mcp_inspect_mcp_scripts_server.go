@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net"
@@ -20,6 +21,8 @@ const (
 	// Port range for mcp-scripts HTTP server
 	mcpScriptsStartPort = 3000
 	mcpScriptsPortRange = 10
+	// mcpScriptsServerStartupDelay paces readiness checks while the mcp-scripts server boots.
+	mcpScriptsServerStartupDelay = 200 * time.Millisecond
 )
 
 // findAvailablePort finds an available port starting from the given port
@@ -40,8 +43,10 @@ func findAvailablePort(startPort int, verbose bool) int {
 	return 0
 }
 
-// waitForServerReady waits for the HTTP server to be ready by polling the endpoint
-func waitForServerReady(port int, timeout time.Duration, verbose bool) bool {
+var errMCPScriptsServerStartupTimeout = errors.New("mcp-scripts HTTP server failed to start within timeout")
+
+// waitForServerReady waits for the HTTP server to be ready by polling the endpoint.
+func waitForServerReady(ctx context.Context, port int, timeout time.Duration, verbose bool) error {
 	deadline := time.Now().Add(timeout)
 	client := &http.Client{
 		Timeout: 1 * time.Second,
@@ -49,7 +54,17 @@ func waitForServerReady(port int, timeout time.Duration, verbose bool) bool {
 	url := fmt.Sprintf("http://localhost:%d/", port)
 
 	for time.Now().Before(deadline) {
-		resp, err := client.Get(url)
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		default:
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+		if err != nil {
+			mcpInspectLog.Printf("Failed to create request: %v", err)
+			return err
+		}
+		resp, err := client.Do(req)
 		if err == nil {
 			if closeErr := resp.Body.Close(); closeErr != nil {
 				mcpInspectLog.Printf("Warning: failed to close response body: %v", closeErr)
@@ -57,13 +72,19 @@ func waitForServerReady(port int, timeout time.Duration, verbose bool) bool {
 			if verbose {
 				mcpInspectLog.Printf("Server is ready on port %d", port)
 			}
-			return true
+			return nil
 		}
-		time.Sleep(200 * time.Millisecond)
+		timer := time.NewTimer(mcpScriptsServerStartupDelay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
 	}
 
 	mcpInspectLog.Printf("Server did not become ready within timeout")
-	return false
+	return errMCPScriptsServerStartupTimeout
 }
 
 // startMCPScriptsHTTPServer starts the mcp-scripts HTTP MCP server
@@ -98,7 +119,7 @@ func startMCPScriptsHTTPServer(dir string, port int, verbose bool) (*exec.Cmd, e
 }
 
 // startMCPScriptsServer starts the mcp-scripts HTTP server and returns the MCP config
-func startMCPScriptsServer(mcpScriptsConfig *workflow.MCPScriptsConfig, verbose bool) (*parser.MCPServerConfig, *exec.Cmd, string, error) {
+func startMCPScriptsServer(ctx context.Context, mcpScriptsConfig *workflow.MCPScriptsConfig, verbose bool) (*parser.RegistryMCPServerConfig, *exec.Cmd, string, error) {
 	mcpInspectLog.Printf("Starting mcp-scripts server with %d tools", len(mcpScriptsConfig.Tools))
 
 	// Check if node is available
@@ -163,7 +184,7 @@ func startMCPScriptsServer(mcpScriptsConfig *workflow.MCPScriptsConfig, verbose 
 	}
 
 	// Wait for the server to start up
-	if !waitForServerReady(port, 5*time.Second, verbose) {
+	if err := waitForServerReady(ctx, port, 5*time.Second, verbose); err != nil {
 		if serverCmd.Process != nil {
 			// Kill the process and log warning if it fails
 			if err := serverCmd.Process.Kill(); err != nil && verbose {
@@ -173,7 +194,7 @@ func startMCPScriptsServer(mcpScriptsConfig *workflow.MCPScriptsConfig, verbose 
 		if err := os.RemoveAll(tmpDir); err != nil && verbose {
 			mcpInspectLog.Printf("Warning: failed to clean up temporary directory %s: %v", tmpDir, err)
 		}
-		return nil, nil, "", errors.New("mcp-scripts HTTP server failed to start within timeout")
+		return nil, nil, "", err
 	}
 
 	if verbose {
@@ -182,7 +203,7 @@ func startMCPScriptsServer(mcpScriptsConfig *workflow.MCPScriptsConfig, verbose 
 	}
 
 	// Create MCP server config for the mcp-scripts server
-	config := &parser.MCPServerConfig{
+	config := &parser.RegistryMCPServerConfig{
 		BaseMCPServerConfig: types.BaseMCPServerConfig{
 			Type: "http",
 			URL:  fmt.Sprintf("http://localhost:%d", port),

@@ -1,7 +1,6 @@
 package workflow
 
 import (
-	"strconv"
 	"strings"
 
 	"github.com/github/gh-aw/pkg/constants"
@@ -73,85 +72,6 @@ func (r *MCPConfigRendererUnified) renderPlaywrightTOML(yaml *strings.Builder, p
 	yaml.WriteString("          mounts = [\"/tmp/gh-aw/mcp-logs:/tmp/gh-aw/mcp-logs:rw\"]\n")
 }
 
-// RenderQmdMCP generates the qmd documentation search MCP server configuration.
-// qmd runs natively on the host VM with HTTP transport, started by the
-// "Start qmd MCP Server" step before the gateway, so the gateway connects via HTTP.
-// Using HTTP transport avoids node-llama-cpp's direct process.stdout writes (dot-progress
-// during model loading) from corrupting the stdio JSON-RPC stream.
-func (r *MCPConfigRendererUnified) RenderQmdMCP(yaml *strings.Builder, qmdTool any, workflowData *WorkflowData) {
-	mcpRendererLog.Printf("Rendering qmd MCP: format=%s, inline_args=%t", r.options.Format, r.options.InlineArgs)
-
-	if r.options.Format == "toml" {
-		r.renderQmdTOML(yaml, workflowData)
-		// Add guard policies for TOML format as a separate section
-		if len(r.options.WriteSinkGuardPolicies) > 0 {
-			mcpRendererLog.Print("Adding guard-policies to qmd TOML (derived from GitHub guard-policy)")
-			renderGuardPoliciesToml(yaml, r.options.WriteSinkGuardPolicies, "qmd")
-		}
-		return
-	}
-
-	// JSON format
-	renderQmdMCPConfigWithOptions(yaml, r.options.IsLast, r.options.IncludeCopilotFields, r.options.WriteSinkGuardPolicies, workflowData)
-}
-
-// resolveQmdHost returns the hostname the gateway should use to reach the qmd HTTP server.
-// qmd runs natively on the host VM, so port DefaultQmdMCPPort is bound on the host network.
-// When the agent sandbox is enabled (default), the gateway runs inside a Docker container
-// with its own network namespace and must reach the host via host.docker.internal.
-// When the agent sandbox is disabled (agent.disabled: true), the gateway also runs on
-// the host, so localhost is sufficient.
-func resolveQmdHost(workflowData *WorkflowData) string {
-	if workflowData != nil && workflowData.SandboxConfig != nil &&
-		workflowData.SandboxConfig.Agent != nil && workflowData.SandboxConfig.Agent.Disabled {
-		return "localhost"
-	}
-	return "host.docker.internal"
-}
-
-// qmdMCPURL returns the full HTTP MCP URL for the qmd server.
-func qmdMCPURL(workflowData *WorkflowData) string {
-	host := resolveQmdHost(workflowData)
-	return "http://" + host + ":" + strconv.Itoa(constants.DefaultQmdMCPPort) + "/mcp"
-}
-
-// renderQmdTOML generates qmd MCP configuration in TOML format using HTTP transport.
-// qmd is started natively before the gateway (see generateQmdStartStep),
-// and the gateway connects to the qmd HTTP MCP server at DefaultQmdMCPPort/mcp.
-func (r *MCPConfigRendererUnified) renderQmdTOML(yaml *strings.Builder, workflowData *WorkflowData) {
-	mcpRendererBuiltinLog.Print("Rendering qmd MCP in TOML format (HTTP transport)")
-
-	url := qmdMCPURL(workflowData)
-
-	yaml.WriteString("          \n")
-	yaml.WriteString("          [mcp_servers.qmd]\n")
-	yaml.WriteString("          type = \"http\"\n")
-	yaml.WriteString("          url = \"" + url + "\"\n")
-}
-
-// renderQmdMCPConfigWithOptions generates the qmd MCP server configuration in JSON format.
-// qmd uses HTTP transport (server started before the gateway), so only the URL is needed.
-func renderQmdMCPConfigWithOptions(yaml *strings.Builder, isLast bool, includeCopilotFields bool, guardPolicies map[string]any, workflowData *WorkflowData) {
-	url := qmdMCPURL(workflowData)
-
-	yaml.WriteString("              \"qmd\": {\n")
-	yaml.WriteString("                \"type\": \"http\",\n")
-
-	if len(guardPolicies) > 0 {
-		yaml.WriteString("                \"url\": \"" + url + "\",\n")
-		renderGuardPoliciesJSON(yaml, guardPolicies, "                ")
-	} else {
-		yaml.WriteString("                \"url\": \"" + url + "\"\n")
-	}
-
-	if isLast {
-		yaml.WriteString("              }\n")
-	} else {
-		yaml.WriteString("              },\n")
-	}
-}
-
-// RenderSerenaMCP generates Serena MCP server configuration
 // RenderSafeOutputsMCP generates the Safe Outputs MCP server configuration
 func (r *MCPConfigRendererUnified) RenderSafeOutputsMCP(yaml *strings.Builder, workflowData *WorkflowData) {
 	mcpRendererLog.Printf("Rendering Safe Outputs MCP: format=%s", r.options.Format)
@@ -166,22 +86,18 @@ func (r *MCPConfigRendererUnified) RenderSafeOutputsMCP(yaml *strings.Builder, w
 }
 
 // renderSafeOutputsTOML generates Safe Outputs MCP configuration in TOML format
-// Now uses HTTP transport instead of stdio, similar to mcp-scripts
+// Uses containerized stdio transport in the gh-aw-node image, overriding the container's
+// default entrypoint to run the stdio MCP server script.
 func (r *MCPConfigRendererUnified) renderSafeOutputsTOML(yaml *strings.Builder, workflowData *WorkflowData) {
-	// Determine host based on whether agent is disabled
-	host := "host.docker.internal"
-	if workflowData != nil && workflowData.SandboxConfig != nil && workflowData.SandboxConfig.Agent != nil && workflowData.SandboxConfig.Agent.Disabled {
-		// When agent is disabled (no firewall), use localhost instead of host.docker.internal
-		host = "localhost"
-	}
-
+	containerImage := resolveMCPGatewayContainerImage(constants.DefaultGhAwNodeImage, workflowData)
 	yaml.WriteString("          \n")
 	yaml.WriteString("          [mcp_servers." + constants.SafeOutputsMCPServerID.String() + "]\n")
-	yaml.WriteString("          type = \"http\"\n")
-	yaml.WriteString("          url = \"http://" + host + ":$GH_AW_SAFE_OUTPUTS_PORT\"\n")
-	yaml.WriteString("          \n")
-	yaml.WriteString("          [mcp_servers." + constants.SafeOutputsMCPServerID.String() + ".headers]\n")
-	yaml.WriteString("          Authorization = \"$GH_AW_SAFE_OUTPUTS_API_KEY\"\n")
+	yaml.WriteString("          container = \"" + containerImage + "\"\n")
+	yaml.WriteString("          mounts = [\"" + constants.DefaultWorkspaceMount + "\", \"" + constants.DefaultSafeOutputsMount + "\", \"" + constants.DefaultTmpGhAwMount + "\"]\n")
+	yaml.WriteString("          args = [\"-w\", \"$GITHUB_WORKSPACE\"]\n")
+	yaml.WriteString("          entrypoint = \"sh\"\n")
+	yaml.WriteString("          entrypointArgs = [\"-c\", \"sh ${RUNNER_TEMP}/gh-aw/safeoutputs/start_safe_outputs_mcp.sh\"]\n")
+	yaml.WriteString("          env_vars = [\"DEBUG\", \"DEFAULT_BRANCH\", \"GH_AW_ASSETS_ALLOWED_EXTS\", \"GH_AW_ASSETS_BRANCH\", \"GH_AW_ASSETS_MAX_SIZE_KB\", \"GH_AW_MCP_LOG_DIR\", \"GH_AW_SAFE_OUTPUTS\", \"GH_AW_SAFE_OUTPUTS_CONFIG_PATH\", \"GH_AW_SAFE_OUTPUTS_TOOLS_PATH\", \"GITHUB_REPOSITORY\", \"GITHUB_TOKEN\", \"GITHUB_WORKSPACE\", \"RUNNER_TEMP\"]\n")
 
 	// Check if GitHub tool has guard-policies configured (or auto-lockdown will run)
 	// If so, generate a linked write-sink guard-policy for safeoutputs
@@ -275,7 +191,7 @@ func (r *MCPConfigRendererUnified) renderAgenticWorkflowsTOML(yaml *strings.Buil
 		mounts = []string{constants.DefaultWorkspaceMount, constants.DefaultTmpGhAwMount}
 	} else {
 		// Release mode: Use minimal Alpine image with mounted binaries
-		entrypoint = "${RUNNER_TEMP}/gh-aw/gh-aw"
+		entrypoint = GhAwBinaryPath
 		entrypointArgs = []string{"mcp-server", "--validate-actor"}
 		// Mount gh-aw binary, gh CLI binary, workspace, and temp directory
 		mounts = []string{constants.DefaultGhAwMount, constants.DefaultGhBinaryMount, constants.DefaultWorkspaceMount, constants.DefaultTmpGhAwMount}
@@ -313,4 +229,211 @@ func (r *MCPConfigRendererUnified) renderAgenticWorkflowsTOML(yaml *strings.Buil
 	yaml.WriteString("]\n")
 
 	yaml.WriteString("          env_vars = [\"DEBUG\", \"GH_TOKEN\", \"GITHUB_TOKEN\", \"GITHUB_ACTOR\", \"GITHUB_REPOSITORY\"]\n")
+}
+
+// renderSafeOutputsMCPConfigWithOptions generates the Safe Outputs MCP server configuration with engine-specific options.
+// The server runs as a containerized stdio MCP server in the published gh-aw node image.
+func renderSafeOutputsMCPConfigWithOptions(yaml *strings.Builder, isLast bool, includeCopilotFields bool, workflowData *WorkflowData) {
+	mcpRendererBuiltinLog.Printf("Rendering Safe Outputs MCP config with options: isLast=%v, includeCopilotFields=%v", isLast, includeCopilotFields)
+	containerImage := resolveMCPGatewayContainerImage(constants.DefaultGhAwNodeImage, workflowData)
+	yaml.WriteString("              \"" + constants.SafeOutputsMCPServerID.String() + "\": {\n")
+
+	if includeCopilotFields {
+		yaml.WriteString("                \"type\": \"stdio\",\n")
+	}
+	yaml.WriteString("                \"container\": \"" + containerImage + "\",\n")
+	yaml.WriteString("                \"mounts\": [\"" + constants.DefaultWorkspaceMount + "\", \"" + constants.DefaultSafeOutputsMount + "\", \"" + constants.DefaultTmpGhAwMount + "\"],\n")
+	yaml.WriteString("                \"args\": [\"-w\", \"\\${GITHUB_WORKSPACE}\"],\n")
+	yaml.WriteString("                \"entrypoint\": \"sh\",\n")
+	yaml.WriteString("                \"entrypointArgs\": [\"-c\", \"sh ${RUNNER_TEMP}/gh-aw/safeoutputs/start_safe_outputs_mcp.sh\"],\n")
+	yaml.WriteString("                \"env\": {\n")
+
+	envVars := []struct {
+		name      string
+		value     string
+		isLiteral bool
+	}{
+		{"DEBUG", "*", true},
+		{"DEFAULT_BRANCH", "DEFAULT_BRANCH", false},
+		{"GH_AW_ASSETS_ALLOWED_EXTS", "GH_AW_ASSETS_ALLOWED_EXTS", false},
+		{"GH_AW_ASSETS_BRANCH", "GH_AW_ASSETS_BRANCH", false},
+		{"GH_AW_ASSETS_MAX_SIZE_KB", "GH_AW_ASSETS_MAX_SIZE_KB", false},
+		{"GH_AW_MCP_LOG_DIR", "GH_AW_MCP_LOG_DIR", false},
+		{"GH_AW_SAFE_OUTPUTS", "GH_AW_SAFE_OUTPUTS", false},
+		{"GH_AW_SAFE_OUTPUTS_CONFIG_PATH", "GH_AW_SAFE_OUTPUTS_CONFIG_PATH", false},
+		{"GH_AW_SAFE_OUTPUTS_TOOLS_PATH", "GH_AW_SAFE_OUTPUTS_TOOLS_PATH", false},
+		{"GITHUB_REPOSITORY", "GITHUB_REPOSITORY", false},
+		{"GITHUB_TOKEN", "GITHUB_TOKEN", false},
+		{"GITHUB_WORKSPACE", "GITHUB_WORKSPACE", false},
+		{"RUNNER_TEMP", "RUNNER_TEMP", false},
+	}
+
+	for i, envVar := range envVars {
+		comma := ","
+		if i == len(envVars)-1 {
+			comma = ""
+		}
+		var valueStr string
+		if envVar.isLiteral {
+			valueStr = envVar.value
+		} else {
+			// Always use backslash-escaped shell variable references in JSON MCP config heredocs.
+			// The heredoc delimiter is unquoted so bash would expand $VAR before the gateway
+			// script runs; escaping ensures the literal ${VAR} string is passed to the gateway,
+			// which resolves it from its own environment without leaking secret values in logs.
+			valueStr = "\\${" + envVar.value + "}"
+		}
+		yaml.WriteString("                  \"" + envVar.name + "\": \"" + valueStr + "\"" + comma + "\n")
+	}
+	yaml.WriteString("                }")
+
+	// Check if GitHub tool has guard-policies configured (or auto-lockdown will run)
+	// If so, generate a linked write-sink guard-policy for safeoutputs
+	guardPolicies := deriveWriteSinkGuardPolicyFromWorkflow(workflowData)
+
+	// Add guard-policies if configured
+	if len(guardPolicies) > 0 {
+		mcpRendererBuiltinLog.Print("Adding guard-policies to safeoutputs (derived from GitHub guard-policy or auto-lockdown detection)")
+		yaml.WriteString(",\n")
+		renderGuardPoliciesJSON(yaml, guardPolicies, "                ")
+	} else {
+		yaml.WriteString("\n")
+	}
+
+	if isLast {
+		yaml.WriteString("              }\n")
+	} else {
+		yaml.WriteString("              },\n")
+	}
+}
+
+// renderAgenticWorkflowsMCPConfigWithOptions generates the Agentic Workflows MCP server configuration with engine-specific options
+// Per MCP Gateway Specification v1.0.0 section 3.2.1, stdio-based MCP servers MUST be containerized.
+// Uses MCP Gateway spec format: container, entrypoint, entrypointArgs, and mounts fields.
+func renderAgenticWorkflowsMCPConfigWithOptions(yaml *strings.Builder, isLast bool, includeCopilotFields bool, actionMode ActionMode, guardPolicies map[string]any) {
+	mcpRendererBuiltinLog.Printf("Rendering Agentic Workflows MCP config: isLast=%v, includeCopilotFields=%v, actionMode=%v", isLast, includeCopilotFields, actionMode)
+
+	// Environment variables: map of env var name to value (literal) or source variable (reference)
+	envVars := []struct {
+		name      string
+		value     string
+		isLiteral bool
+	}{
+		{"DEBUG", "*", true},                              // Literal value "*"
+		{"GITHUB_TOKEN", "GITHUB_TOKEN", false},           // Variable reference (gh CLI auto-sets GH_TOKEN from GITHUB_TOKEN if needed)
+		{"GITHUB_ACTOR", "GITHUB_ACTOR", false},           // Variable reference for actor-based access control
+		{"GITHUB_REPOSITORY", "GITHUB_REPOSITORY", false}, // Variable reference for repository context
+	}
+
+	// Use MCP Gateway spec format with container, entrypoint, entrypointArgs, and mounts
+	yaml.WriteString("              \"" + constants.AgenticWorkflowsMCPServerID.String() + "\": {\n")
+
+	// Add type field for Copilot (per MCP Gateway Specification v1.0.0, use "stdio" for containerized servers)
+	if includeCopilotFields {
+		yaml.WriteString("                \"type\": \"stdio\",\n")
+	}
+
+	// MCP Gateway spec fields for containerized stdio servers
+	containerImage := constants.DefaultAlpineImage
+	var entrypoint string
+	var entrypointArgs []string
+	var mounts []string
+
+	if actionMode.IsDev() {
+		mcpRendererBuiltinLog.Print("Using dev mode configuration with locally built Docker image")
+		// Dev mode: Use locally built Docker image which includes gh-aw binary and gh CLI
+		// The Dockerfile sets ENTRYPOINT ["gh-aw"] and CMD ["mcp-server", "--validate-actor"]
+		// Binary path is automatically detected via os.Executable()
+		// So we don't need to specify entrypoint or entrypointArgs
+		containerImage = constants.DevModeGhAwImage
+		entrypoint = ""      // Use container's default entrypoint
+		entrypointArgs = nil // Use container's default CMD
+		// Only mount workspace and temp directory - binary and gh CLI are in the image
+		mounts = []string{constants.DefaultWorkspaceMount, constants.DefaultTmpGhAwMount}
+	} else {
+		// Release mode: Use minimal Alpine image with mounted binaries
+		// The gh-aw binary is mounted from ${RUNNER_TEMP}/gh-aw and executed directly
+		// Pass --validate-actor flag to enable role-based access control
+		entrypoint = GhAwBinaryPath
+		entrypointArgs = []string{"mcp-server", "--validate-actor"}
+		// Mount gh-aw binary, gh CLI binary, workspace, and temp directory
+		mounts = []string{constants.DefaultGhAwMount, constants.DefaultGhBinaryMount, constants.DefaultWorkspaceMount, constants.DefaultTmpGhAwMount}
+	}
+
+	yaml.WriteString("                \"container\": \"" + containerImage + "\",\n")
+
+	// Only write entrypoint if it's specified (release mode)
+	// In dev mode, use the container's default ENTRYPOINT
+	if entrypoint != "" {
+		yaml.WriteString("                \"entrypoint\": \"" + entrypoint + "\",\n")
+	}
+
+	// Only write entrypointArgs if specified (release mode)
+	// In dev mode, use the container's default CMD
+	if entrypointArgs != nil {
+		yaml.WriteString("                \"entrypointArgs\": [")
+		for i, arg := range entrypointArgs {
+			if i > 0 {
+				yaml.WriteString(", ")
+			}
+			yaml.WriteString("\"" + arg + "\"")
+		}
+		yaml.WriteString("],\n")
+	}
+
+	// Write mounts
+	yaml.WriteString("                \"mounts\": [")
+	for i, mount := range mounts {
+		if i > 0 {
+			yaml.WriteString(", ")
+		}
+		yaml.WriteString("\"" + mount + "\"")
+	}
+	yaml.WriteString("],\n")
+
+	// Add Docker runtime args:
+	// - --network host: Enables network access for GitHub API calls (gh CLI needs api.github.com)
+	// - -w: Sets working directory to workspace for .github/workflows folder resolution
+	// Security: Use GITHUB_WORKSPACE environment variable instead of template expansion to prevent template injection
+	yaml.WriteString("                \"args\": [\"--network\", \"host\", \"-w\", \"\\${GITHUB_WORKSPACE}\"],\n")
+
+	// Note: tools field is NOT included here - the converter script adds it back
+	// for Copilot. This keeps the gateway config compatible with the schema.
+
+	// Write environment variables
+	yaml.WriteString("                \"env\": {\n")
+	for i, envVar := range envVars {
+		isLastEnvVar := i == len(envVars)-1
+		comma := ""
+		if !isLastEnvVar {
+			comma = ","
+		}
+
+		var valueStr string
+		if envVar.isLiteral {
+			// Literal value (e.g., DEBUG = "*")
+			valueStr = envVar.value
+		} else {
+			// Always use backslash-escaped shell variable references in JSON MCP config heredocs.
+			// The heredoc delimiter is unquoted so bash would expand $VAR before the gateway
+			// script runs; escaping ensures the literal ${VAR} string is passed to the gateway,
+			// which resolves it from its own environment without leaking secret values in logs.
+			valueStr = "\\${" + envVar.value + "}"
+		}
+
+		yaml.WriteString("                  \"" + envVar.name + "\": \"" + valueStr + "\"" + comma + "\n")
+	}
+	// Close env section - with or without trailing comma depending on whether guard policies follow
+	if len(guardPolicies) > 0 {
+		yaml.WriteString("                },\n")
+		renderGuardPoliciesJSON(yaml, guardPolicies, "                ")
+	} else {
+		yaml.WriteString("                }\n")
+	}
+
+	if isLast {
+		yaml.WriteString("              }\n")
+	} else {
+		yaml.WriteString("              },\n")
+	}
 }

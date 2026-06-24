@@ -2,21 +2,24 @@ package cli
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"time"
 
 	"github.com/github/gh-aw/pkg/logger"
 	"github.com/github/gh-aw/pkg/timeutil"
+	"github.com/github/gh-aw/pkg/workflow"
 )
 
 var auditExpandedLog = logger.New("cli:audit_expanded")
 
-// EngineConfig represents the engine configuration extracted from aw_info.json
-type EngineConfig struct {
+// AuditEngineConfig represents the engine configuration extracted from aw_info.json
+type AuditEngineConfig struct {
 	EngineID        string   `json:"engine_id" console:"header:Engine ID"`
 	EngineName      string   `json:"engine_name,omitempty" console:"header:Engine Name,omitempty"`
 	Model           string   `json:"model,omitempty" console:"header:Model,omitempty"`
@@ -36,21 +39,30 @@ type PromptAnalysis struct {
 
 // SessionAnalysis represents session and agent performance metrics
 type SessionAnalysis struct {
-	WallTime         string  `json:"wall_time,omitempty" console:"header:Wall Time,omitempty"`
-	TurnCount        int     `json:"turn_count,omitempty" console:"header:Turn Count,omitempty"`
-	AvgTurnDuration  string  `json:"avg_turn_duration,omitempty" console:"header:Avg Turn Duration,omitempty"`
-	TokensPerMinute  float64 `json:"tokens_per_minute,omitempty"`
-	TimeoutDetected  bool    `json:"timeout_detected"`
-	NoopCount        int     `json:"noop_count,omitempty" console:"header:Noop Count,omitempty"`
-	AgentActiveRatio float64 `json:"agent_active_ratio,omitempty"` // 0.0 - 1.0
+	WallTime            string  `json:"wall_time,omitempty" console:"header:Wall Time,omitempty"`
+	TurnCount           int     `json:"turn_count,omitempty" console:"header:Turn Count,omitempty"`
+	AvgTurnDuration     string  `json:"avg_turn_duration,omitempty" console:"header:Avg Turn Duration,omitempty"`
+	AvgTimeBetweenTurns string  `json:"avg_time_between_turns,omitempty" console:"header:Avg Time Between Turns,omitempty"`
+	MaxTimeBetweenTurns string  `json:"max_time_between_turns,omitempty" console:"header:Max Time Between Turns,omitempty"`
+	TokensPerMinute     float64 `json:"tokens_per_minute,omitempty"`
+	TimeoutDetected     bool    `json:"timeout_detected"`
+	NoopCount           int     `json:"noop_count,omitempty" console:"header:Noop Count,omitempty"`
+	AgentActiveRatio    float64 `json:"agent_active_ratio,omitempty"` // 0.0 - 1.0
+	CacheWarning        string  `json:"cache_warning,omitempty" console:"header:Cache Warning,omitempty"`
 }
 
 // SafeOutputSummary provides a summary of safe output items by type
 type SafeOutputSummary struct {
-	TotalItems  int                    `json:"total_items" console:"header:Total Items"`
-	ItemsByType map[string]int         `json:"items_by_type"`
-	Summary     string                 `json:"summary" console:"header:Summary"`
-	TypeDetails []SafeOutputTypeDetail `json:"type_details,omitempty"`
+	TotalItems                 int                    `json:"total_items" console:"header:Total Items"`
+	ItemsByType                map[string]int         `json:"items_by_type"`
+	Summary                    string                 `json:"summary" console:"header:Summary"`
+	TemporaryIDMapStatus       string                 `json:"temporary_id_map_status,omitempty"`
+	TemporaryIDMappings        int                    `json:"temporary_id_mappings,omitempty"`
+	ChainedTargetCount         int                    `json:"chained_target_count,omitempty"`
+	ChainedFollowupActionCount int                    `json:"chained_followup_action_count,omitempty"`
+	DelegatedTempTargetCount   int                    `json:"delegated_temp_target_count,omitempty"`
+	ClosedTempTargetCount      int                    `json:"closed_temp_target_count,omitempty"`
+	TypeDetails                []SafeOutputTypeDetail `json:"type_details,omitempty"`
 }
 
 // SafeOutputTypeDetail contains counts for a specific safe output type
@@ -107,8 +119,7 @@ func findAwInfoPath(logsPath string) string {
 	return ""
 }
 
-// extractEngineConfig parses aw_info.json and returns an EngineConfig
-func extractEngineConfig(logsPath string) *EngineConfig {
+func extractEngineConfigWithInferredEngine(logsPath, inferredEngineID string) *AuditEngineConfig {
 	if logsPath == "" {
 		return nil
 	}
@@ -116,6 +127,16 @@ func extractEngineConfig(logsPath string) *EngineConfig {
 	awInfoPath := findAwInfoPath(logsPath)
 	if awInfoPath == "" {
 		auditExpandedLog.Printf("aw_info.json not found in %s", logsPath)
+		if inferredEngineID != "" {
+			registry := workflow.GetGlobalEngineRegistry()
+			if engine, err := registry.GetEngine(inferredEngineID); err == nil {
+				auditExpandedLog.Printf("Inferred engine config without aw_info.json: engine=%s", inferredEngineID)
+				return &AuditEngineConfig{
+					EngineID:   inferredEngineID,
+					EngineName: engine.GetDisplayName(),
+				}
+			}
+		}
 		return nil
 	}
 	awInfo, err := parseAwInfo(awInfoPath, false)
@@ -124,7 +145,7 @@ func extractEngineConfig(logsPath string) *EngineConfig {
 		return nil
 	}
 
-	config := &EngineConfig{
+	config := &AuditEngineConfig{
 		EngineID:        awInfo.EngineID,
 		EngineName:      awInfo.EngineName,
 		Model:           awInfo.Model,
@@ -136,13 +157,96 @@ func extractEngineConfig(logsPath string) *EngineConfig {
 	}
 
 	// Extract MCP server names from aw_info.json steps metadata
-	if mcpNames, ok := awInfoHasMCPServers(logsPath); ok {
+	if mcpNames, ok := extractMCPServerNamesFromAwInfo(logsPath); ok {
 		config.MCPServers = mcpNames
 	}
 
 	auditExpandedLog.Printf("Extracted engine config: engine=%s, model=%s, mcp_servers=%d",
 		config.EngineID, config.Model, len(config.MCPServers))
 	return config
+}
+
+func inferFallbackLogMetrics(logsPath string) (LogMetrics, string) {
+	if logsPath == "" {
+		return LogMetrics{}, ""
+	}
+
+	if eventsJSONLPath := findEventsJSONLFile(logsPath); eventsJSONLPath != "" {
+		if metrics, err := parseEventsJSONLMetrics(eventsJSONLPath, false); err == nil && hasUsefulFallbackMetrics(metrics) {
+			return metrics, "copilot"
+		}
+	}
+
+	agentLogPath := findAgentStdioLogPath(logsPath)
+	if agentLogPath == "" {
+		return LogMetrics{}, ""
+	}
+	content, err := os.ReadFile(agentLogPath)
+	if err != nil {
+		return LogMetrics{}, ""
+	}
+	return inferBestEngineMetricsFromContent(string(content))
+}
+
+func findAgentStdioLogPath(logsPath string) string {
+	root := filepath.Join(logsPath, "agent-stdio.log")
+	if _, err := os.Stat(root); err == nil {
+		return root
+	}
+
+	var found string
+	walkErr := filepath.Walk(logsPath, func(path string, info os.FileInfo, err error) error {
+		if err != nil || info == nil || info.IsDir() {
+			return nil
+		}
+		if info.Name() == "agent-stdio.log" {
+			found = path
+			return filepath.SkipAll
+		}
+		return nil
+	})
+	if walkErr != nil && !errors.Is(walkErr, filepath.SkipAll) {
+		auditExpandedLog.Printf("Failed while searching for agent-stdio.log in %s: %v", logsPath, walkErr)
+	}
+	return found
+}
+
+func hasUsefulFallbackMetrics(metrics LogMetrics) bool {
+	return metrics.TokenUsage > 0 || metrics.Turns > 0 || len(metrics.ToolCalls) > 0
+}
+
+func inferBestEngineMetricsFromContent(logContent string) (LogMetrics, string) {
+	registry := workflow.GetGlobalEngineRegistry()
+	engineIDs := registry.GetSupportedEngines()
+	const (
+		// Prioritize selecting parsers that recover turn count first (primary signal for audit quality),
+		// then token usage, then tool call shape.
+		fallbackTurnsWeight     = 100000
+		fallbackToolCallsWeight = 1000
+	)
+
+	var bestMetrics LogMetrics
+	var bestEngineID string
+	bestScore := -1
+
+	for _, engineID := range engineIDs {
+		engine, err := registry.GetEngine(engineID)
+		if err != nil {
+			continue
+		}
+		metrics := engine.ParseLogMetrics(logContent, false)
+		score := metrics.TokenUsage + (metrics.Turns * fallbackTurnsWeight) + (len(metrics.ToolCalls) * fallbackToolCallsWeight)
+		if score > bestScore {
+			bestScore = score
+			bestMetrics = metrics
+			bestEngineID = engineID
+		}
+	}
+
+	if !hasUsefulFallbackMetrics(bestMetrics) {
+		return LogMetrics{}, ""
+	}
+	return bestMetrics, bestEngineID
 }
 
 // extractPromptAnalysis reads prompt.txt and returns analysis metrics
@@ -205,6 +309,41 @@ func buildSessionAnalysis(processedRun ProcessedRun, metrics LogMetrics) *Sessio
 		session.AvgTurnDuration = timeutil.FormatDuration(avgTurnDuration)
 	}
 
+	// Time Between Turns (TBT): prefer precise per-turn timestamps from log metrics;
+	// fall back to wall-time / turns when timestamps are unavailable.
+	// TBT measures the gap between consecutive LLM API calls (tool execution overhead).
+	// Anthropic's prompt cache TTL is 5 minutes — if TBT exceeds this, cache entries
+	// expire and every turn incurs full prompt re-processing costs.
+	const anthropicCacheTTL = 5 * time.Minute
+	if metrics.AvgTimeBetweenTurns > 0 {
+		session.AvgTimeBetweenTurns = timeutil.FormatDuration(metrics.AvgTimeBetweenTurns)
+		if metrics.MaxTimeBetweenTurns > 0 {
+			session.MaxTimeBetweenTurns = timeutil.FormatDuration(metrics.MaxTimeBetweenTurns)
+		}
+		// Warn when the maximum observed TBT exceeds the Anthropic cache TTL.
+		if metrics.MaxTimeBetweenTurns > anthropicCacheTTL {
+			session.CacheWarning = fmt.Sprintf(
+				"Max TBT (%s) exceeds Anthropic 5-min cache TTL — prompt cache will expire between turns, increasing cost",
+				timeutil.FormatDuration(metrics.MaxTimeBetweenTurns),
+			)
+		} else if metrics.AvgTimeBetweenTurns > anthropicCacheTTL {
+			session.CacheWarning = fmt.Sprintf(
+				"Avg TBT (%s) exceeds Anthropic 5-min cache TTL — prompt cache likely expiring between turns",
+				timeutil.FormatDuration(metrics.AvgTimeBetweenTurns),
+			)
+		}
+	} else if metrics.Turns > 1 && run.Duration > 0 {
+		// Fallback: estimate TBT from wall time over turns-1 intervals.
+		avgTBT := run.Duration / time.Duration(metrics.Turns-1)
+		session.AvgTimeBetweenTurns = timeutil.FormatDuration(avgTBT) + " (estimated)"
+		if avgTBT > anthropicCacheTTL {
+			session.CacheWarning = fmt.Sprintf(
+				"Estimated avg TBT (%s) exceeds Anthropic 5-min cache TTL — prompt cache likely expiring between turns",
+				timeutil.FormatDuration(avgTBT),
+			)
+		}
+	}
+
 	// Tokens per minute
 	if metrics.TokenUsage > 0 && run.Duration > 0 {
 		minutes := run.Duration.Minutes()
@@ -226,20 +365,26 @@ func buildSessionAnalysis(processedRun ProcessedRun, metrics LogMetrics) *Sessio
 		}
 	}
 
-	auditExpandedLog.Printf("Built session analysis: turns=%d, wall_time=%s, timeout=%v",
-		session.TurnCount, session.WallTime, session.TimeoutDetected)
+	auditExpandedLog.Printf("Built session analysis: turns=%d, wall_time=%s, avg_tbt=%s, max_tbt=%s, timeout=%v",
+		session.TurnCount, session.WallTime, session.AvgTimeBetweenTurns, session.MaxTimeBetweenTurns, session.TimeoutDetected)
 	return session
 }
 
 // buildSafeOutputSummary creates a summary of safe output items by type
-func buildSafeOutputSummary(items []CreatedItemReport) *SafeOutputSummary {
-	if len(items) == 0 {
+func buildSafeOutputSummary(items []CreatedItemReport, chainMetrics SafeOutputChainMetrics) *SafeOutputSummary {
+	if len(items) == 0 && chainMetrics.TemporaryIDMapStatus == "" {
 		return nil
 	}
 
 	summary := &SafeOutputSummary{
-		TotalItems:  len(items),
-		ItemsByType: make(map[string]int),
+		TotalItems:                 len(items),
+		ItemsByType:                make(map[string]int),
+		TemporaryIDMapStatus:       chainMetrics.TemporaryIDMapStatus,
+		TemporaryIDMappings:        chainMetrics.TemporaryIDMappings,
+		ChainedTargetCount:         chainMetrics.ChainedTargetCount,
+		ChainedFollowupActionCount: chainMetrics.ChainedFollowupActionCount,
+		DelegatedTempTargetCount:   chainMetrics.DelegatedTempTargetCount,
+		ClosedTempTargetCount:      chainMetrics.ClosedTempTargetCount,
 	}
 
 	// Count items by type
@@ -258,18 +403,28 @@ func buildSafeOutputSummary(items []CreatedItemReport) *SafeOutputSummary {
 			Count: count,
 		})
 	}
-	sort.Slice(summary.TypeDetails, func(i, j int) bool {
-		if summary.TypeDetails[i].Count == summary.TypeDetails[j].Count {
-			return summary.TypeDetails[i].Type < summary.TypeDetails[j].Type
+	slices.SortFunc(summary.TypeDetails, func(a, b SafeOutputTypeDetail) int {
+		if a.Count == b.Count {
+			switch {
+			case a.Type < b.Type:
+				return -1
+			case a.Type > b.Type:
+				return 1
+			default:
+				return 0
+			}
 		}
-		return summary.TypeDetails[i].Count > summary.TypeDetails[j].Count
+		if a.Count > b.Count {
+			return -1
+		}
+		return 1
 	})
 
 	// Build human-readable summary string
 	summary.Summary = buildSafeOutputSummaryString(summary.TypeDetails)
 
-	auditExpandedLog.Printf("Built safe output summary: %d items across %d types",
-		summary.TotalItems, len(summary.ItemsByType))
+	auditExpandedLog.Printf("Built safe output summary: %d items across %d types (temp_map_status=%s)",
+		summary.TotalItems, len(summary.ItemsByType), summary.TemporaryIDMapStatus)
 	return summary
 }
 
@@ -318,9 +473,11 @@ func buildMCPServerHealth(mcpToolUsage *MCPToolUsageData, mcpFailures []MCPFailu
 	health := &MCPServerHealth{}
 
 	// Track failed servers from MCPFailures
-	failedServers := make(map[string]bool)
+	failedServers := make(map[string]struct {
+	})
 	for _, failure := range mcpFailures {
-		failedServers[failure.ServerName] = true
+		failedServers[failure.ServerName] = struct {
+		}{}
 	}
 	health.FailedSvrs = len(failedServers)
 
@@ -330,10 +487,7 @@ func buildMCPServerHealth(mcpToolUsage *MCPToolUsageData, mcpFailures []MCPFailu
 			health.TotalRequests += server.RequestCount
 			health.TotalErrors += server.ErrorCount
 
-			errorRate := 0.0
-			if server.RequestCount > 0 {
-				errorRate = float64(server.ErrorCount) / float64(server.RequestCount) * 100
-			}
+			errorRate := safePercent(server.ErrorCount, server.RequestCount)
 
 			status := "✅ healthy"
 			if _, isFailed := failedServers[server.ServerName]; isFailed {
@@ -388,13 +542,17 @@ func buildMCPServerHealth(mcpToolUsage *MCPToolUsageData, mcpFailures []MCPFailu
 	health.HealthySvrs = health.TotalServers - health.FailedSvrs - health.DegradedSvrs
 
 	// Calculate overall error rate
-	if health.TotalRequests > 0 {
-		health.ErrorRate = float64(health.TotalErrors) / float64(health.TotalRequests) * 100
-	}
+	health.ErrorRate = safePercent(health.TotalErrors, health.TotalRequests)
 
 	// Sort servers by request count (highest first)
-	sort.Slice(health.Servers, func(i, j int) bool {
-		return health.Servers[i].RequestCount > health.Servers[j].RequestCount
+	slices.SortFunc(health.Servers, func(a, b MCPServerHealthDetail) int {
+		if a.RequestCount > b.RequestCount {
+			return -1
+		}
+		if a.RequestCount < b.RequestCount {
+			return 1
+		}
+		return 0
 	})
 
 	// Build summary string
@@ -437,8 +595,14 @@ func buildSlowestToolCalls(calls []MCPToolCall, topN int) []MCPSlowestToolCall {
 	}
 
 	// Sort by duration descending
-	sort.Slice(withDuration, func(i, j int) bool {
-		return withDuration[i].duration > withDuration[j].duration
+	slices.SortFunc(withDuration, func(a, b callWithDuration) int {
+		if a.duration > b.duration {
+			return -1
+		}
+		if a.duration < b.duration {
+			return 1
+		}
+		return 0
 	})
 
 	// Take top N
@@ -458,10 +622,11 @@ func buildSlowestToolCalls(calls []MCPToolCall, topN int) []MCPSlowestToolCall {
 	return result
 }
 
-// awInfoHasMCPServers checks if aw_info.json has MCP server configuration in steps.
+// extractMCPServerNamesFromAwInfo extracts MCP server names from aw_info.json steps metadata
+// and returns them along with a boolean indicating whether any servers were found.
 // We need to inspect the raw JSON since AwInfoSteps.MCPServers may not be
 // deserialized as a map for all formats.
-func awInfoHasMCPServers(logsPath string) ([]string, bool) {
+func extractMCPServerNamesFromAwInfo(logsPath string) ([]string, bool) {
 	awInfoPath := findAwInfoPath(logsPath)
 	if awInfoPath == "" {
 		return nil, false

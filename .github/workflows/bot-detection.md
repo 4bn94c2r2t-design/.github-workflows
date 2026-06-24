@@ -1,15 +1,21 @@
 ---
+private: true
+emoji: "🤖"
 description: Investigates suspicious repository activity and maintains a single triage issue
 on:
   schedule:
     - cron: "every 6h"  # Every ~6 hours (scattered to avoid thundering herd)
   workflow_dispatch:
+max-daily-ai-credits: 10000
 permissions:
   contents: read
   pull-requests: read
   issues: read
   actions: read
+imports:
+  - shared/otlp.md
 tools:
+  cli-proxy: true
   github:
     mode: local
     read-only: true
@@ -31,7 +37,7 @@ jobs:
     steps:
       - name: Precompute deterministic findings
         id: precompute
-        uses: actions/github-script@v8
+        uses: actions/github-script@v9.0.0
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
           script: |
@@ -825,11 +831,14 @@ safe-outputs:
   threat-detection: false
 timeout-minutes: 10
 strict: true
+
+
 ---
 
 # Bot Detection
 
 You are a repository security triage agent whose job is to detect and summarize **suspicious activity** in ${{ github.repository }} over the last **6 hours**.
+Use the inline skill `bot-detection-risk-scoring` for deterministic risk scoring details.
 
 ## What to Investigate
 
@@ -895,7 +904,10 @@ This workflow enforces determinism via a **precompute job**.
 
 - Do not modify the precomputed markdown body.
 
-## Risk Scoring (rules-based)
+## skill: `bot-detection-risk-scoring`
+---
+description: Documents deterministic bot-detection risk scoring rules and thresholds.
+---
 
 `risk_score` is computed in the precompute job (cap 100) from deterministic signals:
 
@@ -918,8 +930,4 @@ Map score → severity:
 
 If you cannot verify a signal from available data, score it as `0` and do not infer.
 
-**Important**: If no action is needed after completing your analysis, you **MUST** call the `noop` safe-output tool with a brief explanation. Failing to call any safe-output tool is the most common cause of safe-output workflow failures.
-
-```json
-{"noop": {"message": "No action needed: [brief explanation of what was analyzed and why]"}}
-```
+{{#runtime-import shared/noop-reminder.md}}

@@ -558,7 +558,7 @@ func TestGenerateMainJobSteps(t *testing.T) {
 				"- name: Checkout repository",
 				"persist-credentials: false",
 				"- name: Create gh-aw temp directory",
-				"run: bash ${RUNNER_TEMP}/gh-aw/actions/create_gh_aw_tmp_dir.sh",
+				"run: bash \"${RUNNER_TEMP}/gh-aw/actions/create_gh_aw_tmp_dir.sh\"",
 			},
 			shouldError: false,
 		},
@@ -724,6 +724,41 @@ func TestGenerateMainJobStepsWithDevMode(t *testing.T) {
 	for _, expected := range expectedDevModeSteps {
 		assert.Contains(t, result, expected, "dev mode should include %q", expected)
 	}
+}
+
+func TestGenerateMainJobStepsWithDevMode_GhAwRuntimeBuildsFromSource(t *testing.T) {
+	originalRelease := IsRelease()
+	t.Cleanup(func() {
+		SetIsRelease(originalRelease)
+	})
+	SetIsRelease(false)
+
+	compiler := NewCompiler()
+	compiler.actionMode = ActionModeDev
+	compiler.stepOrderTracker = NewStepOrderTracker()
+
+	data := &WorkflowData{
+		Name:            "Test Workflow",
+		AI:              "copilot",
+		MarkdownContent: "Test prompt",
+		EngineConfig: &EngineConfig{
+			ID: "copilot",
+		},
+		ParsedTools: NewTools(nil),
+		Runtimes: map[string]any{
+			"gh-aw": map[string]any{},
+		},
+	}
+
+	var yaml strings.Builder
+	err := compiler.generateMainJobSteps(&yaml, data)
+	require.NoError(t, err, "generateMainJobSteps should not error in dev mode with gh-aw runtime")
+
+	result := yaml.String()
+	assert.Contains(t, result, "- name: Build and install gh-aw CLI from source")
+	assert.Contains(t, result, "make build")
+	assert.Contains(t, result, "gh extension install .")
+	assert.NotContains(t, result, "uses: github/gh-aw/actions/setup-cli@")
 }
 
 // TestGenerateMainJobStepsStepOrdering tests step ordering validation

@@ -4,6 +4,7 @@
 const { getErrorMessage } = require("./error_helpers.cjs");
 const { unfenceMarkdown } = require("./markdown_unfencing.cjs");
 const { ERR_PARSE } = require("./error_codes.cjs");
+const createLogParserFormatters = require("./log_parser_format.cjs");
 
 /**
  * Shared utility functions for log parsers
@@ -42,6 +43,34 @@ const MAX_AGENT_TEXT_LENGTH = 2000;
  * The message is small (~70 bytes) and won't cause practical issues with the 8MB limit.
  */
 const SIZE_LIMIT_WARNING = "\n\n⚠️ *Step summary size limit reached. Additional content truncated.*\n\n";
+
+/**
+ * Matches AWF infrastructure lines written by the firewall/container wrapper.
+ * These lines are produced by the AWF infrastructure (container lifecycle, firewall proxy)
+ * rather than by the engine itself, and must be excluded when analysing agent output.
+ *
+ * Examples of matched lines:
+ *   - [INFO] API proxy logs available at: …
+ *   - [WARN] Command completed with exit code: 1
+ *   - [SUCCESS] Containers stopped successfully
+ *   - [ERROR] …
+ *   - [entrypoint] Starting firewall…       (lowercase — container script convention)
+ *   - [health-check] Proxy ready            (lowercase — container script convention)
+ *   - [copilot-harness] 2026-… attempt 1: … (lowercase — Node harness wrapper convention)
+ *   - [claude-harness] 2026-… …             (lowercase — Node harness wrapper convention)
+ *   - [codex-harness] 2026-… …              (lowercase — Node harness wrapper convention)
+ *   -  Container awf-squid  Removed         (Docker Compose lifecycle output)
+ *   -  Network …  Removed
+ *   - Process exiting with code: 1          (AWF wrapper exit line)
+ *
+ * Note: INFO/WARN/SUCCESS/ERROR are uppercase (AWF wrapper convention); entrypoint and
+ * health-check are lowercase (container script convention). Mixed casing is intentional
+ * and reflects the actual output produced by different AWF components.
+ *
+ * Used by parse_copilot_log.cjs (parsePrettyPrintFormat) and handle_agent_failure.cjs
+ * (buildEngineFailureContext) to strip infrastructure noise from engine log analysis.
+ */
+const AWF_INFRA_LINE_RE = /^\[(INFO|WARN|SUCCESS|ERROR|entrypoint|health-check|copilot-harness|claude-harness|codex-harness)\]|^ (?:Container|Network|Volume) |^Process exiting with code:/;
 
 /**
  * Tracks the size of content being added to a step summary.
@@ -234,179 +263,6 @@ function isLikelyCustomAgent(toolName) {
 }
 
 /**
- * Generates markdown summary from conversation log entries
- * This is the core shared logic between Claude and Copilot log parsers
- *
- * When a summaryTracker is provided, the function tracks the accumulated size
- * and stops rendering additional content when approaching the step summary limit.
- *
- * @param {Array} logEntries - Array of log entries with type, message, etc.
- * @param {Object} options - Configuration options
- * @param {Function} options.formatToolCallback - Callback function to format tool use (content, toolResult) => string
- * @param {Function} options.formatInitCallback - Callback function to format initialization (initEntry) => string or {markdown: string, mcpFailures: string[]}
- * @param {StepSummaryTracker} [options.summaryTracker] - Optional tracker for step summary size limits
- * @returns {{markdown: string, commandSummary: Array<string>, sizeLimitReached: boolean}} Generated markdown, command summary, and size limit status
- */
-function generateConversationMarkdown(logEntries, options) {
-  const { formatToolCallback, formatInitCallback, summaryTracker } = options;
-
-  const toolUsePairs = new Map(); // Map tool_use_id to tool_result
-
-  // First pass: collect tool results by tool_use_id
-  for (const entry of logEntries) {
-    if (entry.type === "user" && entry.message?.content) {
-      for (const content of entry.message.content) {
-        if (content.type === "tool_result" && content.tool_use_id) {
-          toolUsePairs.set(content.tool_use_id, content);
-        }
-      }
-    }
-  }
-
-  let markdown = "";
-  let sizeLimitReached = false;
-
-  /**
-   * Helper to add content with size tracking
-   * @param {string} content - Content to add
-   * @returns {boolean} True if content was added, false if limit reached
-   */
-  function addContent(content) {
-    if (summaryTracker && !summaryTracker.add(content)) {
-      sizeLimitReached = true;
-      return false;
-    }
-    markdown += content;
-    return true;
-  }
-
-  // Check for initialization data first
-  const initEntry = logEntries.find(entry => entry.type === "system" && entry.subtype === "init");
-
-  if (initEntry && formatInitCallback) {
-    if (!addContent("## 🚀 Initialization\n\n")) {
-      return { markdown, commandSummary: [], sizeLimitReached };
-    }
-    const initResult = formatInitCallback(initEntry);
-    // Handle both string and object returns (for backward compatibility)
-    if (typeof initResult === "string") {
-      if (!addContent(initResult)) {
-        return { markdown, commandSummary: [], sizeLimitReached };
-      }
-    } else if (initResult && initResult.markdown) {
-      if (!addContent(initResult.markdown)) {
-        return { markdown, commandSummary: [], sizeLimitReached };
-      }
-    }
-    if (!addContent("\n")) {
-      return { markdown, commandSummary: [], sizeLimitReached };
-    }
-  }
-
-  if (!addContent("\n## 🤖 Reasoning\n\n")) {
-    return { markdown, commandSummary: [], sizeLimitReached };
-  }
-
-  // Second pass: process assistant messages in sequence
-  for (const entry of logEntries) {
-    if (sizeLimitReached) break;
-
-    if (entry.type === "assistant" && entry.message?.content) {
-      for (const content of entry.message.content) {
-        if (sizeLimitReached) break;
-
-        if (content.type === "text" && content.text) {
-          // Add reasoning text directly
-          let text = content.text.trim();
-          // Apply unfencing to remove accidental outer markdown fences
-          text = unfenceMarkdown(text);
-          if (text && text.length > 0) {
-            if (!addContent(text + "\n\n")) {
-              break;
-            }
-          }
-        } else if (content.type === "tool_use") {
-          // Process tool use with its result
-          const toolResult = toolUsePairs.get(content.id);
-          const toolMarkdown = formatToolCallback(content, toolResult);
-          if (toolMarkdown) {
-            if (!addContent(toolMarkdown)) {
-              break;
-            }
-          }
-        }
-      }
-    }
-  }
-
-  // Add size limit notice if limit was reached
-  if (sizeLimitReached) {
-    markdown += SIZE_LIMIT_WARNING;
-    return { markdown, commandSummary: [], sizeLimitReached };
-  }
-
-  if (!addContent("## 🤖 Commands and Tools\n\n")) {
-    markdown += SIZE_LIMIT_WARNING;
-    return { markdown, commandSummary: [], sizeLimitReached: true };
-  }
-
-  const commandSummary = []; // For the succinct summary
-
-  // Collect all tool uses for summary
-  for (const entry of logEntries) {
-    if (entry.type === "assistant" && entry.message?.content) {
-      for (const content of entry.message.content) {
-        if (content.type === "tool_use") {
-          const toolName = content.name;
-          const input = content.input || {};
-
-          // Skip internal tools - only show external commands and API calls
-          if (["Read", "Write", "Edit", "MultiEdit", "LS", "Grep", "Glob", "TodoWrite"].includes(toolName)) {
-            continue; // Skip internal file operations and searches
-          }
-
-          // Find the corresponding tool result to get status
-          const toolResult = toolUsePairs.get(content.id);
-          let statusIcon = "❓";
-          if (toolResult) {
-            statusIcon = toolResult.is_error === true ? "❌" : "✅";
-          }
-
-          // Add to command summary (only external tools)
-          if (toolName === "Bash") {
-            const formattedCommand = formatBashCommand(input.command || "");
-            commandSummary.push(`* ${statusIcon} \`${formattedCommand}\``);
-          } else if (toolName.startsWith("mcp__")) {
-            const mcpName = formatMcpName(toolName);
-            commandSummary.push(`* ${statusIcon} \`${mcpName}(...)\``);
-          } else {
-            // Handle other external tools (if any)
-            commandSummary.push(`* ${statusIcon} ${toolName}`);
-          }
-        }
-      }
-    }
-  }
-
-  // Add command summary
-  if (commandSummary.length > 0) {
-    for (const cmd of commandSummary) {
-      if (!addContent(`${cmd}\n`)) {
-        markdown += SIZE_LIMIT_WARNING;
-        return { markdown, commandSummary, sizeLimitReached: true };
-      }
-    }
-  } else {
-    if (!addContent("No commands or tools used.\n")) {
-      markdown += SIZE_LIMIT_WARNING;
-      return { markdown, commandSummary, sizeLimitReached: true };
-    }
-  }
-
-  return { markdown, commandSummary, sizeLimitReached };
-}
-
-/**
  * Generates information section markdown from the last log entry
  * @param {any} lastEntry - The last log entry with metadata (num_turns, duration_ms, etc.)
  * @param {Object} options - Configuration options
@@ -437,7 +293,7 @@ function generateInformationSection(lastEntry, options = {}) {
     markdown += `**Total Cost:** $${lastEntry.total_cost_usd.toFixed(4)}\n\n`;
   }
 
-  // Call additional info callback if provided (for engine-specific info like premium requests)
+  // Call additional info callback if provided (for engine-specific info)
   if (additionalInfoCallback) {
     const additionalInfo = additionalInfoCallback(lastEntry);
     if (additionalInfo) {
@@ -689,161 +545,6 @@ function formatInitializationSummary(initEntry, options = {}) {
 }
 
 /**
- * Formats a tool use entry with its result into markdown
- * @param {any} toolUse - The tool use object containing name, input, etc.
- * @param {any} toolResult - The corresponding tool result object
- * @param {Object} options - Configuration options
- * @param {boolean} [options.includeDetailedParameters] - Whether to include detailed parameter section (default: false)
- * @returns {string} Formatted markdown string
- */
-function formatToolUse(toolUse, toolResult, options = {}) {
-  const { includeDetailedParameters = false } = options;
-  const toolName = toolUse.name;
-  const input = toolUse.input || {};
-
-  // Skip TodoWrite except the very last one (we'll handle this separately)
-  if (toolName === "TodoWrite") {
-    return ""; // Skip for now, would need global context to find the last one
-  }
-
-  // Helper function to determine status icon
-  function getStatusIcon() {
-    if (toolResult) {
-      return toolResult.is_error === true ? "❌" : "✅";
-    }
-    return "❓"; // Unknown by default
-  }
-
-  const statusIcon = getStatusIcon();
-  let summary = "";
-  let details = "";
-
-  // Get tool output from result
-  if (toolResult && toolResult.content) {
-    if (typeof toolResult.content === "string") {
-      details = toolResult.content;
-    } else if (Array.isArray(toolResult.content)) {
-      details = toolResult.content.map(c => (typeof c === "string" ? c : c.text || "")).join("\n");
-    }
-  }
-
-  // Calculate token estimate from input + output
-  const inputText = JSON.stringify(input);
-  const outputText = details;
-  const totalTokens = estimateTokens(inputText) + estimateTokens(outputText);
-
-  // Format metadata (duration and tokens)
-  let metadata = "";
-  if (toolResult && toolResult.duration_ms) {
-    metadata += `<code>${formatDuration(toolResult.duration_ms)}</code> `;
-  }
-  if (totalTokens > 0) {
-    metadata += `<code>~${totalTokens}t</code>`;
-  }
-  metadata = metadata.trim();
-
-  // Build the summary based on tool type
-  switch (toolName) {
-    case "Bash":
-      const command = input.command || "";
-      const description = input.description || "";
-
-      // Format the command to be single line
-      const formattedCommand = formatBashCommand(command);
-
-      if (description) {
-        summary = `${description}: <code>${formattedCommand}</code>`;
-      } else {
-        summary = `<code>${formattedCommand}</code>`;
-      }
-      break;
-
-    case "Read":
-      const filePath = input.file_path || input.path || "";
-      const relativePath = filePath.replace(/^\/[^\/]*\/[^\/]*\/[^\/]*\/[^\/]*\//, ""); // Remove /home/runner/work/repo/repo/ prefix
-      summary = `Read <code>${relativePath}</code>`;
-      break;
-
-    case "Write":
-    case "Edit":
-    case "MultiEdit":
-      const writeFilePath = input.file_path || input.path || "";
-      const writeRelativePath = writeFilePath.replace(/^\/[^\/]*\/[^\/]*\/[^\/]*\/[^\/]*\//, "");
-      summary = `Write <code>${writeRelativePath}</code>`;
-      break;
-
-    case "Grep":
-    case "Glob":
-      const query = input.query || input.pattern || "";
-      summary = `Search for <code>${truncateString(query, 80)}</code>`;
-      break;
-
-    case "LS":
-      const lsPath = input.path || "";
-      const lsRelativePath = lsPath.replace(/^\/[^\/]*\/[^\/]*\/[^\/]*\/[^\/]*\//, "");
-      summary = `LS: ${lsRelativePath || lsPath}`;
-      break;
-
-    default:
-      // Handle MCP calls and other tools
-      if (toolName.startsWith("mcp__")) {
-        const mcpName = formatMcpName(toolName);
-        const params = formatMcpParameters(input);
-        summary = `${mcpName}(${params})`;
-      } else {
-        // Generic tool formatting - show the tool name and main parameters
-        const keys = Object.keys(input);
-        if (keys.length > 0) {
-          // Try to find the most important parameter
-          const mainParam = keys.find(k => ["query", "command", "path", "file_path", "content"].includes(k)) || keys[0];
-          const value = String(input[mainParam] || "");
-
-          if (value) {
-            summary = `${toolName}: ${truncateString(value, 100)}`;
-          } else {
-            summary = toolName;
-          }
-        } else {
-          summary = toolName;
-        }
-      }
-  }
-
-  // Build sections for formatToolCallAsDetails
-  /** @type {Array<{label: string, content: string, language?: string}>} */
-  const sections = [];
-
-  // For Copilot: include detailed parameters section
-  if (includeDetailedParameters) {
-    const inputKeys = Object.keys(input);
-    if (inputKeys.length > 0) {
-      sections.push({
-        label: "Parameters",
-        content: JSON.stringify(input, null, 2),
-        language: "json",
-      });
-    }
-  }
-
-  // Add response section if we have details
-  // Note: formatToolCallAsDetails will truncate content to MAX_TOOL_OUTPUT_LENGTH
-  if (details && details.trim()) {
-    sections.push({
-      label: includeDetailedParameters ? "Response" : "Output",
-      content: details,
-    });
-  }
-
-  // Use the shared formatToolCallAsDetails helper
-  return formatToolCallAsDetails({
-    summary,
-    statusIcon,
-    sections,
-    metadata: metadata || undefined,
-  });
-}
-
-/**
  * Parses log content as JSON array or JSONL format
  * Handles multiple formats: JSON array, JSONL, and mixed format with debug logs
  * @param {string} logContent - The raw log content as a string
@@ -908,6 +609,409 @@ function parseLogEntries(logContent) {
 
   return logEntries;
 }
+
+/**
+ * Detects whether entries are in Copilot event log format.
+ * @param {Array<any>} logEntries
+ * @returns {boolean}
+ */
+function isCopilotEventLogEntries(logEntries) {
+  if (!Array.isArray(logEntries) || logEntries.length === 0) {
+    return false;
+  }
+
+  const eventTypePrefixes = ["user.", "assistant.", "tool.", "session."];
+  let eventLikeCount = 0;
+
+  for (const entry of logEntries) {
+    if (!entry || typeof entry !== "object" || typeof entry.type !== "string") continue;
+    if (entry.type === "assistant" || entry.type === "user" || entry.type === "system" || entry.type === "result") {
+      return false;
+    }
+    if (eventTypePrefixes.some(prefix => entry.type.startsWith(prefix))) {
+      eventLikeCount++;
+    }
+  }
+
+  return eventLikeCount > 0;
+}
+
+/**
+ * Converts legacy trace entries to Copilot event log format.
+ * @param {Array<any>} logEntries
+ * @param {{sourceEngine?: string}} [options]
+ * @returns {Array<any>}
+ */
+function convertLegacyLogEntriesToCopilotEvents(logEntries, options = {}) {
+  if (!Array.isArray(logEntries) || logEntries.length === 0) {
+    return [];
+  }
+  if (isCopilotEventLogEntries(logEntries)) {
+    return logEntries;
+  }
+
+  const { sourceEngine = "unknown" } = options;
+  /** @type {Array<any>} */
+  const events = [];
+  const toolUsesById = new Map();
+
+  for (const entry of logEntries) {
+    if (!entry || typeof entry !== "object") continue;
+
+    if (entry.type === "system" && entry.subtype === "init") {
+      events.push({
+        type: "session.init",
+        data: {
+          sourceEngine,
+          model: entry.model,
+          sessionId: entry.session_id,
+          cwd: entry.cwd,
+          tools: Array.isArray(entry.tools) ? entry.tools : [],
+          mcpServers: Array.isArray(entry.mcp_servers) ? entry.mcp_servers : [],
+          slashCommands: Array.isArray(entry.slash_commands) ? entry.slash_commands : [],
+          modelInfo: entry.model_info,
+        },
+      });
+      continue;
+    }
+
+    if (entry.type === "system" && entry.subtype && entry.subtype !== "init") {
+      if (entry.message?.content && Array.isArray(entry.message.content)) {
+        for (const content of entry.message.content) {
+          if (content?.type === "text" && typeof content.text === "string" && content.text.trim()) {
+            events.push({
+              type: "assistant.message",
+              data: { content: content.text },
+            });
+          }
+        }
+      } else if (typeof entry.message === "string" && entry.message.trim()) {
+        events.push({
+          type: "assistant.message",
+          data: { content: entry.message },
+        });
+      }
+      continue;
+    }
+
+    if (entry.type === "assistant" && entry.message?.content && Array.isArray(entry.message.content)) {
+      for (const content of entry.message.content) {
+        if (!content || typeof content !== "object") continue;
+
+        if (content.type === "text" && typeof content.text === "string" && content.text.trim()) {
+          events.push({
+            type: "assistant.message",
+            data: { content: content.text },
+          });
+        } else if (content.type === "thinking" && typeof content.thinking === "string" && content.thinking.trim()) {
+          events.push({
+            type: "assistant.reasoning",
+            data: { content: content.thinking },
+          });
+        } else if (content.type === "tool_use") {
+          const toolCallId = typeof content.id === "string" && content.id.trim() ? content.id : `tool_${events.length + 1}`;
+          toolUsesById.set(toolCallId, content);
+          events.push({
+            type: "tool.execution_start",
+            data: {
+              toolCallId,
+              toolName: content.name,
+              input: content.input || {},
+            },
+          });
+        }
+      }
+      continue;
+    }
+
+    if (entry.type === "user" && entry.message?.content && Array.isArray(entry.message.content)) {
+      for (const content of entry.message.content) {
+        if (!content || content.type !== "tool_result") continue;
+        const toolCallId = typeof content.tool_use_id === "string" && content.tool_use_id.trim() ? content.tool_use_id : `tool_${events.length + 1}`;
+        const toolUse = toolUsesById.get(toolCallId);
+        events.push({
+          type: "tool.execution_complete",
+          data: {
+            toolCallId,
+            toolName: toolUse?.name,
+            success: content.is_error !== true,
+            output: content.content,
+            durationMs: content.duration_ms,
+          },
+        });
+      }
+      continue;
+    }
+
+    if (entry.type === "result") {
+      events.push({
+        type: "session.result",
+        data: {
+          numTurns: entry.num_turns,
+          durationMs: entry.duration_ms,
+          totalCostUsd: entry.total_cost_usd,
+          usage: entry.usage,
+          errors: entry.errors,
+          permissionDenials: entry.permission_denials,
+        },
+      });
+    }
+  }
+
+  return events;
+}
+
+/**
+ * Converts Copilot event log entries to legacy trace entries used by renderers.
+ * @param {Array<any>} logEntries
+ * @returns {Array<any>}
+ */
+function convertCopilotEventsToLegacyLogEntries(logEntries) {
+  if (!Array.isArray(logEntries) || logEntries.length === 0) {
+    return [];
+  }
+  if (!isCopilotEventLogEntries(logEntries)) {
+    return logEntries;
+  }
+
+  /** @type {Array<any>} */
+  const normalizedEntries = [];
+  const pendingByToolCallId = new Map();
+  const pendingIdsByToolName = new Map();
+  let toolCounter = 0;
+  let turnCount = 0;
+  let assistantMessageCount = 0;
+
+  const addPendingId = (toolName, toolId) => {
+    const existing = pendingIdsByToolName.get(toolName);
+    if (existing) {
+      existing.push(toolId);
+      return;
+    }
+    pendingIdsByToolName.set(toolName, [toolId]);
+  };
+
+  const shiftPendingId = toolName => {
+    const existing = pendingIdsByToolName.get(toolName);
+    if (!existing || existing.length === 0) return null;
+    const toolId = existing.shift();
+    if (existing.length === 0) {
+      pendingIdsByToolName.delete(toolName);
+    }
+    return toolId || null;
+  };
+
+  const removePendingId = (toolName, toolId) => {
+    const existing = pendingIdsByToolName.get(toolName);
+    if (!existing || existing.length === 0) return;
+    const idx = existing.indexOf(toolId);
+    if (idx === -1) return;
+    existing.splice(idx, 1);
+    if (existing.length === 0) {
+      pendingIdsByToolName.delete(toolName);
+    }
+  };
+
+  const normalizeToolName = (rawToolName, mcpServerName) => {
+    const toolName = typeof rawToolName === "string" && rawToolName.trim() ? rawToolName.trim() : "unknown";
+    if (toolName.startsWith("mcp__")) {
+      return toolName;
+    }
+    const serverName = typeof mcpServerName === "string" ? mcpServerName.trim() : "";
+    if (!serverName) {
+      return toolName;
+    }
+    return `mcp__${serverName}__${toolName}`;
+  };
+
+  const readString = (...values) => {
+    for (const value of values) {
+      if (typeof value === "string") return value;
+    }
+    return "";
+  };
+
+  for (const entry of logEntries) {
+    if (!entry || typeof entry !== "object") continue;
+    const data = entry.data && typeof entry.data === "object" ? entry.data : {};
+
+    switch (entry.type) {
+      case "session.init":
+        normalizedEntries.push({
+          type: "system",
+          subtype: "init",
+          model: data.model,
+          session_id: data.sessionId,
+          cwd: data.cwd,
+          tools: Array.isArray(data.tools) ? data.tools : [],
+          mcp_servers: Array.isArray(data.mcpServers) ? data.mcpServers : [],
+          slash_commands: Array.isArray(data.slashCommands) ? data.slashCommands : [],
+          model_info: data.modelInfo,
+        });
+        break;
+
+      case "user.message":
+        turnCount++;
+        break;
+
+      case "assistant.message": {
+        const text = readString(data.content, data.message);
+        if (!text.trim()) break;
+        assistantMessageCount++;
+        normalizedEntries.push({
+          type: "assistant",
+          message: {
+            content: [{ type: "text", text }],
+          },
+        });
+        break;
+      }
+
+      case "assistant.reasoning":
+      case "reasoning": {
+        const text = typeof data.content === "string" ? data.content : "";
+        if (!text.trim()) break;
+        normalizedEntries.push({
+          type: "assistant",
+          message: {
+            content: [{ type: "thinking", thinking: text }],
+          },
+        });
+        break;
+      }
+
+      case "tool.execution_start": {
+        const toolName = normalizeToolName(data.toolName, data.mcpServerName);
+        const toolCallId = typeof data.toolCallId === "string" && data.toolCallId.trim() ? data.toolCallId : null;
+        const resolvedToolId = toolCallId || `sdk_tool_${++toolCounter}`;
+        if (toolCallId) {
+          pendingByToolCallId.set(toolCallId, resolvedToolId);
+        }
+        addPendingId(toolName, resolvedToolId);
+        normalizedEntries.push({
+          type: "assistant",
+          message: {
+            content: [{ type: "tool_use", id: resolvedToolId, name: toolName, input: data.input || data.parameters || {} }],
+          },
+        });
+        break;
+      }
+
+      case "tool.execution_complete": {
+        const toolName = normalizeToolName(data.toolName, data.mcpServerName);
+        const toolCallId = typeof data.toolCallId === "string" && data.toolCallId.trim() ? data.toolCallId : null;
+        let resolvedToolId = null;
+
+        if (toolCallId && pendingByToolCallId.has(toolCallId)) {
+          resolvedToolId = pendingByToolCallId.get(toolCallId);
+          pendingByToolCallId.delete(toolCallId);
+          if (resolvedToolId) {
+            removePendingId(toolName, resolvedToolId);
+          }
+        }
+        if (!resolvedToolId) {
+          resolvedToolId = shiftPendingId(toolName);
+        }
+        if (!resolvedToolId) {
+          resolvedToolId = `sdk_tool_${++toolCounter}`;
+          normalizedEntries.push({
+            type: "assistant",
+            message: {
+              content: [{ type: "tool_use", id: resolvedToolId, name: toolName, input: data.input || data.parameters || {} }],
+            },
+          });
+        }
+
+        const success = typeof data.success === "boolean" ? data.success : !data.error;
+        let output = "";
+        if (typeof data.output === "string") {
+          output = data.output;
+        } else if (typeof data.result === "string") {
+          output = data.result;
+        } else if (data.result && typeof data.result.content === "string") {
+          // Native Copilot CLI events.jsonl format: result.content is the concise
+          // tool result text sent to the LLM (may be truncated for token efficiency).
+          output = data.result.content;
+        } else if (data.error) {
+          output = typeof data.error === "object" && typeof data.error.message === "string" ? data.error.message : String(data.error);
+        } else if (success) {
+          output = "success";
+        } else {
+          output = "Tool execution failed";
+        }
+
+        normalizedEntries.push({
+          type: "user",
+          message: {
+            content: [
+              {
+                type: "tool_result",
+                tool_use_id: resolvedToolId,
+                content: output,
+                is_error: !success,
+                duration_ms: typeof data.durationMs === "number" ? data.durationMs : undefined,
+              },
+            ],
+          },
+        });
+        break;
+      }
+
+      case "session.result": {
+        const usage = data.usage && typeof data.usage === "object" ? data.usage : {};
+        normalizedEntries.push({
+          type: "result",
+          num_turns: typeof data.numTurns === "number" ? data.numTurns : undefined,
+          duration_ms: typeof data.durationMs === "number" ? data.durationMs : undefined,
+          total_cost_usd: typeof data.totalCostUsd === "number" ? data.totalCostUsd : undefined,
+          usage: {
+            input_tokens: usage.input_tokens ?? usage.inputTokens,
+            output_tokens: usage.output_tokens ?? usage.outputTokens,
+            cache_creation_input_tokens: usage.cache_creation_input_tokens ?? usage.cacheCreationInputTokens,
+            cache_read_input_tokens: usage.cache_read_input_tokens ?? usage.cacheReadInputTokens,
+          },
+          errors: Array.isArray(data.errors) ? data.errors : undefined,
+          permission_denials: Array.isArray(data.permissionDenials) ? data.permissionDenials : undefined,
+        });
+        break;
+      }
+
+      default:
+        break;
+    }
+  }
+
+  if (normalizedEntries.length === 0) {
+    return [];
+  }
+
+  const hasResult = normalizedEntries.some(entry => entry.type === "result");
+  if (!hasResult) {
+    normalizedEntries.push({
+      type: "result",
+      num_turns: turnCount > 0 ? turnCount : assistantMessageCount,
+    });
+  }
+
+  return normalizedEntries;
+}
+
+const { generateConversationMarkdown, formatToolUse, generatePlainTextSummary, generateCopilotCliStyleSummary } = createLogParserFormatters({
+  formatBashCommand,
+  formatMcpName,
+  formatToolDisplayName,
+  formatResultPreview,
+  formatToolCallAsDetails,
+  formatMcpParameters,
+  truncateString,
+  estimateTokens,
+  formatDuration,
+  unfenceMarkdown,
+  isCopilotEventLogEntries,
+  convertCopilotEventsToLegacyLogEntries,
+  MAX_AGENT_TEXT_LENGTH,
+  SIZE_LIMIT_WARNING,
+});
 
 /**
  * Generic helper to format a tool call as an HTML details section.
@@ -1049,425 +1153,6 @@ function formatResultPreview(resultText, maxLineLength = 80) {
   }
 
   return `   ├ ${firstLine}\n   └ ${secondLine} (+ ${nonEmptyLineCount - 2} more)`;
-}
-
-/**
- * Generates a lightweight plain text summary optimized for raw text rendering.
- * This is designed for console output (core.info) instead of markdown step summaries.
- *
- * The output includes:
- * - A compact header with model info
- * - Agent conversation with response text and tool executions
- * - Basic execution statistics
- *
- * @param {Array} logEntries - Array of log entries with type, message, etc.
- * @param {Object} options - Configuration options
- * @param {string} [options.model] - Model name to include in the header
- * @param {string} [options.parserName] - Name of the parser (e.g., "Copilot", "Claude")
- * @returns {string} Plain text summary for console output
- */
-function generatePlainTextSummary(logEntries, options = {}) {
-  const { model, parserName = "Agent" } = options;
-  const lines = [];
-
-  // Header
-  lines.push(`=== ${parserName} Execution Summary ===`);
-  if (model) {
-    lines.push(`Model: ${model}`);
-  }
-  lines.push("");
-
-  // Collect tool usage pairs for status lookup
-  const toolUsePairs = new Map();
-  for (const entry of logEntries) {
-    if (entry.type === "user" && entry.message?.content) {
-      for (const content of entry.message.content) {
-        if (content.type === "tool_result" && content.tool_use_id) {
-          toolUsePairs.set(content.tool_use_id, content);
-        }
-      }
-    }
-  }
-
-  // Generate conversation flow with agent responses and tool executions
-  lines.push("Conversation:");
-  lines.push("");
-
-  let conversationLineCount = 0;
-  const MAX_CONVERSATION_LINES = 5000; // Limit conversation output
-  let conversationTruncated = false;
-
-  for (const entry of logEntries) {
-    if (conversationLineCount >= MAX_CONVERSATION_LINES) {
-      conversationTruncated = true;
-      break;
-    }
-
-    if (entry.type === "assistant" && entry.message?.content) {
-      for (const content of entry.message.content) {
-        if (conversationLineCount >= MAX_CONVERSATION_LINES) {
-          conversationTruncated = true;
-          break;
-        }
-
-        if (content.type === "text" && content.text) {
-          // Display agent response text
-          let text = content.text.trim();
-          // Apply unfencing to remove accidental outer markdown fences
-          text = unfenceMarkdown(text);
-          if (text && text.length > 0) {
-            // Truncate long responses to keep output manageable
-            let displayText = text;
-            if (displayText.length > MAX_AGENT_TEXT_LENGTH) {
-              displayText = displayText.substring(0, MAX_AGENT_TEXT_LENGTH) + `... [truncated: showing first ${MAX_AGENT_TEXT_LENGTH} of ${text.length} chars]`;
-            }
-
-            // Split into lines: first line gets "◆ " prefix, continuation lines are indented
-            const textLines = displayText.split("\n");
-            for (let i = 0; i < textLines.length; i++) {
-              if (conversationLineCount >= MAX_CONVERSATION_LINES) {
-                conversationTruncated = true;
-                break;
-              }
-              const prefix = i === 0 ? "◆ " : "  ";
-              lines.push(`${prefix}${textLines[i]}`);
-              conversationLineCount++;
-            }
-            lines.push(""); // Add blank line after agent response
-            conversationLineCount++;
-          }
-        } else if (content.type === "tool_use") {
-          // Display tool execution
-          const toolName = content.name;
-          const input = content.input || {};
-
-          // Skip internal tools (file operations)
-          if (["Read", "Write", "Edit", "MultiEdit", "LS", "Grep", "Glob", "TodoWrite"].includes(toolName)) {
-            continue;
-          }
-
-          const toolResult = toolUsePairs.get(content.id);
-          const isError = toolResult?.is_error === true;
-          const statusIcon = isError ? "✗" : "✓";
-
-          // Format tool execution in Copilot CLI style
-          let displayName;
-          let resultPreview = "";
-
-          if (toolName === "Bash") {
-            const cmd = formatBashCommand(input.command || "");
-            displayName = `$ ${cmd}`;
-
-            // Show first 2 lines of result using copilot-cli tree-branch style
-            if (toolResult && toolResult.content) {
-              const resultText = typeof toolResult.content === "string" ? toolResult.content : String(toolResult.content);
-              resultPreview = formatResultPreview(resultText);
-            }
-          } else if (toolName.startsWith("mcp__")) {
-            // Format MCP tool names like github-list_pull_requests
-            const formattedName = formatMcpName(toolName).replace("::", "-");
-            displayName = formatToolDisplayName(formattedName, input);
-
-            // Show first 2 lines of result using copilot-cli tree-branch style
-            if (toolResult && toolResult.content) {
-              const resultText = typeof toolResult.content === "string" ? toolResult.content : JSON.stringify(toolResult.content);
-              resultPreview = formatResultPreview(resultText);
-            }
-          } else {
-            displayName = formatToolDisplayName(toolName, input);
-
-            // Show first 2 lines of result using copilot-cli tree-branch style
-            if (toolResult && toolResult.content) {
-              const resultText = typeof toolResult.content === "string" ? toolResult.content : String(toolResult.content);
-              resultPreview = formatResultPreview(resultText);
-            }
-          }
-
-          lines.push(`${statusIcon} ${displayName}`);
-          conversationLineCount++;
-
-          if (resultPreview) {
-            lines.push(resultPreview);
-            conversationLineCount += resultPreview.split("\n").length;
-          }
-
-          lines.push(""); // Add blank line after tool execution
-          conversationLineCount++;
-        }
-      }
-    }
-  }
-
-  if (conversationTruncated) {
-    lines.push("... (conversation truncated)");
-    lines.push("");
-  }
-
-  // Statistics
-  const lastEntry = logEntries[logEntries.length - 1];
-  lines.push("Statistics:");
-  if (lastEntry?.num_turns) {
-    lines.push(`  Turns: ${lastEntry.num_turns}`);
-  }
-  if (lastEntry?.duration_ms) {
-    const duration = formatDuration(lastEntry.duration_ms);
-    if (duration) {
-      lines.push(`  Duration: ${duration}`);
-    }
-  }
-
-  // Count tools for statistics
-  let toolCounts = { total: 0, success: 0, error: 0 };
-  for (const entry of logEntries) {
-    if (entry.type === "assistant" && entry.message?.content) {
-      for (const content of entry.message.content) {
-        if (content.type === "tool_use") {
-          const toolName = content.name;
-          // Skip internal tools
-          if (["Read", "Write", "Edit", "MultiEdit", "LS", "Grep", "Glob", "TodoWrite"].includes(toolName)) {
-            continue;
-          }
-          toolCounts.total++;
-          const toolResult = toolUsePairs.get(content.id);
-          const isError = toolResult?.is_error === true;
-          if (isError) {
-            toolCounts.error++;
-          } else {
-            toolCounts.success++;
-          }
-        }
-      }
-    }
-  }
-
-  if (toolCounts.total > 0) {
-    lines.push(`  Tools: ${toolCounts.success}/${toolCounts.total} succeeded`);
-  }
-  if (lastEntry?.usage) {
-    const usage = lastEntry.usage;
-    if (usage.input_tokens || usage.output_tokens) {
-      // Calculate total tokens (matching Go parser logic)
-      const inputTokens = usage.input_tokens || 0;
-      const outputTokens = usage.output_tokens || 0;
-      const cacheCreationTokens = usage.cache_creation_input_tokens || 0;
-      const cacheReadTokens = usage.cache_read_input_tokens || 0;
-      const totalTokens = inputTokens + outputTokens + cacheCreationTokens + cacheReadTokens;
-
-      lines.push(`  Tokens: ${totalTokens.toLocaleString()} total (${usage.input_tokens.toLocaleString()} in / ${usage.output_tokens.toLocaleString()} out)`);
-    }
-  }
-  if (lastEntry?.total_cost_usd) {
-    lines.push(`  Cost: $${lastEntry.total_cost_usd.toFixed(4)}`);
-  }
-
-  return lines.join("\n");
-}
-
-/**
- * Generates a markdown-formatted Copilot CLI style summary for step summaries.
- * Similar to generatePlainTextSummary but outputs markdown with code blocks for proper rendering.
- *
- * The output includes:
- * - A "Conversation:" section showing agent responses and tool executions
- * - A "Statistics:" section with execution metrics
- *
- * @param {Array} logEntries - Array of log entries with type, message, etc.
- * @param {Object} options - Configuration options
- * @param {string} [options.model] - Model name to include in the header
- * @param {string} [options.parserName] - Name of the parser (e.g., "Copilot", "Claude")
- * @returns {string} Markdown-formatted summary for step summary rendering
- */
-function generateCopilotCliStyleSummary(logEntries, options = {}) {
-  const { model, parserName = "Agent" } = options;
-  const lines = [];
-
-  // Collect tool usage pairs for status lookup
-  const toolUsePairs = new Map();
-  for (const entry of logEntries) {
-    if (entry.type === "user" && entry.message?.content) {
-      for (const content of entry.message.content) {
-        if (content.type === "tool_result" && content.tool_use_id) {
-          toolUsePairs.set(content.tool_use_id, content);
-        }
-      }
-    }
-  }
-
-  // Generate conversation flow with agent responses and tool executions
-  lines.push("```");
-  lines.push("Conversation:");
-  lines.push("");
-
-  let conversationLineCount = 0;
-  const MAX_CONVERSATION_LINES = 5000; // Limit conversation output
-  let conversationTruncated = false;
-
-  for (const entry of logEntries) {
-    if (conversationLineCount >= MAX_CONVERSATION_LINES) {
-      conversationTruncated = true;
-      break;
-    }
-
-    if (entry.type === "assistant" && entry.message?.content) {
-      for (const content of entry.message.content) {
-        if (conversationLineCount >= MAX_CONVERSATION_LINES) {
-          conversationTruncated = true;
-          break;
-        }
-
-        if (content.type === "text" && content.text) {
-          // Display agent response text
-          let text = content.text.trim();
-          // Apply unfencing to remove accidental outer markdown fences
-          text = unfenceMarkdown(text);
-          if (text && text.length > 0) {
-            // Truncate long responses to keep output manageable
-            let displayText = text;
-            if (displayText.length > MAX_AGENT_TEXT_LENGTH) {
-              displayText = displayText.substring(0, MAX_AGENT_TEXT_LENGTH) + `... [truncated: showing first ${MAX_AGENT_TEXT_LENGTH} of ${text.length} chars]`;
-            }
-
-            // Split into lines: first line gets "◆ " prefix, continuation lines are indented
-            const textLines = displayText.split("\n");
-            for (let i = 0; i < textLines.length; i++) {
-              if (conversationLineCount >= MAX_CONVERSATION_LINES) {
-                conversationTruncated = true;
-                break;
-              }
-              const prefix = i === 0 ? "◆ " : "  ";
-              lines.push(`${prefix}${textLines[i]}`);
-              conversationLineCount++;
-            }
-            lines.push(""); // Add blank line after agent response
-            conversationLineCount++;
-          }
-        } else if (content.type === "tool_use") {
-          // Display tool execution
-          const toolName = content.name;
-          const input = content.input || {};
-
-          // Skip internal tools (file operations)
-          if (["Read", "Write", "Edit", "MultiEdit", "LS", "Grep", "Glob", "TodoWrite"].includes(toolName)) {
-            continue;
-          }
-
-          const toolResult = toolUsePairs.get(content.id);
-          const isError = toolResult?.is_error === true;
-          const statusIcon = isError ? "✗" : "✓";
-
-          // Format tool execution in Copilot CLI style
-          let displayName;
-          let resultPreview = "";
-
-          if (toolName === "Bash") {
-            const cmd = formatBashCommand(input.command || "");
-            displayName = `$ ${cmd}`;
-
-            // Show first 2 lines of result using copilot-cli tree-branch style
-            if (toolResult && toolResult.content) {
-              const resultText = typeof toolResult.content === "string" ? toolResult.content : String(toolResult.content);
-              resultPreview = formatResultPreview(resultText);
-            }
-          } else if (toolName.startsWith("mcp__")) {
-            // Format MCP tool names like github-list_pull_requests
-            const formattedName = formatMcpName(toolName).replace("::", "-");
-            displayName = formatToolDisplayName(formattedName, input);
-
-            // Show first 2 lines of result using copilot-cli tree-branch style
-            if (toolResult && toolResult.content) {
-              const resultText = typeof toolResult.content === "string" ? toolResult.content : JSON.stringify(toolResult.content);
-              resultPreview = formatResultPreview(resultText);
-            }
-          } else {
-            displayName = formatToolDisplayName(toolName, input);
-
-            // Show first 2 lines of result using copilot-cli tree-branch style
-            if (toolResult && toolResult.content) {
-              const resultText = typeof toolResult.content === "string" ? toolResult.content : String(toolResult.content);
-              resultPreview = formatResultPreview(resultText);
-            }
-          }
-
-          lines.push(`${statusIcon} ${displayName}`);
-          conversationLineCount++;
-
-          if (resultPreview) {
-            lines.push(resultPreview);
-            conversationLineCount += resultPreview.split("\n").length;
-          }
-
-          lines.push(""); // Add blank line after tool execution
-          conversationLineCount++;
-        }
-      }
-    }
-  }
-
-  if (conversationTruncated) {
-    lines.push("... (conversation truncated)");
-    lines.push("");
-  }
-
-  // Statistics
-  const lastEntry = logEntries[logEntries.length - 1];
-  lines.push("Statistics:");
-  if (lastEntry?.num_turns) {
-    lines.push(`  Turns: ${lastEntry.num_turns}`);
-  }
-  if (lastEntry?.duration_ms) {
-    const duration = formatDuration(lastEntry.duration_ms);
-    if (duration) {
-      lines.push(`  Duration: ${duration}`);
-    }
-  }
-
-  // Count tools for statistics
-  let toolCounts = { total: 0, success: 0, error: 0 };
-  for (const entry of logEntries) {
-    if (entry.type === "assistant" && entry.message?.content) {
-      for (const content of entry.message.content) {
-        if (content.type === "tool_use") {
-          const toolName = content.name;
-          // Skip internal tools
-          if (["Read", "Write", "Edit", "MultiEdit", "LS", "Grep", "Glob", "TodoWrite"].includes(toolName)) {
-            continue;
-          }
-          toolCounts.total++;
-          const toolResult = toolUsePairs.get(content.id);
-          const isError = toolResult?.is_error === true;
-          if (isError) {
-            toolCounts.error++;
-          } else {
-            toolCounts.success++;
-          }
-        }
-      }
-    }
-  }
-
-  if (toolCounts.total > 0) {
-    lines.push(`  Tools: ${toolCounts.success}/${toolCounts.total} succeeded`);
-  }
-  if (lastEntry?.usage) {
-    const usage = lastEntry.usage;
-    if (usage.input_tokens || usage.output_tokens) {
-      // Calculate total tokens (matching Go parser logic)
-      const inputTokens = usage.input_tokens || 0;
-      const outputTokens = usage.output_tokens || 0;
-      const cacheCreationTokens = usage.cache_creation_input_tokens || 0;
-      const cacheReadTokens = usage.cache_read_input_tokens || 0;
-      const totalTokens = inputTokens + outputTokens + cacheCreationTokens + cacheReadTokens;
-
-      lines.push(`  Tokens: ${totalTokens.toLocaleString()} total (${usage.input_tokens.toLocaleString()} in / ${usage.output_tokens.toLocaleString()} out)`);
-    }
-  }
-  if (lastEntry?.total_cost_usd) {
-    lines.push(`  Cost: $${lastEntry.total_cost_usd.toFixed(4)}`);
-  }
-
-  lines.push("```");
-
-  return lines.join("\n");
 }
 
 /**
@@ -1650,6 +1335,7 @@ module.exports = {
   // Constants
   MAX_TOOL_OUTPUT_LENGTH,
   MAX_STEP_SUMMARY_SIZE,
+  AWF_INFRA_LINE_RE,
   // Classes
   StepSummaryTracker,
   // Functions
@@ -1665,6 +1351,9 @@ module.exports = {
   formatToolDisplayName,
   formatInitializationSummary,
   formatToolUse,
+  isCopilotEventLogEntries,
+  convertLegacyLogEntriesToCopilotEvents,
+  convertCopilotEventsToLegacyLogEntries,
   parseLogEntries,
   formatToolCallAsDetails,
   formatResultPreview,

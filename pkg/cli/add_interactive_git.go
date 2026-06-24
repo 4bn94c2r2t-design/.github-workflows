@@ -15,6 +15,14 @@ import (
 	"github.com/github/gh-aw/pkg/workflow"
 )
 
+func isAlreadyMergedGHError(err error) bool {
+	if err == nil {
+		return false
+	}
+	//nolint:errstringmatch // gh pr merge reports already-merged states only via CLI text.
+	return strings.Contains(err.Error(), "already merged") || strings.Contains(err.Error(), "MERGED")
+}
+
 // createWorkflowPRAndConfigureSecret creates the PR, merges it, and adds the secret
 func (c *AddInteractiveConfig) createWorkflowPRAndConfigureSecret(ctx context.Context, workflowFiles, initFiles []string, secretName, secretValue string) error {
 	addInteractiveLog.Print("Applying changes")
@@ -26,20 +34,21 @@ func (c *AddInteractiveConfig) createWorkflowPRAndConfigureSecret(ctx context.Co
 	// Pass Quiet=true to suppress detailed output (already shown earlier in interactive mode)
 	// This returns the result including PR number and HasWorkflowDispatch
 	opts := AddOptions{
-		Verbose:                c.Verbose,
-		Quiet:                  true,
-		EngineOverride:         c.EngineOverride,
-		Name:                   "",
-		Force:                  false,
-		AppendText:             "",
-		CreatePR:               true,
-		NoGitattributes:        c.NoGitattributes,
-		WorkflowDir:            c.WorkflowDir,
-		NoStopAfter:            c.NoStopAfter,
-		StopAfter:              c.StopAfter,
-		DisableSecurityScanner: false,
+		Verbose:                      c.Verbose,
+		Quiet:                        true,
+		EngineOverride:               c.EngineOverride,
+		Name:                         "",
+		Force:                        false,
+		AppendText:                   "",
+		CreatePR:                     true,
+		NoGitattributes:              c.NoGitattributes,
+		WorkflowDir:                  c.WorkflowDir,
+		NoStopAfter:                  c.NoStopAfter,
+		StopAfter:                    c.StopAfter,
+		DisableSecurityScanner:       false,
+		AddCopilotRequestsPermission: c.UseCopilotRequests,
 	}
-	result, err := AddResolvedWorkflows(c.WorkflowSpecs, c.resolvedWorkflows, opts)
+	result, err := AddResolvedWorkflows(ctx, c.WorkflowSpecs, c.resolvedWorkflows, opts)
 	if err != nil {
 		return fmt.Errorf("failed to add workflow: %w", err)
 	}
@@ -106,7 +115,7 @@ func (c *AddInteractiveConfig) createWorkflowPRAndConfigureSecret(ctx context.Co
 			switch chosen {
 			case mergeActionAttempt:
 				if mergeErr := c.mergePullRequest(result.PRNumber); mergeErr != nil {
-					if strings.Contains(mergeErr.Error(), "already merged") || strings.Contains(mergeErr.Error(), "MERGED") {
+					if isAlreadyMergedGHError(mergeErr) {
 						fmt.Fprintln(os.Stderr, console.FormatSuccessMessage("Merged pull request "+result.PRURL))
 						mergeDone = true
 					} else {
@@ -279,13 +288,34 @@ func (c *AddInteractiveConfig) checkCleanWorkingDirectory() error {
 	return nil
 }
 
-// mergePullRequest merges the specified PR
+// squashMergeNotAllowedErr is the lowercase substring of the GitHub GraphQL API error
+// returned when a repository does not permit squash merges. It is used to detect when
+// a squash merge should be retried with a merge-commit strategy.
+const squashMergeNotAllowedErr = "squash merges are not allowed"
+
+// mergePullRequest merges the specified PR, attempting a squash merge first and
+// falling back to a merge commit if squash merges are not allowed on the repository.
 func (c *AddInteractiveConfig) mergePullRequest(prNumber int) error {
-	output, err := workflow.RunGHCombined("Merging pull request...", "pr", "merge", strconv.Itoa(prNumber), "--repo", c.RepoOverride, "--merge")
-	if err != nil {
-		return fmt.Errorf("merge failed: %w (output: %s)", err, string(output))
+	prArg := strconv.Itoa(prNumber)
+	squashOutput, squashErr := workflow.RunGHCombined("Merging pull request (squash)...", "pr", "merge", prArg, "--repo", c.RepoOverride, "--squash")
+	if squashErr == nil {
+		return nil
 	}
-	return nil
+
+	// If squash merges are not allowed on this repository (e.g. only merge commits or rebase
+	// merges are enabled), fall back to a merge commit. The error text comes from the GitHub
+	// GraphQL API and is surfaced verbatim in the gh CLI output.
+	combinedText := strings.ToLower(string(squashOutput) + squashErr.Error())
+	if strings.Contains(combinedText, squashMergeNotAllowedErr) {
+		fmt.Fprintln(os.Stderr, console.FormatInfoMessage("Squash merges are not allowed on this repository, retrying with merge commit"))
+		mergeOutput, mergeErr := workflow.RunGHCombined("Merging pull request...", "pr", "merge", prArg, "--repo", c.RepoOverride, "--merge")
+		if mergeErr != nil {
+			return fmt.Errorf("merge failed: %w (output: %s)", mergeErr, string(mergeOutput))
+		}
+		return nil
+	}
+
+	return fmt.Errorf("merge failed: %w (output: %s)", squashErr, string(squashOutput))
 }
 
 // editPRTitle updates the title of the specified PR via the gh CLI.

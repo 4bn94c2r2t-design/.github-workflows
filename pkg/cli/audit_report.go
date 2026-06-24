@@ -11,8 +11,10 @@ import (
 	"time"
 
 	"github.com/github/gh-aw/pkg/constants"
+	"github.com/github/gh-aw/pkg/github"
 	"github.com/github/gh-aw/pkg/logger"
 	"github.com/github/gh-aw/pkg/sliceutil"
+	"github.com/github/gh-aw/pkg/stringutil"
 	"github.com/github/gh-aw/pkg/timeutil"
 )
 
@@ -30,7 +32,7 @@ type AuditData struct {
 	Recommendations         []Recommendation         `json:"recommendations,omitempty"`
 	ObservabilityInsights   []ObservabilityInsight   `json:"observability_insights,omitempty"`
 	PerformanceMetrics      *PerformanceMetrics      `json:"performance_metrics,omitempty"`
-	EngineConfig            *EngineConfig            `json:"engine_config,omitempty"`
+	EngineConfig            *AuditEngineConfig       `json:"engine_config,omitempty"`
 	PromptAnalysis          *PromptAnalysis          `json:"prompt_analysis,omitempty"`
 	SessionAnalysis         *SessionAnalysis         `json:"session_analysis,omitempty"`
 	SafeOutputSummary       *SafeOutputSummary       `json:"safe_output_summary,omitempty"`
@@ -42,6 +44,7 @@ type AuditData struct {
 	Noops                   []NoopReport             `json:"noops,omitempty"`
 	MCPFailures             []MCPFailureReport       `json:"mcp_failures,omitempty"`
 	FirewallTokenUsage      *TokenUsageSummary       `json:"firewall_token_usage,omitempty"`
+	GitHubRateLimitUsage    *GitHubRateLimitUsage    `json:"github_rate_limit_usage,omitempty"`
 	FirewallAnalysis        *FirewallAnalysis        `json:"firewall_analysis,omitempty"`
 	PolicyAnalysis          *PolicyAnalysis          `json:"policy_analysis,omitempty"`
 	RedactedDomainsAnalysis *RedactedDomainsAnalysis `json:"redacted_domains_analysis,omitempty"`
@@ -50,6 +53,9 @@ type AuditData struct {
 	ToolUsage               []ToolUsageInfo          `json:"tool_usage,omitempty"`
 	MCPToolUsage            *MCPToolUsageData        `json:"mcp_tool_usage,omitempty"`
 	CreatedItems            []CreatedItemReport      `json:"created_items,omitempty"`
+	Outcomes                []OutcomeReport          `json:"outcomes,omitempty"`
+	OutcomeSummary          *OutcomeSummary          `json:"outcome_summary,omitempty"`
+	Experiments             *ExperimentData          `json:"experiments,omitempty"`
 }
 
 // Finding represents a key insight discovered during audit
@@ -72,7 +78,6 @@ type Recommendation struct {
 // PerformanceMetrics provides aggregated performance statistics
 type PerformanceMetrics struct {
 	TokensPerMinute float64 `json:"tokens_per_minute,omitempty"`
-	CostEfficiency  string  `json:"cost_efficiency,omitempty"` // e.g., "good", "poor"
 	AvgToolDuration string  `json:"avg_tool_duration,omitempty"`
 	MostUsedTool    string  `json:"most_used_tool,omitempty"`
 	NetworkRequests int     `json:"network_requests,omitempty"`
@@ -92,18 +97,19 @@ type OverviewData struct {
 	Branch       string     `json:"branch" console:"header:Branch"`
 	URL          string     `json:"url" console:"header:URL"`
 	LogsPath     string     `json:"logs_path,omitempty" console:"header:Files,omitempty"`
-	AwContext    *AwContext `json:"context,omitempty" console:"-"` // aw_context data from aw_info.json
+	Experiment   string     `json:"experiment,omitempty" console:"header:Experiment,omitempty"` // compact A/B experiment label, e.g. "style=concise"
+	AwContext    *AwContext `json:"context,omitempty" console:"-"`                              // aw_context data from aw_info.json
 }
 
 // MetricsData contains execution metrics
 type MetricsData struct {
-	TokenUsage      int     `json:"token_usage,omitempty" console:"header:Token Usage,format:number,omitempty"`
-	EffectiveTokens int     `json:"effective_tokens,omitempty" console:"header:Effective Tokens,format:number,omitempty"`
-	EstimatedCost   float64 `json:"estimated_cost,omitempty" console:"header:Estimated Cost,format:cost,omitempty"`
-	ActionMinutes   float64 `json:"action_minutes,omitempty" console:"header:Action Minutes,omitempty"`
-	Turns           int     `json:"turns,omitempty" console:"header:Turns,omitempty"`
-	ErrorCount      int     `json:"error_count" console:"header:Errors"`
-	WarningCount    int     `json:"warning_count" console:"header:Warnings"`
+	TokenUsage     int                    `json:"token_usage,omitempty" console:"header:Token Usage,format:number,omitempty"`
+	AIC            float64                `json:"aic,omitempty"`
+	AmbientContext *AmbientContextMetrics `json:"ambient_context,omitempty" console:"title:Ambient Context,omitempty"`
+	ActionMinutes  float64                `json:"action_minutes,omitempty" console:"header:Action Minutes,omitempty"`
+	Turns          int                    `json:"turns,omitempty" console:"header:Turns,omitempty"`
+	ErrorCount     int                    `json:"error_count" console:"header:Errors"`
+	WarningCount   int                    `json:"warning_count" console:"header:Warnings"`
 }
 
 // JobData contains information about individual jobs
@@ -125,12 +131,15 @@ type FileInfo struct {
 // URL is present for creation types (e.g. create_issue, add_comment) but may be empty
 // for modification types (e.g. add_labels, close_issue) that do not return a URL.
 type CreatedItemReport struct {
-	Type        string `json:"type" console:"header:Type"`
-	URL         string `json:"url,omitempty" console:"header:URL,omitempty"`
-	Number      int    `json:"number,omitempty" console:"header:Number,omitempty"`
-	Repo        string `json:"repo,omitempty" console:"header:Repo,omitempty"`
-	TemporaryID string `json:"temporaryId,omitempty" console:"header:Temp ID,omitempty"`
-	Timestamp   string `json:"timestamp" console:"header:Timestamp"`
+	Type        string         `json:"type" console:"header:Type"`
+	URL         string         `json:"url,omitempty" console:"header:URL,omitempty"`
+	Number      int            `json:"number,omitempty" console:"header:Number,omitempty"`
+	Repo        string         `json:"repo,omitempty" console:"header:Repo,omitempty"`
+	TemporaryID string         `json:"temporaryId,omitempty" console:"header:Temp ID,omitempty"`
+	Metadata    map[string]any `json:"metadata,omitempty" console:"-"`
+	BeforeState map[string]any `json:"before_state,omitempty" console:"-"`
+	AfterState  map[string]any `json:"after_state,omitempty" console:"-"`
+	Timestamp   string         `json:"timestamp" console:"header:Timestamp"`
 }
 
 // ErrorInfo contains detailed error information
@@ -175,20 +184,23 @@ type MCPToolSummary struct {
 
 // MCPToolCall represents a single MCP tool call with full details
 type MCPToolCall struct {
-	Timestamp  string `json:"timestamp"`
-	ServerName string `json:"server_name"`
-	ToolName   string `json:"tool_name"`
-	Method     string `json:"method,omitempty"`
-	InputSize  int    `json:"input_size"`
-	OutputSize int    `json:"output_size"`
-	Duration   string `json:"duration,omitempty"`
-	Status     string `json:"status"`
-	Error      string `json:"error,omitempty"`
+	Timestamp           string `json:"timestamp"`
+	ServerName          string `json:"server_name"`
+	ToolName            string `json:"tool_name"`
+	Method              string `json:"method,omitempty"`
+	InputSize           int    `json:"input_size"`
+	OutputSize          int    `json:"output_size"`
+	Duration            string `json:"duration,omitempty"`
+	Status              string `json:"status"`
+	Error               string `json:"error,omitempty"`
+	EffectiveTokenDelta int    `json:"effective_token_delta,omitempty"` // Change in effective tokens caused by this tool call result
 }
 
 // MCPServerStats contains server-level statistics
 type MCPServerStats struct {
-	ServerName      string `json:"server_name" console:"header:Server"`
+	ServerName string `json:"server_name" console:"header:Server"`
+	// RequestCount is kept for backward-compatible report schemas that label per-server
+	// request volume; in MCP usage summaries this currently mirrors ToolCallCount.
 	RequestCount    int    `json:"request_count" console:"header:Requests"`
 	ToolCallCount   int    `json:"tool_call_count" console:"header:Tool Calls"`
 	TotalInputSize  int    `json:"total_input_size" console:"header:Total Input,format:number"`
@@ -224,20 +236,29 @@ type PolicySummaryDisplay struct {
 
 // OverviewDisplay is a display-optimized version of OverviewData for console rendering
 type OverviewDisplay struct {
-	RunID    int64  `console:"header:Run ID"`
-	Workflow string `console:"header:Workflow"`
-	Status   string `console:"header:Status"`
-	Duration string `console:"header:Duration,omitempty"`
-	Event    string `console:"header:Event"`
-	Branch   string `console:"header:Branch"`
-	URL      string `console:"header:URL"`
-	Files    string `console:"header:Files,omitempty"`
+	RunID      int64  `console:"header:Run ID"`
+	Workflow   string `console:"header:Workflow"`
+	Status     string `console:"header:Status"`
+	Duration   string `console:"header:Duration,omitempty"`
+	Event      string `console:"header:Event"`
+	Branch     string `console:"header:Branch"`
+	URL        string `console:"header:URL"`
+	Files      string `console:"header:Files,omitempty"`
+	Experiment string `console:"header:Experiment,omitempty"`
 }
 
 // buildAuditData creates structured audit data from workflow run information
 func buildAuditData(processedRun ProcessedRun, metrics LogMetrics, mcpToolUsage *MCPToolUsageData) AuditData {
 	run := processedRun.Run
 	auditReportLog.Printf("Building audit data for run ID %d", run.DatabaseID)
+
+	// Extract experiment data once so it can be used in both the overview and
+	// the dedicated Experiments section without reading the file twice.
+	// Note: AuditWorkflowRun may also call extractExperimentData earlier when an
+	// --experiment filter is active, but that read is guarded by the filter flag so
+	// it only occurs when filtering is requested. This call here is always required
+	// to populate the Experiments section of the report.
+	expData := extractExperimentData(run.LogsPath)
 
 	// Build overview
 	overview := OverviewData{
@@ -251,6 +272,7 @@ func buildAuditData(processedRun ProcessedRun, metrics LogMetrics, mcpToolUsage 
 		Event:        run.Event,
 		Branch:       run.HeadBranch,
 		URL:          run.URL,
+		Experiment:   formatExperimentLabel(expData),
 	}
 
 	if run.LogsPath != "" {
@@ -270,19 +292,43 @@ func buildAuditData(processedRun ProcessedRun, metrics LogMetrics, mcpToolUsage 
 
 	// Build metrics
 	metricsData := MetricsData{
-		TokenUsage:    run.TokenUsage,
-		EstimatedCost: run.EstimatedCost,
-		Turns:         run.Turns,
-		ErrorCount:    run.ErrorCount,
-		WarningCount:  run.WarningCount,
+		TokenUsage:   run.TokenUsage,
+		Turns:        run.Turns,
+		ErrorCount:   run.ErrorCount,
+		WarningCount: run.WarningCount,
 	}
 
-	// Populate effective tokens from the firewall proxy summary when available,
-	// otherwise fall back to the effective tokens stored on the run itself.
-	if processedRun.TokenUsage != nil && processedRun.TokenUsage.TotalEffectiveTokens > 0 {
-		metricsData.EffectiveTokens = processedRun.TokenUsage.TotalEffectiveTokens
-	} else if run.EffectiveTokens > 0 {
-		metricsData.EffectiveTokens = run.EffectiveTokens
+	needsFallbackMetrics := metricsData.TokenUsage == 0 || metricsData.Turns == 0
+	needsFallbackEngineConfig := run.LogsPath != "" && findAwInfoPath(run.LogsPath) == ""
+	var fallbackMetrics LogMetrics
+	var inferredEngineID string
+	if run.LogsPath != "" && (needsFallbackMetrics || needsFallbackEngineConfig) {
+		fallbackMetrics, inferredEngineID = inferFallbackLogMetrics(run.LogsPath)
+	}
+
+	// Fallback token usage: when the run-level metric is missing/zero for older
+	// runs, use aggregated input+output tokens from agent_usage/token usage artifacts.
+	if metricsData.TokenUsage == 0 && processedRun.TokenUsage != nil {
+		metricsData.TokenUsage = processedRun.TokenUsage.TotalInputTokens + processedRun.TokenUsage.TotalOutputTokens
+	}
+	if metricsData.TokenUsage == 0 && metrics.TokenUsage > 0 {
+		metricsData.TokenUsage = metrics.TokenUsage
+	}
+	if metricsData.Turns == 0 && metrics.Turns > 0 {
+		metricsData.Turns = metrics.Turns
+	}
+	if metricsData.TokenUsage == 0 && fallbackMetrics.TokenUsage > 0 {
+		metricsData.TokenUsage = fallbackMetrics.TokenUsage
+	}
+	if metricsData.Turns == 0 && fallbackMetrics.Turns > 0 {
+		metricsData.Turns = fallbackMetrics.Turns
+	}
+
+	if processedRun.TokenUsage != nil && processedRun.TokenUsage.TotalAIC > 0 {
+		metricsData.AIC = processedRun.TokenUsage.TotalAIC
+	}
+	if processedRun.TokenUsage != nil && processedRun.TokenUsage.AmbientContext != nil {
+		metricsData.AmbientContext = processedRun.TokenUsage.AmbientContext
 	}
 
 	// Populate ActionMinutes from run duration so it is always visible even
@@ -310,12 +356,9 @@ func buildAuditData(processedRun ProcessedRun, metrics LogMetrics, mcpToolUsage 
 	// Build downloaded files list
 	downloadedFiles := extractDownloadedFiles(run.LogsPath)
 
-	// No error/warning extraction since error patterns have been removed
-	var errors []ErrorInfo
-	var warnings []ErrorInfo
-
 	// For failed workflows where the agent never ran (no agent-stdio.log),
 	// extract errors from step log files to surface the actual failure reason.
+	var errors []ErrorInfo
 	if run.Conclusion == "failure" && run.LogsPath != "" {
 		if stepErrors := extractPreAgentStepErrors(run.LogsPath); len(stepErrors) > 0 {
 			errors = stepErrors
@@ -323,6 +366,7 @@ func buildAuditData(processedRun ProcessedRun, metrics LogMetrics, mcpToolUsage 
 	}
 
 	toolUsage := buildToolUsageInfo(metrics)
+	toolUsage = mergeMCPToolUsageInfo(toolUsage, mcpToolUsage)
 
 	createdItems := extractCreatedItemsFromManifest(run.LogsPath)
 	taskDomain := detectTaskDomain(processedRun, createdItems, toolUsage, overview.AwContext)
@@ -330,7 +374,7 @@ func buildAuditData(processedRun ProcessedRun, metrics LogMetrics, mcpToolUsage 
 	agenticAssessments := buildAgenticAssessments(processedRun, metricsData, toolUsage, createdItems, taskDomain, behaviorFingerprint, overview.AwContext)
 
 	// Generate key findings
-	findings := generateFindings(processedRun, metricsData, errors, warnings)
+	findings := generateFindings(processedRun, metricsData, errors)
 	findings = append(findings, generateAgenticAssessmentFindings(agenticAssessments)...)
 
 	// Generate recommendations
@@ -342,20 +386,21 @@ func buildAuditData(processedRun ProcessedRun, metrics LogMetrics, mcpToolUsage 
 
 	// Generate performance metrics
 	performanceMetrics := generatePerformanceMetrics(processedRun, metricsData, toolUsage)
+	chainMetrics := buildSafeOutputChainMetrics(run.LogsPath)
 
 	// Extract expanded audit data
-	engineConfig := extractEngineConfig(run.LogsPath)
+	engineConfig := extractEngineConfigWithInferredEngine(run.LogsPath, inferredEngineID)
 	promptAnalysis := extractPromptAnalysis(run.LogsPath)
 	sessionAnalysis := buildSessionAnalysis(processedRun, metrics)
-	safeOutputSummary := buildSafeOutputSummary(createdItems)
+	safeOutputSummary := buildSafeOutputSummary(createdItems, chainMetrics)
 	mcpServerHealth := buildMCPServerHealth(mcpToolUsage, processedRun.MCPFailures)
 
 	if auditReportLog.Enabled() {
-		auditReportLog.Printf("Built audit data: %d jobs, %d errors, %d warnings, %d tool types, %d findings, %d recommendations",
-			len(jobs), len(errors), len(warnings), len(toolUsage), len(findings), len(recommendations))
+		auditReportLog.Printf("Built audit data: %d jobs, %d errors, %d tool types, %d findings, %d recommendations",
+			len(jobs), len(errors), len(toolUsage), len(findings), len(recommendations))
 	}
 
-	return AuditData{
+	auditData := AuditData{
 		Overview:                overview,
 		TaskDomain:              taskDomain,
 		BehaviorFingerprint:     behaviorFingerprint,
@@ -377,54 +422,76 @@ func buildAuditData(processedRun ProcessedRun, metrics LogMetrics, mcpToolUsage 
 		Noops:                   processedRun.Noops,
 		MCPFailures:             processedRun.MCPFailures,
 		FirewallTokenUsage:      processedRun.TokenUsage,
+		GitHubRateLimitUsage:    processedRun.GitHubRateLimitUsage,
 		FirewallAnalysis:        processedRun.FirewallAnalysis,
 		PolicyAnalysis:          processedRun.PolicyAnalysis,
 		RedactedDomainsAnalysis: processedRun.RedactedDomainsAnalysis,
 		Errors:                  errors,
-		Warnings:                warnings,
 		ToolUsage:               toolUsage,
 		MCPToolUsage:            mcpToolUsage,
 		CreatedItems:            createdItems,
+		Experiments:             expData,
 	}
+
+	// Evaluate outcomes for created items if any exist
+	if len(createdItems) > 0 {
+		mapping := github.LoadObjectiveMappingFromConfig()
+		outcomeReports := EvaluateOutcomes(createdItems, "", mapping)
+		auditData.Outcomes = outcomeReports
+		outcomeSummary := ComputeOutcomeSummary(outcomeReports, mapping)
+		auditData.OutcomeSummary = &outcomeSummary
+	}
+
+	return auditData
 }
 
-// extractDownloadedFiles scans the logs directory and returns file information
+// extractDownloadedFiles scans the logs directory recursively and returns file information.
+// It walks subdirectories (aw-prompts/, base/, etc.) so the JSON output enumerates every
+// file available for inspection. Baseline directories are excluded to keep output focused.
 func extractDownloadedFiles(logsPath string) []FileInfo {
 	auditReportLog.Printf("Extracting downloaded files from: %s", logsPath)
 	var files []FileInfo
 
-	entries, err := os.ReadDir(logsPath)
+	absLogsPath, err := filepath.Abs(logsPath)
 	if err != nil {
-		auditReportLog.Printf("Failed to read logs directory: %v", err)
-		return files
+		auditReportLog.Printf("Failed to resolve absolute logs path: %v", err)
+		absLogsPath = logsPath
 	}
 
-	for _, entry := range entries {
-		// Skip directories
-		if entry.IsDir() {
-			continue
+	err = filepath.WalkDir(absLogsPath, func(path string, d os.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return nil // skip unreadable entries
 		}
 
-		name := entry.Name()
-		fullPath := filepath.Join(logsPath, name)
+		// Skip baseline directories — they belong to comparison runs, not the audited run
+		if d.IsDir() && strings.HasPrefix(d.Name(), "baseline-") {
+			return filepath.SkipDir
+		}
 
-		// Use absolute path so callers get a directly usable path
-		absPath, err := filepath.Abs(fullPath)
-		if err != nil {
-			auditReportLog.Printf("Failed to resolve absolute path for %s: %v", fullPath, err)
-			absPath = fullPath
+		// Skip the base/ directory — it's the full cloned repo, not a log artifact
+		if d.IsDir() && d.Name() == "base" && path == filepath.Join(absLogsPath, "base") {
+			return filepath.SkipDir
+		}
+
+		// Skip directories themselves (we only list files)
+		if d.IsDir() {
+			return nil
 		}
 
 		fileInfo := FileInfo{
-			Path:        absPath,
-			Description: describeFile(name),
+			Path:        path,
+			Description: describeFile(d.Name()),
 		}
 
-		if info, err := os.Stat(fullPath); err == nil {
+		if info, statErr := os.Stat(path); statErr == nil {
 			fileInfo.Size = info.Size()
 		}
 
 		files = append(files, fileInfo)
+		return nil
+	})
+	if err != nil {
+		auditReportLog.Printf("Failed to walk logs directory: %v", err)
 	}
 
 	auditReportLog.Printf("Extracted %d files from logs directory", len(files))
@@ -623,9 +690,7 @@ func extractPreAgentStepErrors(logsPath string) []ErrorInfo {
 
 			if len(errorLines) > 0 {
 				message := strings.Join(errorLines, "\n")
-				if len(message) > maxMessageLen {
-					message = message[:maxMessageLen] + "..."
-				}
+				message = stringutil.Truncate(message, maxMessageLen)
 				auditReportLog.Printf("Extracted ##[error] annotations from flat job log %s (job %d)", jobName, num)
 				errorAnnotations = append(errorAnnotations, ErrorInfo{
 					Type:    "step_failure",
@@ -679,9 +744,7 @@ func extractPreAgentStepErrors(logsPath string) []ErrorInfo {
 
 			if len(errorLines) > 0 {
 				message := strings.Join(errorLines, "\n")
-				if len(message) > maxMessageLen {
-					message = message[:maxMessageLen] + "..."
-				}
+				message = stringutil.Truncate(message, maxMessageLen)
 				auditReportLog.Printf("Extracted ##[error] annotations from %s (step %d)", stepKey, num)
 				errorAnnotations = append(errorAnnotations, ErrorInfo{
 					Type:    "step_failure",
@@ -714,9 +777,7 @@ func extractPreAgentStepErrors(logsPath string) []ErrorInfo {
 		return nil
 	}
 
-	if len(message) > maxMessageLen {
-		message = message[:maxMessageLen] + "..."
-	}
+	message = stringutil.Truncate(message, maxMessageLen)
 
 	auditReportLog.Printf("Extracted pre-agent step error from %s (step %d) as fallback", lastStep.stepKey, lastStep.num)
 	return []ErrorInfo{{
@@ -771,5 +832,3 @@ func stripGHALogTimestamps(content string) string {
 	}
 	return strings.Join(stripped, "\n")
 }
-
-// renderJSON outputs the audit data as JSON

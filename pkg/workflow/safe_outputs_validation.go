@@ -2,7 +2,6 @@ package workflow
 
 import (
 	"fmt"
-	"regexp"
 	"strings"
 
 	"github.com/github/gh-aw/pkg/stringutil"
@@ -10,66 +9,29 @@ import (
 
 var safeOutputsDomainsValidationLog = newValidationLogger("safe_outputs_domains")
 
-// validateNetworkAllowedDomains validates the allowed domains in network configuration
-func (c *Compiler) validateNetworkAllowedDomains(network *NetworkPermissions) error {
-	if network == nil || len(network.Allowed) == 0 {
+const (
+	SafeOutputsURLsPolicyAllowedOnly         = "allowed-only"
+	SafeOutputsURLsPolicyAllowedOrCodeRegion = "allowed-or-code-region"
+)
+
+// validateSafeOutputsURLs validates the urls policy in safe-outputs.
+func validateSafeOutputsURLs(config *SafeOutputsConfig) error {
+	if config == nil || config.URLs == "" {
 		return nil
 	}
 
-	safeOutputsDomainsValidationLog.Printf("Validating %d network allowed domains", len(network.Allowed))
-
-	collector := NewErrorCollector(c.failFast)
-
-	for i, domain := range network.Allowed {
-		// "*" means allow all traffic - skip validation
-		if domain == "*" {
-			safeOutputsDomainsValidationLog.Print("Skipping allow-all wildcard '*'")
-			continue
-		}
-
-		// Skip ecosystem identifiers - they don't need domain pattern validation
-		if isEcosystemIdentifier(domain) {
-			safeOutputsDomainsValidationLog.Printf("Skipping ecosystem identifier: %s", domain)
-			continue
-		}
-
-		if err := validateDomainPattern(domain); err != nil {
-			wrappedErr := fmt.Errorf("network.allowed[%d]: %w", i, err)
-			if returnErr := collector.Add(wrappedErr); returnErr != nil {
-				return returnErr // Fail-fast mode
-			}
-		}
+	switch config.URLs {
+	case SafeOutputsURLsPolicyAllowedOnly, SafeOutputsURLsPolicyAllowedOrCodeRegion:
+		return nil
+	default:
+		return fmt.Errorf(
+			"safe-outputs.urls: invalid value %q (expected one of: %q, %q)",
+			config.URLs,
+			SafeOutputsURLsPolicyAllowedOnly,
+			SafeOutputsURLsPolicyAllowedOrCodeRegion,
+		)
 	}
-
-	if err := collector.Error(); err != nil {
-		safeOutputsDomainsValidationLog.Printf("Network allowed domains validation failed: %v", err)
-		return err
-	}
-
-	safeOutputsDomainsValidationLog.Print("Network allowed domains validation passed")
-	return nil
 }
-
-// isEcosystemIdentifierPattern matches valid ecosystem identifiers like "defaults", "node", "dev-tools"
-var isEcosystemIdentifierPattern = regexp.MustCompile(`^[a-z][a-z0-9-]*$`)
-
-// isEcosystemIdentifier checks if a domain string is actually an ecosystem identifier
-func isEcosystemIdentifier(domain string) bool {
-	// Ecosystem identifiers are simple lowercase alphanumeric identifiers with optional hyphens
-	// like "defaults", "node", "python", "dev-tools", "default-safe-outputs".
-	// They don't contain dots, protocol prefixes, spaces, wildcards, or other special characters.
-	return isEcosystemIdentifierPattern.MatchString(domain)
-}
-
-// domainPattern validates domain patterns including wildcards
-// Valid patterns:
-// - Plain domains: github.com, api.github.com
-// - Wildcard domains: *.github.com
-// Invalid patterns:
-// - Multiple wildcards: *.*.github.com
-// - Wildcard not at start: github.*.com
-// - Empty or malformed domains
-var domainPattern = regexp.MustCompile(`^(\*\.)?[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(\.[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*$`)
 
 // validateSafeOutputsAllowedDomains validates the allowed-domains configuration in safe-outputs.
 // Supports ecosystem identifiers (e.g., "python", "node", "default-safe-outputs") like network.allowed.
@@ -103,154 +65,6 @@ func (c *Compiler) validateSafeOutputsAllowedDomains(config *SafeOutputsConfig) 
 	}
 
 	safeOutputsDomainsValidationLog.Print("Safe outputs allowed domains validation passed")
-	return nil
-}
-
-// validateDomainPattern validates a single domain pattern
-func validateDomainPattern(domain string) error {
-	// Check for empty domain
-	if domain == "" {
-		return NewValidationError(
-			"domain",
-			"",
-			"domain cannot be empty",
-			"Provide a valid domain name. Examples:\n  - Plain domain: 'github.com'\n  - Wildcard: '*.github.com'\n  - With protocol: 'https://api.github.com'",
-		)
-	}
-
-	// Check for invalid protocol prefixes
-	// Only http:// and https:// are allowed
-	if strings.Contains(domain, "://") {
-		if !strings.HasPrefix(domain, "https://") && !strings.HasPrefix(domain, "http://") {
-			return NewValidationError(
-				"domain",
-				domain,
-				"domain pattern has invalid protocol, only 'http://' and 'https://' are allowed",
-				"Remove the invalid protocol or use 'http://' or 'https://'. Examples:\n  - 'https://api.github.com'\n  - 'http://example.com'\n  - 'github.com' (no protocol)",
-			)
-		}
-	}
-
-	// Strip protocol prefix if present (http:// or https://)
-	// This allows protocol-specific domain filtering
-	domainWithoutProtocol := domain
-	if after, ok := strings.CutPrefix(domain, "https://"); ok {
-		domainWithoutProtocol = after
-	} else if after, ok := strings.CutPrefix(domain, "http://"); ok {
-		domainWithoutProtocol = after
-	}
-
-	// Check for wildcard-only pattern
-	if domainWithoutProtocol == "*" {
-		return NewValidationError(
-			"domain",
-			domain,
-			"wildcard-only domain '*' is not allowed",
-			"Use a specific wildcard pattern with a base domain. Examples:\n  - '*.example.com'\n  - '*.github.com'\n  - 'https://*.api.example.com'",
-		)
-	}
-
-	// Check for wildcard without base domain (must be done before regex)
-	if domainWithoutProtocol == "*." {
-		return NewValidationError(
-			"domain",
-			domain,
-			"wildcard pattern must have a domain after '*.'",
-			"Add a base domain after the wildcard. Examples:\n  - '*.example.com'\n  - '*.github.com'\n  - 'https://*.api.example.com'",
-		)
-	}
-
-	// Check for multiple wildcards
-	if strings.Count(domainWithoutProtocol, "*") > 1 {
-		return NewValidationError(
-			"domain",
-			domain,
-			"domain pattern contains multiple wildcards, only one wildcard at the start is allowed",
-			"Use a single wildcard at the start of the domain. Examples:\n  - '*.example.com' ✓\n  - '*.*.example.com' ✗ (multiple wildcards)\n  - 'https://*.github.com' ✓",
-		)
-	}
-
-	// Check for wildcard not at the start (in the domain part)
-	if strings.Contains(domainWithoutProtocol, "*") && !strings.HasPrefix(domainWithoutProtocol, "*.") {
-		return NewValidationError(
-			"domain",
-			domain,
-			"wildcard must be at the start followed by a dot",
-			"Move the wildcard to the beginning of the domain. Examples:\n  - '*.example.com' ✓\n  - 'example.*.com' ✗ (wildcard in middle)\n  - 'https://*.github.com' ✓",
-		)
-	}
-
-	// Additional validation for wildcard patterns
-	if strings.HasPrefix(domainWithoutProtocol, "*.") {
-		baseDomain := domainWithoutProtocol[2:] // Remove "*."
-		if baseDomain == "" {
-			return NewValidationError(
-				"domain",
-				domain,
-				"wildcard pattern must have a domain after '*.'",
-				"Add a base domain after the wildcard. Examples:\n  - '*.example.com'\n  - '*.github.com'\n  - 'https://*.api.example.com'",
-			)
-		}
-		// Ensure the base domain doesn't start with a dot
-		if strings.HasPrefix(baseDomain, ".") {
-			return NewValidationError(
-				"domain",
-				domain,
-				"wildcard pattern has invalid format (extra dot after wildcard)",
-				"Use correct wildcard format. Examples:\n  - '*.example.com' ✓\n  - '*.*.example.com' ✗ (extra dot)\n  - 'https://*.github.com' ✓",
-			)
-		}
-	}
-
-	// Validate domain pattern format (without protocol)
-	if !domainPattern.MatchString(domainWithoutProtocol) {
-		// Provide specific error messages for common issues
-		if strings.HasSuffix(domainWithoutProtocol, ".") {
-			return NewValidationError(
-				"domain",
-				domain,
-				"domain pattern cannot end with a dot",
-				"Remove the trailing dot from the domain. Examples:\n  - 'example.com' ✓\n  - 'example.com.' ✗\n  - '*.github.com' ✓",
-			)
-		}
-		if strings.Contains(domainWithoutProtocol, "..") {
-			return NewValidationError(
-				"domain",
-				domain,
-				"domain pattern cannot contain consecutive dots",
-				"Remove extra dots from the domain. Examples:\n  - 'api.example.com' ✓\n  - 'api..example.com' ✗\n  - 'sub.api.example.com' ✓",
-			)
-		}
-		if strings.HasPrefix(domainWithoutProtocol, ".") && !strings.HasPrefix(domainWithoutProtocol, "*.") {
-			return NewValidationError(
-				"domain",
-				domain,
-				"domain pattern cannot start with a dot (except for wildcard patterns)",
-				"Remove the leading dot or use a wildcard. Examples:\n  - 'example.com' ✓\n  - '.example.com' ✗\n  - '*.example.com' ✓",
-			)
-		}
-		// Check for invalid characters (in the domain part, not protocol)
-		for _, char := range domainWithoutProtocol {
-			if (char < 'a' || char > 'z') &&
-				(char < 'A' || char > 'Z') &&
-				(char < '0' || char > '9') &&
-				char != '-' && char != '.' && char != '*' {
-				return NewValidationError(
-					"domain",
-					domain,
-					fmt.Sprintf("domain pattern contains invalid character '%c'", char),
-					"Use only alphanumeric characters, hyphens, dots, and wildcards. Examples:\n  - 'api-v2.example.com' ✓\n  - 'api_v2.example.com' ✗ (underscore not allowed)\n  - '*.github.com' ✓",
-				)
-			}
-		}
-		return NewValidationError(
-			"domain",
-			domain,
-			"domain pattern is not a valid domain format",
-			"Use a valid domain format. Examples:\n  - Plain: 'github.com', 'api.example.com'\n  - Wildcard: '*.github.com', '*.example.com'\n  - With protocol: 'https://api.github.com'",
-		)
-	}
-
 	return nil
 }
 
@@ -303,6 +117,9 @@ func validateSafeOutputsTarget(config *SafeOutputsConfig) error {
 	if config.RemoveLabels != nil {
 		configs = append(configs, targetConfig{"remove-labels", config.RemoveLabels.Target})
 	}
+	if config.ReplaceLabel != nil {
+		configs = append(configs, targetConfig{"replace-label", config.ReplaceLabel.Target})
+	}
 	if config.AddReviewer != nil {
 		configs = append(configs, targetConfig{"add-reviewer", config.AddReviewer.Target})
 	}
@@ -339,6 +156,9 @@ func validateSafeOutputsTarget(config *SafeOutputsConfig) error {
 	if config.PushToPullRequestBranch != nil {
 		configs = append(configs, targetConfig{"push-to-pull-request-branch", config.PushToPullRequestBranch.Target})
 	}
+	if config.MergePullRequest != nil {
+		configs = append(configs, targetConfig{"merge-pull-request", config.MergePullRequest.Target})
+	}
 	// Validate each target field
 	for _, cfg := range configs {
 		if err := validateTargetValue(cfg.name, cfg.target); err != nil {
@@ -363,7 +183,7 @@ func validateTargetValue(configName, target string) error {
 	}
 
 	// Check if it's a GitHub Actions expression
-	if isGitHubExpression(target) {
+	if containsExpression(target) {
 		safeOutputsTargetValidationLog.Printf("Target for %s is a GitHub Actions expression", configName)
 		return nil
 	}
@@ -389,19 +209,94 @@ func validateTargetValue(configName, target string) error {
 	)
 }
 
-// isGitHubExpression checks if a string is a valid GitHub Actions expression
-// A valid expression must have properly balanced ${{ and }} markers
-func isGitHubExpression(s string) bool {
-	// Must contain both opening and closing markers
-	if !strings.Contains(s, "${{") || !strings.Contains(s, "}}") {
-		return false
+var safeOutputsAllowWorkflowsValidationLog = newValidationLogger("safe_outputs_allow_workflows")
+
+var safeOutputsMergePullRequestValidationLog = newValidationLogger("safe_outputs_merge_pull_request")
+
+// validateSafeOutputsMergePullRequest validates merge-pull-request policy configuration.
+func validateSafeOutputsMergePullRequest(config *SafeOutputsConfig) error {
+	if config == nil || config.MergePullRequest == nil {
+		return nil
 	}
 
-	// Basic validation: opening marker must come before closing marker
-	openIndex := strings.Index(s, "${{")
-	closeIndex := strings.Index(s, "}}")
+	c := config.MergePullRequest
+	safeOutputsMergePullRequestValidationLog.Print("Validating merge-pull-request policy fields")
 
-	// The closing marker must come after the opening marker
-	// and there must be something between them
-	return openIndex >= 0 && closeIndex > openIndex+3
+	validateNonEmptyStringList := func(field string, values []string) error {
+		for i, value := range values {
+			if strings.TrimSpace(value) == "" {
+				return fmt.Errorf("safe-outputs.merge-pull-request.%s[%d] cannot be empty", field, i)
+			}
+		}
+		return nil
+	}
+
+	validateRefGlobList := func(field string, patterns []string) error {
+		for i, pat := range patterns {
+			if errs := validateRefGlob(pat); len(errs) > 0 {
+				msgs := make([]string, 0, len(errs))
+				for _, e := range errs {
+					msgs = append(msgs, e.Message)
+				}
+				return fmt.Errorf("invalid glob pattern %q in safe-outputs.merge-pull-request.%s[%d]: %s", pat, field, i, strings.Join(msgs, "; "))
+			}
+		}
+		return nil
+	}
+
+	if err := validateNonEmptyStringList("required-labels", c.RequiredLabels); err != nil {
+		return err
+	}
+	if err := validateRefGlobList("allowed-branches", c.AllowedBranches); err != nil {
+		return err
+	}
+
+	return nil
+}
+
+// validateSafeOutputsAllowWorkflows validates that allow-workflows: true requires
+// a GitHub App to be configured in safe-outputs.github-app. The workflows permission
+// is a GitHub App-only permission and cannot be granted via GITHUB_TOKEN.
+func validateSafeOutputsAllowWorkflows(safeOutputs *SafeOutputsConfig) error {
+	if safeOutputs == nil {
+		return nil
+	}
+
+	hasAllowWorkflows := false
+	var handlers []string
+
+	if safeOutputs.CreatePullRequests != nil && safeOutputs.CreatePullRequests.AllowWorkflows {
+		hasAllowWorkflows = true
+		handlers = append(handlers, "create-pull-request")
+	}
+	if safeOutputs.PushToPullRequestBranch != nil && safeOutputs.PushToPullRequestBranch.AllowWorkflows {
+		hasAllowWorkflows = true
+		handlers = append(handlers, "push-to-pull-request-branch")
+	}
+
+	if !hasAllowWorkflows {
+		return nil
+	}
+
+	safeOutputsAllowWorkflowsValidationLog.Printf("allow-workflows: true found on: %s", strings.Join(handlers, ", "))
+
+	// Check if GitHub App is configured with required fields
+	if safeOutputs.GitHubApp == nil || safeOutputs.GitHubApp.AppID == "" || safeOutputs.GitHubApp.PrivateKey == "" {
+		safeOutputsAllowWorkflowsValidationLog.Print("allow-workflows requires github-app but none configured")
+		return fmt.Errorf(
+			"safe-outputs.%s.allow-workflows: requires a GitHub App to be configured.\n"+
+				"The workflows permission is a GitHub App-only permission and cannot be granted via GITHUB_TOKEN.\n\n"+
+				"Add a GitHub App configuration to safe-outputs:\n\n"+
+				"safe-outputs:\n"+
+				"  github-app:\n"+
+				"    client-id: ${{ vars.APP_ID }}\n"+
+				"    private-key: ${{ secrets.APP_PRIVATE_KEY }}\n"+
+				"  %s:\n"+
+				"    allow-workflows: true",
+			handlers[0], handlers[0],
+		)
+	}
+
+	safeOutputsAllowWorkflowsValidationLog.Print("allow-workflows validation passed")
+	return nil
 }

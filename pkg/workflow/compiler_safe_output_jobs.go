@@ -2,6 +2,8 @@ package workflow
 
 import (
 	"fmt"
+	"os"
+	"strings"
 
 	"github.com/github/gh-aw/pkg/logger"
 )
@@ -163,13 +165,15 @@ func (c *Compiler) buildSafeOutputsJobs(data *WorkflowData, jobName, markdownPat
 //   - depends on safe_outputs
 //   - has an `if:` that checks needs.safe_outputs.outputs.call_workflow_name
 //   - uses: the relative path to the worker's .lock.yml (or .yml)
-//   - passes payload as the canonical `with:` input
-//   - also passes one `with:` entry per declared workflow_call input (except
-//     payload) as `fromJSON(needs.safe_outputs.outputs.call_workflow_payload).<name>`
-//     so that worker steps can reference inputs.<name> directly
+//   - forwards declared workflow_call inputs in `with:` so worker steps can reference inputs.<name> directly:
+//   - non-payload inputs: `fromJSON(needs.safe_outputs.outputs.call_workflow_payload).<name>`
+//   - `payload` is forwarded as the raw transport only when the worker declares it
+//     (GitHub Actions rejects undeclared inputs)
 //   - inherits all caller secrets via `secrets: inherit`
-//   - includes a job-level `permissions:` block that is the union of all the
-//     worker's job-level permissions, so GitHub allows the nested jobs to run
+//   - includes a job-level `permissions:` block derived from the CALLER's own
+//     declared permissions (not the worker's). The caller controls its own
+//     permission surface; the compiler validates that the declared permissions
+//     cover what the worker requires and warns if they do not.
 //
 // Returns the names of all generated jobs so they can be added to the conclusion
 // job's `needs` list.
@@ -200,13 +204,14 @@ func (c *Compiler) buildCallWorkflowJobs(data *WorkflowData, markdownPath string
 			workflowPath = fmt.Sprintf("./.github/workflows/%s.lock.yml", workflowName)
 		}
 
-		// Build the with: block. Always include the canonical payload transport,
-		// then add per-input entries derived from the payload for every declared
-		// workflow_call input on the worker (except 'payload' itself) so that
-		// worker steps can reference inputs.<name> directly without parsing JSON.
-		with := map[string]any{
-			"payload": "${{ needs.safe_outputs.outputs.call_workflow_payload }}",
-		}
+		// Build the with: block. Forward one entry per declared workflow_call input
+		// on the worker, derived from the payload, so that worker steps can reference
+		// inputs.<name> directly without parsing JSON. The canonical `payload`
+		// envelope is only forwarded when the worker explicitly declares a `payload`
+		// input; GitHub Actions rejects a `uses:` step that passes an input the
+		// called workflow does not declare, so it must not be added unconditionally.
+		jobNeeds := []string{"safe_outputs"}
+		with := map[string]any{}
 
 		if markdownPath != "" {
 			fileResult, findErr := findWorkflowFile(workflowName, markdownPath)
@@ -234,43 +239,96 @@ func (c *Compiler) buildCallWorkflowJobs(data *WorkflowData, markdownPath string
 					typedInputCount := 0
 					for inputName := range workflowInputs {
 						if inputName == "payload" {
+							// The worker explicitly declares the canonical payload
+							// envelope input; forward the raw transport rather than a
+							// fromJSON expression.
+							with["payload"] = "${{ needs.safe_outputs.outputs.call_workflow_payload }}"
 							continue
 						}
-						with[inputName] = fmt.Sprintf("${{ fromJSON(needs.safe_outputs.outputs.call_workflow_payload).%s }}", inputName)
+						with[inputName] = buildCallWorkflowInputExpression(inputName)
 						typedInputCount++
 					}
 					compilerSafeOutputJobsLog.Printf("Forwarding %d typed inputs for call-workflow job '%s'", typedInputCount, jobName)
 				}
+
 			}
 		}
 
 		callJob := &Job{
-			Name:           jobName,
-			Needs:          []string{"safe_outputs"},
-			If:             fmt.Sprintf("needs.safe_outputs.outputs.call_workflow_name == '%s'", workflowName),
-			Uses:           workflowPath,
-			SecretsInherit: true,
-			With:           with,
+			Name:  jobName,
+			Needs: jobNeeds,
+			If:    fmt.Sprintf("needs.safe_outputs.outputs.call_workflow_name == '%s'", workflowName),
+			Uses:  workflowPath,
+			With:  with,
 		}
 
-		// Compute the permission superset required by the worker's jobs and
-		// attach it to the caller job. GitHub validates reusable workflow calls
-		// against the caller job's declared permission envelope; without a
-		// permissions block the nested jobs are constrained to `none`.
+		// Infer the minimal set of secrets required by the worker workflow so we can
+		// pass them explicitly instead of using secrets: inherit. This requires the
+		// worker to have been compiled with on.workflow_call.secrets declarations.
+		// If the worker has not yet been compiled (no .lock.yml/.yml), or declares no
+		// secrets, fall back to secrets: inherit for backward compatibility.
 		if markdownPath != "" {
-			perms, permErr := extractCallWorkflowPermissions(workflowName, markdownPath)
+			workerSecrets, secretsErr := extractCallWorkflowSecrets(workflowName, markdownPath)
+			if secretsErr != nil {
+				compilerSafeOutputJobsLog.Printf("Warning: could not extract secrets for call-workflow job '%s': %v. "+
+					"Falling back to secrets: inherit.", jobName, secretsErr)
+				callJob.SecretsInherit = true
+			} else if len(workerSecrets) == 0 {
+				// No secrets were extracted from the worker. This can mean either the
+				// worker declares no workflow_call secrets or its compiled file was not
+				// found yet. Fall back to secrets: inherit for backward compatibility.
+				compilerSafeOutputJobsLog.Printf("No workflow_call secrets could be extracted for worker '%s' "+
+					"(worker may declare none or its compiled file may not exist yet); using secrets: inherit", workflowName)
+				callJob.SecretsInherit = true
+			} else {
+				// Map each declared secret explicitly.
+				callJob.Secrets = make(map[string]string, len(workerSecrets))
+				for _, s := range workerSecrets {
+					callJob.Secrets[s] = fmt.Sprintf("${{ secrets.%s }}", s)
+				}
+				compilerSafeOutputJobsLog.Printf("Mapped %d explicit secrets for call-workflow job '%s'", len(workerSecrets), jobName)
+			}
+		} else {
+			callJob.SecretsInherit = true
+		}
+
+		// Derive the call-<worker> job's permission envelope from the CALLER's own
+		// declared permissions, not from the worker. GitHub validates reusable
+		// workflow calls against the caller job's declared permissions, so the caller
+		// must declare a scope that is sufficient for the worker. We never inflate the
+		// caller's permissions to match the worker (doing so would, for example,
+		// materialise speculative scopes like vulnerability-alerts that GitHub rejects).
+		// Instead the caller controls its own surface and we validate it below.
+		callerPerms := data.CachedPermissions
+		if callerPerms == nil {
+			callerPerms = NewPermissionsParser(data.Permissions).ToPermissions()
+		}
+		if callerPerms != nil {
+			rendered := callerPerms.RenderToYAML()
+			if rendered != "" {
+				callJob.Permissions = rendered
+				compilerSafeOutputJobsLog.Printf("Set permissions on call-workflow job '%s' from caller's declared permissions: %s", jobName, rendered)
+			}
+		}
+
+		// Validate (without modifying) that the caller's declared permissions cover what
+		// the worker requires. Emit a warning when they do not, so the user can widen the
+		// caller's `permissions:` block. This never alters the compiled permissions.
+		if markdownPath != "" {
+			workerPerms, permErr := extractCallWorkflowPermissions(workflowName, markdownPath)
 			if permErr != nil {
-				// Non-fatal: log and continue without permissions rather than aborting compilation.
-				// The call-* job will be created without a permissions block; this may cause
-				// GitHub to reject nested worker jobs that require non-none permissions.
-				compilerSafeOutputJobsLog.Printf("Warning: could not extract permissions for call-workflow job '%s': %v. "+
-					"Ensure the target workflow file exists and contains valid YAML. "+
-					"The job will be created without a permissions block.", jobName, permErr)
-			} else if perms != nil {
-				rendered := perms.RenderToYAML()
-				if rendered != "" {
-					callJob.Permissions = rendered
-					compilerSafeOutputJobsLog.Printf("Set permissions on call-workflow job '%s': %s", jobName, rendered)
+				// Non-fatal: log and continue. The worker file may not exist yet (it may be
+				// compiled in the same batch), in which case validation is simply skipped.
+				compilerSafeOutputJobsLog.Printf("Could not extract worker permissions for call-workflow job '%s' (validation skipped): %v", jobName, permErr)
+			} else if workerPerms != nil {
+				if missing := findUncoveredWorkerPermissions(callerPerms, workerPerms); len(missing) > 0 {
+					fmt.Fprintln(os.Stderr, formatCompilerMessage(markdownPath, "warning",
+						fmt.Sprintf("call-workflow target '%s' may require permissions not granted by this workflow: %s.\n"+
+							"GitHub Actions constrains a called workflow's GITHUB_TOKEN to the caller job's permissions, "+
+							"so the worker's jobs may fail. Add the missing scope(s) to this workflow's `permissions:` block.",
+							workflowName, strings.Join(missing, ", "))))
+					c.IncrementWarningCount()
+					compilerSafeOutputJobsLog.Printf("Caller permissions insufficient for worker '%s': missing %s", workflowName, strings.Join(missing, ", "))
 				}
 			}
 		}
@@ -284,4 +342,44 @@ func (c *Compiler) buildCallWorkflowJobs(data *WorkflowData, markdownPath string
 	}
 
 	return jobNames, nil
+}
+
+func buildCallWorkflowInputExpression(inputName string) string {
+	payloadExpr := "fromJSON(needs.safe_outputs.outputs.call_workflow_payload)"
+	if isBareActionsIdentifier(inputName) {
+		return fmt.Sprintf("${{ %s.%s }}", payloadExpr, inputName)
+	}
+
+	escapedInputName := escapeActionsSingleQuotedString(inputName)
+	return fmt.Sprintf("${{ %s['%s'] }}", payloadExpr, escapedInputName)
+}
+
+// escapeActionsSingleQuotedString escapes a value for use inside a GitHub Actions
+// expression single-quoted string literal by doubling single quotes.
+func escapeActionsSingleQuotedString(value string) string {
+	return strings.ReplaceAll(value, "'", "''")
+}
+
+// isBareActionsIdentifier reports whether a name can be safely referenced via
+// dot access in GitHub Actions expressions (letters/underscore followed by
+// letters, digits, or underscore).
+func isBareActionsIdentifier(name string) bool {
+	if name == "" {
+		return false
+	}
+
+	for i, r := range name {
+		if i == 0 {
+			if r != '_' && (r < 'A' || r > 'Z') && (r < 'a' || r > 'z') {
+				return false
+			}
+			continue
+		}
+
+		if r != '_' && (r < 'A' || r > 'Z') && (r < 'a' || r > 'z') && (r < '0' || r > '9') {
+			return false
+		}
+	}
+
+	return true
 }

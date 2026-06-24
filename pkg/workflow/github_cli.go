@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"sync"
 
 	"github.com/github/gh-aw/pkg/console"
 	"github.com/github/gh-aw/pkg/logger"
@@ -16,30 +17,42 @@ import (
 )
 
 var githubCLILog = logger.New("workflow:github_cli")
+var defaultGHHost struct {
+	mu   sync.RWMutex
+	host string
+}
+
+// SetDefaultGHHost sets the default host used by gh CLI helper commands when GH_HOST
+// is not set in the process environment.
+func SetDefaultGHHost(host string) {
+	defaultGHHost.mu.Lock()
+	defer defaultGHHost.mu.Unlock()
+	defaultGHHost.host = host
+}
+
+func getDefaultGHHost() string {
+	defaultGHHost.mu.RLock()
+	defer defaultGHHost.mu.RUnlock()
+	return defaultGHHost.host
+}
 
 // setupGHCommand creates an exec.Cmd for gh CLI with proper token configuration.
 // This is the core implementation shared by ExecGH and ExecGHContext.
-// When ctx is nil, it uses exec.Command; when ctx is provided, it uses exec.CommandContext.
+// When ctx is nil, it falls back to context.TODO().
 func setupGHCommand(ctx context.Context, args ...string) *exec.Cmd {
 	// Check if GH_TOKEN or GITHUB_TOKEN is available
 	ghToken := os.Getenv("GH_TOKEN")
 	githubToken := os.Getenv("GITHUB_TOKEN")
 
-	var cmd *exec.Cmd
-	if ctx != nil {
-		cmd = exec.CommandContext(ctx, "gh", args...)
-		if ghToken != "" || githubToken != "" {
-			githubCLILog.Printf("Using gh CLI via go-gh/v2 for command with context: gh %v", args)
-		} else {
-			githubCLILog.Printf("No token available, using default gh CLI with context for command: gh %v", args)
-		}
+	if ctx == nil {
+		ctx = context.TODO()
+	}
+	cmd := exec.CommandContext(ctx, "gh", args...)
+
+	if ghToken != "" || githubToken != "" {
+		githubCLILog.Printf("Token detected, using gh CLI for command: gh %v", args)
 	} else {
-		cmd = exec.Command("gh", args...)
-		if ghToken != "" || githubToken != "" {
-			githubCLILog.Printf("Using gh CLI via go-gh/v2 for command: gh %v", args)
-		} else {
-			githubCLILog.Printf("No token available, using default gh CLI for command: gh %v", args)
-		}
+		githubCLILog.Printf("No token available, using default gh CLI for command: gh %v", args)
 	}
 
 	// Set up environment to ensure token is available
@@ -47,6 +60,9 @@ func setupGHCommand(ctx context.Context, args ...string) *exec.Cmd {
 	if ghToken == "" && githubToken != "" {
 		githubCLILog.Printf("GH_TOKEN not set, using GITHUB_TOKEN for gh CLI")
 		cmd.Env = append(os.Environ(), "GH_TOKEN="+githubToken)
+	}
+	if os.Getenv("GH_HOST") == "" {
+		SetGHHostEnv(cmd, getDefaultGHHost())
 	}
 
 	return cmd
@@ -97,37 +113,9 @@ func enrichGHError(err error) error {
 }
 
 // runGHWithSpinnerContext executes a gh CLI command with context support, a spinner,
-// and returns the output. This is the core implementation for RunGHContext.
+// and returns the output. This is the core implementation for all RunGH* functions.
 func runGHWithSpinnerContext(ctx context.Context, spinnerMessage string, combined bool, args ...string) ([]byte, error) {
 	cmd := ExecGHContext(ctx, args...)
-
-	// Show spinner in interactive terminals
-	if tty.IsStderrTerminal() {
-		spinner := console.NewSpinner(spinnerMessage)
-		spinner.Start()
-		var output []byte
-		var err error
-		if combined {
-			output, err = cmd.CombinedOutput()
-		} else {
-			output, err = cmd.Output()
-			err = enrichGHError(err)
-		}
-		spinner.Stop()
-		return output, err
-	}
-
-	if combined {
-		return cmd.CombinedOutput()
-	}
-	output, err := cmd.Output()
-	return output, enrichGHError(err)
-}
-
-// runGHWithSpinner executes a gh CLI command with a spinner and returns the output.
-// This is the core implementation shared by RunGH and RunGHCombined.
-func runGHWithSpinner(spinnerMessage string, combined bool, args ...string) ([]byte, error) {
-	cmd := ExecGH(args...)
 
 	// Show spinner in interactive terminals
 	if tty.IsStderrTerminal() {
@@ -160,7 +148,7 @@ func runGHWithSpinner(spinnerMessage string, combined bool, args ...string) ([]b
 //
 //	output, err := RunGH("Fetching user info...", "api", "/user")
 func RunGH(spinnerMessage string, args ...string) ([]byte, error) {
-	return runGHWithSpinner(spinnerMessage, false, args...)
+	return RunGHContext(context.Background(), spinnerMessage, args...)
 }
 
 // RunGHContext executes a gh CLI command with context support (for cancellation/timeout), a
@@ -182,5 +170,77 @@ func RunGHContext(ctx context.Context, spinnerMessage string, args ...string) ([
 //
 //	output, err := RunGHCombined("Creating repository...", "repo", "create", "myrepo")
 func RunGHCombined(spinnerMessage string, args ...string) ([]byte, error) {
-	return runGHWithSpinner(spinnerMessage, true, args...)
+	return RunGHCombinedContext(context.Background(), spinnerMessage, args...)
+}
+
+// RunGHCombinedContext executes a gh CLI command with context support (for cancellation/timeout),
+// a spinner, and returns combined stdout+stderr output. The spinner is shown in interactive
+// terminals to provide feedback during network operations.
+//
+// Usage:
+//
+//	output, err := RunGHCombinedContext(ctx, "Fetching releases...", "api", "/repos/owner/repo/releases")
+func RunGHCombinedContext(ctx context.Context, spinnerMessage string, args ...string) ([]byte, error) {
+	return runGHWithSpinnerContext(ctx, spinnerMessage, true, args...)
+}
+
+// RunGHWithHost executes a gh CLI command with a spinner, targeting a specific GitHub host.
+// For non-github.com hosts (GHES, Proxima/data residency), the GH_HOST environment variable
+// is set on the command. This is necessary because most gh subcommands (repo, pr, run, etc.)
+// do not accept a --hostname flag — only `gh api` does.
+//
+// Usage:
+//
+//	output, err := RunGHWithHost("Fetching repo info...", "myorg.ghe.com", "repo", "view", "--json", "owner,name")
+func RunGHWithHost(spinnerMessage string, host string, args ...string) ([]byte, error) {
+	cmd := ExecGH(args...)
+	SetGHHostEnv(cmd, host)
+
+	if tty.IsStderrTerminal() {
+		spinner := console.NewSpinner(spinnerMessage)
+		spinner.Start()
+		output, err := cmd.Output()
+		err = enrichGHError(err)
+		spinner.Stop()
+		return output, err
+	}
+
+	output, err := cmd.Output()
+	return output, enrichGHError(err)
+}
+
+// SetGHHostEnv sets the GH_HOST environment variable on the command for non-github.com hosts.
+// This is needed for GitHub Enterprise Server (GHES) and Proxima (data residency) instances
+// because commands like `gh repo view`, `gh pr create`, and `gh run view` do not accept a
+// --hostname flag (unlike `gh api` which does).
+func SetGHHostEnv(cmd *exec.Cmd, host string) {
+	if host == "" || host == "github.com" {
+		return
+	}
+	if cmd.Env == nil {
+		cmd.Env = append(os.Environ(), "GH_HOST="+host)
+	} else {
+		cmd.Env = append(cmd.Env, "GH_HOST="+host)
+	}
+}
+
+// ForceGHHostEnv forces GH_HOST=<host> on the command's environment, overriding
+// any GH_HOST already present in the process environment or cmd.Env.
+// Unlike SetGHHostEnv, this always sets GH_HOST — including for "github.com" —
+// so that a GHE host in the process environment cannot be inherited by the subprocess.
+func ForceGHHostEnv(cmd *exec.Cmd, host string) {
+	if host == "" {
+		return
+	}
+	base := cmd.Env
+	if base == nil {
+		base = os.Environ()
+	}
+	filtered := make([]string, 0, len(base)+1)
+	for _, e := range base {
+		if !strings.HasPrefix(e, "GH_HOST=") {
+			filtered = append(filtered, e)
+		}
+	}
+	cmd.Env = append(filtered, "GH_HOST="+host)
 }

@@ -1,4 +1,6 @@
 ---
+private: true
+emoji: "📊"
 name: Slide Deck Maintainer
 description: Maintains the gh-aw slide deck by scanning repository content and detecting layout issues using Playwright
 on:
@@ -10,7 +12,6 @@ on:
         description: 'Focus area (feature-deep-dive or global-sweep)'
         required: false
         default: 'global-sweep'
-  skip-if-match: 'is:pr is:open in:title "[slides]"'
 permissions:
   contents: read
   pull-requests: read
@@ -20,12 +21,21 @@ concurrency:
 tracker-id: slide-deck-maintainer
 engine: copilot
 imports:
-  - shared/activation-app.md
+  - uses: shared/skip-if-issue-open.md
+    with:
+      title-prefix: "[slides]"
+      kind: "pr"
+  - uses: shared/daily-pr-base.md
+    with:
+      title-prefix: "[slides] "
+      expires: "1d"
+  - shared/otlp.md
 timeout-minutes: 45
 tools:
+  cli-proxy: true
   cache-memory: true
   playwright:
-    version: "v1.56.1"
+    mode: cli
   edit:
   bash:
     - "npm install*"
@@ -45,16 +55,12 @@ tools:
     - "head*"
     - "tail*"
     - "git"
-safe-outputs:
-  create-pull-request:
-    title-prefix: "[slides] "
-    expires: 1d
 network:
   allowed:
     - node
 steps:
   - name: Setup Node.js
-    uses: actions/setup-node@v6.3.0
+    uses: actions/setup-node@v6.4.0
     with:
       node-version: "24"
       cache: npm
@@ -64,6 +70,7 @@ steps:
     run: |
       cd docs
       npm ci
+
 ---
 
 # Slide Deck Maintenance Agent
@@ -92,7 +99,7 @@ The slides use Marp syntax. Build them to HTML for testing:
 
 ```bash
 cd ${{ github.workspace }}/docs
-npx @marp-team/marp-cli slides/index.md --html --allow-local-files -o /tmp/slides-preview.html
+npx @marp-team/marp-cli slides/index.md --html --allow-local-files -o /tmp/gh-aw/agent/slides-preview.html
 ```
 
 ## Step 2: Serve Slides Locally
@@ -100,9 +107,9 @@ npx @marp-team/marp-cli slides/index.md --html --allow-local-files -o /tmp/slide
 Start a simple HTTP server to view the slides:
 
 ```bash
-cd /tmp
-npx http-server -p 8080 > /tmp/server.log 2>&1 &
-echo $! > /tmp/server.pid
+cd /tmp/gh-aw/agent
+npx http-server -p 8080 > /tmp/gh-aw/agent/server.log 2>&1 &
+echo $! > /tmp/gh-aw/agent/server.pid
 
 # Wait for server to be ready
 for i in {1..20}; do
@@ -113,39 +120,33 @@ done
 
 ## Step 3: Detect Layout Issues with Playwright
 
-Use Playwright's accessibility tree and element queries to detect content that bleeds outside slide boundaries. **Do NOT use screenshots** - use smart visibility queries instead:
+Use playwright-cli to navigate to the slides and check for content overflow using the accessibility tree. **Do NOT use screenshots** - use smart visibility queries instead:
 
-```javascript
-// Example Playwright code to detect overflow
-const page = await browser.newPage();
-await page.goto('http://localhost:8080/slides-preview.html');
+```bash
+playwright-cli browser_navigate --url "http://localhost:8080/slides-preview.html"
+playwright-cli browser_snapshot
+```
 
-// Navigate through slides and check for overflow
-const slides = await page.$$('section');
-for (let i = 0; i < slides.length; i++) {
-  const slide = slides[i];
-  
-  // Check if content overflows the slide boundaries
-  const boundingBox = await slide.boundingBox();
-  const overflowElements = await slide.$$eval('*', (elements) => {
-    return elements.filter(el => {
-      const rect = el.getBoundingClientRect();
-      const parentRect = el.closest('section').getBoundingClientRect();
-      return rect.bottom > parentRect.bottom || rect.right > parentRect.right;
-    }).map(el => ({
-      tag: el.tagName,
-      text: el.textContent.substring(0, 50),
-      overflow: {
-        bottom: rect.bottom - parentRect.bottom,
-        right: rect.right - parentRect.right
-      }
-    }));
-  });
-  
-  if (overflowElements.length > 0) {
-    console.log(`Slide ${i + 1} has overflow:`, overflowElements);
+To detect overflow elements, use `browser_run_code` to run Playwright code:
+
+```bash
+playwright-cli browser_run_code --code "async (page) => {
+  const slides = await page.\$\$('section');
+  const overflows = [];
+  for (let i = 0; i < slides.length; i++) {
+    const slide = slides[i];
+    const overflowElements = await slide.\$\$eval('*', (elements) => {
+      return elements.filter(el => {
+        const rect = el.getBoundingClientRect();
+        const parentRect = el.closest('section')?.getBoundingClientRect();
+        if (!parentRect) return false;
+        return rect.bottom > parentRect.bottom || rect.right > parentRect.right;
+      }).map(el => ({ tag: el.tagName, text: el.textContent.substring(0, 50) }));
+    });
+    if (overflowElements.length > 0) overflows.push({ slide: i + 1, overflowElements });
   }
-}
+  return overflows;
+}"
 ```
 
 Focus on:
@@ -156,24 +157,81 @@ Focus on:
 
 ## Step 4: Scan Repository Content (Round Robin)
 
-Use your cache-memory to track which sources you've reviewed recently. Rotate through:
+### 4a: Load Round-Robin State from Cache
 
-### A. Source Code (25% of time)
+The state file is at **`/tmp/gh-aw/cache-memory/slide-deck-maintainer-state.json`**.
+
+Check whether the file exists, then read it:
+
+```bash
+if [ -f /tmp/gh-aw/cache-memory/slide-deck-maintainer-state.json ]; then
+  cat /tmp/gh-aw/cache-memory/slide-deck-maintainer-state.json
+else
+  echo "NOT_FOUND"
+fi
+```
+
+**If the file does NOT exist** (first run or cold cache): randomly pick a starting category using `shuf -n1 -e source-code agentic-workflows documentation` (or equivalent) so that repeated cold starts don't always begin with the same category.
+
+**If the file exists**, read it and extract `last_category` to determine the next category using round-robin:
+- `source-code` → next is `agentic-workflows`
+- `agentic-workflows` → next is `documentation`
+- `documentation` → next is `source-code`
+- Any other/missing value → use `documentation`
+
+If the file exists but is malformed or unreadable, call `missing_data` with `data_type: "cache_memory"` and `reason: "cache_memory_miss"`, then default to `documentation`.
+
+The schema is:
+```json
+{
+  "last_category": "documentation",
+  "last_run": "2026-05-01",
+  "run_history": [
+    {"category": "documentation", "run_date": "2026-05-01", "changes_made": false}
+  ]
+}
+```
+
+### 4b: Scan the Selected Category
+
+Based on the selected category, scan the corresponding sources:
+
+#### source-code (25% of time)
 - Scan `cmd/gh-aw/` for CLI commands
 - Check `pkg/` for core features and capabilities
 - Look for new tools, engines, or major functionality
 
-### B. Agentic Workflows (25% of time)
+#### agentic-workflows (25% of time)
 - Review `.github/workflows/*.md` for interesting use cases
 - Identify common patterns and best practices
 - Find examples worth highlighting
 
-### C. Documentation (50% of time)
+#### documentation (50% of time)
 - Check `docs/src/content/docs/` for updated features
 - Review API reference changes
 - Look for new guides or tutorials
 
-**Round robin strategy**: Keep track of what you've scanned in previous runs using cache-memory. Cycle through different sections to ensure comprehensive coverage over multiple runs.
+### 4c: Save Round-Robin State to Cache
+
+After scanning, **always write the updated state file** regardless of whether changes were made. Write directly to `/tmp/gh-aw/cache-memory/slide-deck-maintainer-state.json` (no subdirectory needed — the cache-memory root is already writable):
+
+Write `/tmp/gh-aw/cache-memory/slide-deck-maintainer-state.json` with:
+- `last_category`: the category you just scanned
+- `last_run`: today's date in `YYYY-MM-DD` format (filesystem-safe — no colons or special characters)
+- `run_history`: append this run's entry (keep at most the last 10 entries)
+
+Example for a run that scanned `documentation`:
+```json
+{
+  "last_category": "documentation",
+  "last_run": "2026-05-01",
+  "run_history": [
+    {"category": "documentation", "run_date": "2026-05-01", "changes_made": false}
+  ]
+}
+```
+
+**This write is mandatory** — it is what allows future runs to rotate through categories instead of always starting cold.
 
 ## Step 5: Decide on Changes
 
@@ -215,7 +273,7 @@ After editing, rebuild and retest:
 
 ```bash
 cd ${{ github.workspace }}/docs
-npx @marp-team/marp-cli slides/index.md --html --allow-local-files -o /tmp/slides-preview-updated.html
+npx @marp-team/marp-cli slides/index.md --html --allow-local-files -o /tmp/gh-aw/agent/slides-preview-updated.html
 ```
 
 Run Playwright checks again to ensure no new overflow issues were introduced.
@@ -225,8 +283,8 @@ Run Playwright checks again to ensure no new overflow issues were introduced.
 Stop the server:
 
 ```bash
-kill $(cat /tmp/server.pid) 2>/dev/null || true
-rm -f /tmp/server.pid /tmp/slides-preview.html /tmp/slides-preview-updated.html /tmp/server.log
+kill $(cat /tmp/gh-aw/agent/server.pid) 2>/dev/null || true
+rm -f /tmp/gh-aw/agent/server.pid /tmp/gh-aw/agent/slides-preview.html /tmp/gh-aw/agent/slides-preview-updated.html /tmp/gh-aw/agent/server.log
 ```
 
 ## Step 9: Report Your Actions (REQUIRED)

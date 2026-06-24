@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -18,7 +19,7 @@ import (
 var mcpAddLog = logger.New("cli:mcp_add")
 
 // AddMCPTool adds an MCP tool to an agentic workflow
-func AddMCPTool(workflowFile string, mcpServerID string, registryURL string, transportType string, customToolID string, verbose bool) error {
+func AddMCPTool(ctx context.Context, workflowFile string, mcpServerID string, registryURL string, transportType string, customToolID string, verbose bool) error {
 	mcpAddLog.Printf("Adding MCP tool: serverID=%s, registryURL=%s, transport=%s", mcpServerID, registryURL, transportType)
 
 	// Resolve the workflow file path
@@ -42,7 +43,7 @@ func AddMCPTool(workflowFile string, mcpServerID string, registryURL string, tra
 	}
 
 	mcpAddLog.Printf("Searching MCP registry for server: %s", mcpServerID)
-	servers, err := registryClient.SearchServers(mcpServerID)
+	servers, err := registryClient.SearchServers(ctx, mcpServerID)
 	if err != nil {
 		mcpAddLog.Printf("MCP registry search failed: %v", err)
 		return fmt.Errorf("failed to search MCP registry: %w", err)
@@ -308,33 +309,29 @@ func NewMCPAddSubcommand() *cobra.Command {
 
 	cmd := &cobra.Command{
 		Use:   "add [workflow] [server]",
-		Short: "Add an MCP tool to an agentic workflow",
-		Long: `Add an MCP tool to an agentic workflow by searching the MCP registry.
+		Short: "Add an MCP server to an agentic workflow",
+		Long: `Add an MCP server to an agentic workflow by searching the MCP registry.
 
 This command searches the MCP registry for the specified server, adds it to the workflow's tools section,
-and automatically compiles the workflow. If the tool already exists, the command will fail.
+and automatically compiles the workflow. If the server already exists, the command will fail.
 
 When called with no arguments, it will show a list of available MCP servers from the registry.
-When called with only a workflow argument, it will show an error asking for a server name.
 
 The workflow-id-or-file can be:
 - A workflow ID (basename without .md extension, e.g., "weekly-research")
 - A file path (e.g., "weekly-research.md" or ".github/workflows/weekly-research.md")
 
-Examples:
-  gh aw mcp add                                          # List available MCP servers
+The command will:
+- Search the MCP registry for the specified server
+- Check that the server doesn't already exist in the workflow
+- Add the MCP server configuration to the workflow's frontmatter
+- Automatically compile the workflow to generate the .lock.yml file`,
+		Example: `  gh aw mcp add                                          # List available MCP servers
   gh aw mcp add weekly-research makenotion/notion-mcp-server  # Add Notion MCP server to weekly-research.md
   gh aw mcp add weekly-research makenotion/notion-mcp-server --transport stdio  # Prefer stdio transport
   gh aw mcp add weekly-research makenotion/notion-mcp-server --registry https://custom.registry.com/v1  # Use custom registry
   gh aw mcp add weekly-research makenotion/notion-mcp-server --tool-id my-notion  # Use custom tool ID
-
-The command will:
-- Search the MCP registry for the specified server
-- Check that the tool doesn't already exist in the workflow
-- Add the MCP tool configuration to the workflow's frontmatter
-- Automatically compile the workflow to generate the .lock.yml file
-
-Registry URL defaults to: https://api.mcp.github.com/v0.1`,
+`,
 		Args: cobra.RangeArgs(0, 2),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			verbose, _ := cmd.Flags().GetBool("verbose")
@@ -345,19 +342,19 @@ Registry URL defaults to: https://api.mcp.github.com/v0.1`,
 				if registryURL == "" {
 					registryURL = string(constants.DefaultMCPRegistryURL)
 				}
-				return listAvailableServers(registryURL, verbose)
+				return listAvailableServers(cmd.Context(), registryURL, verbose)
 			}
 
 			// If only workflow ID/file is provided, show error (need both workflow and server)
 			if len(args) == 1 {
-				return errors.New("both workflow ID/file and server name are required to add an MCP tool\nUse 'gh aw mcp add' to list available servers")
+				return errors.New("both workflow ID/file and server name are required to add an MCP server\nUse 'gh aw mcp add' to list available servers")
 			}
 
 			// If both arguments are provided, add the MCP tool
 			workflowFile := args[0]
 			mcpServerID := args[1]
 
-			return AddMCPTool(workflowFile, mcpServerID, registryURL, transportType, customToolID, verbose)
+			return AddMCPTool(cmd.Context(), workflowFile, mcpServerID, registryURL, transportType, customToolID, verbose)
 		},
 	}
 

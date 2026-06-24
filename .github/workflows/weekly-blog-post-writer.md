@@ -1,4 +1,6 @@
 ---
+private: true
+emoji: "✍️"
 name: Weekly Blog Post Writer
 description: Generates a weekly blog post summarizing gh-aw releases, changelogs, and highlights from the past week, then opens a pull request for review
 on:
@@ -12,12 +14,34 @@ tracker-id: weekly-blog-post-writer
 engine: copilot
 strict: true
 timeout-minutes: 30
+experiments:
+  prefetch_strategy:
+    variants: [lazy, eager]
+    description: "Tests whether pre-fetching GitHub releases and merged PRs in setup steps reduces agent turn count and run duration vs. letting the agent fetch lazily via tools"
+    hypothesis: "H0: no change in agent_turn_count. H1: eager pre-fetching reduces agent turns by ≥20% and duration by ≥15% by eliminating tool round-trips for data gathering"
+    metric: agent_turn_count
+    secondary_metrics: [run_duration_ms, pr_creation_rate]
+    guardrail_metrics:
+      - name: pr_creation_success_rate
+        direction: min
+        threshold: 0.80
+    min_samples: 10
+    weight: [50, 50]
+    start_date: "2026-06-11"
+    issue: 38590
+network:
+  allowed:
+    - defaults
+sandbox:
+  agent: awf
 
 tools:
+  cli-proxy: true
   agentic-workflows:
   edit:
   bash: ["*"]
   github:
+    mode: gh-proxy
     lockdown: false
     allowed-repos:
       - github/gh-aw
@@ -29,20 +53,33 @@ tools:
     wiki: true
     description: "Agent of the Week history – tracks which workflows have been featured so we rotate fairly"
 
+steps:
+  - name: Pre-fetch release and merged PR data
+    if: ${{ needs.activation.outputs.prefetch_strategy == 'eager' }}
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    run: |
+      set -euo pipefail
+      mkdir -p /tmp/gh-aw/agent
+
+      SINCE=$(date -u -d '7 days ago' +%Y-%m-%dT%H:%M:%SZ)
+      echo "Prefetching data since: $SINCE"
+
+      gh api "repos/${GITHUB_REPOSITORY}/releases?per_page=100" \
+        | jq --arg since "$SINCE" '[.[] | select(.published_at != null and .published_at >= $since)]' \
+        > /tmp/gh-aw/agent/releases.json
+
+      gh api "search/issues?q=repo:${GITHUB_REPOSITORY}+is:pr+is:merged+merged:>=$SINCE&sort=updated&order=desc&per_page=100" \
+        | jq '.items' \
+        > /tmp/gh-aw/agent/merged-prs.json
+      echo "Wrote pre-fetched releases to /tmp/gh-aw/agent/releases.json"
+      echo "Wrote pre-fetched merged PRs to /tmp/gh-aw/agent/merged-prs.json"
+
 imports:
   - shared/github-guard-policy.md
-  - uses: shared/qmd.md
-    with:
-      runs-on: aw-gpu-runner-T4
-      gpu: true
-      checkouts:
-        - name: gh-aw
-          pattern: "**/*.{md,mdx}"
-          ignore:
-            - ".git/**"
-            - "node_modules/**"
-          context: "gh-aw project documentation, agent definitions, and workflow authoring instructions"
 
+  - shared/otlp.md
 safe-outputs:
   create-pull-request:
     expires: 7d
@@ -50,6 +87,7 @@ safe-outputs:
     labels: [blog]
     reviewers: [copilot]
     draft: false
+
 ---
 
 # Weekly Blog Post Writer
@@ -77,7 +115,11 @@ Store today's date for use throughout the workflow. You will use the GitHub API'
 
 ### Step 2: Review Recent Releases
 
+{{#if experiments.prefetch_strategy == 'eager'}}
+Read pre-fetched release data from `/tmp/gh-aw/agent/releases.json` (do not call `list_releases`).
+{{else}}
 Use the GitHub `list_releases` tool to fetch all releases in the repository. Look for any releases published in the past 7 days.
+{{/if}}
 
 For each recent release:
 - Note the **tag name** (e.g., `v1.2.3`)
@@ -89,7 +131,11 @@ If there are no recent releases, still proceed — you will write about recent c
 
 ### Step 3: Review Recent Pull Requests
 
+{{#if experiments.prefetch_strategy == 'eager'}}
+Read pre-fetched merged PR data from `/tmp/gh-aw/agent/merged-prs.json` (do not call `list_pull_requests`).
+{{else}}
 Use the GitHub `list_pull_requests` tool to fetch pull requests that were **merged** in the past 7 days. Look at the merged PRs to understand what changed.
+{{/if}}
 
 For each merged PR:
 - Note the **PR number and title**
@@ -115,7 +161,25 @@ Prioritize by user impact and interestingness.
 
 Every blog post must include an **Agent of the Week** spotlight that celebrates one of the active agentic workflows in the repository.
 
-#### 5-1: Load the Featured Workflows History
+#### 5-1: Load Featured Workflows from Published Blog Posts (Ground Truth)
+
+Use the published blog posts in `docs/src/content/docs/blog/` as the source of truth for past Agent of the Week picks. Extract previously featured workflow filenames from the "View the workflow on GitHub" links:
+
+```bash
+grep -RhoE 'blob/main/\.github/workflows/[^[:space:]]+\.md' docs/src/content/docs/blog \
+  | sed -E 's#^blob/main/\.github/workflows/##; s#\.md$##' \
+  | sort -u > /tmp/gh-aw/agent/featured-from-blog.txt
+
+if [ -s /tmp/gh-aw/agent/featured-from-blog.txt ]; then
+  cat /tmp/gh-aw/agent/featured-from-blog.txt
+else
+  echo "(no featured workflows found in blog posts yet)"
+fi
+```
+
+If this list is non-empty, treat it as authoritative for duplicate prevention.
+
+#### 5-2: Load the Wiki Memory History (Fallback)
 
 Read the wiki memory to find the list of workflows already featured as Agent of the Week. The wiki file is at `/tmp/gh-aw/repo-memory/wiki/agent-of-the-week.md`. If it doesn't exist yet, start fresh — every workflow is eligible.
 
@@ -123,7 +187,7 @@ Read the wiki memory to find the list of workflows already featured as Agent of 
 cat /tmp/gh-aw/repo-memory/wiki/agent-of-the-week.md 2>/dev/null || echo "(no history yet)"
 ```
 
-#### 5-2: List All Active Workflows
+#### 5-3: List All Active Workflows
 
 Use the `agentic-workflows` MCP `list` tool to get all workflows in the repository:
 
@@ -131,13 +195,14 @@ Use the `agentic-workflows` MCP `list` tool to get all workflows in the reposito
 **Parameters**: `{}`
 
 From the list, exclude:
-- Workflows already featured in the wiki history
+- Workflows already featured in published blog posts (from `/tmp/gh-aw/agent/featured-from-blog.txt`)
+- Workflows already featured in the wiki history (as fallback memory)
 - Test workflows (names starting with `test-`)
 - The `weekly-blog-post-writer` itself
 
 If all workflows have been featured, reset and start again from the beginning (oldest featured first).
 
-#### 5-3: Query Recent Logs for the Chosen Workflow
+#### 5-4: Query Recent Logs for the Chosen Workflow
 
 Pick the workflow that has been active most recently and **hasn't been featured yet** (or was featured longest ago). To understand what it actually does in practice, use the `agentic-workflows` MCP `logs` tool to fetch its recent run logs:
 
@@ -157,7 +222,7 @@ Read the logs to understand:
 - Typical inputs and outputs
 - How often it runs and whether it's been busy lately
 
-#### 5-4: Write the Agent of the Week Section
+#### 5-5: Write the Agent of the Week Section
 
 Write a fun, engaging spotlight section with these elements:
 
@@ -186,7 +251,7 @@ Write a fun, engaging spotlight section with these elements:
 
 Where `{workflow-filename}` is the workflow's filename without the `.md` extension (e.g., `auto-triage-issues` for `auto-triage-issues.md`).
 
-#### 5-5: Update the Wiki History
+#### 5-6: Update the Wiki History
 
 After choosing the workflow, update the wiki file at `/tmp/gh-aw/repo-memory/wiki/agent-of-the-week.md` using the `edit` tool. Append an entry with today's date and the chosen workflow name:
 
@@ -233,8 +298,12 @@ description: "<One-sentence summary of the week's highlights>"
 authors:
   - copilot
 date: YYYY-MM-DD
+metadata:
+  seoDescription: "<SEO summary, 160 chars max>"
 ---
 ```
+
+`metadata.seoDescription` must be 160 characters or fewer. If it exceeds 160, rewrite it before opening the PR.
 
 Then write the blog post body. Structure it as follows:
 

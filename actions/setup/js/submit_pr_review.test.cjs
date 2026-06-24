@@ -94,6 +94,21 @@ describe("submit_pr_review (Handler Factory Architecture)", () => {
     expect(result.error).toContain("No PR review buffer available");
   });
 
+  it("should enable supersede mode on review buffer when configured", async () => {
+    const { main } = require("./submit_pr_review.cjs");
+    const localBuffer = createReviewBuffer();
+    const supersedeSpy = vi.spyOn(localBuffer, "setSupersedeOlderReviews");
+
+    await main({
+      max: 1,
+      _prReviewBuffer: localBuffer,
+      supersede_older_reviews: true,
+    });
+
+    expect(supersedeSpy).toHaveBeenCalledWith(true);
+    expect(mockCore.warning).toHaveBeenCalledWith(expect.stringContaining("supersede-older-reviews is best-effort"));
+  });
+
   it("should set review metadata for APPROVE event", async () => {
     const message = {
       type: "submit_pull_request_review",
@@ -106,6 +121,7 @@ describe("submit_pr_review (Handler Factory Architecture)", () => {
     expect(result.success).toBe(true);
     expect(result.event).toBe("APPROVE");
     expect(result.body_length).toBe(20);
+    expect(result.deferred_manifest).toBe(true);
     expect(buffer.hasReviewMetadata()).toBe(true);
   });
 
@@ -171,6 +187,83 @@ describe("submit_pr_review (Handler Factory Architecture)", () => {
 
     expect(result.success).toBe(false);
     expect(result.error).toContain("Invalid review event");
+  });
+
+  it("should allow all events when allowed_events not configured", async () => {
+    const { main } = require("./submit_pr_review.cjs");
+
+    for (const event of ["APPROVE", "COMMENT", "REQUEST_CHANGES"]) {
+      const localBuffer = createReviewBuffer();
+      const h = await main({ max: 5, _prReviewBuffer: localBuffer });
+      const result = await h({ event, body: event === "REQUEST_CHANGES" ? "body" : "" }, {});
+      expect(result.success).toBe(true);
+      expect(result.event).toBe(event);
+    }
+  });
+
+  it("should block APPROVE when allowed_events is [COMMENT, REQUEST_CHANGES]", async () => {
+    const { main } = require("./submit_pr_review.cjs");
+    const localBuffer = createReviewBuffer();
+    const localHandler = await main({
+      max: 5,
+      _prReviewBuffer: localBuffer,
+      allowed_events: ["COMMENT", "REQUEST_CHANGES"],
+    });
+
+    const result = await localHandler({ event: "APPROVE", body: "" }, {});
+
+    expect(result.success).toBe(false);
+    expect(result.error).toContain("not allowed");
+    expect(result.error).toContain("APPROVE");
+  });
+
+  it("should allow COMMENT when allowed_events is [COMMENT, REQUEST_CHANGES]", async () => {
+    const { main } = require("./submit_pr_review.cjs");
+    const localBuffer = createReviewBuffer();
+    const localHandler = await main({
+      max: 5,
+      _prReviewBuffer: localBuffer,
+      allowed_events: ["COMMENT", "REQUEST_CHANGES"],
+    });
+
+    const result = await localHandler({ event: "COMMENT", body: "some feedback" }, {});
+
+    expect(result.success).toBe(true);
+    expect(result.event).toBe("COMMENT");
+  });
+
+  it("should normalize event case before checking allowed_events", async () => {
+    const { main } = require("./submit_pr_review.cjs");
+    const localBuffer = createReviewBuffer();
+    const localHandler = await main({
+      max: 5,
+      _prReviewBuffer: localBuffer,
+      allowed_events: ["COMMENT"],
+    });
+
+    const result = await localHandler({ event: "comment", body: "feedback" }, {});
+
+    expect(result.success).toBe(true);
+    expect(result.event).toBe("COMMENT");
+  });
+
+  it("should not consume max count slot when event is blocked by allowed_events", async () => {
+    const { main } = require("./submit_pr_review.cjs");
+    const localBuffer = createReviewBuffer();
+    const localHandler = await main({
+      max: 1,
+      _prReviewBuffer: localBuffer,
+      allowed_events: ["COMMENT"],
+    });
+
+    // Blocked event should not consume a slot
+    const blocked = await localHandler({ event: "APPROVE", body: "" }, {});
+    expect(blocked.success).toBe(false);
+
+    // Allowed event should still succeed since blocked one didn't count
+    const allowed = await localHandler({ event: "COMMENT", body: "feedback" }, {});
+    expect(allowed.success).toBe(true);
+    expect(allowed.event).toBe("COMMENT");
   });
 
   it("should allow empty body for APPROVE event", async () => {
@@ -324,6 +417,61 @@ describe("submit_pr_review (Handler Factory Architecture)", () => {
     expect(ctx.pullRequestNumber).toBe(42);
 
     delete global.context;
+  });
+
+  it("should set review context from issue_comment on a PR for body-only reviews", async () => {
+    global.github = {
+      rest: {
+        pulls: {
+          get: vi.fn().mockResolvedValue({
+            data: {
+              number: 42,
+              head: { sha: "issue-comment-pr-sha" },
+            },
+          }),
+        },
+      },
+      graphql: vi.fn().mockResolvedValue({}),
+    };
+
+    global.context = {
+      eventName: "issue_comment",
+      repo: { owner: "test-owner", repo: "test-repo" },
+      payload: {
+        issue: {
+          number: 42,
+          pull_request: { url: "https://api.github.com/repos/test-owner/test-repo/pulls/42" },
+        },
+      },
+    };
+
+    const localBuffer = createReviewBuffer();
+    const { main } = require("./submit_pr_review.cjs");
+    const localHandler = await main({ max: 1, _prReviewBuffer: localBuffer });
+
+    const result = await localHandler(
+      {
+        type: "submit_pull_request_review",
+        body: "Looks good overall.",
+        event: "COMMENT",
+      },
+      {}
+    );
+
+    expect(result.success).toBe(true);
+    expect(localBuffer.hasReviewMetadata()).toBe(true);
+    const ctx = localBuffer.getReviewContext();
+    expect(ctx).not.toBeNull();
+    expect(ctx.repo).toBe("test-owner/test-repo");
+    expect(ctx.pullRequestNumber).toBe(42);
+    expect(global.github.rest.pulls.get).toHaveBeenCalledWith({
+      owner: "test-owner",
+      repo: "test-repo",
+      pull_number: 42,
+    });
+
+    delete global.context;
+    delete global.github;
   });
 
   it("should set review context from target config when explicit PR number (e.g. workflow_dispatch)", async () => {
@@ -582,8 +730,8 @@ describe("submit_pr_review (Handler Factory Architecture)", () => {
     expect(result.success).toBe(true);
     expect(localBuffer.hasReviewMetadata()).toBe(true);
 
-    // Review context should NOT be set because the disallowed repo was rejected
-    // submitReview() will subsequently fail with "No review context available"
+    // Review context should NOT be set because the disallowed repo was rejected.
+    // submitReview() will subsequently be skipped due to missing review context.
     expect(localBuffer.getReviewContext()).toBeNull();
 
     delete global.context;

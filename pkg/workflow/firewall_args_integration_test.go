@@ -28,8 +28,9 @@ on: workflow_dispatch
 permissions:
   contents: read
 engine: copilot
-network:
-  firewall:
+strict: false
+sandbox:
+  agent:
     args: ["--custom-flag", "custom-value", "--another-arg"]
 ---
 
@@ -45,7 +46,7 @@ Test workflow with custom AWF arguments.
 		}
 
 		// Compile the workflow
-		compiler := NewCompilerWithVersion("test-firewall-args")
+		compiler := NewCompiler(WithVersion("test-firewall-args"))
 		compiler.SetSkipValidation(true)
 
 		if err := compiler.CompileWorkflow(workflowPath); err != nil {
@@ -84,8 +85,8 @@ Test workflow with custom AWF arguments.
 			t.Error("Compiled workflow should exclude COPILOT_GITHUB_TOKEN via --exclude-env")
 		}
 
-		if !strings.Contains(lockYAML, "--allow-domains") {
-			t.Error("Compiled workflow should still contain '--allow-domains' flag")
+		if !strings.Contains(lockYAML, "allowDomains") {
+			t.Error("Compiled workflow should still contain 'allowDomains' in the AWF config JSON")
 		}
 
 		if !strings.Contains(lockYAML, "--log-level") {
@@ -109,7 +110,8 @@ permissions:
   contents: read
 engine: copilot
 network:
-  firewall: true
+  allowed:
+    - defaults
 ---
 
 # Test Workflow
@@ -124,7 +126,7 @@ Test workflow without custom AWF arguments.
 		}
 
 		// Compile the workflow
-		compiler := NewCompilerWithVersion("test-no-custom-args")
+		compiler := NewCompiler(WithVersion("test-no-custom-args"))
 		compiler.SetSkipValidation(true)
 
 		if err := compiler.CompileWorkflow(workflowPath); err != nil {
@@ -150,8 +152,8 @@ Test workflow without custom AWF arguments.
 			t.Error("Compiled workflow should exclude COPILOT_GITHUB_TOKEN via --exclude-env")
 		}
 
-		if !strings.Contains(lockYAML, "--allow-domains") {
-			t.Error("Compiled workflow should contain '--allow-domains' flag")
+		if !strings.Contains(lockYAML, "allowDomains") {
+			t.Error("Compiled workflow should contain 'allowDomains' in the AWF config JSON")
 		}
 
 		if !strings.Contains(lockYAML, "--log-level") {
@@ -179,12 +181,16 @@ network:
   allowed:
     - "github.com"
     - "api.github.com"
-  firewall:
-    ssl-bump: true
-    allow-urls:
-      - "https://github.com/githubnext/*"
-      - "https://api.github.com/repos/*"
-    log-level: debug
+sandbox:
+  agent:
+    args:
+      - "--ssl-bump"
+      - "--allow-urls"
+      # Keep this as a single comma-separated argument to match getSSLBumpArgs()
+      # in awf_helpers.go, which emits --allow-urls with joined patterns.
+      - "https://github.com/githubnext/*,https://api.github.com/repos/*"
+      - "--log-level"
+      - "debug"
 ---
 
 # Test SSL Bump Workflow
@@ -199,7 +205,7 @@ Test workflow with SSL bump and allow-urls configuration.
 		}
 
 		// Compile the workflow
-		compiler := NewCompilerWithVersion("test-ssl-bump")
+		compiler := NewCompiler(WithVersion("test-ssl-bump"))
 		compiler.SetSkipValidation(true)
 
 		if err := compiler.CompileWorkflow(workflowPath); err != nil {
@@ -262,7 +268,8 @@ permissions:
   contents: read
 engine: copilot
 network:
-  firewall: true
+  allowed:
+    - defaults
 tools:
   github:
 ---
@@ -276,7 +283,7 @@ Workflow that uses the GitHub tool, requiring GITHUB_MCP_SERVER_TOKEN.
 			t.Fatalf("Failed to write workflow file: %v", err)
 		}
 
-		compiler := NewCompilerWithVersion("test-github-tool")
+		compiler := NewCompiler(WithVersion("test-github-tool"))
 		compiler.SetSkipValidation(true)
 		if err := compiler.CompileWorkflow(workflowPath); err != nil {
 			t.Fatalf("Failed to compile workflow: %v", err)
@@ -312,8 +319,9 @@ on: workflow_dispatch
 permissions:
   contents: read
 engine: copilot
-network:
-  firewall:
+sandbox:
+  agent:
+    id: awf
     version: v0.25.0
 ---
 
@@ -326,7 +334,7 @@ Workflow pinning an AWF version that does not support --exclude-env.
 			t.Fatalf("Failed to write workflow file: %v", err)
 		}
 
-		compiler := NewCompilerWithVersion("test-old-awf-version")
+		compiler := NewCompiler(WithVersion("test-old-awf-version"))
 		compiler.SetSkipValidation(true)
 		if err := compiler.CompileWorkflow(workflowPath); err != nil {
 			t.Fatalf("Failed to compile workflow: %v", err)

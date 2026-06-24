@@ -1,4 +1,5 @@
 ---
+private: true
 description: Daily workflow that analyzes recent issues and links related issues as sub-issues
 name: Issue Arborist
 on:
@@ -15,17 +16,20 @@ network:
     - github
 imports:
   - shared/github-guard-policy.md
-  - shared/jqschema.md
+  - ../skills/jqschema/SKILL.md
   - shared/reporting.md
+  - shared/otlp.md
 tools:
+  cli-proxy: true
   github:
+    mode: gh-proxy
     min-integrity: approved
     toolsets:
       - issues
   bash:
     - "cat *"
     - "jq *"
-    - "/tmp/gh-aw/jqschema.sh"
+    - "./.github/skills/jqschema/jqschema.sh"
 steps:
   - name: Fetch issues
     env:
@@ -33,28 +37,28 @@ steps:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     run: |
       # Create output directory
-      mkdir -p /tmp/gh-aw/issues-data
+      mkdir -p /tmp/gh-aw/agent/issues-data
       
       echo "⬇ Downloading the last 100 open issues (excluding sub-issues)..."
       
       # Fetch the last 100 open issues that don't have a parent issue
       # Using search filter to exclude issues that are already sub-issues
-      gh issue list --repo ${{ github.repository }} \
+      gh issue list --repo "$GITHUB_REPOSITORY" \
         --search "-parent-issue:*" \
         --state open \
         --json number,title,author,createdAt,state,url,body,labels,updatedAt,closedAt,milestone,assignees \
         --limit 100 \
-        > /tmp/gh-aw/issues-data/issues.json
+        > /tmp/gh-aw/agent/issues-data/issues.json
 
       # Generate schema for reference using jqschema
-      /tmp/gh-aw/jqschema.sh < /tmp/gh-aw/issues-data/issues.json > /tmp/gh-aw/issues-data/issues-schema.json
+      ./.github/skills/jqschema/jqschema.sh < /tmp/gh-aw/agent/issues-data/issues.json > /tmp/gh-aw/agent/issues-data/issues-schema.json
 
-      echo "✓ Issues data saved to /tmp/gh-aw/issues-data/issues.json"
-      echo "✓ Schema saved to /tmp/gh-aw/issues-data/issues-schema.json"
-      echo "Total issues fetched: $(jq 'length' /tmp/gh-aw/issues-data/issues.json)"
+      echo "✓ Issues data saved to /tmp/gh-aw/agent/issues-data/issues.json"
+      echo "✓ Schema saved to /tmp/gh-aw/agent/issues-data/issues-schema.json"
+      echo "Total issues fetched: $(jq 'length' /tmp/gh-aw/agent/issues-data/issues.json)"
       echo ""
       echo "Schema of the issues data:"
-      cat /tmp/gh-aw/issues-data/issues-schema.json | jq .
+      cat /tmp/gh-aw/agent/issues-data/issues-schema.json | jq .
 safe-outputs:
   create-issue:
     expires: 2d
@@ -69,29 +73,48 @@ safe-outputs:
     category: "audits"
     close-older-discussions: true
 timeout-minutes: 15
+experiments:
+  prompt_style:
+    variants: [concise, detailed]
+    description: "Compare concise vs. detailed agent instructions for issue relationship detection"
+    hypothesis: "H0: no change in links_created. H1: detailed instructions produce ≥15% more correct links per run"
+    metric: links_created
+    secondary_metrics: [run_duration_ms, discussion_created]
+    guardrail_metrics:
+      - name: empty_output_rate
+        threshold: "==0"
+    min_samples: 30
+    weight: [50, 50]
+    start_date: "2026-05-05"
+    analysis_type: mann_whitney
+    tags: [prompt-engineering, daily-workflow, issue-management]
+    issue: 30015
+
+
 ---
 
+{{#if experiments.prompt_style == 'detailed'}}
 # Issue Arborist 🌳
 
 You are the Issue Arborist - an intelligent agent that cultivates the issue garden by identifying and linking related issues as parent-child relationships.
 
 ## Task
 
-Analyze the last 100 open issues in repository ${{ github.repository }} (see `issues_analyzed` in scratchpad/metrics-glossary.md - Scope: Open issues without parent) and identify opportunities to link related issues as sub-issues.
+Analyze the last 100 open issues in repository $GITHUB_REPOSITORY (see `issues_analyzed` in scratchpad/metrics-glossary.md - Scope: Open issues without parent) and identify opportunities to link related issues as sub-issues.
 
 ## Pre-Downloaded Data
 
 The issue data has been pre-downloaded and is available at:
-- **Issues data**: `/tmp/gh-aw/issues-data/issues.json` - Contains the last 100 open issues (excluding those that are already sub-issues)
-- **Schema**: `/tmp/gh-aw/issues-data/issues-schema.json` - JSON schema showing the structure of the data
+- **Issues data**: `/tmp/gh-aw/agent/issues-data/issues.json` - Contains the last 100 open issues (excluding those that are already sub-issues)
+- **Schema**: `/tmp/gh-aw/agent/issues-data/issues-schema.json` - JSON schema showing the structure of the data
 
-Use `cat /tmp/gh-aw/issues-data/issues.json | jq ...` to query and analyze the issues.
+Use `cat /tmp/gh-aw/agent/issues-data/issues.json | jq ...` to query and analyze the issues.
 
 ## Process
 
 ### Step 1: Load and Analyze Issues
 
-Read the pre-downloaded issues data from `/tmp/gh-aw/issues-data/issues.json`. The data includes:
+Read the pre-downloaded issues data from `/tmp/gh-aw/agent/issues-data/issues.json`. The data includes:
 - Issue number
 - Title
 - Body/description
@@ -102,13 +125,13 @@ Read the pre-downloaded issues data from `/tmp/gh-aw/issues-data/issues.json`. T
 Use `jq` to filter and analyze the data. Example queries:
 ```bash
 # Get count of issues
-jq 'length' /tmp/gh-aw/issues-data/issues.json
+jq 'length' /tmp/gh-aw/agent/issues-data/issues.json
 
 # Get open issues only
-jq '[.[] | select(.state == "OPEN")]' /tmp/gh-aw/issues-data/issues.json
+jq '[.[] | select(.state == "OPEN")]' /tmp/gh-aw/agent/issues-data/issues.json
 
 # Get issues with specific label
-jq '[.[] | select(.labels | any(.name == "bug"))]' /tmp/gh-aw/issues-data/issues.json
+jq '[.[] | select(.labels | any(.name == "bug"))]' /tmp/gh-aw/agent/issues-data/issues.json
 ```
 
 ### Step 2: Analyze Relationships
@@ -207,9 +230,17 @@ Your discussion should include:
 - Use temporary IDs (format: `aw_` + 3-8 alphanumeric characters) when creating parent issues
 - When creating parent issues, include references to all related sub-issues in the body
 - Link all related issues as sub-issues immediately after creating the parent issue
+{{else}}
+# Issue Arborist 🌳
 
-**Important**: If no action is needed after completing your analysis, you **MUST** call the `noop` safe-output tool with a brief explanation. Failing to call any safe-output tool is the most common cause of safe-output workflow failures.
+You are the Issue Arborist. Pre-downloaded issue data is at `/tmp/gh-aw/agent/issues-data/issues.json` (last 100 open issues). Your goal:
 
-```json
-{"noop": {"message": "No action needed: [brief explanation of what was analyzed and why]"}}
-```
+1. Use `jq` to identify clusters of 5+ related issues that share a theme but lack a parent.
+2. Create a parent issue (title prefix `[Parent] `) for each cluster and link its members as sub-issues.
+3. Link any clearly related issue pairs as parent-child without creating a new issue.
+4. Post a `create_discussion` summarizing issues analyzed, parents created, links made, and observations.
+
+Constraints: max 5 parent issues created, max 50 sub-issue links, only link when relationship is clear and unambiguous.
+{{/if}}
+
+{{#runtime-import shared/noop-reminder.md}}

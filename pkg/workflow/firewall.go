@@ -65,14 +65,42 @@ func getFirewallConfig(workflowData *WorkflowData) *FirewallConfig {
 		return nil
 	}
 
-	// Check network.firewall configuration
+	agentConfig := getAgentConfig(workflowData)
+	agentVersion := ""
+	if agentConfig != nil {
+		agentVersion = agentConfig.Version
+	}
+
+	// Check resolved firewall configuration from network permissions
 	if workflowData.NetworkPermissions != nil && workflowData.NetworkPermissions.Firewall != nil {
 		config := workflowData.NetworkPermissions.Firewall
+		if agentVersion != "" {
+			if config.Version == agentVersion {
+				return config
+			}
+
+			overrideConfig := *config
+			overrideConfig.Version = agentVersion
+			if config.Version == "" {
+				firewallLog.Printf("Using sandbox.agent.version %s for firewall version", agentVersion)
+			} else {
+				firewallLog.Printf("Overriding firewall version %s with sandbox.agent.version %s", config.Version, agentVersion)
+			}
+			return &overrideConfig
+		}
 		if firewallLog.Enabled() {
 			firewallLog.Printf("Retrieved firewall config: enabled=%v, version=%s, logLevel=%s",
 				config.Enabled, config.Version, config.LogLevel)
 		}
 		return config
+	}
+
+	if agentVersion != "" {
+		firewallLog.Printf("Using sandbox.agent.version override: %s", agentVersion)
+		return &FirewallConfig{
+			Enabled: isFirewallEnabled(workflowData),
+			Version: agentVersion,
+		}
 	}
 
 	return nil
@@ -87,6 +115,14 @@ func getAgentConfig(workflowData *WorkflowData) *AgentSandboxConfig {
 	return workflowData.SandboxConfig.Agent
 }
 
+func isAWFNetworkIsolationEnabled(workflowData *WorkflowData) bool {
+	agentConfig := getAgentConfig(workflowData)
+	if agentConfig == nil || agentConfig.Disabled {
+		return false
+	}
+	return agentConfig.NetworkIsolation
+}
+
 // enableFirewallByDefaultForCopilot enables firewall by default for copilot and codex engines
 // when network restrictions are present but no explicit firewall configuration exists
 // and no SRT sandbox is configured (SRT and AWF are mutually exclusive)
@@ -98,7 +134,7 @@ func getAgentConfig(workflowData *WorkflowData) *AgentSandboxConfig {
 // - SRT sandbox is configured
 func enableFirewallByDefaultForCopilot(engineID string, networkPermissions *NetworkPermissions, sandboxConfig *SandboxConfig) {
 	// Only apply to copilot and codex engines
-	if engineID != "copilot" && engineID != "codex" {
+	if engineID != string(constants.CopilotEngine) && engineID != string(constants.CodexEngine) {
 		return
 	}
 
@@ -114,7 +150,23 @@ func enableFirewallByDefaultForCopilot(engineID string, networkPermissions *Netw
 // - sandbox.agent is explicitly set to false
 func enableFirewallByDefaultForClaude(engineID string, networkPermissions *NetworkPermissions, sandboxConfig *SandboxConfig) {
 	// Only apply to claude engine
-	if engineID != "claude" {
+	if engineID != string(constants.ClaudeEngine) {
+		return
+	}
+
+	enableFirewallByDefaultForEngine(engineID, networkPermissions, sandboxConfig)
+}
+
+// enableFirewallByDefaultForPi enables firewall by default for Pi engine
+// when network restrictions are present but no explicit firewall configuration exists
+// and sandbox.agent is not explicitly set to false
+//
+// The firewall is enabled by default for Pi UNLESS:
+// - allowed contains "*" (unrestricted network access)
+// - sandbox.agent is explicitly set to false
+func enableFirewallByDefaultForPi(engineID string, networkPermissions *NetworkPermissions, sandboxConfig *SandboxConfig) {
+	// Only apply to pi engine
+	if engineID != string(constants.PiEngine) {
 		return
 	}
 

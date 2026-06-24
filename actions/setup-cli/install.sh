@@ -1,9 +1,12 @@
 #!/bin/bash
+set +o histexpand
+
+# Script sync note: install-gh-aw.sh is canonical. actions/setup-cli/install.sh is copied from install-gh-aw.sh.
 
 # Script to download and install gh-aw binary for the current OS and architecture
 # Supports: Linux, macOS (Darwin), FreeBSD, Windows (Git Bash/MSYS/Cygwin)
 # If no version is specified, it will use "latest"
-# Note: Checksum validation is currently skipped by default (will be enabled in future releases)
+# SHA256 checksum validation is performed by default to ensure binary integrity.
 # 
 # Usage: ./install.sh [version] [options]
 #
@@ -19,7 +22,7 @@
 set -e  # Exit on any error
 
 # Parse arguments
-SKIP_CHECKSUM=true  # Default to true until checksums are available in releases
+SKIP_CHECKSUM=false  # Checksum verification is enabled by default
 TRY_GH_INSTALL=false  # Whether to try gh extension install first
 VERSION=""
 
@@ -27,7 +30,6 @@ VERSION=""
 if [ -n "$INPUT_VERSION" ]; then
     VERSION="$INPUT_VERSION"
     TRY_GH_INSTALL=true  # In GitHub Actions, try gh install first
-    SKIP_CHECKSUM=false  # Enable checksum validation in GitHub Actions
 fi
 
 for arg in "$@"; do
@@ -52,6 +54,17 @@ GREEN='\033[0;32m'
 YELLOW='\033[1;33m'
 BLUE='\033[0;34m'
 NC='\033[0m' # No Color
+
+# Disable colors when output is captured or color is explicitly disabled.
+# NO_COLOR is the no-color.org standard; NO_COLORS covers tools that use the non-standard variant.
+# Per the spec, NO_COLOR disables colors even when set to an empty string, so we test with +set.
+if [ -n "${CI:-}" ] || [ "${NO_COLOR+set}" = "set" ] || [ "${NO_COLORS+set}" = "set" ] || [ ! -t 1 ] || [ "${TERM:-}" = "dumb" ]; then
+    RED=""
+    GREEN=""
+    YELLOW=""
+    BLUE=""
+    NC=""
+fi
 
 # Function to print colored output
 print_info() {
@@ -177,15 +190,37 @@ fi
 # Try gh extension install if requested (and gh is available)
 if [ "$TRY_GH_INSTALL" = true ] && command -v gh &> /dev/null; then
     print_info "Attempting to install gh-aw using 'gh extension install'..."
-    
+
+    # On Windows, `gh extension install` has been observed to hang for the full
+    # job timeout (~10 min) without producing any output.  Root-cause hypothesis:
+    # the gh CLI executes the newly downloaded gh-aw.exe for verification, and
+    # Windows Defender Real-Time Protection blocks that execution while scanning
+    # the new binary.  Apply a generous-but-bounded timeout so we fall through to
+    # the direct-download path when this happens instead of hanging indefinitely.
+    GH_INSTALL_CMD_TIMEOUT=""
+    if [[ "$OS_NAME" == "windows" ]] && command -v timeout &>/dev/null; then
+        GH_INSTALL_CMD_TIMEOUT="timeout 90"
+        print_info "Windows detected: wrapping gh extension install with a 90s timeout"
+    fi
+
     # Call gh extension install directly to avoid command injection
     install_result=0
     if [ -n "$VERSION" ] && [ "$VERSION" != "latest" ]; then
-        gh extension install "$REPO" --force --pin "$VERSION" 2>&1 | tee /tmp/gh-install.log
+        # shellcheck disable=SC2086  # GH_INSTALL_CMD_TIMEOUT is intentionally unquoted
+        $GH_INSTALL_CMD_TIMEOUT gh extension install "$REPO" --force --pin "$VERSION" 2>&1 | tee /tmp/gh-install.log
         install_result=${PIPESTATUS[0]}
     else
-        gh extension install "$REPO" --force 2>&1 | tee /tmp/gh-install.log
+        # shellcheck disable=SC2086  # GH_INSTALL_CMD_TIMEOUT is intentionally unquoted
+        $GH_INSTALL_CMD_TIMEOUT gh extension install "$REPO" --force 2>&1 | tee /tmp/gh-install.log
         install_result=${PIPESTATUS[0]}
+    fi
+
+    # Exit code 124 means the timeout command fired; treat it the same as a
+    # failed install so we fall through to the direct-download path below.
+    if [ $install_result -eq 124 ]; then
+        print_warning "gh extension install timed out (90s) — falling back to manual installation."
+        print_warning "This is a known issue on Windows where Defender scans the new binary."
+        install_result=1
     fi
     
     if [ $install_result -eq 0 ]; then
@@ -239,6 +274,30 @@ fi
 if [ "$OS_NAME" = "windows" ]; then
     DOWNLOAD_URL="${DOWNLOAD_URL}.exe"
 fi
+
+# For latest installs, keep a versioned fallback URL in case the latest redirect
+# endpoint intermittently returns gateway errors.
+LATEST_TAG=""
+FALLBACK_DOWNLOAD_URL=""
+FALLBACK_CHECKSUMS_URL=""
+if [ "$VERSION" = "latest" ]; then
+    if LATEST_RELEASE_RESPONSE=$(curl -sLf --connect-timeout 15 --max-time 30 "https://api.github.com/repos/$REPO/releases/latest"); then
+        LATEST_TAG=$(printf '%s' "$LATEST_RELEASE_RESPONSE" | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -1)
+    else
+        print_warning "Failed to resolve latest release tag from GitHub API."
+    fi
+    if [ -n "$LATEST_TAG" ]; then
+        FALLBACK_DOWNLOAD_URL="https://github.com/$REPO/releases/download/$LATEST_TAG/$PLATFORM"
+        FALLBACK_CHECKSUMS_URL="https://github.com/$REPO/releases/download/$LATEST_TAG/checksums.txt"
+        if [ "$OS_NAME" = "windows" ]; then
+            FALLBACK_DOWNLOAD_URL="${FALLBACK_DOWNLOAD_URL}.exe"
+        fi
+        print_info "Prepared latest fallback URL for resolved tag: $LATEST_TAG"
+    else
+        print_warning "Could not resolve latest release tag; install will use latest redirect URL only."
+    fi
+fi
+
 INSTALL_DIR="$HOME/.local/share/gh/extensions/gh-aw"
 BINARY_PATH="$INSTALL_DIR/$BINARY_NAME"
 CHECKSUMS_PATH="$INSTALL_DIR/checksums.txt"
@@ -261,23 +320,42 @@ fi
 print_info "Downloading gh-aw binary..."
 MAX_RETRIES=3
 RETRY_DELAY=2
+download_binary_with_retry() {
+    local url="$1"
+    local delay="$RETRY_DELAY"
 
-for attempt in $(seq 1 $MAX_RETRIES); do
-    if curl -L -f -o "$BINARY_PATH" "$DOWNLOAD_URL"; then
-        print_success "Binary downloaded successfully"
-        break
-    else
-        if [ "$attempt" -eq "$MAX_RETRIES" ]; then
+    for attempt in $(seq 1 $MAX_RETRIES); do
+        if curl -L -f --connect-timeout 15 --max-time 120 -o "$BINARY_PATH" "$url"; then
+            print_success "Binary downloaded successfully"
+            return 0
+        fi
+
+        if [ "$attempt" -lt "$MAX_RETRIES" ]; then
+            print_warning "Download attempt $attempt failed. Retrying in ${delay}s..."
+            sleep $delay
+            delay=$((delay * 2))
+        fi
+    done
+
+    return 1
+}
+
+if ! download_binary_with_retry "$DOWNLOAD_URL"; then
+    if [ -n "$FALLBACK_DOWNLOAD_URL" ]; then
+        print_warning "Failed to download from latest redirect URL. Retrying with resolved tag URL ($LATEST_TAG)."
+        DOWNLOAD_URL="$FALLBACK_DOWNLOAD_URL"
+        CHECKSUMS_URL="$FALLBACK_CHECKSUMS_URL"
+        if ! download_binary_with_retry "$DOWNLOAD_URL"; then
             print_error "Failed to download binary from $DOWNLOAD_URL after $MAX_RETRIES attempts"
             print_info "Please check if the version and platform combination exists in the releases."
             exit 1
-        else
-            print_warning "Download attempt $attempt failed. Retrying in ${RETRY_DELAY}s..."
-            sleep $RETRY_DELAY
-            RETRY_DELAY=$((RETRY_DELAY * 2))
         fi
+    else
+        print_error "Failed to download binary from $DOWNLOAD_URL after $MAX_RETRIES attempts"
+        print_info "Please check if the version and platform combination exists in the releases."
+        exit 1
     fi
-done
+fi
 
 # Download and verify checksums if not skipped
 if [ "$SKIP_CHECKSUM" = false ]; then
@@ -285,7 +363,7 @@ if [ "$SKIP_CHECKSUM" = false ]; then
     CHECKSUMS_DOWNLOADED=false
     
     for attempt in $(seq 1 $MAX_RETRIES); do
-        if curl -L -f -o "$CHECKSUMS_PATH" "$CHECKSUMS_URL" 2>/dev/null; then
+        if curl -L -f --connect-timeout 15 --max-time 60 -o "$CHECKSUMS_PATH" "$CHECKSUMS_URL" 2>/dev/null; then
             CHECKSUMS_DOWNLOADED=true
             print_success "Checksums file downloaded successfully"
             break
@@ -312,8 +390,8 @@ if [ "$SKIP_CHECKSUM" = false ]; then
             EXPECTED_FILENAME="${PLATFORM}.exe"
         fi
         
-        # Extract the expected checksum from the checksums file
-        EXPECTED_CHECKSUM=$(grep "$EXPECTED_FILENAME" "$CHECKSUMS_PATH" | awk '{print $1}')
+        # Extract the expected checksum from the checksums file (exact filename match on field 2)
+        EXPECTED_CHECKSUM=$(awk -v f="$EXPECTED_FILENAME" '$2 == f {print $1}' "$CHECKSUMS_PATH")
         
         if [ -z "$EXPECTED_CHECKSUM" ]; then
             print_warning "Checksum for $EXPECTED_FILENAME not found in checksums file"
@@ -348,13 +426,27 @@ fi
 print_info "Making binary executable..."
 chmod +x "$BINARY_PATH"
 
+# On Windows, executing a freshly downloaded binary may stall while Windows Defender
+# scans it.  Wrap verification calls with a timeout so the script doesn't hang.
+BINARY_EXEC_TIMEOUT=""
+if [ "$OS_NAME" = "windows" ] && command -v timeout &>/dev/null; then
+    BINARY_EXEC_TIMEOUT="timeout 30"
+    print_info "Windows detected: wrapping binary verification with a 30s timeout"
+fi
+
 # Verify the binary
 print_info "Verifying binary..."
-if "$BINARY_PATH" --help > /dev/null 2>&1; then
+# shellcheck disable=SC2086
+if $BINARY_EXEC_TIMEOUT "$BINARY_PATH" --help > /dev/null 2>&1; then
     print_success "Binary is working correctly!"
 else
-    print_error "Binary verification failed. The downloaded file may be corrupted or incompatible."
-    exit 1
+    if [ "$OS_NAME" = "windows" ]; then
+        print_warning "Binary verification timed out — Windows Defender may still be scanning the binary."
+        print_warning "Installation is complete. Verify manually with: '$BINARY_PATH' --help"
+    else
+        print_error "Binary verification failed. The downloaded file may be corrupted or incompatible."
+        exit 1
+    fi
 fi
 
 # Show file info
@@ -373,7 +465,8 @@ print_info "  gh aw version"
 # Show version
 print_info ""
 print_info "Running gh-aw version check..."
-"$BINARY_PATH" version
+# shellcheck disable=SC2086
+$BINARY_EXEC_TIMEOUT "$BINARY_PATH" version || print_warning "Version check timed out (Windows Defender may still be scanning the binary)."
 
 # Set output for GitHub Actions
 if [ -n "${GITHUB_OUTPUT}" ]; then

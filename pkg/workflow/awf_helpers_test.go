@@ -3,10 +3,16 @@
 package workflow
 
 import (
+	"fmt"
+	"os/exec"
+	"strconv"
 	"strings"
 	"testing"
 
+	"github.com/github/gh-aw/pkg/constants"
+	"github.com/github/gh-aw/pkg/workflow/compilerenv"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // TestExtractAPITargetHost tests the extractAPITargetHost function that extracts
@@ -126,10 +132,12 @@ func TestExtractAPITargetHost(t *testing.T) {
 	}
 }
 
-// TestAWFCustomAPITargetFlags tests that BuildAWFArgs includes custom API target flags
-// when OPENAI_BASE_URL or ANTHROPIC_BASE_URL are configured in engine.env
+// TestAWFCustomAPITargetFlags tests that BuildAWFConfigJSON includes custom API targets
+// when OPENAI_BASE_URL or ANTHROPIC_BASE_URL are configured in engine.env.
+// With config file support (default AWF version), API targets move to the JSON config
+// rather than being emitted as --*-api-target CLI flags.
 func TestAWFCustomAPITargetFlags(t *testing.T) {
-	t.Run("includes openai-api-target flag when OPENAI_BASE_URL is configured", func(t *testing.T) {
+	t.Run("includes openai target in config JSON when OPENAI_BASE_URL is configured", func(t *testing.T) {
 		workflowData := &WorkflowData{
 			Name: "test-workflow",
 			EngineConfig: &EngineConfig{
@@ -152,14 +160,19 @@ func TestAWFCustomAPITargetFlags(t *testing.T) {
 			AllowedDomains: "github.com",
 		}
 
+		// API targets are in the JSON config file, not in CLI args
+		awfConfigJSON, err := BuildAWFConfigJSON(config)
+		require.NoError(t, err, "BuildAWFConfigJSON should succeed")
+		assert.Contains(t, awfConfigJSON, `"openai"`, "Should include openai target in config JSON")
+		assert.Contains(t, awfConfigJSON, "llm-router.internal.example.com", "Should include custom hostname in config JSON")
+
+		// --openai-api-target should NOT appear as a CLI flag
 		args := BuildAWFArgs(config)
 		argsStr := strings.Join(args, " ")
-
-		assert.Contains(t, argsStr, "--openai-api-target", "Should include --openai-api-target flag")
-		assert.Contains(t, argsStr, "llm-router.internal.example.com", "Should include custom hostname")
+		assert.NotContains(t, argsStr, "--openai-api-target", "Should not emit --openai-api-target as CLI flag when config file is used")
 	})
 
-	t.Run("includes anthropic-api-target flag when ANTHROPIC_BASE_URL is configured", func(t *testing.T) {
+	t.Run("includes anthropic target in config JSON when ANTHROPIC_BASE_URL is configured", func(t *testing.T) {
 		workflowData := &WorkflowData{
 			Name: "test-workflow",
 			EngineConfig: &EngineConfig{
@@ -182,14 +195,17 @@ func TestAWFCustomAPITargetFlags(t *testing.T) {
 			AllowedDomains: "github.com",
 		}
 
+		awfConfigJSON, err := BuildAWFConfigJSON(config)
+		require.NoError(t, err, "BuildAWFConfigJSON should succeed")
+		assert.Contains(t, awfConfigJSON, `"anthropic"`, "Should include anthropic target in config JSON")
+		assert.Contains(t, awfConfigJSON, "claude-proxy.internal.company.com", "Should include custom hostname in config JSON")
+
 		args := BuildAWFArgs(config)
 		argsStr := strings.Join(args, " ")
-
-		assert.Contains(t, argsStr, "--anthropic-api-target", "Should include --anthropic-api-target flag")
-		assert.Contains(t, argsStr, "claude-proxy.internal.company.com", "Should include custom hostname")
+		assert.NotContains(t, argsStr, "--anthropic-api-target", "Should not emit --anthropic-api-target as CLI flag when config file is used")
 	})
 
-	t.Run("does not include api-target flags when using default URLs", func(t *testing.T) {
+	t.Run("does not include api targets in config JSON when using default URLs", func(t *testing.T) {
 		workflowData := &WorkflowData{
 			Name: "test-workflow",
 			EngineConfig: &EngineConfig{
@@ -209,14 +225,18 @@ func TestAWFCustomAPITargetFlags(t *testing.T) {
 			AllowedDomains: "github.com",
 		}
 
+		awfConfigJSON, err := BuildAWFConfigJSON(config)
+		require.NoError(t, err, "BuildAWFConfigJSON should succeed")
+		assert.NotContains(t, awfConfigJSON, `"openai"`, "Should not include openai target when not configured")
+		assert.NotContains(t, awfConfigJSON, `"anthropic"`, "Should not include anthropic target when not configured")
+
 		args := BuildAWFArgs(config)
 		argsStr := strings.Join(args, " ")
-
 		assert.NotContains(t, argsStr, "--openai-api-target", "Should not include --openai-api-target when not configured")
 		assert.NotContains(t, argsStr, "--anthropic-api-target", "Should not include --anthropic-api-target when not configured")
 	})
 
-	t.Run("includes both api-target flags when both are configured", func(t *testing.T) {
+	t.Run("includes both api targets in config JSON when both are configured", func(t *testing.T) {
 		workflowData := &WorkflowData{
 			Name: "test-workflow",
 			EngineConfig: &EngineConfig{
@@ -239,13 +259,104 @@ func TestAWFCustomAPITargetFlags(t *testing.T) {
 			AllowedDomains: "github.com",
 		}
 
+		awfConfigJSON, err := BuildAWFConfigJSON(config)
+		require.NoError(t, err, "BuildAWFConfigJSON should succeed")
+		assert.Contains(t, awfConfigJSON, `"openai"`, "Should include openai target")
+		assert.Contains(t, awfConfigJSON, "openai-proxy.company.com", "Should include OpenAI custom hostname")
+		assert.Contains(t, awfConfigJSON, `"anthropic"`, "Should include anthropic target")
+		assert.Contains(t, awfConfigJSON, "anthropic-proxy.company.com", "Should include Anthropic custom hostname")
+
+		// API targets should not appear as CLI flags
 		args := BuildAWFArgs(config)
 		argsStr := strings.Join(args, " ")
+		assert.NotContains(t, argsStr, "--openai-api-target", "Should not emit --openai-api-target as CLI flag")
+		assert.NotContains(t, argsStr, "--anthropic-api-target", "Should not emit --anthropic-api-target as CLI flag")
+	})
+}
 
-		assert.Contains(t, argsStr, "--openai-api-target", "Should include --openai-api-target flag")
-		assert.Contains(t, argsStr, "openai-proxy.company.com", "Should include OpenAI custom hostname")
-		assert.Contains(t, argsStr, "--anthropic-api-target", "Should include --anthropic-api-target flag")
-		assert.Contains(t, argsStr, "anthropic-proxy.company.com", "Should include Anthropic custom hostname")
+func TestApplyDefaultMaxAICreditsEnvToMap(t *testing.T) {
+	t.Run("sets default agent expression when max-ai-credits is unset", func(t *testing.T) {
+		env := map[string]string{}
+		applyDefaultMaxAICreditsEnvToMap(env, &WorkflowData{
+			EngineConfig: &EngineConfig{ID: "copilot"},
+		})
+		assert.Equal(t, compilerenv.BuildDefaultMaxAICreditsExpression(strconv.FormatInt(constants.DefaultMaxAICredits, 10)), env[awfMaxAICreditsVarName])
+	})
+
+	t.Run("sets default detection expression for detection runs", func(t *testing.T) {
+		env := map[string]string{}
+		applyDefaultMaxAICreditsEnvToMap(env, &WorkflowData{
+			IsDetectionRun: true,
+			EngineConfig:   &EngineConfig{ID: "copilot"},
+		})
+		assert.Equal(t, compilerenv.BuildDefaultDetectionMaxAICreditsExpression(strconv.FormatInt(constants.DefaultDetectionMaxAICredits, 10)), env[awfMaxAICreditsVarName])
+	})
+
+	t.Run("does not set expression when max-ai-credits is configured", func(t *testing.T) {
+		env := map[string]string{}
+		applyDefaultMaxAICreditsEnvToMap(env, &WorkflowData{
+			EngineConfig: &EngineConfig{
+				ID:           "copilot",
+				MaxAICredits: 777,
+			},
+		})
+		_, exists := env[awfMaxAICreditsVarName]
+		assert.False(t, exists)
+	})
+}
+
+// TestExtractAPITargetAuthHeader tests the extractAPITargetAuthHeader function that reads
+// the custom auth header name from sandbox.agent.targets.<provider>.authHeader in frontmatter.
+func TestExtractAPITargetAuthHeader(t *testing.T) {
+	makeWorkflowData := func(provider, authHeader string) *WorkflowData {
+		return &WorkflowData{
+			SandboxConfig: &SandboxConfig{
+				Agent: &AgentSandboxConfig{
+					Targets: map[string]*AgentAPIProxyTargetConfig{
+						provider: {AuthHeader: authHeader},
+					},
+				},
+			},
+		}
+	}
+
+	t.Run("returns authHeader for openai provider", func(t *testing.T) {
+		result := extractAPITargetAuthHeader(makeWorkflowData("openai", "api-key"), "openai")
+		assert.Equal(t, "api-key", result)
+	})
+
+	t.Run("returns authHeader for anthropic provider", func(t *testing.T) {
+		result := extractAPITargetAuthHeader(makeWorkflowData("anthropic", "x-custom-header"), "anthropic")
+		assert.Equal(t, "x-custom-header", result)
+	})
+
+	t.Run("returns empty string when sandbox config is absent", func(t *testing.T) {
+		wd := &WorkflowData{EngineConfig: &EngineConfig{ID: "codex"}}
+		assert.Empty(t, extractAPITargetAuthHeader(wd, "openai"))
+	})
+
+	t.Run("returns empty string when provider is absent", func(t *testing.T) {
+		wd := &WorkflowData{
+			SandboxConfig: &SandboxConfig{
+				Agent: &AgentSandboxConfig{
+					Targets: map[string]*AgentAPIProxyTargetConfig{},
+				},
+			},
+		}
+		assert.Empty(t, extractAPITargetAuthHeader(wd, "openai"))
+	})
+
+	t.Run("returns empty string for nil WorkflowData", func(t *testing.T) {
+		assert.Empty(t, extractAPITargetAuthHeader(nil, "openai"))
+	})
+
+	t.Run("returns empty string when targets is nil", func(t *testing.T) {
+		wd := &WorkflowData{
+			SandboxConfig: &SandboxConfig{
+				Agent: &AgentSandboxConfig{},
+			},
+		}
+		assert.Empty(t, extractAPITargetAuthHeader(wd, "openai"))
 	})
 }
 
@@ -306,7 +417,9 @@ func TestExtractAPIBasePath(t *testing.T) {
 }
 
 // TestAWFBasePathFlags tests that BuildAWFArgs includes --openai-api-base-path and
-// --anthropic-api-base-path when the configured URLs contain a path component
+// --anthropic-api-base-path when the configured URLs contain a path component.
+// Note: API targets (hosts) move to the JSON config file, while base paths remain
+// as CLI flags — they are not yet represented in the AWF config file schema.
 func TestAWFBasePathFlags(t *testing.T) {
 	t.Run("includes openai-api-base-path when OPENAI_BASE_URL has path component", func(t *testing.T) {
 		workflowData := &WorkflowData{
@@ -332,9 +445,15 @@ func TestAWFBasePathFlags(t *testing.T) {
 		args := BuildAWFArgs(config)
 		argsStr := strings.Join(args, " ")
 
-		assert.Contains(t, argsStr, "--openai-api-target", "Should include --openai-api-target flag")
+		// Base path is still a CLI flag (not in config file schema yet)
 		assert.Contains(t, argsStr, "--openai-api-base-path", "Should include --openai-api-base-path flag")
 		assert.Contains(t, argsStr, "/serving-endpoints", "Should include the path component")
+
+		// API target (host) is now in the config JSON
+		assert.NotContains(t, argsStr, "--openai-api-target", "API target should be in config JSON, not CLI args")
+		awfConfigJSON, err := BuildAWFConfigJSON(config)
+		require.NoError(t, err, "BuildAWFConfigJSON should succeed")
+		assert.Contains(t, awfConfigJSON, "stone-dataplatform.cloud.databricks.com", "Target host should be in config JSON")
 	})
 
 	t.Run("includes anthropic-api-base-path when ANTHROPIC_BASE_URL has path component", func(t *testing.T) {
@@ -361,9 +480,15 @@ func TestAWFBasePathFlags(t *testing.T) {
 		args := BuildAWFArgs(config)
 		argsStr := strings.Join(args, " ")
 
-		assert.Contains(t, argsStr, "--anthropic-api-target", "Should include --anthropic-api-target flag")
+		// Base path is still a CLI flag
 		assert.Contains(t, argsStr, "--anthropic-api-base-path", "Should include --anthropic-api-base-path flag")
 		assert.Contains(t, argsStr, "/anthropic/v1", "Should include the path component")
+
+		// API target (host) is now in the config JSON
+		assert.NotContains(t, argsStr, "--anthropic-api-target", "API target should be in config JSON, not CLI args")
+		awfConfigJSON, err := BuildAWFConfigJSON(config)
+		require.NoError(t, err, "BuildAWFConfigJSON should succeed")
+		assert.Contains(t, awfConfigJSON, "proxy.company.com", "Target host should be in config JSON")
 	})
 
 	t.Run("does not include base-path flags when URLs have no path", func(t *testing.T) {
@@ -422,6 +547,167 @@ func TestBuildAWFArgsAuditDir(t *testing.T) {
 
 		assert.Contains(t, argsStr, "--audit-dir", "Should include --audit-dir flag")
 		assert.Contains(t, argsStr, "/tmp/gh-aw/sandbox/firewall/audit", "Should include the audit directory path")
+	})
+}
+
+// TestBuildAWFArgsAllowHostPorts tests that BuildAWFArgs includes --allow-host-ports
+// with port 80, 443, and the MCP gateway port so the AWF agent container can reach
+// the gateway through the firewall's iptables rules.
+func TestBuildAWFArgsAllowHostPorts(t *testing.T) {
+	t.Run("includes default MCP gateway port 8080", func(t *testing.T) {
+		config := AWFCommandConfig{
+			EngineName: "copilot",
+			WorkflowData: &WorkflowData{
+				Name:         "test-workflow",
+				EngineConfig: &EngineConfig{ID: "copilot"},
+				NetworkPermissions: &NetworkPermissions{
+					Firewall: &FirewallConfig{Enabled: true},
+				},
+			},
+			AllowedDomains: "github.com",
+		}
+
+		args := BuildAWFArgs(config)
+		argsStr := strings.Join(args, " ")
+
+		assert.Contains(t, argsStr, "--allow-host-ports", "Should include --allow-host-ports flag")
+		assert.Contains(t, argsStr, "80,443,8080", "Should allow default gateway port 8080 alongside 80 and 443")
+	})
+
+	t.Run("uses custom MCP gateway port from sandbox config", func(t *testing.T) {
+		config := AWFCommandConfig{
+			EngineName: "copilot",
+			WorkflowData: &WorkflowData{
+				Name:         "test-workflow",
+				EngineConfig: &EngineConfig{ID: "copilot"},
+				NetworkPermissions: &NetworkPermissions{
+					Firewall: &FirewallConfig{Enabled: true},
+				},
+				SandboxConfig: &SandboxConfig{
+					MCP: &MCPGatewayRuntimeConfig{Port: 9090},
+				},
+			},
+			AllowedDomains: "github.com",
+		}
+
+		args := BuildAWFArgs(config)
+		argsStr := strings.Join(args, " ")
+
+		assert.Contains(t, argsStr, "--allow-host-ports", "Should include --allow-host-ports flag")
+		assert.Contains(t, argsStr, "80,443,9090", "Should use custom gateway port from sandbox config")
+		assert.NotContains(t, argsStr, "8080", "Should not include default port when custom port is set")
+	})
+
+	t.Run("handles nil SandboxConfig gracefully", func(t *testing.T) {
+		config := AWFCommandConfig{
+			EngineName: "copilot",
+			WorkflowData: &WorkflowData{
+				Name:         "test-workflow",
+				EngineConfig: &EngineConfig{ID: "copilot"},
+				NetworkPermissions: &NetworkPermissions{
+					Firewall: &FirewallConfig{Enabled: true},
+				},
+			},
+			AllowedDomains: "github.com",
+		}
+
+		args := BuildAWFArgs(config)
+		argsStr := strings.Join(args, " ")
+
+		assert.Contains(t, argsStr, "80,443,8080", "Should fall back to default port with nil SandboxConfig")
+	})
+
+	t.Run("skips --allow-host-ports when AWF version is too old", func(t *testing.T) {
+		config := AWFCommandConfig{
+			EngineName: "copilot",
+			WorkflowData: &WorkflowData{
+				Name:         "test-workflow",
+				EngineConfig: &EngineConfig{ID: "copilot"},
+				NetworkPermissions: &NetworkPermissions{
+					Firewall: &FirewallConfig{
+						Enabled: true,
+						Version: "v0.25.23",
+					},
+				},
+			},
+			AllowedDomains: "github.com",
+		}
+
+		args := BuildAWFArgs(config)
+		argsStr := strings.Join(args, " ")
+
+		assert.NotContains(t, argsStr, "--allow-host-ports", "Should skip --allow-host-ports for AWF versions below minimum support")
+	})
+
+	t.Run("skips host-access flags when network isolation is enabled", func(t *testing.T) {
+		config := AWFCommandConfig{
+			EngineName: "copilot",
+			WorkflowData: &WorkflowData{
+				Name:         "test-workflow",
+				EngineConfig: &EngineConfig{ID: "copilot"},
+				NetworkPermissions: &NetworkPermissions{
+					Firewall: &FirewallConfig{Enabled: true},
+				},
+				SandboxConfig: &SandboxConfig{
+					Agent: &AgentSandboxConfig{
+						Type:             SandboxTypeAWF,
+						NetworkIsolation: true,
+					},
+				},
+			},
+			AllowedDomains: "github.com",
+		}
+
+		args := BuildAWFArgs(config)
+		argsStr := strings.Join(args, " ")
+
+		assert.NotContains(t, argsStr, "--enable-host-access", "Should skip --enable-host-access in network isolation mode")
+		assert.NotContains(t, argsStr, "--allow-host-ports", "Should skip --allow-host-ports in network isolation mode")
+	})
+}
+
+// TestBuildAWFArgsDiagnosticLogs tests that BuildAWFArgs includes --diagnostic-logs
+// only when features.awf-diagnostic-logs is enabled.
+func TestBuildAWFArgsDiagnosticLogs(t *testing.T) {
+	baseWorkflow := func(features map[string]any) *WorkflowData {
+		return &WorkflowData{
+			Name: "test-workflow",
+			EngineConfig: &EngineConfig{
+				ID: "copilot",
+			},
+			NetworkPermissions: &NetworkPermissions{
+				Firewall: &FirewallConfig{Enabled: true},
+			},
+			Features: features,
+		}
+	}
+
+	t.Run("does not include --diagnostic-logs when feature flag is absent", func(t *testing.T) {
+		config := AWFCommandConfig{
+			EngineName:     "copilot",
+			WorkflowData:   baseWorkflow(nil),
+			AllowedDomains: "github.com",
+		}
+
+		args := BuildAWFArgs(config)
+		argsStr := strings.Join(args, " ")
+
+		assert.NotContains(t, argsStr, "--diagnostic-logs", "Should not include --diagnostic-logs when feature flag is absent")
+	})
+
+	t.Run("includes --diagnostic-logs when awf-diagnostic-logs is enabled", func(t *testing.T) {
+		config := AWFCommandConfig{
+			EngineName: "copilot",
+			WorkflowData: baseWorkflow(map[string]any{
+				string(constants.AwfDiagnosticLogsFeatureFlag): true,
+			}),
+			AllowedDomains: "github.com",
+		}
+
+		args := BuildAWFArgs(config)
+		argsStr := strings.Join(args, " ")
+
+		assert.Contains(t, argsStr, "--diagnostic-logs", "Should include --diagnostic-logs when feature flag is enabled")
 	})
 }
 
@@ -516,9 +802,10 @@ func TestBuildAWFArgsMemoryLimit(t *testing.T) {
 }
 
 // TestEngineExecutionWithCustomAPITarget tests that engine execution steps include
-// custom API target flags when configured in engine.env
+// custom API targets when configured in engine.env.
+// With config file support (default AWF version), API targets are in the JSON config.
 func TestEngineExecutionWithCustomAPITarget(t *testing.T) {
-	t.Run("Codex engine includes openai-api-target flag when OPENAI_BASE_URL is configured", func(t *testing.T) {
+	t.Run("Codex engine includes openai target in config JSON when OPENAI_BASE_URL is configured", func(t *testing.T) {
 		workflowData := &WorkflowData{
 			Name: "test-workflow",
 			EngineConfig: &EngineConfig{
@@ -542,11 +829,13 @@ func TestEngineExecutionWithCustomAPITarget(t *testing.T) {
 
 		stepContent := strings.Join(steps[0], "\n")
 
-		assert.Contains(t, stepContent, "--openai-api-target", "Should include --openai-api-target flag")
-		assert.Contains(t, stepContent, "llm-router.internal.example.com", "Should include custom hostname")
+		// API target is in the JSON config (in the printf command), not as a CLI flag
+		assert.Contains(t, stepContent, `\"openai\"`, "Should include openai target in config JSON")
+		assert.Contains(t, stepContent, "llm-router.internal.example.com", "Should include custom hostname in config JSON")
+		assert.NotContains(t, stepContent, "--openai-api-target", "Should not emit --openai-api-target as CLI flag")
 	})
 
-	t.Run("Claude engine includes anthropic-api-target flag when ANTHROPIC_BASE_URL is configured", func(t *testing.T) {
+	t.Run("Claude engine includes anthropic target in config JSON when ANTHROPIC_BASE_URL is configured", func(t *testing.T) {
 		workflowData := &WorkflowData{
 			Name: "test-workflow",
 			EngineConfig: &EngineConfig{
@@ -570,8 +859,10 @@ func TestEngineExecutionWithCustomAPITarget(t *testing.T) {
 
 		stepContent := strings.Join(steps[0], "\n")
 
-		assert.Contains(t, stepContent, "--anthropic-api-target", "Should include --anthropic-api-target flag")
-		assert.Contains(t, stepContent, "claude-proxy.internal.company.com", "Should include custom hostname")
+		// API target is in the JSON config (in the printf command), not as a CLI flag
+		assert.Contains(t, stepContent, `\"anthropic\"`, "Should include anthropic target in config JSON")
+		assert.Contains(t, stepContent, "claude-proxy.internal.company.com", "Should include custom hostname in config JSON")
+		assert.NotContains(t, stepContent, "--anthropic-api-target", "Should not emit --anthropic-api-target as CLI flag")
 	})
 }
 
@@ -644,8 +935,74 @@ func TestGetCopilotAPITarget(t *testing.T) {
 	}
 }
 
+func TestGetCopilotAllowlistTargets(t *testing.T) {
+	tests := []struct {
+		name         string
+		workflowData *WorkflowData
+		expected     []string
+	}{
+		{
+			name: "includes BYOK provider host and api-target when both are configured",
+			workflowData: &WorkflowData{
+				EngineConfig: &EngineConfig{
+					ID:        "copilot",
+					APITarget: "api.acme.ghe.com",
+					Env: map[string]string{
+						constants.CopilotProviderBaseURL: "https://llm.corp.example.com/v1",
+					},
+				},
+			},
+			expected: []string{"llm.corp.example.com", "api.acme.ghe.com"},
+		},
+		{
+			name: "includes only BYOK provider host when no copilot api target is configured",
+			workflowData: &WorkflowData{
+				EngineConfig: &EngineConfig{
+					ID: "copilot",
+					Env: map[string]string{
+						constants.CopilotProviderBaseURL: "http://localhost:11434/v1",
+					},
+				},
+			},
+			expected: []string{"localhost:11434"},
+		},
+		{
+			name: "deduplicates identical provider and api targets",
+			workflowData: &WorkflowData{
+				EngineConfig: &EngineConfig{
+					ID:        "copilot",
+					APITarget: "llm.corp.example.com",
+					Env: map[string]string{
+						constants.CopilotProviderBaseURL: "https://llm.corp.example.com/v1",
+					},
+				},
+			},
+			expected: []string{"llm.corp.example.com"},
+		},
+		{
+			name: "skips provider host extraction when BYOK base URL is a GitHub expression",
+			workflowData: &WorkflowData{
+				EngineConfig: &EngineConfig{
+					ID: "copilot",
+					Env: map[string]string{
+						constants.CopilotProviderBaseURL: "${{ secrets.PROVIDER_BASE_URL }}",
+					},
+				},
+			},
+			expected: nil,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.expected, GetCopilotAllowlistTargets(tt.workflowData), "GetCopilotAllowlistTargets should return expected targets for %s", tt.name)
+		})
+	}
+}
+
 // TestCopilotEngineIncludesCopilotAPITargetFromEnvVar tests that the Copilot engine execution
-// step includes --copilot-api-target when GITHUB_COPILOT_BASE_URL is configured in engine.env.
+// step includes the copilot API target in the JSON config when GITHUB_COPILOT_BASE_URL is
+// configured in engine.env.
 func TestCopilotEngineIncludesCopilotAPITargetFromEnvVar(t *testing.T) {
 	workflowData := &WorkflowData{
 		Name: "test-workflow",
@@ -669,8 +1026,10 @@ func TestCopilotEngineIncludesCopilotAPITargetFromEnvVar(t *testing.T) {
 
 	stepContent := strings.Join(steps[0], "\n")
 
-	assert.Contains(t, stepContent, "--copilot-api-target", "Should include --copilot-api-target flag")
-	assert.Contains(t, stepContent, "copilot-api.contoso-aw.ghe.com", "Should include custom Copilot hostname")
+	// With config file support, Copilot API target is in the JSON config (not as CLI flag)
+	assert.Contains(t, stepContent, `\"copilot\"`, "Should include copilot target in config JSON")
+	assert.Contains(t, stepContent, "copilot-api.contoso-aw.ghe.com", "Should include custom Copilot hostname in config JSON")
+	assert.NotContains(t, stepContent, "--copilot-api-target", "Should not emit --copilot-api-target as CLI flag")
 }
 
 // TestAWFSupportsExcludeEnv verifies that --exclude-env is only enabled for AWF v0.25.3+.
@@ -728,4 +1087,854 @@ func TestAWFSupportsExcludeEnv(t *testing.T) {
 			assert.Equal(t, tt.want, got, "awfSupportsExcludeEnv result")
 		})
 	}
+}
+
+// TestBuildAWFArgsCliProxy tests that BuildAWFArgs correctly injects --difc-proxy-host
+// and --difc-proxy-ca-cert based on the cli-proxy feature flag.
+func TestBuildAWFArgsCliProxy(t *testing.T) {
+	baseWorkflow := func(features map[string]any, tools map[string]any) *WorkflowData {
+		return &WorkflowData{
+			Name: "test-workflow",
+			EngineConfig: &EngineConfig{
+				ID: "copilot",
+			},
+			NetworkPermissions: &NetworkPermissions{
+				Firewall: &FirewallConfig{Enabled: true},
+			},
+			Features: features,
+			Tools:    tools,
+		}
+	}
+
+	t.Run("does not include cli-proxy flags when feature flag is absent", func(t *testing.T) {
+		config := AWFCommandConfig{
+			EngineName:     "copilot",
+			WorkflowData:   baseWorkflow(nil, nil),
+			AllowedDomains: "github.com",
+		}
+
+		args := BuildAWFArgs(config)
+		argsStr := strings.Join(args, " ")
+
+		assert.NotContains(t, argsStr, "--difc-proxy-host", "Should not include --difc-proxy-host when feature flag is absent")
+		assert.NotContains(t, argsStr, "--difc-proxy-ca-cert", "Should not include --difc-proxy-ca-cert when feature flag is absent")
+		assert.NotContains(t, argsStr, "--enable-cli-proxy", "Should not include deprecated --enable-cli-proxy")
+		assert.NotContains(t, argsStr, "--cli-proxy-policy", "Should not include deprecated --cli-proxy-policy")
+	})
+
+	t.Run("includes --difc-proxy-host and --difc-proxy-ca-cert when cli-proxy is enabled", func(t *testing.T) {
+		config := AWFCommandConfig{
+			EngineName: "copilot",
+			WorkflowData: &WorkflowData{
+				Name: "test-workflow",
+				EngineConfig: &EngineConfig{
+					ID: "copilot",
+				},
+				NetworkPermissions: &NetworkPermissions{
+					Firewall: &FirewallConfig{Enabled: true, Version: "v0.26.0"},
+				},
+				Features: map[string]any{"cli-proxy": true},
+			},
+			AllowedDomains: "github.com",
+		}
+
+		args := BuildAWFArgs(config)
+		argsStr := strings.Join(args, " ")
+
+		assert.Contains(t, argsStr, "--difc-proxy-host", "Should include --difc-proxy-host when cli-proxy is enabled")
+		assert.Contains(t, argsStr, "host.docker.internal:18443", "Should use host.docker.internal:18443 as proxy host")
+		assert.Contains(t, argsStr, "--difc-proxy-ca-cert", "Should include --difc-proxy-ca-cert")
+		assert.Contains(t, argsStr, "/tmp/gh-aw/difc-proxy-tls/ca.crt", "Should use the correct CA cert path")
+		assert.NotContains(t, argsStr, "--enable-cli-proxy", "Should not include deprecated --enable-cli-proxy")
+		assert.NotContains(t, argsStr, "--cli-proxy-policy", "Should not include deprecated --cli-proxy-policy")
+	})
+
+	t.Run("uses internal cli proxy host when network isolation is enabled", func(t *testing.T) {
+		config := AWFCommandConfig{
+			EngineName: "copilot",
+			WorkflowData: &WorkflowData{
+				Name: "test-workflow",
+				EngineConfig: &EngineConfig{
+					ID: "copilot",
+				},
+				NetworkPermissions: &NetworkPermissions{
+					Firewall: &FirewallConfig{Enabled: true, Version: "v0.26.0"},
+				},
+				SandboxConfig: &SandboxConfig{
+					Agent: &AgentSandboxConfig{
+						Type:             SandboxTypeAWF,
+						NetworkIsolation: true,
+					},
+				},
+				Features: map[string]any{"cli-proxy": true},
+			},
+			AllowedDomains: "github.com",
+		}
+
+		args := BuildAWFArgs(config)
+		argsStr := strings.Join(args, " ")
+
+		assert.Contains(t, argsStr, "--difc-proxy-host", "Should include --difc-proxy-host when cli-proxy is enabled")
+		assert.Contains(t, argsStr, "awmg-cli-proxy:18443", "Should use internal awf-net CLI proxy address in isolation mode")
+		assert.NotContains(t, argsStr, "host.docker.internal:18443", "Should not use host.docker.internal in isolation mode")
+	})
+
+	t.Run("does not include cli-proxy flags for copilot by default", func(t *testing.T) {
+		config := AWFCommandConfig{
+			EngineName: "copilot",
+			WorkflowData: &WorkflowData{
+				Name: "test-workflow",
+				EngineConfig: &EngineConfig{
+					ID: "copilot",
+				},
+				NetworkPermissions: &NetworkPermissions{
+					Firewall: &FirewallConfig{Enabled: true, Version: "v0.26.0"},
+				},
+				Features: map[string]any{},
+			},
+			AllowedDomains: "github.com",
+		}
+
+		args := BuildAWFArgs(config)
+		argsStr := strings.Join(args, " ")
+
+		assert.NotContains(t, argsStr, "--difc-proxy-host", "Should not include --difc-proxy-host for copilot by default")
+		assert.NotContains(t, argsStr, "--difc-proxy-ca-cert", "Should not include --difc-proxy-ca-cert for copilot by default")
+	})
+
+	t.Run("does not include deprecated flags even with guard policy configured", func(t *testing.T) {
+		config := AWFCommandConfig{
+			EngineName: "copilot",
+			WorkflowData: &WorkflowData{
+				Name: "test-workflow",
+				EngineConfig: &EngineConfig{
+					ID: "copilot",
+				},
+				NetworkPermissions: &NetworkPermissions{
+					Firewall: &FirewallConfig{Enabled: true, Version: "v0.26.0"},
+				},
+				Features: map[string]any{"cli-proxy": true},
+				Tools: map[string]any{
+					"github": map[string]any{
+						"min-integrity": "approved",
+					},
+				},
+			},
+			AllowedDomains: "github.com",
+		}
+
+		args := BuildAWFArgs(config)
+		argsStr := strings.Join(args, " ")
+
+		assert.Contains(t, argsStr, "--difc-proxy-host", "Should include --difc-proxy-host")
+		assert.Contains(t, argsStr, "--difc-proxy-ca-cert", "Should include --difc-proxy-ca-cert")
+		assert.NotContains(t, argsStr, "--enable-cli-proxy", "Should not include deprecated --enable-cli-proxy")
+		assert.NotContains(t, argsStr, "--cli-proxy-policy", "Should not include deprecated --cli-proxy-policy")
+	})
+
+	t.Run("skips all cli-proxy flags when AWF version is too old", func(t *testing.T) {
+		// Simulate a workflow that pins an AWF version older than AWFCliProxyMinVersion
+		workflowData := &WorkflowData{
+			Name: "test-workflow",
+			EngineConfig: &EngineConfig{
+				ID: "copilot",
+			},
+			NetworkPermissions: &NetworkPermissions{
+				Firewall: &FirewallConfig{
+					Enabled: true,
+					Version: "v0.25.16", // older than AWFCliProxyMinVersion v0.25.17
+				},
+			},
+			Features: map[string]any{
+				"cli-proxy": true,
+			},
+			Tools: map[string]any{
+				"github": map[string]any{
+					"min-integrity": "approved",
+				},
+			},
+		}
+
+		config := AWFCommandConfig{
+			EngineName:     "copilot",
+			WorkflowData:   workflowData,
+			AllowedDomains: "github.com",
+		}
+
+		args := BuildAWFArgs(config)
+		argsStr := strings.Join(args, " ")
+
+		assert.NotContains(t, argsStr, "--difc-proxy-host", "Should not include --difc-proxy-host for old AWF")
+		assert.NotContains(t, argsStr, "--difc-proxy-ca-cert", "Should not include --difc-proxy-ca-cert for old AWF")
+		assert.NotContains(t, argsStr, "--enable-cli-proxy", "Should not include deprecated --enable-cli-proxy")
+	})
+}
+
+// TestAWFSupportsCliProxy tests the awfSupportsCliProxy version gate function.
+func TestAWFSupportsCliProxy(t *testing.T) {
+	tests := []struct {
+		name           string
+		firewallConfig *FirewallConfig
+		want           bool
+	}{
+		{
+			name:           "nil firewall config returns true (uses default version)",
+			firewallConfig: nil,
+			want:           true,
+		},
+		{
+			name:           "empty version returns true (uses default version)",
+			firewallConfig: &FirewallConfig{},
+			want:           true,
+		},
+		{
+			name:           "latest returns true",
+			firewallConfig: &FirewallConfig{Version: "latest"},
+			want:           true,
+		},
+		{
+			name:           "v0.25.17 supports CLI proxy flags (exact minimum version)",
+			firewallConfig: &FirewallConfig{Version: "v0.25.17"},
+			want:           true,
+		},
+		{
+			name:           "v0.26.0 supports CLI proxy flags",
+			firewallConfig: &FirewallConfig{Version: "v0.26.0"},
+			want:           true,
+		},
+		{
+			name:           "v0.27.0 supports CLI proxy flags",
+			firewallConfig: &FirewallConfig{Version: "v0.27.0"},
+			want:           true,
+		},
+		{
+			name:           "v0.25.16 does not support CLI proxy flags",
+			firewallConfig: &FirewallConfig{Version: "v0.25.16"},
+			want:           false,
+		},
+		{
+			name:           "v0.25.14 does not support CLI proxy flags",
+			firewallConfig: &FirewallConfig{Version: "v0.25.14"},
+			want:           false,
+		},
+		{
+			name:           "v0.1.0 does not support CLI proxy flags",
+			firewallConfig: &FirewallConfig{Version: "v0.1.0"},
+			want:           false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := awfSupportsCliProxy(tt.firewallConfig)
+			assert.Equal(t, tt.want, got, "awfSupportsCliProxy result")
+		})
+	}
+}
+
+// TestAWFSupportsAllowHostPorts tests the awfSupportsAllowHostPorts version gate function.
+func TestAWFSupportsAllowHostPorts(t *testing.T) {
+	tests := []struct {
+		name           string
+		firewallConfig *FirewallConfig
+		want           bool
+	}{
+		{
+			name:           "nil firewall config returns true (uses default version)",
+			firewallConfig: nil,
+			want:           true,
+		},
+		{
+			name:           "empty version returns true (uses default version)",
+			firewallConfig: &FirewallConfig{},
+			want:           true,
+		},
+		{
+			name:           "latest returns true",
+			firewallConfig: &FirewallConfig{Version: "latest"},
+			want:           true,
+		},
+		{
+			name:           "v0.25.24 supports --allow-host-ports (exact minimum version)",
+			firewallConfig: &FirewallConfig{Version: "v0.25.24"},
+			want:           true,
+		},
+		{
+			name:           "v0.26.0 supports --allow-host-ports",
+			firewallConfig: &FirewallConfig{Version: "v0.26.0"},
+			want:           true,
+		},
+		{
+			name:           "v0.25.23 does not support --allow-host-ports",
+			firewallConfig: &FirewallConfig{Version: "v0.25.23"},
+			want:           false,
+		},
+		{
+			name:           "v0.1.0 does not support --allow-host-ports",
+			firewallConfig: &FirewallConfig{Version: "v0.1.0"},
+			want:           false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := awfSupportsAllowHostPorts(tt.firewallConfig)
+			assert.Equal(t, tt.want, got, "awfSupportsAllowHostPorts result")
+		})
+	}
+}
+
+// TestAWFSupportsDockerHostPathPrefix tests the awfSupportsDockerHostPathPrefix version gate.
+func TestAWFSupportsDockerHostPathPrefix(t *testing.T) {
+	tests := []struct {
+		name           string
+		firewallConfig *FirewallConfig
+		want           bool
+	}{
+		{
+			name:           "nil firewall config returns true (uses default version)",
+			firewallConfig: nil,
+			want:           true,
+		},
+		{
+			name:           "empty version returns true (uses default version)",
+			firewallConfig: &FirewallConfig{},
+			want:           true,
+		},
+		{
+			name:           "latest returns true",
+			firewallConfig: &FirewallConfig{Version: "latest"},
+			want:           true,
+		},
+		{
+			name:           "v0.25.43 supports --docker-host-path-prefix (exact minimum version)",
+			firewallConfig: &FirewallConfig{Version: "v0.25.43"},
+			want:           true,
+		},
+		{
+			name:           "v0.25.42 does not support --docker-host-path-prefix",
+			firewallConfig: &FirewallConfig{Version: "v0.25.42"},
+			want:           false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := awfSupportsDockerHostPathPrefix(tt.firewallConfig)
+			assert.Equal(t, tt.want, got, "awfSupportsDockerHostPathPrefix result")
+		})
+	}
+}
+
+// TestArcDindDockerHostDetection exercises the generated shell snippet that probes
+// DOCKER_HOST and conditionally sets both the --docker-host passthrough value and
+// --docker-host-path-prefix. It runs the snippet in a real bash subprocess with
+// various DOCKER_HOST values to verify runtime behavior.
+func TestArcDindDockerHostDetection(t *testing.T) {
+	tests := []struct {
+		name            string
+		dockerHost      string
+		wantPrefixSet   bool
+		wantDockerHost  bool
+		wantDockerHostV string
+	}{
+		{"tcp://localhost:2375", "tcp://localhost:2375", true, true, "tcp://localhost:2375"},
+		{"tcp://127.0.0.1:2375", "tcp://127.0.0.1:2375", true, true, "tcp://127.0.0.1:2375"},
+		{"tcp://dind:2375 (K8s service name)", "tcp://dind:2375", true, true, "tcp://dind:2375"},
+		{"tcp://172.30.0.5:2375 (pod IP)", "tcp://172.30.0.5:2375", true, true, "tcp://172.30.0.5:2375"},
+		{"tcp://dind-sidecar.default.svc:2376", "tcp://dind-sidecar.default.svc:2376", true, true, "tcp://dind-sidecar.default.svc:2376"},
+		{"unix socket (not tcp)", "unix:///var/run/docker.sock", false, false, ""},
+		{"bare path", "/var/run/docker.sock", false, false, ""},
+		{"empty (unset)", "", false, false, ""},
+	}
+
+	// Build the shell snippet from the constant (same code the compiler emits).
+	scriptTemplate := fmt.Sprintf(`#!/bin/bash
+export DOCKER_HOST="%%s"
+GH_AW_DOCKER_HOST=""
+if [[ "${DOCKER_HOST:-}" =~ %s ]]; then
+  GH_AW_DOCKER_HOST="${DOCKER_HOST}"
+fi
+GH_AW_DOCKER_HOST_PATH_PREFIX_ARGS=""
+if [[ "${DOCKER_HOST:-}" =~ %s ]]; then
+  GH_AW_DOCKER_HOST_PATH_PREFIX_ARGS="%s"
+fi
+printf 'docker-host=%%%%s\n' "$GH_AW_DOCKER_HOST"
+printf 'docker-host-path-prefix=%%%%s\n' "$GH_AW_DOCKER_HOST_PATH_PREFIX_ARGS"
+`, awfArcDindDockerHostRegex, awfArcDindDockerHostRegex, awfArcDindHostPathPrefixFlag)
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			script := fmt.Sprintf(scriptTemplate, tt.dockerHost)
+			cmd := exec.Command("bash", "-c", script)
+			out, err := cmd.CombinedOutput()
+			require.NoError(t, err, "bash script should succeed, output: %s", string(out))
+
+			lines := strings.Split(strings.TrimSpace(string(out)), "\n")
+			require.Len(t, lines, 2)
+			gotDockerHost := strings.TrimPrefix(lines[0], "docker-host=")
+			gotPrefix := strings.TrimPrefix(lines[1], "docker-host-path-prefix=")
+			if tt.wantDockerHost {
+				assert.Equal(t, tt.wantDockerHostV, gotDockerHost,
+					"expected docker host passthrough value to be set for DOCKER_HOST=%s", tt.dockerHost)
+			} else {
+				assert.Empty(t, gotDockerHost,
+					"expected docker host passthrough value to NOT be set for DOCKER_HOST=%s", tt.dockerHost)
+			}
+			if tt.wantPrefixSet {
+				assert.Equal(t, awfArcDindHostPathPrefixFlag, gotPrefix,
+					"expected --docker-host-path-prefix to be set for DOCKER_HOST=%s", tt.dockerHost)
+			} else {
+				assert.Empty(t, gotPrefix,
+					"expected --docker-host-path-prefix to NOT be set for DOCKER_HOST=%s", tt.dockerHost)
+			}
+		})
+	}
+}
+
+// TestAWFSupportsTokenSteering tests the awfSupportsTokenSteering version gate.
+func TestAWFSupportsTokenSteering(t *testing.T) {
+	tests := []struct {
+		name           string
+		firewallConfig *FirewallConfig
+		want           bool
+	}{
+		{
+			name:           "nil firewall config returns true (uses default version)",
+			firewallConfig: nil,
+			want:           true,
+		},
+		{
+			name:           "empty version returns true (uses default version)",
+			firewallConfig: &FirewallConfig{},
+			want:           true,
+		},
+		{
+			name:           "latest returns true",
+			firewallConfig: &FirewallConfig{Version: "latest"},
+			want:           true,
+		},
+		{
+			name:           "v0.25.44 supports token steering (exact minimum version)",
+			firewallConfig: &FirewallConfig{Version: "v0.25.44"},
+			want:           true,
+		},
+		{
+			name:           "v0.25.43 does not support token steering",
+			firewallConfig: &FirewallConfig{Version: "v0.25.43"},
+			want:           false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := awfSupportsTokenSteering(tt.firewallConfig)
+			assert.Equal(t, tt.want, got, "awfSupportsTokenSteering result")
+		})
+	}
+}
+
+// TestAWFSupportsChrootConfig tests the awfSupportsChrootConfig version gate.
+func TestAWFSupportsChrootConfig(t *testing.T) {
+	tests := []struct {
+		name           string
+		firewallConfig *FirewallConfig
+		want           bool
+	}{
+		{
+			name:           "nil firewall config returns true (uses default version)",
+			firewallConfig: nil,
+			want:           true,
+		},
+		{
+			name:           "empty version returns true (uses default version)",
+			firewallConfig: &FirewallConfig{},
+			want:           true,
+		},
+		{
+			name:           "latest returns true",
+			firewallConfig: &FirewallConfig{Version: "latest"},
+			want:           true,
+		},
+		{
+			name:           "v0.27.1 supports chroot config (exact minimum version)",
+			firewallConfig: &FirewallConfig{Version: "v0.27.1"},
+			want:           true,
+		},
+		{
+			name:           "v0.27.0 does not support chroot config",
+			firewallConfig: &FirewallConfig{Version: "v0.27.0"},
+			want:           false,
+		},
+		{
+			name:           "v0.25.44 (old) does not support chroot config",
+			firewallConfig: &FirewallConfig{Version: "v0.25.44"},
+			want:           false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := awfSupportsChrootConfig(tt.firewallConfig)
+			assert.Equal(t, tt.want, got, "awfSupportsChrootConfig result")
+		})
+	}
+}
+
+// TestBuildAWFCommand_IncludesChrootInjectScript verifies that BuildAWFCommand
+// includes the chroot injection script in the generated run step when the AWF
+// version supports it.
+func TestBuildAWFCommand_IncludesChrootInjectScript(t *testing.T) {
+	t.Run("chroot inject script present when AWF version supports it", func(t *testing.T) {
+		config := AWFCommandConfig{
+			EngineName:    "copilot",
+			EngineCommand: "copilot --prompt-file /tmp/prompt.txt",
+			LogFile:       "/tmp/gh-aw/agent-stdio.log",
+			WorkflowData: &WorkflowData{
+				EngineConfig: &EngineConfig{ID: "copilot"},
+				NetworkPermissions: &NetworkPermissions{
+					Firewall: &FirewallConfig{
+						Enabled: true,
+						Version: string(constants.AWFChrootConfigMinVersion),
+					},
+				},
+			},
+		}
+		command := BuildAWFCommand(config)
+		assert.Contains(t, command, "binariesSourcePath",
+			"command should include chroot inject script reference to binariesSourcePath")
+		assert.Contains(t, command, awfArcDindChrootBinariesSourcePath,
+			"command should include the expected binariesSourcePath constant")
+		assert.Contains(t, command, awfArcDindChrootIdentityHome,
+			"command should include the expected identity.home constant")
+		assert.Contains(t, command, awfArcDindDockerHostRegex,
+			"chroot inject script should reuse the DinD Docker host regex")
+		// Structural: the chroot injection must appear *after* the DOCKER_HOST guard,
+		// confirming it is nested inside the if-block and not emitted at top level.
+		dockerhostIdx := strings.Index(command, awfArcDindDockerHostRegex)
+		binariesIdx := strings.Index(command, "binariesSourcePath")
+		assert.Greater(t, binariesIdx, dockerhostIdx,
+			"chroot injection must appear after the DOCKER_HOST guard in the generated script")
+	})
+
+	t.Run("chroot inject script absent when AWF version too old", func(t *testing.T) {
+		config := AWFCommandConfig{
+			EngineName:    "copilot",
+			EngineCommand: "copilot --prompt-file /tmp/prompt.txt",
+			LogFile:       "/tmp/gh-aw/agent-stdio.log",
+			WorkflowData: &WorkflowData{
+				EngineConfig: &EngineConfig{ID: "copilot"},
+				NetworkPermissions: &NetworkPermissions{
+					Firewall: &FirewallConfig{
+						Enabled: true,
+						Version: "v0.27.0",
+					},
+				},
+			},
+		}
+		command := BuildAWFCommand(config)
+		assert.NotContains(t, command, "binariesSourcePath",
+			"command should NOT include chroot inject script for old AWF version")
+	})
+}
+
+func TestGetGeminiAPITarget(t *testing.T) {
+	tests := []struct {
+		name         string
+		workflowData *WorkflowData
+		engineName   string
+		expected     string
+	}{
+		{
+			name: "returns default target for gemini engine with no custom URL",
+			workflowData: &WorkflowData{
+				EngineConfig: &EngineConfig{
+					ID: "gemini",
+				},
+			},
+			engineName: "gemini",
+			expected:   "generativelanguage.googleapis.com",
+		},
+		{
+			name: "custom GEMINI_API_BASE_URL takes precedence over default",
+			workflowData: &WorkflowData{
+				EngineConfig: &EngineConfig{
+					ID: "gemini",
+					Env: map[string]string{
+						"GEMINI_API_BASE_URL": "https://gemini-proxy.internal.company.com/v1",
+					},
+				},
+			},
+			engineName: "gemini",
+			expected:   "gemini-proxy.internal.company.com",
+		},
+		{
+			name: "returns empty for non-gemini engine without custom URL",
+			workflowData: &WorkflowData{
+				EngineConfig: &EngineConfig{
+					ID: "claude",
+				},
+			},
+			engineName: "claude",
+			expected:   "",
+		},
+		{
+			name:         "returns empty when workflowData is nil",
+			workflowData: nil,
+			engineName:   "gemini",
+			expected:     "generativelanguage.googleapis.com",
+		},
+		{
+			name: "returns custom target for non-gemini engine with GEMINI_API_BASE_URL",
+			workflowData: &WorkflowData{
+				EngineConfig: &EngineConfig{
+					ID: "custom",
+					Env: map[string]string{
+						"GEMINI_API_BASE_URL": "https://custom-proxy.example.com",
+					},
+				},
+			},
+			engineName: "custom",
+			expected:   "custom-proxy.example.com",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			result := GetGeminiAPITarget(tt.workflowData, tt.engineName)
+			assert.Equal(t, tt.expected, result, "GetGeminiAPITarget should return expected hostname")
+		})
+	}
+}
+
+// TestAWFGeminiAPITargetFlags tests that BuildAWFConfigJSON includes --gemini target
+// for the Gemini engine with default and custom endpoints, while base paths remain CLI flags.
+func TestAWFGeminiAPITargetFlags(t *testing.T) {
+	t.Run("includes default gemini target in config JSON for gemini engine", func(t *testing.T) {
+		workflowData := &WorkflowData{
+			Name: "test-workflow",
+			EngineConfig: &EngineConfig{
+				ID: "gemini",
+			},
+			NetworkPermissions: &NetworkPermissions{
+				Firewall: &FirewallConfig{
+					Enabled: true,
+				},
+			},
+		}
+
+		config := AWFCommandConfig{
+			EngineName:     "gemini",
+			WorkflowData:   workflowData,
+			AllowedDomains: "github.com",
+		}
+
+		// Gemini target is in the JSON config, not in CLI args
+		awfConfigJSON, err := BuildAWFConfigJSON(config)
+		require.NoError(t, err, "BuildAWFConfigJSON should succeed")
+		assert.Contains(t, awfConfigJSON, `"gemini"`, "Should include gemini target in config JSON")
+		assert.Contains(t, awfConfigJSON, "generativelanguage.googleapis.com", "Should include default Gemini API hostname")
+
+		args := BuildAWFArgs(config)
+		argsStr := strings.Join(args, " ")
+		assert.NotContains(t, argsStr, "--gemini-api-target", "Should not emit --gemini-api-target as CLI flag")
+	})
+
+	t.Run("includes custom gemini target in config JSON when GEMINI_API_BASE_URL is configured", func(t *testing.T) {
+		workflowData := &WorkflowData{
+			Name: "test-workflow",
+			EngineConfig: &EngineConfig{
+				ID: "gemini",
+				Env: map[string]string{
+					"GEMINI_API_BASE_URL": "https://gemini-proxy.internal.company.com/v1",
+					"GEMINI_API_KEY":      "${{ secrets.GEMINI_PROXY_KEY }}",
+				},
+			},
+			NetworkPermissions: &NetworkPermissions{
+				Firewall: &FirewallConfig{
+					Enabled: true,
+				},
+			},
+		}
+
+		config := AWFCommandConfig{
+			EngineName:     "gemini",
+			WorkflowData:   workflowData,
+			AllowedDomains: "github.com",
+		}
+
+		awfConfigJSON, err := BuildAWFConfigJSON(config)
+		require.NoError(t, err, "BuildAWFConfigJSON should succeed")
+		assert.Contains(t, awfConfigJSON, `"gemini"`, "Should include gemini target in config JSON")
+		assert.Contains(t, awfConfigJSON, "gemini-proxy.internal.company.com", "Should include custom Gemini hostname")
+
+		args := BuildAWFArgs(config)
+		argsStr := strings.Join(args, " ")
+		assert.NotContains(t, argsStr, "--gemini-api-target", "Should not emit --gemini-api-target as CLI flag")
+	})
+
+	t.Run("does not include gemini target for non-gemini engine without custom URL", func(t *testing.T) {
+		workflowData := &WorkflowData{
+			Name: "test-workflow",
+			EngineConfig: &EngineConfig{
+				ID: "claude",
+			},
+			NetworkPermissions: &NetworkPermissions{
+				Firewall: &FirewallConfig{
+					Enabled: true,
+				},
+			},
+		}
+
+		config := AWFCommandConfig{
+			EngineName:     "claude",
+			WorkflowData:   workflowData,
+			AllowedDomains: "github.com",
+		}
+
+		awfConfigJSON, err := BuildAWFConfigJSON(config)
+		require.NoError(t, err, "BuildAWFConfigJSON should succeed")
+		assert.NotContains(t, awfConfigJSON, `"gemini"`, "Should not include gemini target for non-gemini engine")
+
+		args := BuildAWFArgs(config)
+		argsStr := strings.Join(args, " ")
+		assert.NotContains(t, argsStr, "--gemini-api-target", "Should not include --gemini-api-target for non-gemini engine")
+	})
+
+	t.Run("includes gemini-api-base-path when custom URL has path component", func(t *testing.T) {
+		workflowData := &WorkflowData{
+			Name: "test-workflow",
+			EngineConfig: &EngineConfig{
+				ID: "gemini",
+				Env: map[string]string{
+					"GEMINI_API_BASE_URL": "https://gemini-proxy.company.com/serving-endpoints",
+					"GEMINI_API_KEY":      "${{ secrets.GEMINI_PROXY_KEY }}",
+				},
+			},
+			NetworkPermissions: &NetworkPermissions{
+				Firewall: &FirewallConfig{
+					Enabled: true,
+				},
+			},
+		}
+
+		config := AWFCommandConfig{
+			EngineName:     "gemini",
+			WorkflowData:   workflowData,
+			AllowedDomains: "github.com",
+		}
+
+		args := BuildAWFArgs(config)
+		argsStr := strings.Join(args, " ")
+
+		// Base path remains as a CLI flag (not in config file schema yet)
+		assert.Contains(t, argsStr, "--gemini-api-base-path", "Should include --gemini-api-base-path flag")
+		assert.Contains(t, argsStr, "/serving-endpoints", "Should include the path component")
+	})
+}
+
+// TestGeminiEngineIncludesGeminiAPITarget tests that the Gemini engine execution
+// step includes the gemini API target in the JSON config when firewall is enabled.
+func TestGeminiEngineIncludesGeminiAPITarget(t *testing.T) {
+	workflowData := &WorkflowData{
+		Name: "test-workflow",
+		EngineConfig: &EngineConfig{
+			ID: "gemini",
+		},
+		NetworkPermissions: &NetworkPermissions{
+			Firewall: &FirewallConfig{
+				Enabled: true,
+			},
+		},
+	}
+
+	engine := NewGeminiEngine()
+	steps := engine.GetExecutionSteps(workflowData, "test.log")
+
+	if len(steps) < 2 {
+		t.Fatal("Expected at least two execution steps (settings + execution)")
+	}
+
+	// steps[0] = Write Gemini Config, steps[1] = Execute Gemini CLI
+	stepContent := strings.Join(steps[1], "\n")
+
+	// With config file support, Gemini target is in the JSON config (not as CLI flag)
+	assert.Contains(t, stepContent, `\"gemini\"`, "Should include gemini target in config JSON")
+	assert.Contains(t, stepContent, "generativelanguage.googleapis.com", "Should include default Gemini API hostname")
+	assert.NotContains(t, stepContent, "--gemini-api-target", "Should not emit --gemini-api-target as CLI flag")
+}
+
+func TestBuildAWFImageTagWithDigests(t *testing.T) {
+	t.Run("includes digest metadata for known firewall images", func(t *testing.T) {
+		tag := buildAWFImageTagWithDigests("0.25.28", nil)
+
+		assert.Contains(t, tag, "0.25.28", "should keep original AWF tag")
+		assert.Contains(t, tag, "squid=sha256:", "should include squid digest metadata")
+		assert.Contains(t, tag, "agent=sha256:", "should include agent digest metadata")
+		assert.Contains(t, tag, "api-proxy=sha256:", "should include api-proxy digest metadata")
+		assert.Contains(t, tag, "cli-proxy=sha256:", "should include cli-proxy digest metadata")
+	})
+
+	t.Run("leaves tag unchanged when digests are unavailable", func(t *testing.T) {
+		tag := buildAWFImageTagWithDigests("0.0.1", nil)
+		assert.Equal(t, "0.0.1", tag, "should not append digest metadata when no pins are available")
+	})
+}
+
+func TestBuildAWFArgs_ImageTagIncludesDigests(t *testing.T) {
+	// Use a version that has embedded container pins so we can verify digest metadata
+	// is included in the AWF config JSON. Version 0.25.29 has full embedded pins.
+	config := AWFCommandConfig{
+		EngineName:     "copilot",
+		AllowedDomains: "github.com",
+		WorkflowData: &WorkflowData{
+			EngineConfig: &EngineConfig{ID: "copilot"},
+			NetworkPermissions: &NetworkPermissions{
+				Firewall: &FirewallConfig{Enabled: true, Version: "0.25.29"},
+			},
+		},
+	}
+
+	// When the AWF version supports --config (default), --image-tag moves to the JSON config file.
+	// Verify the config file JSON contains the image tag with digest metadata.
+	awfConfigJSON, err := BuildAWFConfigJSON(config)
+	require.NoError(t, err, "BuildAWFConfigJSON should not error")
+	assert.Contains(t, awfConfigJSON, "imageTag", "expected imageTag in AWF config JSON")
+	assert.Contains(t, awfConfigJSON, "squid=sha256:", "expected squid digest metadata in AWF config JSON")
+	assert.Contains(t, awfConfigJSON, "agent=sha256:", "expected agent digest metadata in AWF config JSON")
+	assert.Contains(t, awfConfigJSON, "api-proxy=sha256:", "expected api-proxy digest metadata in AWF config JSON")
+
+	// --image-tag should NOT appear in the CLI args (it's in the config file).
+	args := BuildAWFArgs(config)
+	argsStr := strings.Join(args, " ")
+	assert.NotContains(t, argsStr, "--image-tag", "expected --image-tag to be absent from CLI args when config file is used")
+}
+
+// TestMainAgentRunUsesStandardCreditsExpressionNotDetectionExpression verifies that
+// a standard (non-detection) main-agent run emits the main-agent credits expression
+// (vars.GH_AW_DEFAULT_MAX_AI_CREDITS) and not the detection-specific one, so a future
+// refactor that accidentally sets IsDetectionRun on main-agent data will be caught.
+func TestMainAgentRunUsesStandardCreditsExpressionNotDetectionExpression(t *testing.T) {
+	workflowData := &WorkflowData{
+		Name: "test-workflow",
+		EngineConfig: &EngineConfig{
+			ID: "claude",
+			// MaxAICredits is zero (not set in frontmatter) to trigger runtime expression injection.
+		},
+		NetworkPermissions: &NetworkPermissions{
+			Firewall: &FirewallConfig{Enabled: true},
+		},
+		// IsDetectionRun is false by default — this is a main-agent run.
+	}
+
+	engine := NewClaudeEngine()
+	steps := engine.GetExecutionSteps(workflowData, "test.log")
+	require.NotEmpty(t, steps, "should produce execution steps")
+
+	stepContent := strings.Join(steps[0], "\n")
+
+	assert.Contains(t, stepContent, "vars.GH_AW_DEFAULT_MAX_AI_CREDITS",
+		"main-agent run should use standard credits expression")
+	assert.NotContains(t, stepContent, "vars.GH_AW_DEFAULT_DETECTION_MAX_AI_CREDITS",
+		"main-agent run must not use detection credits expression")
 }

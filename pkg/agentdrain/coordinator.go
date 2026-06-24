@@ -7,6 +7,7 @@ import (
 	"sync"
 
 	"github.com/github/gh-aw/pkg/logger"
+	"github.com/github/gh-aw/pkg/sliceutil"
 )
 
 var coordinatorLog = logger.New("agentdrain:coordinator")
@@ -35,6 +36,7 @@ func NewCoordinator(cfg Config, stages []string) (*Coordinator, error) {
 // TrainEvent routes the event to the miner responsible for evt.Stage.
 // Returns an error when the stage has no associated miner.
 func (c *Coordinator) TrainEvent(evt AgentEvent) (*MatchResult, error) {
+	coordinatorLog.Printf("TrainEvent: routing to stage=%s", evt.Stage)
 	m, err := c.minerFor(evt.Stage)
 	if err != nil {
 		return nil, err
@@ -45,6 +47,7 @@ func (c *Coordinator) TrainEvent(evt AgentEvent) (*MatchResult, error) {
 // AnalyzeEvent routes the event to the correct stage miner and returns both
 // the match result and an anomaly report.
 func (c *Coordinator) AnalyzeEvent(evt AgentEvent) (*MatchResult, *AnomalyReport, error) {
+	coordinatorLog.Printf("AnalyzeEvent: routing to stage=%s", evt.Stage)
 	m, err := c.minerFor(evt.Stage)
 	if err != nil {
 		return nil, nil, err
@@ -66,6 +69,7 @@ func (c *Coordinator) AllClusters() map[string][]Cluster {
 // SaveSnapshots serializes each stage miner's state and returns a map from
 // stage name to JSON bytes.
 func (c *Coordinator) SaveSnapshots() (map[string][]byte, error) {
+	coordinatorLog.Printf("SaveSnapshots: serializing %d stage miners", len(c.miners))
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	out := make(map[string][]byte, len(c.miners))
@@ -76,6 +80,7 @@ func (c *Coordinator) SaveSnapshots() (map[string][]byte, error) {
 		}
 		out[stage] = data
 	}
+	coordinatorLog.Printf("SaveSnapshots: completed, saved %d stages", len(out))
 	return out, nil
 }
 
@@ -108,8 +113,8 @@ func (c *Coordinator) LoadSnapshots(snapshots map[string][]byte) error {
 // minerFor retrieves the miner for the given stage, returning an error if missing.
 func (c *Coordinator) minerFor(stage string) (*Miner, error) {
 	c.mu.RLock()
+	defer c.mu.RUnlock()
 	m, ok := c.miners[stage]
-	c.mu.RUnlock()
 	if !ok {
 		return nil, fmt.Errorf("agentdrain: no miner registered for stage %q", stage)
 	}
@@ -134,10 +139,12 @@ func (c *Coordinator) SaveWeightsJSON() ([]byte, error) {
 // LoadWeightsJSON restores all stage miners from a combined JSON blob produced
 // by SaveWeightsJSON.
 func (c *Coordinator) LoadWeightsJSON(data []byte) error {
+	coordinatorLog.Printf("LoadWeightsJSON: loading from %d bytes", len(data))
 	var combined map[string]json.RawMessage
 	if err := json.Unmarshal(data, &combined); err != nil {
 		return fmt.Errorf("agentdrain: LoadWeightsJSON: %w", err)
 	}
+	coordinatorLog.Printf("LoadWeightsJSON: restoring %d stages", len(combined))
 	snapshots := make(map[string][]byte, len(combined))
 	for stage, raw := range combined {
 		snapshots[stage] = []byte(raw)
@@ -148,9 +155,5 @@ func (c *Coordinator) LoadWeightsJSON(data []byte) error {
 // StageSequence converts a slice of AgentEvents into a space-separated string
 // of their stage names, e.g. "plan tool_call tool_result finish".
 func StageSequence(events []AgentEvent) string {
-	stages := make([]string, 0, len(events))
-	for _, e := range events {
-		stages = append(stages, e.Stage)
-	}
-	return strings.Join(stages, " ")
+	return strings.Join(sliceutil.Map(events, func(e AgentEvent) string { return e.Stage }), " ")
 }

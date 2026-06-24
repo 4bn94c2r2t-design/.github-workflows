@@ -3,7 +3,6 @@ package workflow
 import (
 	"context"
 	"encoding/base64"
-	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -11,9 +10,10 @@ import (
 	"strings"
 	"time"
 
+	"github.com/github/gh-aw/pkg/gitutil"
 	"github.com/github/gh-aw/pkg/logger"
 	"github.com/github/gh-aw/pkg/stringutil"
-	"go.yaml.in/yaml/v3"
+	"github.com/goccy/go-yaml"
 )
 
 var safeOutputActionsLog = logger.New("workflow:safe_outputs_actions")
@@ -30,13 +30,6 @@ type SafeOutputActionConfig struct {
 	ResolvedRef       string                      `yaml:"-"` // Pinned action reference (e.g., "owner/repo@sha # v1")
 	Inputs            map[string]*ActionYAMLInput `yaml:"-"` // Inputs parsed from action.yml
 	ActionDescription string                      `yaml:"-"` // Description from action.yml
-}
-
-// ActionYAMLInput holds an input definition parsed from a GitHub Action's action.yml.
-type ActionYAMLInput struct {
-	Description string `yaml:"description,omitempty" json:"description,omitempty"`
-	Required    bool   `yaml:"required,omitempty"    json:"required,omitempty"`
-	Default     string `yaml:"default,omitempty"     json:"default,omitempty"`
 }
 
 // actionYAMLFile is the parsed structure of a GitHub Action's action.yml.
@@ -199,7 +192,7 @@ func (c *Compiler) fetchAndParseActionYAML(actionName string, config *SafeOutput
 		resolvedRef = config.Uses // local paths stay as-is
 	} else {
 		// Pin the action ref for security.
-		pinned, pinErr := GetActionPinWithData(ref.Repo, ref.Ref, data)
+		pinned, pinErr := getActionPinWithData(ref.Repo, ref.Ref, data)
 		var fetchRef string
 		if pinErr != nil {
 			safeOutputActionsLog.Printf("Warning: failed to pin action %q (%s@%s): %v", actionName, ref.Repo, ref.Ref, pinErr)
@@ -274,7 +267,7 @@ func extractSHAFromPinnedRef(pinned string) string {
 		afterAt = strings.TrimSpace(afterAt[:commentIdx])
 	}
 	// Validate it looks like a full SHA (40 hex chars)
-	if isValidFullSHA(afterAt) {
+	if gitutil.IsValidFullSHA(afterAt) {
 		return afterAt
 	}
 	return ""
@@ -295,6 +288,7 @@ func fetchRemoteActionYAML(repo, subdir, ref string) (*actionYAMLFile, error) {
 		safeOutputActionsLog.Printf("Fetching action YAML from: %s", apiPath)
 
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
 		cmd := ExecGHContext(ctx, "api", apiPath, "--jq", ".content")
 		output, err := cmd.Output()
 		cancel()
@@ -414,7 +408,11 @@ func generateActionToolDefinition(actionName string, config *SafeOutputActionCon
 	}
 
 	var requiredFields []string
-	properties := inputSchema["properties"].(map[string]any)
+	properties, ok := inputSchema["properties"].(map[string]any)
+	if !ok {
+		properties = make(map[string]any)
+		inputSchema["properties"] = properties
+	}
 
 	// Sort for deterministic output
 	inputNames := make([]string, 0, len(config.Inputs))
@@ -467,30 +465,19 @@ func buildCustomSafeOutputActionsJSON(data *WorkflowData) string {
 		return ""
 	}
 
-	actionMapping := make(map[string]string, len(data.SafeOutputs.Actions))
+	actionNames := make([]string, 0, len(data.SafeOutputs.Actions))
 	for actionName := range data.SafeOutputs.Actions {
-		normalizedName := stringutil.NormalizeSafeOutputIdentifier(actionName)
-		actionMapping[normalizedName] = normalizedName
+		actionNames = append(actionNames, actionName)
 	}
 
-	// Sort keys for deterministic output
-	keys := make([]string, 0, len(actionMapping))
-	for k := range actionMapping {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-
-	ordered := make(map[string]string, len(keys))
-	for _, k := range keys {
-		ordered[k] = actionMapping[k]
-	}
-
-	jsonBytes, err := json.Marshal(ordered)
+	jsonStr, err := buildNormalizedSortedJSON(actionNames, func(normalizedName string) string {
+		return normalizedName
+	})
 	if err != nil {
 		safeOutputActionsLog.Printf("Warning: failed to marshal custom safe output actions: %v", err)
 		return ""
 	}
-	return string(jsonBytes)
+	return jsonStr
 }
 
 // actionOutputKey returns the step output key for a given normalized action name.

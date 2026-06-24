@@ -1,4 +1,6 @@
 #!/bin/bash
+set +o histexpand
+
 # Test script for start_mcp_gateway.sh
 set -e
 
@@ -280,6 +282,28 @@ test_validation_functions_exist() {
     print_result "--network host flag validation exists" "PASS"
   else
     print_result "--network host flag validation missing" "FAIL"
+  fi
+
+  # Check for health check retry/backoff logic
+  if grep -q "RETRY_COUNT -eq 1" "$SCRIPT_PATH" &&
+    grep -q "RETRY_COUNT -eq 2" "$SCRIPT_PATH" &&
+    grep -q "elif \[ \$RETRY_COUNT -eq 2 \]" "$SCRIPT_PATH" &&
+    grep -q "else" "$SCRIPT_PATH" &&
+    grep -q "RETRY_DELAY=\"0.25\"" "$SCRIPT_PATH" &&
+    grep -q "RETRY_DELAY=\"0.5\"" "$SCRIPT_PATH" &&
+    grep -q "RETRY_DELAY=\"1\"" "$SCRIPT_PATH" &&
+    grep -q "attempt 3+ -> 1s" "$SCRIPT_PATH" &&
+    grep -q "sleep \"\$RETRY_DELAY\"" "$SCRIPT_PATH"; then
+    print_result "Health check exponential backoff configuration exists" "PASS"
+  else
+    print_result "Health check exponential backoff configuration missing" "FAIL"
+  fi
+
+  # Check for stale container cleanup before gateway start
+  if grep -q "awmg-mcpg" "$SCRIPT_PATH" && grep -q "docker rm -f awmg-mcpg" "$SCRIPT_PATH"; then
+    print_result "Stale awmg-mcpg container cleanup exists" "PASS"
+  else
+    print_result "Stale awmg-mcpg container cleanup missing" "FAIL"
   fi
 }
 

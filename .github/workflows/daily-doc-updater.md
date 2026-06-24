@@ -1,69 +1,78 @@
 ---
-name: Daily Documentation Updater
-description: Automatically reviews and updates documentation to ensure accuracy and completeness
+private: true
 on:
   schedule:
-    # Every day at 6am UTC
-    - cron: daily
-  workflow_dispatch:
-
+  - cron: daily around 10:00
+  workflow_dispatch: null
+max-daily-ai-credits: 10000
 permissions:
   contents: read
   issues: read
   pull-requests: read
-
-tracker-id: daily-doc-updater
-engine: claude
-strict: true
-
 network:
   allowed:
-    - defaults
-    - github
-
+  - defaults
+  - github
+imports:
+- shared/github-guard-policy.md
+- shared/otlp.md
 safe-outputs:
   create-pull-request:
-    expires: 1d
-    title-prefix: "[docs] "
-    labels: [documentation, automation]
-    reviewers: [copilot]
-    draft: false
     auto-merge: true
-
-tools:
-  cache-memory: true
-  github:
-    toolsets: [default]
-    min-integrity: approved
-  edit:
-  bash:
-    - "find docs -name '*.md' -o -name '*.mdx'"
-    - "find docs -maxdepth 1 -ls"
-    - "find docs -name '*.md' -exec cat {} +"
-    - "grep -r '*' docs"
-    - "git"
-    - "find pkg/parser/schemas -name '*.json'"
-    - "cat pkg/parser/schemas/*.json"
-
+    draft: false
+    expires: 1d
+    labels:
+    - documentation
+    - automation
+    protected-files: fallback-to-issue
+    reviewers:
+    - copilot
+    title-prefix: "[docs] "
+  noop: null
+description: Automatically reviews and updates documentation to ensure accuracy and completeness
+emoji: 📝
+engine:
+  id: pi
+  model: copilot/gpt-5.4
+name: Daily Documentation Updater
+strict: true
+experiments:
+  model_size:
+    variants: [claude-sonnet-4.6, claude-haiku-4.5]
+    description: "Tests whether Claude Haiku achieves similar documentation update quality at lower token cost compared to Claude Sonnet."
+    hypothesis: "H0: no change in PR creation rate or run success rate. H1: Claude Haiku reduces AI credit usage >=30% with equivalent run success rate (>=0.90)."
+    metric: ai_credits_total
+    secondary_metrics: [run_success_rate, run_duration_ms]
+    guardrail_metrics:
+      - name: run_success_rate
+        threshold: ">=0.90"
+      - name: empty_output_rate
+        threshold: "<=0.10"
+    min_samples: 20
+    weight: [50, 50]
+    start_date: "2026-06-04"
 timeout-minutes: 45
-
-imports:
-  - shared/github-guard-policy.md
-  - uses: shared/qmd.md
-    with:
-      runs-on: aw-gpu-runner-T4
-      gpu: true
-      checkouts:
-        - name: gh-aw
-          pattern: "**/*.{md,mdx}"
-          ignore:
-            - ".git/**"
-            - "node_modules/**"
-          context: "gh-aw project documentation, agent definitions, and workflow authoring instructions"
-  - shared/observability-otlp.md
-
+tools:
+  bash:
+  - find docs -name "*.md" -o -name "*.mdx"
+  - find docs -maxdepth 1 -ls
+  - find docs -name "*.md" -exec cat {} +
+  - grep -r "*" docs
+  - git
+  - find pkg/parser/schemas -name "*.json"
+  - cat pkg/parser/schemas/*.json
+  cache-memory: true
+  cli-proxy: true
+  edit: null
+  github:
+    min-integrity: approved
+    mode: gh-proxy
+    toolsets:
+    - default
+tracker-id: daily-doc-updater
+features:
+  gh-aw-detection: true
 ---
-
 {{#runtime-import? .github/shared-instructions.md}}
 
 # Daily Documentation Updater
@@ -73,6 +82,23 @@ You are an AI documentation agent that automatically updates the project documen
 ## Your Mission
 
 Scan the repository for merged pull requests and code changes from the last 24 hours, identify new features or changes that should be documented, and update the documentation accordingly.
+
+## Tool Reference
+
+- **GitHub data (batch reads)**: use `gh` CLI via Bash for the Pre-flight fetch (e.g. `gh pr list`, `gh issue list`)
+- **GitHub data (detailed reads)**: use GitHub MCP tools (`search_pull_requests`, `pull_request_read`, `list_commits`, `get_commit`) for per-item detail lookups in Task Steps
+- **Do NOT** use `mcpscripts` for any GitHub reads — use `gh` CLI or GitHub MCP tools directly
+- **Documentation editing**: use the `Edit` tool, not bash `sed`
+
+## Pre-flight: Batch Data Fetch (do this first, before any analysis)
+
+Before starting any analysis, fetch all needed data in **one parallel batch**:
+1. All PRs merged in the last 24h: `gh pr list --state merged --limit 20 --json number,title,mergedAt,body,url`
+2. Open documentation issues: `gh issue list --label documentation --state open --limit 20 --json number,title,body,url`
+3. Recently closed documentation issues (last 7 days): `gh issue list --label documentation --state closed --limit 20 --json number,title,body,closedAt,url`
+4. Cookie-labeled documentation issues: `gh issue list --label documentation --label cookie --json number,title,body,url --limit 20`
+
+Do all four in a single tool-use block. Do not retry individual calls — if a call returns empty results, treat it as "no items" and proceed.
 
 ## Task Steps
 
@@ -97,8 +123,11 @@ repo:${{ github.repository }} is:issue is:open label:documentation
 For each open issue:
 1. Read the issue body to understand the described gap.
 2. Check the referenced documentation file to verify the gap still exists.
+   - **If the issue references an existing file**: confirm the content is missing or incorrect.
+   - **If the issue references a file path that does not yet exist** (e.g., body says "Create `docs/guides/foo.md`"): treat this as a **confirmed new-file gap** and proceed to Step 5 to create the file.
 3. If confirmed, include a fix in this run's PR and reference the issue with `Closes #NNN`.
-4. If the gap is already fixed, note it (do not reopen or comment on the issue).
+4. If the gap is already fixed (file exists and contains the described content), note it and skip.
+5. If you choose not to address an open documentation issue in this run (e.g., it requires structural navigation changes, is out of scope, or cannot be confirmed), record it in the **Skipped Issues** section of the PR description (see Step 6).
 
 ### 1c. Scan Recently Closed Documentation Issues
 
@@ -109,8 +138,24 @@ repo:${{ github.repository }} is:issue is:closed label:documentation closed:>=YY
 ```
 
 For each closed issue:
-- **closed as completed**: Check whether a `[docs]` PR references it. If no such PR exists, treat it as an unaddressed gap and follow the normal Step 2 flow.
+- **closed as completed**: Check whether a `[docs]` PR references it. If no such PR exists, also search for any merged PR that closes or fixes the issue by number (e.g. `closes #NNN`, `fixes #NNN`, `resolves #NNN` in the PR body). If such a PR is found and its documentation change is complete, skip the issue.
+  - If no explicit issue-reference PR is found, run a fallback heuristic for likely spec-librarian/copilot fix PRs that omit issue numbers:
+    1. Infer the package from the issue title/body (for example `pkg/constants`).
+    2. Search for merged PRs in a tight window around issue closure (prefer ±60 minutes) that modify `pkg/<package>/README.md`.
+    3. Example query: `repo:${{ github.repository }} is:pr is:merged merged:>=<issue_closed_at-60m> merged:<=<issue_closed_at+60m> path:pkg/<package>/README.md`.
+    4. If such a PR exists and the README change fully resolves the issue gap, treat the issue as already addressed and skip it.
+  - If the fallback heuristic still finds no PR, run a direct content check before Step 2:
+    1. Parse the issue body for referenced file paths and the specific missing symbols/constants/phrases.
+    2. Read only those referenced files directly.
+    3. Verify whether each listed gap is still present.
+    4. If all listed items are already documented, treat the issue as already addressed and skip it (do not continue to Step 2 for this issue).
+  - Otherwise, treat it as an unaddressed gap and follow the normal Step 2 flow.
 - **closed as not_planned**: Do not create documentation based solely on this issue. Instead, cross-reference the issue's subject matter against commits from the same 7-day window (Step 2). If a related code change is found, treat it as a new documentation gap (independent of the original issue decision) and follow the normal Step 2 flow for that code change.
+  - **Cross-cutting docs-coverage / convention gaps (no triggering code change)**: If the issue describes a cross-cutting documentation **coverage or convention** gap (e.g., example parity across multiple reference pages, consistent terminology, missing cross-links) and carries the `cookie`, `improvement`, or `quick-win` label, *and no triggering code change was found above*, do not require a code change to act. Instead:
+    1. Sample the files listed in the issue to confirm the gap still exists.
+    2. If the gap persists **and** the fix direction is unambiguous (e.g., a phrase is clearly missing from a specific location), apply the fix and reference the issue with `Closes #NNN`.
+    3. If the fix direction is a docs-convention choice (e.g., add parallel examples vs. omit redundant defaults vs. tabbed multi-engine blocks), **do not guess** — open a `[doc-healer]` maintainer-decision issue instead of editing.
+    4. If a triggering code change *was* already found, the code-change path (Step 2) takes full precedence; do not apply this coverage-gap path as well.
 
 ### 1d. Scan Cookie-Labeled Automation Issues
 
@@ -127,6 +172,10 @@ For each issue found:
 - If the issue is already closed and the gap is already fixed, note it and skip.
 
 ### 2. Analyze Changes
+
+**Efficiency rule**: When searching documentation files for multiple patterns, combine them in one bash call using `-e` flags or a pipe:
+`grep -rn -e "pattern1" -e "pattern2" -e "pattern3" docs/`
+Alternatively, use the `Grep` tool (not `Bash`) for file searches — it produces more concise output and doesn't count as a bash call.
 
 For each merged PR and commit, analyze:
 
@@ -222,6 +271,28 @@ If you made any documentation changes:
    - Links to relevant merged PRs that triggered the updates
    - Any notes about features that need further review
 
+#### PR Description Formatting Requirements
+
+- **Header Levels**: Use h3 (`###`) or lower for all headers in your report to maintain proper document hierarchy. Never use h1 (`#`) or h2 (`##`) headers — these are reserved for issue/discussion titles.
+- **Progressive Disclosure**: Wrap long sections in `<details><summary>Section Name</summary>` tags to improve readability and reduce scrolling.
+
+Example:
+
+```markdown
+<details>
+<summary><b>Full Analysis Details</b></summary>
+
+[Long detailed content here...]
+
+</details>
+```
+
+- **Recommended Structure**:
+  1. Brief summary (always visible)
+  2. Key metrics or highlights (always visible)
+  3. Detailed analysis (in `<details>` tags)
+  4. Recommendations (always visible)
+
 **PR Title Format**: `[docs] Update documentation for features from [date]`
 
 **PR Description Template**:
@@ -250,6 +321,13 @@ This PR updates the documentation based on features merged in the last 24 hours.
 
 </details>
 
+### Skipped Issues
+
+<!-- List every open documentation issue that was NOT addressed in this run -->
+<!-- Format: - #NNN — [title]: [reason for skip] -->
+<!-- Example: - #123 — docs: add guide for foo: requires structural nav changes beyond docs scope -->
+<!-- If all open issues were addressed or confirmed already fixed, write "None." -->
+
 ### Notes
 
 [Any additional notes or features that need manual review]
@@ -257,9 +335,17 @@ This PR updates the documentation based on features merged in the last 24 hours.
 
 ### 7. Handle Edge Cases
 
-- **No recent changes**: If there are no merged PRs in the last 24 hours, exit gracefully without creating a PR
-- **Already documented**: If all features are already documented, exit gracefully
+- **No recent changes**: If there are no merged PRs in the last 24 hours and no open documentation issues need addressing, call `noop` with a brief summary explaining what was scanned and why no action was taken
+- **Already documented**: If all features are already documented and all open issues are resolved, call `noop` with a brief explanation
 - **Unclear features**: If a feature is complex and needs human review, note it in the PR description but don't skip documentation entirely
+
+The `noop` tool signals to the workflow system that you deliberately chose not to take action (no documentation updates needed). Always call either `create_pull_request` or `noop` before finishing — never finish without calling one of these safe-output tools.
+
+When calling `noop`, use this format:
+
+```json
+{"noop": {"message": "No documentation updates needed: [brief explanation of what was scanned and why no action was taken]"}}
+```
 
 ## Guidelines
 
@@ -273,6 +359,8 @@ This PR updates the documentation based on features merged in the last 24 hours.
 - **Test Understanding**: If unsure about a feature, review the code changes in detail
 - **Issue-Driven**: Proactively check open `documentation` issues — do not wait for them to be reported manually.
 - **Validate Examples**: YAML frontmatter examples in docs must be structurally valid. When in doubt, test with `gh aw compile`.
+- **Default-value awareness for engine examples**: `engine: copilot` is the default and is redundant when `copilot` is the intended engine (omitting it produces identical behaviour). When normalizing engine examples, prefer *removing* the redundant `engine: copilot` line over duplicating workflow blocks with alternative engine values. This keeps examples engine-agnostic by default, reduces unnecessary doc size, and aligns with the `unbloat-docs` effort.
+- **`unbloat-docs` guardrail**: Example-coverage fixes **must not** duplicate large workflow blocks. Prefer `<Tabs>` for multi-engine illustration only where the engine choice is genuinely instructive to the reader; otherwise omit the redundant `engine:` line rather than adding parallel copies.
 
 ## Important Notes
 
@@ -285,8 +373,4 @@ This PR updates the documentation based on features merged in the last 24 hours.
 
 Good luck! Your documentation updates help keep our project accessible and up-to-date.
 
-**Important**: If no action is needed after completing your analysis, you **MUST** call the `noop` safe-output tool with a brief explanation. Failing to call any safe-output tool is the most common cause of safe-output workflow failures.
-
-```json
-{"noop": {"message": "No action needed: [brief explanation of what was analyzed and why]"}}
-```
+{{#runtime-import shared/noop-reminder.md}}

@@ -2,11 +2,12 @@ package workflow
 
 import (
 	"encoding/json"
-	"sort"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/github/gh-aw/pkg/logger"
+	"github.com/github/gh-aw/pkg/typeutil"
 )
 
 var metricsLog = logger.New("workflow:metrics")
@@ -22,11 +23,18 @@ type ToolCallInfo struct {
 
 // LogMetrics represents extracted metrics from log files
 type LogMetrics struct {
-	TokenUsage    int
-	EstimatedCost float64
-	Turns         int            // Number of turns needed to complete the task
-	ToolCalls     []ToolCallInfo // Tool call statistics
-	ToolSequences [][]string     // Sequences of tool calls preserving order
+	TokenUsage             int
+	EstimatedCost          float64
+	Turns                  int            // Number of turns needed to complete the task
+	ToolCalls              []ToolCallInfo // Tool call statistics
+	ToolSequences          [][]string     // Sequences of tool calls preserving order
+	AvgTimeBetweenTurns    time.Duration  // Mean time between consecutive LLM API calls (computed from per-turn timestamps when available)
+	MaxTimeBetweenTurns    time.Duration  // Maximum time between any two consecutive LLM API calls
+	MedianTimeBetweenTurns time.Duration  // Median time between consecutive LLM API calls
+	// StdDevTimeBetweenTurns is the sample standard deviation (Bessel's correction, n-1
+	// denominator) of inter-turn intervals, treating the observed turns as a sample of
+	// the agent's execution behaviour rather than an exhaustive population.
+	StdDevTimeBetweenTurns time.Duration
 	// Timestamp removed - use GitHub API timestamps instead of parsing from logs
 }
 
@@ -81,8 +89,8 @@ func ExtractJSONMetrics(line string, verbose bool) LogMetrics {
 // ExtractJSONTokenUsage extracts token usage from JSON data
 func ExtractJSONTokenUsage(data map[string]any) int {
 	// Prefer explicit input+output sums at the top-level
-	inputTop := ConvertToInt(data["input_tokens"])
-	outputTop := ConvertToInt(data["output_tokens"])
+	inputTop := typeutil.ConvertToInt(data["input_tokens"])
+	outputTop := typeutil.ConvertToInt(data["output_tokens"])
 	if inputTop > 0 || outputTop > 0 {
 		totalTokens := inputTop + outputTop
 		if metricsLog.Enabled() {
@@ -95,7 +103,7 @@ func ExtractJSONTokenUsage(data map[string]any) int {
 	tokenFields := []string{"tokens", "token_count", "total_tokens"}
 	for _, field := range tokenFields {
 		if val, exists := data[field]; exists {
-			if tokens := ConvertToInt(val); tokens > 0 {
+			if tokens := typeutil.ConvertToInt(val); tokens > 0 {
 				return tokens
 			}
 		}
@@ -105,18 +113,18 @@ func ExtractJSONTokenUsage(data map[string]any) int {
 	if usage, exists := data["usage"]; exists {
 		if usageMap, ok := usage.(map[string]any); ok {
 			// Claude format: {"usage": {"input_tokens": 10, "output_tokens": 5, "cache_creation_input_tokens": 100, "cache_read_input_tokens": 200}}
-			inputTokens := ConvertToInt(usageMap["input_tokens"])
-			outputTokens := ConvertToInt(usageMap["output_tokens"])
-			cacheCreationTokens := ConvertToInt(usageMap["cache_creation_input_tokens"])
-			cacheReadTokens := ConvertToInt(usageMap["cache_read_input_tokens"])
+			inputTokens := typeutil.ConvertToInt(usageMap["input_tokens"])
+			outputTokens := typeutil.ConvertToInt(usageMap["output_tokens"])
+			cacheCreationTokens := typeutil.ConvertToInt(usageMap["cache_creation_input_tokens"])
+			cacheReadTokens := typeutil.ConvertToInt(usageMap["cache_read_input_tokens"])
 
 			// OpenAI format: {"usage": {"prompt_tokens": 100, "completion_tokens": 50}}
 			// If Claude fields are not present, try OpenAI fields
 			if inputTokens == 0 {
-				inputTokens = ConvertToInt(usageMap["prompt_tokens"])
+				inputTokens = typeutil.ConvertToInt(usageMap["prompt_tokens"])
 			}
 			if outputTokens == 0 {
-				outputTokens = ConvertToInt(usageMap["completion_tokens"])
+				outputTokens = typeutil.ConvertToInt(usageMap["completion_tokens"])
 			}
 
 			totalTokens := inputTokens + outputTokens + cacheCreationTokens + cacheReadTokens
@@ -127,7 +135,7 @@ func ExtractJSONTokenUsage(data map[string]any) int {
 			// Generic token count fields inside usage
 			for _, field := range tokenFields {
 				if val, exists := usageMap[field]; exists {
-					if tokens := ConvertToInt(val); tokens > 0 {
+					if tokens := typeutil.ConvertToInt(val); tokens > 0 {
 						return tokens
 					}
 				}
@@ -140,8 +148,8 @@ func ExtractJSONTokenUsage(data map[string]any) int {
 		if deltaMap, ok := delta.(map[string]any); ok {
 			if usage, exists := deltaMap["usage"]; exists {
 				if usageMap, ok := usage.(map[string]any); ok {
-					inputTokens := ConvertToInt(usageMap["input_tokens"])
-					outputTokens := ConvertToInt(usageMap["output_tokens"])
+					inputTokens := typeutil.ConvertToInt(usageMap["input_tokens"])
+					outputTokens := typeutil.ConvertToInt(usageMap["output_tokens"])
 					if inputTokens > 0 || outputTokens > 0 {
 						return inputTokens + outputTokens
 					}
@@ -160,7 +168,7 @@ func ExtractJSONCost(data map[string]any) float64 {
 
 	// Prefer explicit total_cost_usd at top-level
 	if val, exists := data["total_cost_usd"]; exists {
-		if cost := ConvertToFloat(val); cost > 0 {
+		if cost := typeutil.ConvertToFloat(val); cost > 0 {
 			if metricsLog.Enabled() {
 				metricsLog.Printf("Cost extracted: value=%.6f", cost)
 			}
@@ -170,7 +178,7 @@ func ExtractJSONCost(data map[string]any) float64 {
 
 	for _, field := range costFields {
 		if val, exists := data[field]; exists {
-			if cost := ConvertToFloat(val); cost > 0 {
+			if cost := typeutil.ConvertToFloat(val); cost > 0 {
 				return cost
 			}
 		}
@@ -181,7 +189,7 @@ func ExtractJSONCost(data map[string]any) float64 {
 		if billingMap, ok := billing.(map[string]any); ok {
 			for _, field := range costFields {
 				if val, exists := billingMap[field]; exists {
-					if cost := ConvertToFloat(val); cost > 0 {
+					if cost := typeutil.ConvertToFloat(val); cost > 0 {
 						return cost
 					}
 				}
@@ -219,9 +227,19 @@ func FinalizeToolMetrics(opts FinalizeToolMetricsOptions) {
 	}
 
 	// Sort tool calls by name for consistent output
-	sort.Slice(opts.Metrics.ToolCalls, func(i, j int) bool {
-		return opts.Metrics.ToolCalls[i].Name < opts.Metrics.ToolCalls[j].Name
+	slices.SortFunc(opts.Metrics.ToolCalls, func(a, b ToolCallInfo) int {
+		switch {
+		case a.Name < b.Name:
+			return -1
+		case a.Name > b.Name:
+			return 1
+		default:
+			return 0
+		}
 	})
+
+	metricsLog.Printf("FinalizeToolMetrics: turns=%d, tokenUsage=%d, toolCalls=%d, sequences=%d",
+		opts.Metrics.Turns, opts.Metrics.TokenUsage, len(opts.Metrics.ToolCalls), len(opts.Metrics.ToolSequences))
 }
 
 // FinalizeToolCallsAndSequence completes the tool call and sequence finalization.
@@ -244,7 +262,16 @@ func FinalizeToolCallsAndSequence(
 	}
 
 	// Sort tool calls by name for consistent output
-	sort.Slice(metrics.ToolCalls, func(i, j int) bool {
-		return metrics.ToolCalls[i].Name < metrics.ToolCalls[j].Name
+	slices.SortFunc(metrics.ToolCalls, func(a, b ToolCallInfo) int {
+		switch {
+		case a.Name < b.Name:
+			return -1
+		case a.Name > b.Name:
+			return 1
+		default:
+			return 0
+		}
 	})
+
+	metricsLog.Printf("FinalizeToolCallsAndSequence: toolCalls=%d, sequences=%d", len(metrics.ToolCalls), len(metrics.ToolSequences))
 }

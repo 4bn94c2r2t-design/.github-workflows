@@ -140,6 +140,56 @@ function normalizeHeredocDelimiters(content) {
   return content.replace(/GH_AW_([A-Z0-9_]+)_[0-9a-f]{16}_EOF/g, "GH_AW_$1_NORM_EOF");
 }
 
+// ── Normalize container pin digests ──────────────────────────────────
+// Strips @sha256:<64 hex chars> digest suffixes from Docker image references
+// so that compiled output compares equal regardless of whether the action cache
+// was loaded (native compilation has it, wasm does not).
+// Mirrors normalizeContainerPins() in pkg/workflow/compiler.go.
+function normalizeContainerPins(content) {
+  return content.replace(/@sha256:[0-9a-f]{64}/g, "");
+}
+
+// ── Normalize AWF --image-tag digest suffixes ─────────────────────────
+// Strips ",name=sha256:<64 hex chars>" fragments appended to --image-tag values
+// so output compares equal when runtime image digests are present in one path but not another.
+// Mirrors normalizeOutput() in pkg/workflow/wasm_golden_test.go.
+function normalizeAWFImageTagDigests(content) {
+  return content.replace(/,[a-z-]+=sha256:[0-9a-f]{64}/g, "");
+}
+
+// ── Normalize GH_AW_PROJECT_UTC env line ───────────────────────────────
+// Keep wasm-vs-native comparison stable when GH_AW_PROJECT_UTC is emitted
+// by one compiler path but not the other.
+// Mirrors normalizeOutput() in pkg/workflow/wasm_golden_test.go.
+function normalizeProjectUTC(content) {
+  return content.replace(/^\s*GH_AW_PROJECT_UTC:.*(?:\r?\n|$)/gm, "");
+}
+
+// ── Normalize copilot model fallback ───────────────────────────────────
+// Keep golden fixtures stable across copilot default model fallback updates.
+// Mirrors normalizeOutput() in pkg/workflow/wasm_golden_test.go.
+function normalizeCopilotDefaultModel(content) {
+  return content.replace(
+    /\|\| 'claude-sonnet-\d+\.\d+'/g,
+    "|| 'default'"
+  );
+}
+
+// ── Normalize output ──────────────────────────────────────────────────
+// Applies all normalizations needed for stable golden comparison.
+// Combines heredoc delimiter and container pin normalizations so that
+// new normalization steps only need to be added in one place.
+// Mirrors normalizeOutput() in pkg/workflow/wasm_golden_test.go.
+function normalize(content) {
+  return normalizeCopilotDefaultModel(
+    normalizeProjectUTC(
+      normalizeAWFImageTagDigests(
+        normalizeContainerPins(normalizeHeredocDelimiters(content))
+      )
+    )
+  );
+}
+
 // ── Load golden file ─────────────────────────────────────────────────
 function loadGoldenFile(testName) {
   // Golden files follow the charmbracelet/x/exp/golden convention:
@@ -222,8 +272,8 @@ async function main() {
         continue;
       }
 
-      const normalizedWasm = normalizeHeredocDelimiters(wasmYaml);
-      const normalizedGolden = normalizeHeredocDelimiters(goldenYaml);
+      const normalizedWasm = normalize(wasmYaml);
+      const normalizedGolden = normalize(goldenYaml);
 
       if (normalizedWasm === normalizedGolden) {
         console.log("PASS");

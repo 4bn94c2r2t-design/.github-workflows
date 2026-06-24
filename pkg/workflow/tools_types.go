@@ -2,6 +2,7 @@ package workflow
 
 import (
 	"maps"
+	"strings"
 
 	"github.com/github/gh-aw/pkg/logger"
 	"github.com/github/gh-aw/pkg/types"
@@ -73,15 +74,23 @@ type ToolsConfig struct {
 	WebSearch        *WebSearchToolConfig        `yaml:"web-search,omitempty"`
 	Edit             *EditToolConfig             `yaml:"edit,omitempty"`
 	Playwright       *PlaywrightToolConfig       `yaml:"playwright,omitempty"`
-	Qmd              *QmdToolConfig              `yaml:"qmd,omitempty"`
 	AgenticWorkflows *AgenticWorkflowsToolConfig `yaml:"agentic-workflows,omitempty"`
 	CacheMemory      *CacheMemoryToolConfig      `yaml:"cache-memory,omitempty"`
+	CommentMemory    *CommentMemoryToolConfig    `yaml:"comment-memory,omitempty"`
 	RepoMemory       *RepoMemoryToolConfig       `yaml:"repo-memory,omitempty"`
 	Timeout          *TemplatableInt32           `yaml:"timeout,omitempty"`
 	StartupTimeout   *TemplatableInt32           `yaml:"startup-timeout,omitempty"`
 
 	// Custom MCP tools (anything not in the above list)
 	Custom map[string]MCPServerConfig `yaml:",inline"`
+
+	// CLIProxy enables mounting MCP servers as standalone CLI tools on PATH.
+	// When true, each user-facing MCP server gets a bash wrapper script placed in
+	// a read-only directory added to PATH. The servers remain in the MCP gateway
+	// config, but are filtered out of the agent's final MCP config so the agent
+	// uses the CLI instead of the MCP protocol.
+	// Default is false.
+	CLIProxy bool `yaml:"cli-proxy,omitempty"`
 
 	// Raw map for backwards compatibility
 	raw map[string]any
@@ -202,14 +211,14 @@ func (t *ToolsConfig) ToMap() map[string]any {
 	if t.Playwright != nil {
 		result["playwright"] = t.Playwright
 	}
-	if t.Qmd != nil {
-		result["qmd"] = t.Qmd
-	}
 	if t.AgenticWorkflows != nil {
 		result["agentic-workflows"] = t.AgenticWorkflows.Enabled
 	}
 	if t.CacheMemory != nil {
 		result["cache-memory"] = t.CacheMemory.Raw
+	}
+	if t.CommentMemory != nil {
+		result["comment-memory"] = t.CommentMemory.Raw
 	}
 	if t.RepoMemory != nil {
 		result["repo-memory"] = t.RepoMemory.Raw
@@ -260,6 +269,20 @@ func (g GitHubToolsets) ToStringSlice() []string {
 	return result
 }
 
+// GitHubMCPMode represents the MCP transport/deployment mode for the GitHub tool.
+type GitHubMCPMode string
+
+const (
+	// GitHubMCPModeLocal runs the GitHub MCP server as a Docker container on the runner.
+	GitHubMCPModeLocal GitHubMCPMode = "local"
+	// GitHubMCPModeRemote connects to the hosted GitHub MCP service.
+	GitHubMCPModeRemote GitHubMCPMode = "remote"
+	// GitHubMCPModeGHProxy routes GitHub operations through the gh CLI proxy.
+	GitHubMCPModeGHProxy GitHubMCPMode = "gh-proxy"
+	// GitHubMCPModeCLI is a legacy alias for GitHubMCPModeGHProxy.
+	GitHubMCPModeCLI GitHubMCPMode = "cli"
+)
+
 // GitHubIntegrityLevel represents the minimum integrity level required for repository access
 type GitHubIntegrityLevel string
 
@@ -282,7 +305,8 @@ type GitHubReposScope any // string or []any (YAML-parsed arrays are []any)
 // Can be nil (enabled with defaults), string, or an object with specific settings
 type GitHubToolConfig struct {
 	Allowed     GitHubAllowedTools `yaml:"allowed,omitempty"`
-	Mode        string             `yaml:"mode,omitempty"`
+	Mode        GitHubMCPMode      `yaml:"mode,omitempty"`
+	Type        string             `yaml:"type,omitempty"`
 	Version     string             `yaml:"version,omitempty"`
 	Args        []string           `yaml:"args,omitempty"`
 	ReadOnly    bool               `yaml:"read-only,omitempty"`
@@ -321,121 +345,41 @@ type GitHubToolConfig struct {
 	// resolves at runtime to a comma- or newline-separated list of approval label names.
 	// Set when the approval-labels field is a string expression rather than a literal array.
 	ApprovalLabelsExpr string `yaml:"-"`
+	// EndorsementReactions is an optional list of GitHub reaction types that promote content
+	// integrity to "approved" when added by maintainers. Only enforced in proxy mode (DIFC/CLI proxy);
+	// ignored in MCP gateway mode. Requires integrity-reactions feature flag and MCPG >= v0.2.18.
+	// When the feature flag is enabled and this field is not set, defaults to ["THUMBS_UP", "HEART"].
+	// Valid values: THUMBS_UP, THUMBS_DOWN, HEART, HOORAY, CONFUSED, ROCKET, EYES, LAUGH
+	EndorsementReactions []string `yaml:"endorsement-reactions,omitempty"`
+	// DisapprovalReactions is an optional list of GitHub reaction types that demote content
+	// integrity when added by maintainers. Only enforced in proxy mode (DIFC/CLI proxy);
+	// ignored in MCP gateway mode. Requires integrity-reactions feature flag and MCPG >= v0.2.18.
+	// When the feature flag is enabled and this field is not set, defaults to ["THUMBS_DOWN", "CONFUSED"].
+	// Valid values: THUMBS_UP, THUMBS_DOWN, HEART, HOORAY, CONFUSED, ROCKET, EYES, LAUGH
+	DisapprovalReactions []string `yaml:"disapproval-reactions,omitempty"`
+	// DisapprovalIntegrity is the integrity level assigned when a disapproval reaction is present.
+	// Optional, defaults to "none". Requires integrity-reactions feature flag and MCPG >= v0.2.18.
+	// Valid values: "none", "unapproved", "approved", "merged"
+	DisapprovalIntegrity string `yaml:"disapproval-integrity,omitempty"`
+	// EndorserMinIntegrity is the minimum integrity level required for an endorser (reactor) to
+	// promote content. Optional, defaults to "approved". Requires integrity-reactions feature flag
+	// and MCPG >= v0.2.18.
+	// Valid values: "approved", "unapproved", "merged"
+	EndorserMinIntegrity string `yaml:"endorser-min-integrity,omitempty"`
 }
 
 // PlaywrightToolConfig represents the configuration for the Playwright tool
 type PlaywrightToolConfig struct {
 	Version string   `yaml:"version,omitempty"`
 	Args    []string `yaml:"args,omitempty"`
+	// Mode selects the integration approach: "mcp" (default) runs a Docker-based MCP
+	// server; "cli" installs @playwright/cli via npm for token-efficient CLI invocations.
+	Mode string `yaml:"mode,omitempty"`
 }
 
-// QmdDocCollection represents a named documentation collection for the qmd tool.
-// Each collection indexes its own set of files and can optionally target a different
-// repository via its own checkout configuration.
-type QmdDocCollection struct {
-	// Name is the collection identifier used in the qmd index.
-	// Defaults to "docs-<index>" when not provided (e.g. "docs-0", "docs-1").
-	Name string `yaml:"name,omitempty"`
-
-	// Pattern is the glob pattern for files to include in this collection.
-	// Example: "docs/**/*.md"
-	Pattern string `yaml:"pattern,omitempty"`
-
-	// Ignore is an optional list of glob patterns for files to exclude from the collection.
-	// Example: ["**/node_modules/**", "**/*.test.md"]
-	Ignore []string `yaml:"ignore,omitempty"`
-
-	// Context is optional extra context injected into the qmd collection,
-	// providing the agent with additional hints about the content (e.g. "GitHub Actions documentation").
-	Context string `yaml:"context,omitempty"`
-
-	// Checkout configures which repository to check out for this collection.
-	// Uses the same syntax as the top-level checkout configuration.
-	// Defaults to the current repository if not set.
-	Checkout *CheckoutConfig `yaml:"checkout,omitempty"`
-}
-
-// QmdSearchEntry represents a single GitHub search entry whose results are
-// downloaded and added to the qmd index as individual files.
-type QmdSearchEntry struct {
-	// Name is an optional name for the resulting qmd collection.
-	// When empty, the collection is named "search-{index}".
-	Name string `yaml:"name,omitempty"`
-
-	// Type controls the search backend. Supported values:
-	//   "code"   (default) – uses `gh search code` to find repository files
-	//   "issues"           – uses `gh issue list` to fetch open issues from
-	//                        a repository and save each as a markdown file
-	// When type is "issues", Query is the repository slug ("owner/repo").
-	// If Query is empty for an issue search, ${{ github.repository }} is used.
-	Type string `yaml:"type,omitempty"`
-
-	// Query is the GitHub code search query string (type "code") or the
-	// repository slug "owner/repo" (type "issues").
-	// Example (code):   "repo:owner/repo language:Markdown path:docs/"
-	// Example (issues): "owner/repo"  (or empty to use current repository)
-	Query string `yaml:"query,omitempty"`
-
-	// Min is the minimum number of results required. If fewer are found
-	// the activation step fails.
-	Min int `yaml:"min,omitempty"`
-
-	// Max is the maximum number of results to download.
-	// Defaults to 30 (type "code") or 500 (type "issues") when not set.
-	Max int `yaml:"max,omitempty"`
-
-	// GitHubToken overrides the default GITHUB_TOKEN used to authenticate
-	// the GitHub API request.
-	// Mutually exclusive with GitHubApp.
-	GitHubToken string `yaml:"github-token,omitempty"`
-
-	// GitHubApp configures GitHub App-based authentication for the API request.
-	// Mutually exclusive with GitHubToken.
-	GitHubApp *GitHubAppConfig `yaml:"github-app,omitempty"`
-}
-
-// QmdToolConfig represents the configuration for the qmd documentation search tool.
-// qmd (https://github.com/tobi/qmd) provides local vector search over documentation files.
-// The index is built in a dedicated indexing job and shared via GitHub Actions cache, so no
-// contents:read permission is needed in the agent job.
-//
-// Two sources can contribute to the index:
-//
-//  1. checkouts – glob-based collections from checked-out repositories
-//  2. searches  – GitHub search queries whose results are downloaded as files
-//
-// Optionally, the index can be cached in GitHub Actions cache using the cache-key field.
-// When cache-key is set without any sources (checkouts/searches), qmd operates in
-// read-only mode: it restores the index from cache and skips all indexing steps.
-type QmdToolConfig struct {
-	// Checkouts is the list of named documentation collections.
-	// Each collection can specify its own checkout to target a different repository.
-	Checkouts []*QmdDocCollection `yaml:"checkouts,omitempty"`
-
-	// Searches is the list of GitHub search queries whose results are downloaded
-	// and added to the qmd index.
-	Searches []*QmdSearchEntry `yaml:"searches,omitempty"`
-
-	// CacheKey is an optional GitHub Actions cache key used to persist the qmd index
-	// across workflow runs. When set:
-	//   - If sources (checkouts/searches) are also configured: the index is built
-	//     normally and then saved to the cache. On subsequent runs, the cached index is
-	//     restored and the build steps are skipped if the cache hit is exact.
-	//   - If no sources are configured (read-only mode): the index is restored directly
-	//     from cache without any indexing steps.
-	// Example: "qmd-index-${{ hashFiles('docs/**') }}"
-	CacheKey string `yaml:"cache-key,omitempty"`
-
-	// GPU controls whether node-llama-cpp (used by @tobilu/qmd internally) may use
-	// GPU acceleration. Defaults to false: NODE_LLAMA_CPP_GPU=false is injected into
-	// the indexing step so that GPU auto-detection is skipped on CPU-only runners.
-	// Set to true only when the indexing runner has a GPU.
-	GPU bool `yaml:"gpu,omitempty"`
-
-	// RunsOn overrides the runner image for the indexing job.
-	// Defaults to the same runner as the agent job (ubuntu-latest or as configured).
-	// Example: "ubuntu-latest-gpu" or ["self-hosted", "gpu"]
-	RunsOn string `yaml:"runs-on,omitempty"`
+// IsCLIMode returns true when the playwright tool is configured in CLI mode (mode: cli).
+func (p *PlaywrightToolConfig) IsCLIMode() bool {
+	return p != nil && strings.EqualFold(p.Mode, "cli")
 }
 
 // BashToolConfig represents the configuration for the Bash tool
@@ -469,6 +413,13 @@ type AgenticWorkflowsToolConfig struct {
 // This is handled separately by the existing CacheMemoryConfig in cache.go
 type CacheMemoryToolConfig struct {
 	// Can be boolean, object, or array - handled by cache.go
+	Raw any `yaml:"-"`
+}
+
+// CommentMemoryToolConfig represents the configuration for comment-memory.
+// This is handled separately by comment_memory.go.
+type CommentMemoryToolConfig struct {
+	// Can be boolean, object, or null - handled by comment_memory.go
 	Raw any `yaml:"-"`
 }
 
@@ -513,6 +464,10 @@ type MCPGatewayRuntimeConfig struct {
 	PayloadSizeThreshold int               `yaml:"payload-size-threshold,omitempty"` // Size threshold in bytes for storing payloads to disk (default: 524288 = 512KB)
 	TrustedBots          []string          `yaml:"trusted-bots,omitempty"`           // Additional bot identity strings to pass to the gateway, merged with its built-in list
 	KeepaliveInterval    int               `yaml:"keepalive-interval,omitempty"`     // Keepalive ping interval in seconds for HTTP MCP backends (0=default 1500s, -1=disabled, >0=custom)
+	SessionTimeout       string            `yaml:"session-timeout,omitempty"`        // Session timeout for MCP gateway sessions as a Go duration string (e.g. "4h", "30m"); empty = gateway default (precedence: stdin config > MCP_GATEWAY_SESSION_TIMEOUT env var > built-in default 6h)
+	ToolTimeout          string            `yaml:"tool-timeout,omitempty"`           // Timeout for individual MCP tool calls as a Go duration string (e.g. "2m", "30s"); empty = gateway built-in default (60s)
+	OTLPEndpoint         string            `yaml:"-"`                                // OTLP collector endpoint (derived from observability.otlp, not user-settable)
+	OTLPHeaders          string            `yaml:"-"`                                // Raw OTLP HTTP headers string (derived from observability.otlp, not user-settable)
 }
 
 // HasTool checks if a tool is present in the configuration
@@ -536,12 +491,12 @@ func (t *Tools) HasTool(name string) bool {
 		return t.Edit != nil
 	case "playwright":
 		return t.Playwright != nil
-	case "qmd":
-		return t.Qmd != nil
 	case "agentic-workflows":
 		return t.AgenticWorkflows != nil
 	case "cache-memory":
 		return t.CacheMemory != nil
+	case "comment-memory":
+		return t.CommentMemory != nil
 	case "repo-memory":
 		return t.RepoMemory != nil
 	case "timeout":
@@ -581,14 +536,14 @@ func (t *Tools) GetToolNames() []string {
 	if t.Playwright != nil {
 		names = append(names, "playwright")
 	}
-	if t.Qmd != nil {
-		names = append(names, "qmd")
-	}
 	if t.AgenticWorkflows != nil {
 		names = append(names, "agentic-workflows")
 	}
 	if t.CacheMemory != nil {
 		names = append(names, "cache-memory")
+	}
+	if t.CommentMemory != nil {
+		names = append(names, "comment-memory")
 	}
 	if t.RepoMemory != nil {
 		names = append(names, "repo-memory")

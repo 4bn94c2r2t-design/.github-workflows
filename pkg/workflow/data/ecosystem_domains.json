@@ -96,6 +96,7 @@
     "github.githubassets.com",
     "lfs.github.com",
     "objects.githubusercontent.com",
+    "patch-diff.githubusercontent.com",
     "raw.githubusercontent.com"
   ],
   "github-actions": [
@@ -120,6 +121,7 @@
     "productionresultssa18.blob.core.windows.net",
     "productionresultssa19.blob.core.windows.net"
   ],
+  "gh-aw": ["codeload.github.com", "github.com", "github.github.com", "raw.githubusercontent.com"],
   "go": ["go.dev", "golang.org", "proxy.golang.org", "sum.golang.org", "pkg.go.dev", "goproxy.io", "storage.googleapis.com"],
   "haskell": ["haskell.org", "*.hackage.haskell.org", "get-ghcup.haskell.org", "downloads.haskell.org"],
   "java": [
@@ -160,6 +162,8 @@
   ],
   "julia": ["pkg.julialang.org", "*.pkg.julialang.org", "julialang.org", "julialang-s3.julialang.org", "storage.julialang.net"],
   "kotlin": ["download.jetbrains.com", "ge.jetbrains.com", "packages.jetbrains.team", "kotlin.bintray.com", "maven.pkg.jetbrains.space"],
+  "latex": ["ctan.org", "mirror.ctan.org", "mirrors.ctan.org", "tug.org", "www.tug.org", "ftp.tug.org", "latex-project.org", "www.latex-project.org", "miktex.org", "packages.miktex.org"],
+  "lean": ["elan.lean-lang.org", "lean-lang.org", "leanprover.github.io", "reservoir.lean-lang.org", "static.lean-lang.org"],
   "linux-distros": [
     "deb.debian.org",
     "security.debian.org",
@@ -226,6 +230,20 @@
     "binstar.org",
     "anaconda.org",
     "repo.continuum.io",
+    "repo.anaconda.com"
+  ],
+  "python-native": [
+    "pypi.python.org",
+    "pypi.org",
+    "pip.pypa.io",
+    "*.pythonhosted.org",
+    "files.pythonhosted.org",
+    "bootstrap.pypa.io",
+    "conda.binstar.org",
+    "conda.anaconda.org",
+    "binstar.org",
+    "anaconda.org",
+    "repo.continuum.io",
     "repo.anaconda.com",
     "crates.io",
     "index.crates.io",
@@ -245,6 +263,7 @@
     "api.individual.githubcopilot.com",
     "github.com",
     "host.docker.internal",
+    "registry.npmjs.org",
     "telemetry.enterprise.githubcopilot.com"
   ],
   "zig": ["ziglang.org", "pkg.machengine.org", "deps.files.ghostty.org"]

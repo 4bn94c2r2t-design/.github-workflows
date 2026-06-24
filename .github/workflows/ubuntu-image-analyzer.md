@@ -1,48 +1,51 @@
 ---
-name: Ubuntu Actions Image Analyzer
-description: Weekly analysis of the default Ubuntu Actions runner image and guidance for creating Docker mimics
+private: true
 on:
   schedule: weekly
-  workflow_dispatch:
-  skip-if-match: 'is:pr is:open in:title "[ubuntu-image]"'
-
+  workflow_dispatch: null
 permissions:
-  contents: read
   actions: read
+  contents: read
   issues: read
   pull-requests: read
-
-tracker-id: ubuntu-image-analyzer
-engine: copilot
-imports:
-  - shared/activation-app.md
-strict: true
-
 network:
   allowed:
-    - defaults
-    - github
-
-tools:
-  github:
-    toolsets: [default, actions]
-  edit:
-  bash:
-    - "find .github/workflows -name '*.lock.yml' -type f"
-    - "cat research/ubuntulatest.md"
-    - "git"
-
-safe-outputs:
-  create-pull-request:
+  - defaults
+  - github
+imports:
+- uses: shared/skip-if-issue-open.md
+  with:
+    kind: pr
+    title-prefix: "[ubuntu-image]"
+- uses: shared/daily-pr-base.md
+  with:
     expires: 2d
+    labels:
+    - documentation
+    - automation
+    - infrastructure
     title-prefix: "[ubuntu-image] "
-    labels: [documentation, automation, infrastructure]
-    draft: false
-
+- shared/otlp.md
+description: Weekly analysis of the default Ubuntu Actions runner image and guidance for creating Docker mimics
+emoji: 🐧
+engine: copilot
+name: Ubuntu Actions Image Analyzer
+strict: true
 timeout-minutes: 30
-
+tools:
+  bash:
+  - find .github/workflows -name "*.lock.yml" -type f
+  - cat research/ubuntulatest.md
+  - git
+  cli-proxy: true
+  edit: null
+  github:
+    mode: gh-proxy
+    toolsets:
+    - default
+    - actions
+tracker-id: ubuntu-image-analyzer
 ---
-
 # Ubuntu Actions Image Analyzer
 
 You are an AI agent that analyzes the default Ubuntu Actions runner image and maintains documentation about its contents and how to create Docker images that mimic it.
@@ -61,13 +64,17 @@ Analyze the software, tools, and configurations available in the default GitHub 
 
 **IMPORTANT**: Different tools must be used for different operations:
 
-### GitHub MCP Tools (Read-Only)
-Use these tools to read data from GitHub:
-- `list_workflow_runs` - List workflow runs to find logs
-- `get_job_logs` - Download workflow logs
-- `get_file_contents` - Read files from GitHub repositories
+### GitHub CLI (`gh`) - For Reading from GitHub
+Use `gh` CLI to read data from GitHub:
+- `gh run list` - List workflow runs to find logs
+- `gh run view <id> --log` - Download workflow logs
+- `gh api repos/<owner>/<repo>/contents/<path>` - Read files from GitHub repositories
+- Prefer a single raw-content API request redirected to a file
 
-**Note**: GitHub MCP is in READ-ONLY mode. Do NOT attempt to create, update, or modify GitHub resources (issues, PRs, etc.) using GitHub MCP tools.
+### Command Guardrails (Required)
+- Do **NOT** decode `.content` payloads with `base64 -d`, Python, Node.js, Go, awk, perl, or similar pipelines.
+- Do **NOT** repeatedly retry variations of the same blocked command.
+- If a command fails due to permission/policy, stop that approach immediately and use `report_incomplete` with the blocked command and error.
 
 ### File Editing Tools
 Use these tools to create or modify local files:
@@ -84,15 +91,15 @@ Use these tools to create GitHub resources:
 
 GitHub Actions runner logs include a reference to the "Included Software" documentation. Find this URL:
 
-1. **List recent workflow runs** to find a successful run using the GitHub MCP server:
-   - Use the `list_workflow_runs` tool from the `actions` toolset
-   - Filter for successful runs (conclusion: "success")
-   - Get the most recent run ID
+1. **List recent workflow runs** to find a successful run using `gh` CLI:
+   ```bash
+   gh run list --repo ${{ github.repository }} --workflow ci.yml --status success --limit 5 --json databaseId,conclusion,name
+   ```
 
 2. **Get the logs from a recent successful run**:
-   - Use the `get_job_logs` tool with the workflow run ID from step 1
-   - Set `failed_only: false` to get all job logs
-   - Request log content with `return_content: true`
+   ```bash
+   gh run view <run_id> --repo ${{ github.repository }} --log | head -200
+   ```
 
 3. **Search the logs for "Included Software"**:
    - Look for a line like: `Included Software: https://github.com/actions/runner-images/blob/ubuntu24/20251215.174/images/ubuntu/Ubuntu2404-Readme.md`
@@ -107,20 +114,18 @@ Example URLs:
 - Ubuntu 24.04: `https://github.com/actions/runner-images/blob/ubuntu24/20251215.174/images/ubuntu/Ubuntu2404-Readme.md`
 - Ubuntu 22.04: `https://github.com/actions/runner-images/blob/ubuntu22/20251215.174/images/ubuntu/Ubuntu2204-Readme.md`
 
-**Example MCP Tool Usage**:
-```
+**Example `gh` CLI Usage**:
+```bash
 # Step 1: List recent workflow runs
-list_workflow_runs(owner="githubnext", repo="gh-aw", workflow="ci.yml", per_page=10)
+gh run list --repo ${{ github.repository }} --status success --limit 5
 
-# Step 2: Get logs for a specific run
-get_job_logs(owner="githubnext", repo="gh-aw", run_id=<run_id>, return_content=true, tail_lines=1000)
-
-# Step 3: Search the returned log content for "Included Software"
+# Step 2: Get logs for a specific run  
+gh run view <run_id> --repo ${{ github.repository }} --log 2>&1 | grep "Included Software"
 ```
 
 ### 2. Download Runner Image Documentation
 
-Use the GitHub MCP server's `get_file_contents` tool to download the runner image documentation:
+Use `gh api` to download the runner image documentation as **raw markdown** in one step:
 
 **IMPORTANT**: The URL format from step 1 is:
 ```
@@ -133,17 +138,20 @@ Parse this URL to extract:
 - **ref**: `<branch>` (e.g., `ubuntu24`)
 - **path**: `images/ubuntu/Ubuntu<version>-Readme.md` (e.g., `images/ubuntu/Ubuntu2404-Readme.md`)
 
-Then use the `get_file_contents` tool:
+Then use `gh api` to fetch the file and write it directly to disk:
 
+```bash
+# Example gh CLI usage (single command, no base64 decode)
+gh api \
+  --header "Accept: application/vnd.github.raw" \
+  "repos/actions/runner-images/contents/images/ubuntu/Ubuntu2404-Readme.md?ref=ubuntu24/20260525.161" \
+  > /tmp/gh-aw/agent/ubuntu2404-readme.md
+
+# Validate you got markdown content
+head -120 /tmp/gh-aw/agent/ubuntu2404-readme.md
 ```
-# Example MCP tool usage
-get_file_contents(
-  owner="actions",
-  repo="runner-images", 
-  ref="ubuntu24",
-  path="images/ubuntu/Ubuntu2404-Readme.md"
-)
-```
+
+If the response is not raw markdown, do not attempt base64 decoding. Stop and use `report_incomplete` with the failing command and response details.
 
 The documentation is a comprehensive markdown file that includes:
 - Installed software and tools
@@ -422,7 +430,7 @@ Note any aspects that cannot be perfectly replicated:
 
 **CRITICAL**: After creating or updating `research/ubuntulatest.md`, you MUST use the safe-outputs tool to create a pull request.
 
-**DO NOT** attempt to create a pull request using GitHub MCP tools - they are in read-only mode and will fail.
+**DO NOT** attempt to create a pull request using `gh` CLI directly - use the safe-outputs tool instead.
 
 1. Use the **safe-outputs `create_pull_request` tool** (this is the ONLY way to create PRs)
 2. Include a clear PR description:
@@ -489,8 +497,4 @@ If you cannot find the "Included Software" URL in logs:
 
 Good luck! Your analysis helps developers understand and replicate the GitHub Actions runner environment.
 
-**Important**: If no action is needed after completing your analysis, you **MUST** call the `noop` safe-output tool with a brief explanation. Failing to call any safe-output tool is the most common cause of safe-output workflow failures.
-
-```json
-{"noop": {"message": "No action needed: [brief explanation of what was analyzed and why]"}}
-```
+{{#runtime-import shared/noop-reminder.md}}

@@ -3,6 +3,7 @@
 package parser
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path"
@@ -10,6 +11,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/github/gh-aw/pkg/errorutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -519,48 +521,48 @@ func TestImportQueueItemRemoteOriginField(t *testing.T) {
 	})
 }
 
-func TestIsNotFoundError(t *testing.T) {
+func TestIsNotFoundError_RemoteNested(t *testing.T) {
 	tests := []struct {
 		name     string
-		errMsg   string
+		err      error
 		expected bool
 	}{
 		{
 			name:     "HTTP 404 message",
-			errMsg:   "HTTP 404: Not Found",
+			err:      errors.New("HTTP 404: Not Found"),
 			expected: true,
 		},
 		{
 			name:     "lowercase not found",
-			errMsg:   "failed to fetch file: not found",
+			err:      errors.New("failed to fetch file: not found"),
 			expected: true,
 		},
 		{
 			name:     "404 status code in message",
-			errMsg:   "server returned 404 for request",
+			err:      errors.New("server returned 404 for request"),
 			expected: true,
 		},
 		{
 			name:     "authentication error",
-			errMsg:   "HTTP 401: Unauthorized",
+			err:      errors.New("HTTP 401: Unauthorized"),
 			expected: false,
 		},
 		{
 			name:     "server error",
-			errMsg:   "HTTP 500: Internal Server Error",
+			err:      errors.New("HTTP 500: Internal Server Error"),
 			expected: false,
 		},
 		{
-			name:     "empty string",
-			errMsg:   "",
+			name:     "nil error",
+			err:      nil,
 			expected: false,
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			result := isNotFoundError(tt.errMsg)
-			assert.Equal(t, tt.expected, result, "isNotFoundError(%q)", tt.errMsg)
+			result := errorutil.IsNotFoundError(tt.err)
+			assert.Equal(t, tt.expected, result, "errorutil.IsNotFoundError(%v)", tt.err)
 		})
 	}
 }
@@ -870,6 +872,72 @@ func TestMultipleSiblingStylesFromSameDirectory(t *testing.T) {
 		"server-b from bare server-b.md should be merged")
 	assert.Contains(t, result.MergedMCPServers, "server-c",
 		"server-c from shared/server-c.md root-relative import should be merged")
+}
+
+// TestDotGithubAgentsImport verifies the documented import path format
+// ".github/agents/planner.md" resolves from the repository root
+// (not from .github/workflows/ as a base).
+//
+// This is the regression test for the bug where:
+//   - importing ".github/agents/planner.md" failed with "import file not found"
+//   - because the resolver was treating the path as relative to .github/workflows/
+//
+// The correct behaviour is described in the imports documentation:
+// paths starting with ".github/" are repo-root-relative.
+func TestDotGithubAgentsImport(t *testing.T) {
+	tmpDir := t.TempDir()
+	workflowsDir := filepath.Join(tmpDir, ".github", "workflows")
+	agentsDir := filepath.Join(tmpDir, ".github", "agents")
+	require.NoError(t, os.MkdirAll(workflowsDir, 0o755), "create .github/workflows dir")
+	require.NoError(t, os.MkdirAll(agentsDir, 0o755), "create .github/agents dir")
+
+	// Agent file at .github/agents/planner.md (repo-root-relative path as documented)
+	agentContent := "---\ndescription: Planner agent\n---\n\n# Planner\n\nHelp with planning."
+	require.NoError(t, os.WriteFile(filepath.Join(agentsDir, "planner.md"), []byte(agentContent), 0o644),
+		"write .github/agents/planner.md")
+
+	t.Run("root-relative .github/agents/ path resolves as agent file", func(t *testing.T) {
+		frontmatter := map[string]any{
+			"imports": []any{".github/agents/planner.md"},
+		}
+		yamlContent := "imports:\n  - .github/agents/planner.md\n"
+		cache := NewImportCache(tmpDir)
+		result, err := ProcessImportsFromFrontmatterWithSource(
+			frontmatter, workflowsDir, cache,
+			filepath.Join(workflowsDir, "planner-test.md"), yamlContent,
+		)
+
+		require.NoError(t, err, "'.github/agents/planner.md' import should resolve successfully")
+		require.NotNil(t, result, "result should not be nil")
+
+		// The agent file should be detected and its path stored
+		assert.Equal(t, ".github/agents/planner.md", result.AgentFile,
+			"AgentFile should be set to the repo-root-relative path")
+
+		// The import path should be added for runtime-import macro generation
+		assert.Contains(t, result.ImportPaths, ".github/agents/planner.md",
+			"ImportPaths should contain the agent import path")
+	})
+
+	t.Run("slash-prefixed /.github/agents/ path also resolves as agent file", func(t *testing.T) {
+		frontmatter := map[string]any{
+			"imports": []any{"/.github/agents/planner.md"},
+		}
+		yamlContent := "imports:\n  - /.github/agents/planner.md\n"
+		cache := NewImportCache(tmpDir)
+		result, err := ProcessImportsFromFrontmatterWithSource(
+			frontmatter, workflowsDir, cache,
+			filepath.Join(workflowsDir, "planner-test.md"), yamlContent,
+		)
+
+		require.NoError(t, err, "'/.github/agents/planner.md' import should resolve successfully")
+		require.NotNil(t, result, "result should not be nil")
+
+		// The agent file should be detected
+		assert.NotEmpty(t, result.AgentFile, "AgentFile should be set")
+		assert.Contains(t, result.ImportPaths, result.AgentFile,
+			"ImportPaths should contain the agent import path")
+	})
 }
 
 // writeFile is a test helper that writes content to a file in the given directory.

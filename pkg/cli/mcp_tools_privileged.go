@@ -4,34 +4,51 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"os"
 	"os/exec"
 	"strconv"
 	"strings"
 
+	"github.com/github/gh-aw/pkg/constants"
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
-// registerLogsTool registers the logs tool with the MCP server.
+// appendRepoFlagFromEnv appends "--repo <owner/repo>" to args when GITHUB_REPOSITORY
+// is set in the environment. This allows gh CLI subcommands to identify the repository
+// without falling back to git-based detection, which fails in sandboxed environments
+// (e.g., MCP server containers where git is not installed).
+// GITHUB_REPOSITORY is forwarded to the agentic-workflows MCP server container via
+// env_vars in the MCP configuration and inherited by spawned subprocesses.
+func appendRepoFlagFromEnv(args []string) []string {
+	if repo := os.Getenv("GITHUB_REPOSITORY"); repo != "" {
+		return append(args, "--repo", repo)
+	}
+	return args
+}
+
+// logsArgs holds the input parameters for the logs tool.
+type logsArgs struct {
+	WorkflowName      string   `json:"workflow_name,omitempty" jsonschema:"Name of the workflow to download logs for (empty for all)"`
+	Count             int      `json:"count,omitempty" jsonschema:"Number of workflow runs to download (default: 100)"`
+	StartDate         string   `json:"start_date,omitempty" jsonschema:"Filter runs created after this date (YYYY-MM-DD or delta like -1d, -1w, -1mo)"`
+	EndDate           string   `json:"end_date,omitempty" jsonschema:"Filter runs created before this date (YYYY-MM-DD or delta like -1d, -1w, -1mo)"`
+	Engine            string   `json:"engine,omitempty" jsonschema:"Filter logs by agentic engine type (claude, codex, copilot)"`
+	Firewall          bool     `json:"firewall,omitempty" jsonschema:"Filter to only runs with firewall enabled"`
+	NoFirewall        bool     `json:"no_firewall,omitempty" jsonschema:"Filter to only runs without firewall enabled"`
+	FilteredIntegrity bool     `json:"filtered_integrity,omitempty" jsonschema:"Filter to only runs that contain DIFC integrity-filtered events in gateway logs"`
+	Branch            string   `json:"branch,omitempty" jsonschema:"Filter runs by branch name"`
+	AfterRunID        int64    `json:"after_run_id,omitempty" jsonschema:"Filter runs with database ID after this value (exclusive)"`
+	BeforeRunID       int64    `json:"before_run_id,omitempty" jsonschema:"Filter runs with database ID before this value (exclusive)"`
+	Timeout           int      `json:"timeout,omitempty" jsonschema:"Maximum time in minutes to spend downloading logs (default: 1 for MCP server)"`
+	MaxTokens         int      `json:"max_tokens,omitempty" jsonschema:"Deprecated: accepted for backward compatibility but ignored. Output is always written to a file."`
+	Artifacts         []string `json:"artifacts,omitempty" jsonschema:"Artifact sets to download (default: usage). Valid sets: all, activation, agent, detection, experiment, firewall, github-api, mcp, usage"`
+}
+
 // The logs tool requires write+ access and checks actor permissions.
 // Returns an error if schema generation fails.
 func registerLogsTool(server *mcp.Server, execCmd execCmdFunc, actor string, validateActor bool) error {
-	type logsArgs struct {
-		WorkflowName      string `json:"workflow_name,omitempty" jsonschema:"Name of the workflow to download logs for (empty for all)"`
-		Count             int    `json:"count,omitempty" jsonschema:"Number of workflow runs to download (default: 100)"`
-		StartDate         string `json:"start_date,omitempty" jsonschema:"Filter runs created after this date (YYYY-MM-DD or delta like -1d, -1w, -1mo)"`
-		EndDate           string `json:"end_date,omitempty" jsonschema:"Filter runs created before this date (YYYY-MM-DD or delta like -1d, -1w, -1mo)"`
-		Engine            string `json:"engine,omitempty" jsonschema:"Filter logs by agentic engine type (claude, codex, copilot)"`
-		Firewall          bool   `json:"firewall,omitempty" jsonschema:"Filter to only runs with firewall enabled"`
-		NoFirewall        bool   `json:"no_firewall,omitempty" jsonschema:"Filter to only runs without firewall enabled"`
-		FilteredIntegrity bool   `json:"filtered_integrity,omitempty" jsonschema:"Filter to only runs that contain DIFC integrity-filtered events in gateway logs"`
-		Branch            string `json:"branch,omitempty" jsonschema:"Filter runs by branch name"`
-		AfterRunID        int64  `json:"after_run_id,omitempty" jsonschema:"Filter runs with database ID after this value (exclusive)"`
-		BeforeRunID       int64  `json:"before_run_id,omitempty" jsonschema:"Filter runs with database ID before this value (exclusive)"`
-		Timeout           int    `json:"timeout,omitempty" jsonschema:"Maximum time in minutes to spend downloading logs (default: 1 for MCP server)"`
-		MaxTokens         int    `json:"max_tokens,omitempty" jsonschema:"Maximum number of tokens in output before triggering guardrail (default: 12000)"`
-	}
-
 	// Generate schema with elicitation defaults
 	logsSchema, err := GenerateSchema[logsArgs]()
 	if err != nil {
@@ -48,6 +65,9 @@ func registerLogsTool(server *mcp.Server, execCmd execCmdFunc, actor string, val
 	if err := AddSchemaDefault(logsSchema, "max_tokens", 12000); err != nil {
 		mcpLog.Printf("Failed to add default for max_tokens: %v", err)
 	}
+	if err := AddSchemaDefault(logsSchema, "artifacts", []string{"usage"}); err != nil {
+		mcpLog.Printf("Failed to add default for artifacts: %v", err)
+	}
 
 	mcp.AddTool(server, &mcp.Tool{
 		Name: "logs",
@@ -58,18 +78,20 @@ func registerLogsTool(server *mcp.Server, execCmd execCmdFunc, actor string, val
 		},
 		Description: `Download and analyze workflow logs.
 
-Returns JSON with workflow run data and metrics. If the command times out before fetching all available logs, 
-a "continuation" field will be present in the response with updated parameters to continue fetching more data.
+In the normal case, returns a file path to a JSON file with workflow run data and metrics.
+The data is written to a file to avoid large inline payloads. Use the returned file_path
+to read the full data. In rare error cases (e.g., invalid workflow name), a JSON error
+response is returned inline instead.
+
+If the command times out before fetching all available logs, a "continuation" field will be present
+in the JSON data with updated parameters to continue fetching more data.
 Check for the presence of the continuation field to determine if there are more logs available.
 
-The continuation field includes all necessary parameters (before_run_id, etc.) to resume fetching from where 
-the previous request stopped due to timeout.
-
-⚠️  Output Size Guardrail: If the output exceeds the token limit (default: 12000 tokens), the tool will 
-return a schema description instead of the full output. Adjust the 'max_tokens' parameter to control this behavior.`,
+The continuation field includes all necessary parameters (before_run_id, etc.) to resume fetching
+from where the previous request stopped due to timeout.`,
 		InputSchema: logsSchema,
 		Icons: []mcp.Icon{
-			{Source: "📜"},
+			{Source: "📝"},
 		},
 	}, func(ctx context.Context, req *mcp.CallToolRequest, args logsArgs) (*mcp.CallToolResult, any, error) {
 		// Check actor permissions first
@@ -115,7 +137,7 @@ return a schema description instead of the full output. Adjust the 'max_tokens' 
 
 		// Build command arguments
 		// Force output directory to /tmp/gh-aw/aw-mcp/logs for MCP server
-		cmdArgs := []string{"logs", "-o", "/tmp/gh-aw/aw-mcp/logs"}
+		cmdArgs := []string{"logs", "-o", constants.TmpAwMcpLogsDir}
 		if args.WorkflowName != "" {
 			cmdArgs = append(cmdArgs, args.WorkflowName)
 		}
@@ -141,7 +163,9 @@ return a schema description instead of the full output. Adjust the 'max_tokens' 
 			cmdArgs = append(cmdArgs, "--filtered-integrity")
 		}
 		if args.Branch != "" {
-			cmdArgs = append(cmdArgs, "--branch", args.Branch)
+			// The MCP parameter is named "branch" for backwards compatibility,
+			// but the logs CLI flag is --ref (which accepts branches and tags).
+			cmdArgs = append(cmdArgs, "--ref", args.Branch)
 		}
 		if args.AfterRunID > 0 {
 			cmdArgs = append(cmdArgs, "--after-run-id", strconv.FormatInt(args.AfterRunID, 10))
@@ -149,6 +173,11 @@ return a schema description instead of the full output. Adjust the 'max_tokens' 
 		if args.BeforeRunID > 0 {
 			cmdArgs = append(cmdArgs, "--before-run-id", strconv.FormatInt(args.BeforeRunID, 10))
 		}
+		if len(args.Artifacts) > 0 {
+			cmdArgs = append(cmdArgs, "--artifacts", strings.Join(args.Artifacts, ","))
+		}
+
+		cmdArgs = appendRepoFlagFromEnv(cmdArgs)
 
 		// Set timeout to 1 minute for MCP server if not explicitly specified
 		timeoutValue := args.Timeout
@@ -164,12 +193,13 @@ return a schema description instead of the full output. Adjust the 'max_tokens' 
 		mcpLog.Printf("Executing logs tool: workflow=%s, count=%d, firewall=%v, no_firewall=%v, filtered_integrity=%v, timeout=%d, command_args=%v",
 			args.WorkflowName, args.Count, args.Firewall, args.NoFirewall, args.FilteredIntegrity, timeoutValue, cmdArgs)
 
+		notifyProgress(ctx, req, 0, 100, "Downloading workflow logs...")
+
 		// Execute the CLI command
 		// Use separate stdout/stderr capture instead of CombinedOutput because:
 		// - Stdout contains JSON output (--json flag)
 		// - Stderr contains console messages and error details
-		cmd := execCmd(ctx, cmdArgs...)
-		stdout, err := cmd.Output()
+		stdout, err := runMCPExecOutput(ctx, execCmd, cmdArgs...)
 
 		// The logs command outputs JSON to stdout when --json flag is used.
 		// If the command fails, we need to provide detailed error information.
@@ -209,8 +239,10 @@ return a schema description instead of the full output. Adjust the 'max_tokens' 
 			return nil, nil, newMCPError(jsonrpc.CodeInternalError, "failed to download workflow logs: "+mainMsg, errorData)
 		}
 
-		// Check output size and apply guardrail if needed
-		finalOutput, _ := checkLogsOutputSize(outputStr, args.MaxTokens)
+		// Always write output to a file and return schema + file path
+		finalOutput := buildLogsFileResponse(outputStr)
+
+		notifyProgress(ctx, req, 100, 100, "Workflow logs downloaded")
 
 		return &mcp.CallToolResult{
 			Content: []mcp.Content{
@@ -222,14 +254,45 @@ return a schema description instead of the full output. Adjust the 'max_tokens' 
 	return nil
 }
 
+// auditArgs holds the input parameters for the audit tool.
+type auditArgs struct {
+	RunID        any      `json:"run_id,omitempty"          jsonschema:"Alias for run_id_or_url. Accepts run ID or run/job URL (including step anchors). String or number."`
+	RunIDOrURL   any      `json:"run_id_or_url,omitempty"   jsonschema:"Deprecated: use run_ids_or_urls instead. Accepts run ID or run/job URL (including step anchors). String or number."`
+	RunIDsOrURLs []string `json:"run_ids_or_urls,omitempty" jsonschema:"One or more workflow run IDs or URLs. Single item: detailed audit report. Multiple items: diff mode with first as base (see tool description for accepted formats)."`
+	Artifacts    []string `json:"artifacts,omitempty"        jsonschema:"Artifact sets to download (default: all). Valid sets: all, activation, agent, detection, experiment, firewall, github-api, mcp, usage"`
+	MaxTokens    int      `json:"max_tokens,omitempty"       jsonschema:"Deprecated: accepted for backward compatibility but ignored."`
+	Experiment   string   `json:"experiment,omitempty"       jsonschema:"Filter to runs that include this experiment name. When set, runs whose experiment artifact does not contain an assignment for this experiment name are skipped."`
+	Variant      string   `json:"variant,omitempty"          jsonschema:"Filter to runs assigned this specific variant value. Requires experiment to be set."`
+}
+
+// normalizeAuditRunInput converts a single-run audit input (run_id or
+// run_id_or_url) from supported MCP argument types into the CLI positional
+// argument format. The bool return indicates whether a non-empty value was
+// provided.
+func normalizeAuditRunInput(input any, fieldName string) (string, bool, error) {
+	switch v := input.(type) {
+	case nil:
+		return "", false, nil
+	case string:
+		if strings.TrimSpace(v) == "" {
+			return "", false, nil
+		}
+		return v, true, nil
+	case float64:
+		return strconv.FormatFloat(v, 'f', -1, 64), true, nil
+	case int:
+		return strconv.Itoa(v), true, nil
+	case int64:
+		return strconv.FormatInt(v, 10), true, nil
+	default:
+		return "", false, fmt.Errorf("%s must be a string or number", fieldName)
+	}
+}
+
 // registerAuditTool registers the audit tool with the MCP server.
 // The audit tool requires write+ access and checks actor permissions.
 // Returns an error if schema generation fails.
 func registerAuditTool(server *mcp.Server, execCmd execCmdFunc, actor string, validateActor bool) error {
-	type auditArgs struct {
-		RunIDOrURL string `json:"run_id_or_url" jsonschema:"GitHub Actions workflow run ID or URL. Accepts: numeric run ID (e.g., 1234567890), run URL (https://github.com/owner/repo/actions/runs/1234567890), job URL (https://github.com/owner/repo/actions/runs/1234567890/job/9876543210), or job URL with step (https://github.com/owner/repo/actions/runs/1234567890/job/9876543210#step:7:1)"`
-	}
-
 	// Generate schema for audit tool
 	auditSchema, err := GenerateSchema[auditArgs]()
 	if err != nil {
@@ -244,21 +307,29 @@ func registerAuditTool(server *mcp.Server, execCmd execCmdFunc, actor string, va
 			IdempotentHint: true,
 			OpenWorldHint:  boolPtr(true),
 		},
-		Description: `Investigate a workflow run, job, or specific step and generate a concise report.
+		Description: `Investigate one or more workflow runs and generate a concise report.
 
-Accepts multiple input formats:
+When a single run is provided, generates a detailed audit report.
+When two or more runs are provided, the first is the base (reference) run and
+the remaining runs are compared against it (diff mode), showing changes in
+firewall domains, MCP tool usage, and run metrics.
+
+Each run accepts:
 - Numeric run ID: 1234567890
 - Run URL: https://github.com/owner/repo/actions/runs/1234567890
 - Job URL: https://github.com/owner/repo/actions/runs/1234567890/job/9876543210
 - Job URL with step: https://github.com/owner/repo/actions/runs/1234567890/job/9876543210#step:7:1
 
-When a job URL is provided:
+When a job URL is provided (single-run mode only):
 - If a step number is included (#step:7:1), extracts that specific step's output
 - If no step number, finds and extracts the first failing step's output
 - Saves job logs and step-specific logs to the output directory
 
-Returns JSON with the following structure:
-- overview: Basic run information (run_id, workflow_name, status, conclusion, created_at, started_at, updated_at, duration, event, branch, url, logs_path)
+Use experiment/variant to filter runs by A/B experiment assignment (skips runs
+that do not match). variant requires experiment.
+
+Single-run returns JSON with:
+- overview: Basic run information (run_id, workflow_name, status, conclusion, created_at, started_at, updated_at, duration, event, branch, url, logs_path, experiment)
 - metrics: Execution metrics (token_usage, estimated_cost, turns, error_count, warning_count)
 - jobs: List of job details (name, status, conclusion, duration)
 - downloaded_files: List of artifact files (path, size, size_formatted, description, is_directory)
@@ -267,7 +338,10 @@ Returns JSON with the following structure:
 - errors: Error details (file, line, type, message)
 - warnings: Warning details (file, line, type, message)
 - tool_usage: Tool usage statistics (name, call_count, max_output_size, max_duration)
-- firewall_analysis: Network firewall analysis if available (total_requests, allowed_requests, blocked_requests, allowed_domains, blocked_domains)`,
+- firewall_analysis: Network firewall analysis if available (total_requests, allowed_requests, blocked_requests, allowed_domains, blocked_domains)
+- experiments: A/B experiment assignments if present (assignments map, cumulative_counts map)
+
+Multi-run diff returns JSON describing changes between the base and each comparison run.`,
 		InputSchema: auditSchema,
 		Icons: []mcp.Icon{
 			{Source: "🔍"},
@@ -285,18 +359,57 @@ Returns JSON with the following structure:
 		default:
 		}
 
-		// Build command arguments
-		// Force output directory to /tmp/gh-aw/aw-mcp/logs for MCP server (same as logs)
-		// Use --json flag to output structured JSON for MCP consumption
-		// Pass the run ID or URL directly - the audit command will parse it
-		cmdArgs := []string{"audit", args.RunIDOrURL, "-o", "/tmp/gh-aw/aw-mcp/logs", "--json"}
+		// Resolve the list of run IDs/URLs to pass to the audit command.
+		// run_ids_or_urls takes precedence; fall back to run_id, then deprecated run_id_or_url.
+		runItems := args.RunIDsOrURLs
+		if len(runItems) == 0 {
+			runID, hasRunID, err := normalizeAuditRunInput(args.RunID, "run_id")
+			if err != nil {
+				return nil, nil, newMCPError(jsonrpc.CodeInvalidParams, err.Error(), nil)
+			}
+			if hasRunID {
+				runItems = []string{runID}
+			}
+		}
+		if len(runItems) == 0 {
+			runIDOrURL, hasRunIDOrURL, err := normalizeAuditRunInput(args.RunIDOrURL, "run_id_or_url")
+			if err != nil {
+				return nil, nil, newMCPError(jsonrpc.CodeInvalidParams, err.Error(), nil)
+			}
+			if hasRunIDOrURL {
+				runItems = []string{runIDOrURL}
+			}
+		}
+		if len(runItems) == 0 {
+			return nil, nil, newMCPError(jsonrpc.CodeInvalidParams, "at least one run ID or URL must be provided via run_ids_or_urls, run_id, or run_id_or_url", nil)
+		}
 
-		// Execute the CLI command
+		// Build command arguments.
+		// Force output directory to /tmp/gh-aw/aw-mcp/logs for MCP server (same as logs).
+		// Use --json flag to output structured JSON for MCP consumption.
+		// Pass all run IDs/URLs directly - the audit command handles single vs. diff mode.
+		cmdArgs := []string{"audit"}
+		cmdArgs = append(cmdArgs, runItems...)
+		cmdArgs = append(cmdArgs, "-o", constants.TmpAwMcpLogsDir, "--json")
+		if len(args.Artifacts) > 0 {
+			cmdArgs = append(cmdArgs, "--artifacts", strings.Join(args.Artifacts, ","))
+		}
+		if args.Experiment != "" {
+			cmdArgs = append(cmdArgs, "--experiment", args.Experiment)
+		}
+		if args.Variant != "" {
+			cmdArgs = append(cmdArgs, "--variant", args.Variant)
+		}
+
+		cmdArgs = appendRepoFlagFromEnv(cmdArgs)
+
+		notifyProgress(ctx, req, 0, 100, "Downloading audit artifacts...")
+
+		// Execute the CLI command.
 		// Use separate stdout/stderr capture instead of CombinedOutput because:
 		// - Stdout contains JSON output (--json flag)
 		// - Stderr contains console messages and debug logs that shouldn't be mixed with JSON
-		cmd := execCmd(ctx, cmdArgs...)
-		stdout, err := cmd.Output()
+		stdout, err := runMCPExecOutput(ctx, execCmd, cmdArgs...)
 
 		// The audit command outputs JSON to stdout when --json flag is used.
 		// If the command fails, we need to provide detailed error information.
@@ -322,19 +435,32 @@ Returns JSON with the following structure:
 			}
 
 			// Return a JSON error envelope instead of an MCP protocol error so
-			// callers always receive consistent JSON and the run ID is always present.
+			// callers always receive consistent JSON and the run IDs are always present.
+			// IsError must be false so that callers (e.g. mcp_cli_bridge) treat this as
+			// a graceful not-found / failure response rather than a fatal protocol error.
+			errorMsg := "failed to audit workflow run: " + mainMsg
+			if len(runItems) > 1 {
+				errorMsg = "failed to audit workflow runs: " + mainMsg
+			}
 			errorEnvelope := map[string]any{
-				"error":         "failed to audit workflow run: " + mainMsg,
-				"run_id_or_url": args.RunIDOrURL,
+				"error":           errorMsg,
+				"run_ids_or_urls": runItems,
+				"suggestions": []string{
+					"Verify the run ID is correct",
+					"Use the 'logs' tool to list recent run IDs",
+				},
 			}
 			jsonBytes, jsonErr := json.Marshal(errorEnvelope)
 			if jsonErr != nil {
-				return nil, nil, newMCPError(jsonrpc.CodeInternalError, "failed to audit workflow run: "+mainMsg, nil)
+				return nil, nil, newMCPError(jsonrpc.CodeInternalError, errorMsg, nil)
 			}
 			return &mcp.CallToolResult{
+				IsError: false,
 				Content: []mcp.Content{&mcp.TextContent{Text: string(jsonBytes)}},
 			}, nil, nil
 		}
+
+		notifyProgress(ctx, req, 100, 100, "Audit complete")
 
 		return &mcp.CallToolResult{
 			Content: []mcp.Content{
@@ -346,7 +472,137 @@ Returns JSON with the following structure:
 	return nil
 }
 
-// extractLastConsoleMessage extracts the last user-facing console message from stderr output,
+// auditDiffArgs holds the input parameters for the audit-diff tool.
+type auditDiffArgs struct {
+	BaseRunID     string   `json:"base_run_id"     jsonschema:"Numeric ID of the base (reference) workflow run"`
+	CompareRunIDs []string `json:"compare_run_ids" jsonschema:"One or more numeric IDs of the comparison runs"`
+	Artifacts     []string `json:"artifacts,omitempty" jsonschema:"Artifact sets to download (default: all). Valid sets: all, activation, agent, detection, experiment, firewall, github-api, mcp, usage"`
+}
+
+// registerAuditDiffTool registers the audit-diff tool with the MCP server.
+// It exposes the `gh aw audit diff` subcommand for comparing two workflow runs.
+func registerAuditDiffTool(server *mcp.Server, execCmd execCmdFunc, actor string, validateActor bool) error {
+	schema, err := GenerateSchema[auditDiffArgs]()
+	if err != nil {
+		mcpLog.Printf("Failed to generate audit-diff tool schema: %v", err)
+		return err
+	}
+
+	mcp.AddTool(server, &mcp.Tool{
+		Name: "audit-diff",
+		Annotations: &mcp.ToolAnnotations{
+			ReadOnlyHint:   true,
+			IdempotentHint: true,
+			OpenWorldHint:  boolPtr(true),
+		},
+		Description: `Compare behavior between a base workflow run and one or more comparison runs.
+
+Downloads artifacts for all referenced runs (using locally cached data when available),
+then produces a diff showing:
+- New or removed domains in firewall logs
+- Domain allow/deny status changes
+- Anomaly flags (new denied domains, previously-denied now allowed)
+- MCP tool invocation changes (new/removed tools, call/error count diffs)
+- Run metrics comparison (token usage, duration, turns)
+
+Returns JSON describing the differences between the base run and each comparison run.`,
+		InputSchema: schema,
+		Icons: []mcp.Icon{
+			{Source: "🔎"},
+		},
+	}, func(ctx context.Context, req *mcp.CallToolRequest, args auditDiffArgs) (*mcp.CallToolResult, any, error) {
+		if err := checkActorPermission(ctx, actor, validateActor, "audit-diff"); err != nil {
+			return nil, nil, err
+		}
+
+		select {
+		case <-ctx.Done():
+			return nil, nil, newMCPError(jsonrpc.CodeInternalError, "request cancelled", ctx.Err().Error())
+		default:
+		}
+
+		if args.BaseRunID == "" {
+			return nil, nil, newMCPError(jsonrpc.CodeInvalidParams, "base_run_id is required", nil)
+		}
+		if len(args.CompareRunIDs) == 0 {
+			return nil, nil, newMCPError(jsonrpc.CodeInvalidParams, "compare_run_ids must contain at least one run ID", nil)
+		}
+
+		// Build: gh aw audit diff <base> <compare...> -o ... --json [--artifacts ...]
+		cmdArgs := []string{"audit", "diff", args.BaseRunID}
+		cmdArgs = append(cmdArgs, args.CompareRunIDs...)
+		cmdArgs = append(cmdArgs, "-o", constants.TmpAwMcpLogsDir, "--json")
+		if len(args.Artifacts) > 0 {
+			cmdArgs = append(cmdArgs, "--artifacts", strings.Join(args.Artifacts, ","))
+		}
+
+		cmdArgs = appendRepoFlagFromEnv(cmdArgs)
+
+		notifyProgress(ctx, req, 0, 100, "Downloading artifacts for diff...")
+
+		stdout, err := runMCPExecOutput(ctx, execCmd, cmdArgs...)
+		outputStr := string(stdout)
+
+		if err != nil {
+			var stderr string
+			var exitErr *exec.ExitError
+			if errors.As(err, &exitErr) {
+				stderr = string(exitErr.Stderr)
+			}
+			mcpLog.Printf("Audit-diff command failed: %v (stdout: %d bytes, stderr: %d bytes)", err, len(outputStr), len(stderr))
+			mainMsg := extractLastConsoleMessage(stderr)
+			if mainMsg == "" {
+				mainMsg = err.Error()
+			}
+			errorEnvelope := map[string]any{
+				"error":        "failed to diff workflow runs: " + mainMsg,
+				"base_run_id":  args.BaseRunID,
+				"compare_runs": args.CompareRunIDs,
+				"suggestions": []string{
+					"Verify the run IDs are correct",
+					"Use the 'logs' tool to list recent run IDs",
+				},
+			}
+			jsonBytes, jsonErr := json.Marshal(errorEnvelope)
+			if jsonErr != nil {
+				return nil, nil, newMCPError(jsonrpc.CodeInternalError, "failed to diff workflow runs: "+mainMsg, nil)
+			}
+			return &mcp.CallToolResult{
+				IsError: false,
+				Content: []mcp.Content{&mcp.TextContent{Text: string(jsonBytes)}},
+			}, nil, nil
+		}
+
+		notifyProgress(ctx, req, 100, 100, "Diff complete")
+
+		return &mcp.CallToolResult{
+			Content: []mcp.Content{&mcp.TextContent{Text: outputStr}},
+		}, nil, nil
+	})
+
+	return nil
+}
+
+// notifyProgress sends a progress notification to the MCP client if the request
+// includes a progress token. The req, req.Params, and req.Session fields are
+// checked for nil before use. Errors are silently ignored because progress
+// notifications are best-effort; the tool result is not affected. If the client
+// has disconnected or the notification fails for any reason, the tool continues
+// executing normally.
+func notifyProgress(ctx context.Context, req *mcp.CallToolRequest, progress, total float64, message string) {
+	if req == nil || req.Session == nil {
+		return
+	}
+	if token := req.Params.GetProgressToken(); token != nil {
+		_ = req.Session.NotifyProgress(ctx, &mcp.ProgressNotificationParams{
+			ProgressToken: token,
+			Progress:      progress,
+			Total:         total,
+			Message:       message,
+		})
+	}
+}
+
 // filtering out debug log lines (e.g. "workflow:script_registry Creating... +151ns").
 // Console messages are identified by their prefix symbols (✗, ✓, ℹ, ⚠, etc.).
 // Falls back to the last non-empty line if no console message is found.

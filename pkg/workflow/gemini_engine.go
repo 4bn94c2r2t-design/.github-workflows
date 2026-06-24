@@ -6,6 +6,7 @@ import (
 
 	"github.com/github/gh-aw/pkg/constants"
 	"github.com/github/gh-aw/pkg/logger"
+	"github.com/github/gh-aw/pkg/workflow/compilerenv"
 )
 
 var geminiLog = logger.New("workflow:gemini_engine")
@@ -18,15 +19,18 @@ type GeminiEngine struct {
 func NewGeminiEngine() *GeminiEngine {
 	return &GeminiEngine{
 		BaseEngine: BaseEngine{
-			id:                       "gemini",
-			displayName:              "Google Gemini CLI",
-			description:              "Google Gemini CLI with headless mode and LLM gateway support",
-			experimental:             false,
-			supportsToolsAllowlist:   true,
-			supportsMaxTurns:         false,
-			supportsMaxContinuations: false, // Gemini CLI does not support --max-autopilot-continues-style continuation mode
-			supportsWebSearch:        false,
-			llmGatewayPort:           constants.GeminiLLMGatewayPort,
+			id:           "gemini",
+			displayName:  "Google Gemini CLI",
+			description:  "Google Gemini CLI with headless mode and LLM gateway support",
+			experimental: false,
+			capabilities: EngineCapabilities{
+				ToolsAllowlist:   true,
+				MaxTurns:         true,
+				MaxContinuations: false, // Gemini CLI does not support --max-autopilot-continues-style continuation mode
+				WebSearch:        false,
+				NativeAgentFile:  false, // Gemini does not support agent file natively; the compiler prepends the agent file content to prompt.txt
+			},
+			dedicatedLLMGatewayPort: constants.GeminiLLMGatewayPort,
 		},
 	}
 }
@@ -85,7 +89,7 @@ func (e *GeminiEngine) GetInstallationSteps(workflowData *WorkflowData) []GitHub
 		return []GitHubActionStep{}
 	}
 
-	npmSteps := BuildStandardNpmEngineInstallSteps(
+	npmSteps := BuildStandardNpmEngineInstallStepsNoCooldown(
 		"@google/gemini-cli",
 		string(constants.DefaultGeminiVersion),
 		"Install Gemini CLI",
@@ -103,8 +107,25 @@ func (e *GeminiEngine) GetInstallationSteps(workflowData *WorkflowData) []GitHub
 // ancestor under /tmp/gh-aw/ and the actions/upload-artifact LCA calculation stays correct.
 func (e *GeminiEngine) GetDeclaredOutputFiles() []string {
 	return []string{
-		"/tmp/gh-aw/gemini-client-error-*.json",
+		constants.TmpGeminiClientErrorGlob,
 	}
+}
+
+// GetAgentManifestFiles returns Gemini-specific instruction files that should be
+// treated as security-sensitive manifests.  A fork PR that modifies these files
+// can redirect the agent's behaviour or expand which files it treats as instructions.
+// GEMINI.md is the primary per-project context file; AGENTS.md is the cross-engine
+// convention that Gemini CLI also reads.
+func (e *GeminiEngine) GetAgentManifestFiles() []string {
+	return []string{"GEMINI.md", "AGENTS.md"}
+}
+
+// GetAgentManifestPathPrefixes returns Gemini-specific config directory prefixes.
+// The .gemini/ directory contains settings.json and other configuration that could
+// expand which files are treated as instructions or alter agent behaviour.
+// Protecting this directory prevents fork PRs from injecting malicious configuration.
+func (e *GeminiEngine) GetAgentManifestPathPrefixes() []string {
+	return []string{".gemini/"}
 }
 
 // GetPreBundleSteps returns a step that moves Gemini CLI error reports from /tmp/ into
@@ -150,6 +171,14 @@ func (e *GeminiEngine) GetExecutionSteps(workflowData *WorkflowData, logFile str
 	// Without this, Gemini CLI's default approval mode rejects tool calls with "Tool execution denied by policy"
 	geminiArgs = append(geminiArgs, "--yolo")
 
+	// Skip the workspace trust check so --yolo is not overridden to "default" approval mode.
+	// Gemini CLI v1.x checks whether the working directory is trusted and overrides --yolo
+	// with "default" approval mode (exit code 55) when the folder is untrusted.
+	// GEMINI_CLI_TRUST_WORKSPACE=true (also set in the step env) handles the same case via
+	// environment variable, but --skip-trust is more reliable when AWF's sandbox does not
+	// forward all host environment variables into the container.
+	geminiArgs = append(geminiArgs, "--skip-trust")
+
 	// Add streaming JSON output (JSONL format, compatible with the log parser)
 	geminiArgs = append(geminiArgs, "--output-format", "stream-json")
 
@@ -170,11 +199,18 @@ func (e *GeminiEngine) GetExecutionSteps(workflowData *WorkflowData, logFile str
 	var command string
 	firewallEnabled := isFirewallEnabled(workflowData)
 	if firewallEnabled {
-		allowedDomains := GetGeminiAllowedDomainsWithToolsAndRuntimes(
-			workflowData.NetworkPermissions,
-			workflowData.Tools,
-			workflowData.Runtimes,
-		)
+		// Get allowed domains: prefer the pre-warmed cache on WorkflowData to avoid
+		// re-running the expensive map+sort operation.
+		var allowedDomains string
+		if workflowData.CachedAllowedDomainsComputed {
+			allowedDomains = workflowData.CachedAllowedDomainsStr
+		} else {
+			allowedDomains = GetAllowedDomainsForEngine(constants.GeminiEngine,
+				workflowData.NetworkPermissions,
+				workflowData.Tools,
+				workflowData.Runtimes,
+			)
+		}
 		// Add GHES/custom API target domains to the firewall allow-list when engine.api-target is set
 		if workflowData.EngineConfig != nil && workflowData.EngineConfig.APITarget != "" {
 			allowedDomains = mergeAPITargetDomains(allowedDomains, workflowData.EngineConfig.APITarget)
@@ -182,6 +218,10 @@ func (e *GeminiEngine) GetExecutionSteps(workflowData *WorkflowData, logFile str
 
 		npmPathSetup := GetNpmBinPathSetup()
 		geminiCommandWithPath := fmt.Sprintf("%s && %s", npmPathSetup, geminiCommand)
+		// Add MCP CLI bin directory to PATH when cli-proxy is enabled
+		if mcpCLIPath := GetMCPCLIPathSetup(workflowData); mcpCLIPath != "" {
+			geminiCommandWithPath = fmt.Sprintf("%s && %s", mcpCLIPath, geminiCommandWithPath)
+		}
 
 		command = BuildAWFCommand(AWFCommandConfig{
 			EngineName:     "gemini",
@@ -200,17 +240,20 @@ func (e *GeminiEngine) GetExecutionSteps(workflowData *WorkflowData, logFile str
 		})
 	} else {
 		command = fmt.Sprintf(`set -o pipefail
+printf '%%s' "$(date +%%s%%3N)" > %s
 touch %s
-%s 2>&1 | tee -a %s`, AgentStepSummaryPath, geminiCommand, logFile)
+(umask 177 && touch %s)
+%s 2>&1 | tee -a %s`, AgentCLIStartMsPath, AgentStepSummaryPath, logFile, geminiCommand, logFile)
 	}
 
 	// Build environment variables
 	env := map[string]string{
 		"GEMINI_API_KEY": "${{ secrets.GEMINI_API_KEY }}",
-		"GH_AW_PROMPT":   "/tmp/gh-aw/aw-prompts/prompt.txt",
+		"GH_AW_PROMPT":   constants.AwPromptsFile,
 		// Tag the step as a GitHub AW agentic execution for discoverability by agents
 		"GITHUB_AW":        "true",
 		"GITHUB_WORKSPACE": "${{ github.workspace }}",
+		"RUNNER_TEMP":      "${{ runner.temp }}",
 		// Override GITHUB_STEP_SUMMARY with a path that exists inside the sandbox.
 		// The runner's original path is unreachable within the AWF isolated filesystem;
 		// we create this file before the agent starts and append it to the real
@@ -221,7 +264,11 @@ touch %s
 		// internal Gemini CLI debug channels (see: https://gemini-cli-docs.pages.dev/cli/configuration).
 		// Non-JSON debug lines are gracefully skipped by ParseLogMetrics.
 		"DEBUG": "gemini-cli:*",
+		// Trust the workspace to prevent Gemini CLI v1.x from overriding --yolo to default
+		// approval mode when the workspace is untrusted, which causes exit code 55.
+		"GEMINI_CLI_TRUST_WORKSPACE": "true",
 	}
+	injectWorkflowCallNetworkAllowedEnv(env, workflowData)
 	// Indicate the phase: "agent" for the main run, "detection" for threat detection
 	// Include the compiler version so agents can identify which gh-aw version generated the workflow
 	if workflowData.IsDetectionRun {
@@ -253,6 +300,15 @@ touch %s
 
 	// Add safe outputs env
 	applySafeOutputEnvToMap(env, workflowData)
+
+	// Propagate W3C trace context so engine spans nest under the gh-aw.agent.setup span.
+	applyTraceContextEnvToMap(env)
+
+	if workflowData.EngineConfig != nil && workflowData.EngineConfig.MaxTurns != "" {
+		env["GH_AW_MAX_TURNS"] = workflowData.EngineConfig.MaxTurns
+	} else {
+		env["GH_AW_MAX_TURNS"] = compilerenv.BuildDefaultMaxTurnsExpression()
+	}
 
 	// Set the model environment variable only when explicitly configured.
 	// When model is configured, use the native GEMINI_MODEL env var - the Gemini CLI reads it
@@ -287,6 +343,10 @@ touch %s
 	// Filter environment variables for security
 	allowedSecrets := e.GetRequiredSecretNames(workflowData)
 	filteredEnv := FilterEnvForSecrets(env, allowedSecrets)
+
+	// Inject GH_TOKEN for CLI proxy (added after filtering since it uses a special
+	// fallback expression that is always allowed when cli-proxy is enabled)
+	addCliProxyGHTokenToEnv(filteredEnv, workflowData)
 
 	// Format step with command and env
 	stepLines = FormatStepWithCommandAndEnv(stepLines, command, filteredEnv)

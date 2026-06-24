@@ -13,19 +13,28 @@ const {
   buildAllowedDomains,
   buildAllowedGitHubReferences,
   getCurrentRepoSlug,
-  sanitizeUrlProtocols,
-  sanitizeUrlDomains,
+  applyURLSanitizationPolicy,
   neutralizeCommands,
   neutralizeGitHubReferences,
   removeXmlComments,
+  neutralizeMarkdownLinkTitles,
   convertXmlTags,
   applyToNonCodeRegions,
   neutralizeBotTriggers,
+  neutralizeTemplateDelimiters,
   applyTruncation,
   hardenUnicodeText,
 } = require("./sanitize_content_core.cjs");
 
 const { balanceCodeRegions } = require("./markdown_code_region_balancer.cjs");
+
+/**
+ * User-facing mention aliases that should be accepted when runtime bot logins are allowlisted.
+ * @type {Record<string, string[]>}
+ */
+const RUNTIME_TO_MENTION_ALIAS_MAP = {
+  "copilot-swe-agent": ["copilot"],
+};
 
 /**
  * @typedef {Object} SanitizeOptions
@@ -54,7 +63,8 @@ function sanitizeContent(content, maxLengthOrOptions) {
   } else if (maxLengthOrOptions && typeof maxLengthOrOptions === "object") {
     maxLength = maxLengthOrOptions.maxLength;
     // Pre-process allowed aliases to lowercase for efficient comparison
-    allowedAliasesLowercase = (maxLengthOrOptions.allowedAliases || []).map(alias => alias.toLowerCase());
+    const normalizedAllowedAliases = normalizeAllowedAliases(maxLengthOrOptions.allowedAliases);
+    allowedAliasesLowercase = expandAllowedAliases(normalizedAllowedAliases);
     maxBotMentions = maxLengthOrOptions.maxBotMentions;
   }
 
@@ -88,18 +98,28 @@ function sanitizeContent(content, maxLengthOrOptions) {
   // Neutralize commands at the start of text
   sanitized = neutralizeCommands(sanitized);
 
+  // Remove XML comments before mention neutralization to prevent bypass: if removeXmlComments
+  // ran after neutralizeMentions, a comment like <!-- @user payload --> would first become
+  // <!-- `@user` payload --> and applyFnOutsideInlineCode would split at the backtick boundary,
+  // preventing the full <!--...--> pattern from being matched.
+  sanitized = applyToNonCodeRegions(sanitized, removeXmlComments);
+
+  // Neutralize markdown link titles as a hidden/steganographic injection channel analogous to
+  // HTML comments: inline-link titles are made visible in link text, while reference-style
+  // titles are stripped. Quoted title text ([text](url "TITLE") and [ref]: url "TITLE") is
+  // invisible in GitHub's rendered markdown (shown only as hover-tooltips) but reaches the AI
+  // model verbatim. Must run before mention neutralization for the same ordering reason as
+  // removeXmlComments.
+  sanitized = applyToNonCodeRegions(sanitized, neutralizeMarkdownLinkTitles);
+
   // Neutralize @mentions with selective filtering (custom logic for allowed aliases)
   sanitized = neutralizeMentions(sanitized, allowedAliasesLowercase);
-
-  // Remove XML comments – skip code blocks and inline code
-  sanitized = applyToNonCodeRegions(sanitized, removeXmlComments);
 
   // Convert XML tags – skip code blocks and inline code
   sanitized = applyToNonCodeRegions(sanitized, convertXmlTags);
 
   // URI filtering (shared with core)
-  sanitized = sanitizeUrlProtocols(sanitized);
-  sanitized = sanitizeUrlDomains(sanitized, allowedDomains);
+  sanitized = applyURLSanitizationPolicy(sanitized, allowedDomains);
 
   // Apply truncation limits (shared with core)
   sanitized = applyTruncation(sanitized, maxLength);
@@ -110,11 +130,54 @@ function sanitizeContent(content, maxLengthOrOptions) {
   // Neutralize bot triggers
   sanitized = neutralizeBotTriggers(sanitized, maxBotMentions);
 
+  // Neutralize template syntax delimiters (defense-in-depth)
+  // This prevents potential issues if content is processed by downstream template engines
+  sanitized = neutralizeTemplateDelimiters(sanitized);
+
   // Balance markdown code regions to fix improperly nested fences
   // This repairs markdown where AI models generate nested code blocks at the same indentation
   sanitized = balanceCodeRegions(sanitized);
 
   return sanitized.trim();
+
+  /**
+   * Normalize configured allowed aliases into an array so string inputs are
+   * treated as one alias instead of being iterated character-by-character.
+   * @param {string | string[] | undefined} aliases
+   * @returns {string[]}
+   */
+  function normalizeAllowedAliases(aliases) {
+    if (Array.isArray(aliases)) {
+      return aliases;
+    }
+    if (typeof aliases === "string") {
+      return [aliases];
+    }
+    return [];
+  }
+
+  /**
+   * Expand allowlisted runtime aliases into accepted mention aliases.
+   * @param {string[]} aliases
+   * @returns {string[]}
+   */
+  function expandAllowedAliases(aliases) {
+    const expanded = new Set();
+    for (const alias of aliases) {
+      if (typeof alias !== "string" || alias.length === 0) {
+        continue;
+      }
+      const normalized = alias.toLowerCase();
+      expanded.add(normalized);
+      const mentionAliases = RUNTIME_TO_MENTION_ALIAS_MAP[normalized];
+      if (Array.isArray(mentionAliases)) {
+        for (const mentionAlias of mentionAliases) {
+          expanded.add(mentionAlias.toLowerCase());
+        }
+      }
+    }
+    return [...expanded];
+  }
 
   /**
    * Neutralize @mentions with selective filtering

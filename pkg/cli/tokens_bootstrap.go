@@ -24,19 +24,8 @@ func newSecretsBootstrapSubcommand() *cobra.Command {
 are required, check which ones are already configured, and interactively
 prompt for any missing required secrets.
 
-This command:
-- Discovers all workflow files in .github/workflows/
-- Analyzes required secrets for each workflow's engine
-- Checks which secrets already exist in the repository
-- Interactively prompts for missing required secrets (unless --non-interactive)
-
-Only required secrets are prompted for. Optional secrets are not shown.
-
-For full details, including precedence rules, see the GitHub Tokens
-reference at https://github.github.io/gh-aw/reference/tokens/.
-
-Examples:
-  gh aw secrets bootstrap                        # Check and set up all required secrets
+Only required secrets are prompted for. Optional secrets are not shown.`,
+		Example: `  gh aw secrets bootstrap                        # Check and set up all required secrets
   gh aw secrets bootstrap --non-interactive      # Display missing secrets without prompting
   gh aw secrets bootstrap --engine copilot       # Check secrets for a specific engine`,
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -46,7 +35,7 @@ Examples:
 	}
 
 	cmd.Flags().BoolVar(&nonInteractiveFlag, "non-interactive", false, "Check secrets without prompting (display-only mode)")
-	cmd.Flags().StringVarP(&engineFlag, "engine", "e", "", "Check tokens for specific engine (copilot, claude, codex)")
+	cmd.Flags().StringVarP(&engineFlag, "engine", "e", "", "Check tokens for specific engine (copilot, claude, codex, gemini, crush)")
 	addRepoFlag(cmd)
 
 	return cmd
@@ -83,7 +72,8 @@ func runTokensBootstrap(engine, repo string, nonInteractive bool) error {
 		// If we can't check existing secrets (e.g., no gh auth), continue with empty map
 		tokensBootstrapLog.Printf("Could not check existing secrets: %v", err)
 		fmt.Fprintln(os.Stderr, console.FormatWarningMessage("Unable to check existing repository secrets. Will assume all secrets need to be configured."))
-		existingSecrets = make(map[string]bool)
+		existingSecrets = make(map[string]struct {
+		})
 	}
 
 	// Filter to only required secrets that are missing

@@ -1,7 +1,7 @@
 # Developer Instructions
 
-**Version**: 5.3
-**Last Updated**: 2026-04-05
+**Version**: 9.18
+**Last Updated**: 2026-06-20
 **Purpose**: Consolidated development guidelines for GitHub Agentic Workflows
 
 This document consolidates specifications from the scratchpad directory into unified developer instructions. It provides architecture patterns, security guidelines, code organization rules, and testing practices.
@@ -121,6 +121,9 @@ The codebase uses a layered package structure with three tiers: entry points, co
 | `pkg/workflow` | Workflow compilation engine and orchestration |
 | `pkg/parser` | Markdown frontmatter and YAML parsing |
 | `pkg/console` | Terminal UI and styled output rendering |
+| `pkg/agentdrain` | Log drain, clustering, and anomaly detection (DRAIN3 algorithm) |
+| `pkg/actionpins` | GitHub Actions pin resolution — maps version refs to pinned SHAs |
+| `pkg/stats` | Numerical statistics for metric collection |
 
 **Shared Definitions**:
 
@@ -129,7 +132,7 @@ The codebase uses a layered package structure with three tiers: entry points, co
 | `pkg/constants` | Application-wide constants (versions, flags, URLs, engine names) |
 | `pkg/types` | Shared type definitions across packages |
 
-**Utility Packages**: `pkg/fileutil`, `pkg/gitutil`, `pkg/logger`, `pkg/stringutil`, `pkg/sliceutil`, `pkg/repoutil`, `pkg/tty`, `pkg/envutil`, `pkg/timeutil`, `pkg/mathutil`, `pkg/testutil`, `pkg/styles`
+**Utility Packages**: `pkg/fileutil`, `pkg/gitutil`, `pkg/jsonutil`, `pkg/logger`, `pkg/stringutil`, `pkg/sliceutil`, `pkg/repoutil`, `pkg/tty`, `pkg/envutil`, `pkg/timeutil`, `pkg/typeutil`, `pkg/semverutil`, `pkg/testutil`, `pkg/styles`
 
 All core packages depend on `pkg/constants` and `pkg/types` for shared definitions.
 
@@ -249,7 +252,7 @@ CodingAgentEngine (composite)
 
 **Engine Registry**: `EngineRegistry` provides centralized registration, lookup by ID or prefix, and plugin-support validation. Use it rather than direct struct instantiation.
 
-**Adding a new engine**: For the full implementation checklist including interface compliance tests, see `scratchpad/adding-new-engines.md`.
+**Adding a new engine**: For the full implementation checklist including interface compliance tests, see `scratchpad/adding-new-engines.md`. When the new engine supports the firewall, register its default allowed domains in the `engineDefaultDomains` map in `pkg/workflow/domains.go` (PR #30072 centralized this registry; engines with model-specific domains implement `getXxxDefaultDomains(model)` instead).
 
 **4. Test Organization Pattern**
 
@@ -444,12 +447,16 @@ func ValidatePermissions(perms map[string]string) error {
 
 ### Secrets in Custom Steps Validation
 
-The compiler validates that `secrets.*` expressions are not used in `steps` and `post-steps` frontmatter sections (introduced in PR #24450).
+The compiler validates that `secrets.*` expressions are not used unsafely in `steps` and `post-steps` frontmatter sections (introduced in PR #24450).
 
-**Purpose**: Minimize secrets exposed to the agent job. The only secrets that should appear in the agent job are those required to configure the agentic engine itself. Steps or post-steps that need secrets should be moved to a separate GitHub Actions job outside the agent job.
+**Purpose**: Minimize secrets exposed to the agent job. The only secrets that should appear in the agent job are those required to configure the agentic engine itself.
+
+**Safe bindings** (allowed in strict mode):
+- Step-level `env:` bindings (controlled, masked by GitHub Actions)
+- `with:` inputs for `uses:` action steps (passed to external actions, masked by the runner)
 
 **Behavior**:
-- **Strict mode** (`--strict`): compilation fails with an error listing the found expressions
+- **Strict mode** (`--strict`): compilation fails with an error for secrets in unsafe fields (e.g., `run:`); secrets in `env:` and `with:` (for `uses:` action steps) are allowed
 - **Non-strict mode**: a warning is emitted and the warning counter is incremented
 - `${{ secrets.GITHUB_TOKEN }}` is exempt — it is the built-in runner token, automatically available in every runner environment, and not a user-defined secret
 
@@ -459,17 +466,30 @@ The compiler validates that `secrets.*` expressions are not used in `steps` and 
 ```
 strict mode: secrets expressions detected in 'steps' section may be leaked to the agent job.
 Found: ${{ secrets.MY_SECRET }}.
-Operations requiring secrets must be moved to a separate job outside the agent job
+Operations requiring secrets must be moved to a separate job outside the agent job,
+or use step-level env: bindings (for run: steps) or with: inputs (for uses: action steps) instead
 ```
 
-**Migration**:
+**Examples**:
 ```yaml
-# ❌ Avoid: secret in custom step leaks into agent job
+# ❌ Avoid: secret in run: field leaks into agent job
+steps:
+  - name: Deploy
+    run: curl -H "Authorization: ${{ secrets.DEPLOY_KEY }}" https://example.com
+
+# ✅ Correct: secret in env: binding (safe, masked)
 steps:
   - name: Deploy
     env:
       API_KEY: ${{ secrets.DEPLOY_KEY }}
     run: ./deploy.sh
+
+# ✅ Correct: secret in with: for uses: action step (safe, masked)
+steps:
+  - uses: my-org/secrets-action@v2
+    with:
+      username: ${{ secrets.VAULT_USERNAME }}
+      password: ${{ secrets.VAULT_PASSWORD }}
 
 # ✅ Correct: secrets in a separate job outside the agent job
 jobs:
@@ -742,8 +762,11 @@ safe-outputs:
 ```yaml
 safe-outputs:
   create-issue:
-    target-repo: "owner/repo"  # Create in different repository
+    target-repo: "owner/repo"      # Create in a different repository
+    allowed-repos: ["owner/*"]     # Restrict which repositories the agent may target
 ```
+
+The `target-repo` and `allowed-repos` fields are honored by all safe-output handlers (including `add-labels`, `remove-labels`, and `assign-to-user`), not only `create-issue`. Handler configuration is generated into a single `config.json` from the handler registry, which serves as the single source of truth so cross-repository routing and authentication settings (including `github-token`) stay consistent across every handler.
 
 **Target Specification**:
 ```yaml
@@ -1009,6 +1032,8 @@ func TestCreateIssue_Integration(t *testing.T) {
 
 ### End-to-End Testing
 
+New features can be tested end-to-end in a pull request by modifying `.github/workflows/dev.md` to exercise the feature, triggering the Dev workflow on the PR branch, and reviewing the Dev Hawk agent's automated analysis comment. See `scratchpad/end-to-end-feature-testing.md` for the full step-by-step workflow including Dev Hawk integration and troubleshooting.
+
 **GitHub Actions Workflows**:
 - `dev.md` - Development workflow for testing features
 - `dev-hawk.md` - Additional testing workflow
@@ -1076,8 +1101,9 @@ gh aw <command> [flags] [arguments]
 ```
 
 **Command Categories**:
-- **Workflow Management**: `run`, `compile`, `validate`
+- **Workflow Management**: `run`, `compile`, `validate`, `fix`
 - **Safe Outputs**: `safe-outputs`
+- **Audit**: `audit`, `audit diff` (hidden, use `audit <base> <compare>` instead), `logs`
 - **Utilities**: `version`, `help`
 
 ### Logger Namespace Convention
@@ -1499,6 +1525,20 @@ steps:
 - uses: actions/checkout@v6
 ```
 
+**Pinned Container Images by Digest** (PR #27762):
+
+Builtin container images (such as the CLI proxy and DIFC proxy images) are pinned by SHA-256 digest in compiled lock files and the AWF hash-spec configuration. This ensures reproducible builds and prevents mutable tag drift:
+
+```yaml
+# ✅ Pinned by digest (generated by compiler)
+image: node:lts-alpine@sha256:abc123...
+
+# The compiler resolves mutable tags to immutable digests
+# Original: node:lts-alpine  →  Pinned: node:lts-alpine@sha256:abc123...
+```
+
+The `ContainerPin` struct in `pkg/actionpins` manages this mapping: `Image` (original tag), `Digest` (bare SHA-256), and `PinnedImage` (resolved reference). The action cache stores container pins alongside action pins.
+
 ### Input Validation
 
 **User Input Sanitization**:
@@ -1734,6 +1774,104 @@ sandbox:
 
 Migration: run `gh aw fix` to automatically migrate existing workflows.
 
+**`github-app:` replaces deprecated `app:` (⚠️ Breaking Change)**:
+
+The `app:` workflow field has been renamed to `github-app:`. Workflows using `app:` will fail validation.
+
+```yaml
+# ❌ Old (invalid): app: field no longer accepted
+app:
+  app-id: ${{ vars.APP_ID }}
+  private-key: ${{ secrets.APP_PRIVATE_KEY }}
+
+# ✅ Correct: use github-app:
+github-app:
+  app-id: ${{ vars.APP_ID }}
+  private-key: ${{ secrets.APP_PRIVATE_KEY }}
+```
+
+Migration: run `gh aw fix` to automatically migrate existing workflows.
+
+**`safe-inputs` renamed to `mcp-scripts`**:
+
+The `safe-inputs` feature flag and frontmatter field have been renamed to `mcp-scripts`. The `safe-inputs-to-mcp-scripts` codemod is available to migrate existing workflows automatically. In Go code, `SafeInputsFeatureFlag` is replaced by `MCPScriptsFeatureFlag`.
+
+Migration: run `gh aw fix` to automatically migrate existing workflows.
+
+**`label_command` trigger** (new in pending release):
+
+Workflows can run when a configured label is added to an issue, pull request, or discussion using the `label_command` trigger. The activation job removes the triggering label at startup and exposes `needs.activation.outputs.label_command` for downstream use.
+
+```yaml
+on:
+  label_command:
+    - "run-analysis"
+    - "triage-me"
+status-comment: true   # Default for label_command triggers
+```
+
+**`status-comment` default for `label_command`**: As with `slash_command`, `status-comment: true` and `reaction: eyes` are now enabled by default when `label_command` is used. Disable explicitly if not needed:
+
+```yaml
+on:
+  label_command: ["run-analysis"]
+  status-comment: false  # Override default
+  reaction: none         # Override default
+```
+
+**`mcp-gateway.opentelemetry.headers` accepts string only** (PR #30800):
+
+The `mcp-gateway.opentelemetry.headers` field now accepts only a string value in `key=value` pairs separated by commas. The previous object format is no longer supported.
+
+```yaml
+# ❌ Old (invalid): object format
+mcp-gateway:
+  opentelemetry:
+    headers:
+      Authorization: "Bearer ${OTLP_TOKEN}"
+      X-Scope-OrgID: "my-tenant"
+
+# ✅ Correct: comma-separated key=value string
+mcp-gateway:
+  opentelemetry:
+    headers: "Authorization=Bearer ${OTLP_TOKEN},X-Scope-OrgID=my-tenant"
+```
+
+Migration: update any `mcp-gateway.opentelemetry.headers` object definitions to the string format.
+
+**`aw_context` caller metadata for `workflow_dispatch`** (PR #30800):
+
+Compiled `workflow_dispatch` workflows now automatically propagate `aw_context` caller metadata at trigger time. This enables dispatch traceability: the originating workflow, run ID, and actor are injected at trigger time and surfaced in `aw_info.json` of the dispatched workflow.
+
+**Activation artifact now includes `aw_info.json`** (PR #30800):
+
+The `activation` artifact now uploads `aw_info.json` alongside `prompt.txt`. This makes run info and workflow overview data available to prompt generation and logging earlier in the job lifecycle (previously only available after the agent job).
+
+**`engine.mcp.tool-timeout` rendered as numeric `toolTimeout` seconds** (PR #31007):
+
+The `engine.mcp.tool-timeout` frontmatter value is parsed from a Go duration string and rendered as numeric `toolTimeout` seconds in MCP gateway config JSON (`pkg/workflow/mcp_renderer.go` uses `durationStringToSeconds` before emitting `toolTimeout`). `session-timeout` remains a string field.
+
+```yaml
+engine:
+  mcp:
+    session-timeout: "2m" # rendered as gateway.sessionTimeout: "2m" (string)
+    tool-timeout: 2m      # rendered as gateway.toolTimeout: 120 (integer seconds)
+```
+
+Empty `tool-timeout` falls back to the MCP gateway default (`toolTimeout: 60` seconds).
+
+**GHE Support** (`configure_gh_for_ghe.sh`):
+
+Workflows that call `gh` CLI commands on GitHub Enterprise Server domains should source `configure_gh_for_ghe.sh` before any `gh` calls. The script auto-detects the correct GHE host from environment variables (`GITHUB_SERVER_URL`, `GITHUB_ENTERPRISE_HOST`, `GITHUB_HOST`, or `GH_HOST`):
+
+```bash
+# Source before gh CLI commands in GHE environments
+source /path/to/configure_gh_for_ghe.sh
+gh issue list  # Now targets the correct GHE host
+```
+
+Without this, `gh` commands may fail with "none of the git remotes configured for this repository point to a known GitHub host" on GHE domains.
+
 ### Workflow Size Reduction Strategies
 
 ```mermaid
@@ -1915,6 +2053,50 @@ Enable debug logging to trace transformations:
 DEBUG=workflow:expression_extraction gh aw compile workflow.md
 ```
 
+### WorkQueueOps Pattern
+
+WorkQueueOps processes a backlog of work items incrementally — surviving interruptions, rate limits, and multi-day horizons. Use it when operations are idempotent and progress visibility matters. Four queue strategies are available:
+
+| Strategy | Backend | Best For |
+|----------|---------|----------|
+| Issue Checklist | GitHub issue checkboxes | Small batches (< 100 items), human-readable |
+| Sub-Issues | Sub-issues of a parent tracking issue | Hundreds of items with per-item discussion threads |
+| Cache-Memory | JSON file in `/tmp/gh-aw/cache-memory/` | Large queues, multi-day horizons, programmatic items |
+| Discussion Queue | GitHub Discussion unresolved replies | Community-sourced queues, async collaboration |
+
+**Idempotency requirements**: All WorkQueueOps workflows must be idempotent. Use `concurrency.group` with `cancel-in-progress: false` to prevent parallel runs processing the same item. Check current state before acting (label present? comment exists?).
+
+**Concurrency control**: Set `concurrency.group` scoped to the queue identifier (e.g., `workqueue-${{ inputs.queue_issue }}`).
+
+**Cache-memory filename convention**: Use filesystem-safe timestamps (`YYYY-MM-DD-HH-MM-SS-sss`, no colons) in filenames.
+
+See `docs/src/content/docs/patterns/workqueue-ops.md` for complete examples.
+
+### BatchOps Pattern
+
+BatchOps processes large volumes of independent work items efficiently by splitting work into chunks and parallelizing where possible. Use it when items are independent and throughput matters over ordering.
+
+**When to use BatchOps vs WorkQueueOps**:
+
+| Scenario | Pattern |
+|----------|---------|
+| < 50 items, order matters | WorkQueueOps |
+| 50–500 items, order doesn't matter | BatchOps (chunked) |
+| > 500 items, high parallelism safe | BatchOps (matrix fan-out) |
+| Items have dependencies | WorkQueueOps |
+| Strict rate limits | BatchOps (rate-limit-aware) |
+
+Four batch strategies are available:
+
+- **Chunked processing**: Split by `GITHUB_RUN_NUMBER` page offset; each scheduled run processes one page with a stable sort key
+- **Fan-out with matrix**: Use GitHub Actions `matrix` to run parallel shards; assign items by `issue_number % total_shards`; set `fail-fast: false`
+- **Rate-limit-aware**: Process items in sub-batches with explicit pauses; on HTTP 429 pause 60 seconds and retry once
+- **Result aggregation**: Collect results from multiple runs via cache-memory; aggregate into a summary issue
+
+**Error handling**: Track `retry_count` per failed item; after 3 failures move to `permanently_failed` for human review. Write per-item results before advancing to the next item.
+
+See `docs/src/content/docs/patterns/batch-ops.md` for complete examples.
+
 ---
 
 ## MCP Integration
@@ -2027,6 +2209,23 @@ Integrity levels are determined by the `author_association` field and main branc
 **Validation Location**: `pkg/workflow/tools_validation.go` — `validateGitHubGuardPolicy()` runs during workflow compilation via `compiler_orchestrator_workflow.go` and `compiler_string_api.go`.
 
 **Extensibility**: The `MCPServerConfig` struct holds a `GuardPolicies map[string]any` field for future MCP servers (e.g., Jira, WorkIQ) that need server-specific policy schemas.
+
+**Reactions as Trust Signals** (v0.68.2+): The `integrity-reactions` feature flag allows GitHub reactions (👍, ❤️) to promote content past the integrity filter. When `features.integrity-reactions: true` is set, the compiler automatically:
+- Enables `cli-proxy` (required for reaction-based integrity decisions)
+- Injects default endorsement reactions: `THUMBS_UP`, `HEART`
+- Injects default disapproval reactions: `THUMBS_DOWN`, `CONFUSED`
+- Uses `endorser-min-integrity: approved` (only reactions from owners, members, and collaborators count)
+- Uses `disapproval-integrity: none` (a disapproval reaction demotes content to `none`)
+
+```yaml
+features:
+  integrity-reactions: true
+tools:
+  github:
+    min-integrity: approved
+```
+
+Note: `cli-proxy` is implicitly enabled by the compiler when `integrity-reactions: true` — no explicit `features.cli-proxy: true` is required. Reactions only work through the CLI proxy, not the gateway mode.
 
 See `scratchpad/guard-policies-specification.md` for the full specification including type hierarchy and error message reference.
 
@@ -2172,8 +2371,32 @@ GitHub API rate-limit data is logged to a JSONL file during workflow execution, 
 - `gh-aw.github.rate_limit.limit`
 - `gh-aw.github.rate_limit.used`
 - `gh-aw.github.rate_limit.resource`
+- `gh-aw.github.rate_limit.reset` — ISO 8601 timestamp when the rate-limit window resets
 
 See `scratchpad/github-rate-limit-observability.md` for full details including debugging with `jq`.
+
+### Agent Output Metrics (OTLP Conclusion Spans)
+
+The conclusion span (`gh-aw.job.conclusion`) emitted by `send_otlp_span.cjs` includes agent output metrics read from `/tmp/gh-aw/agent_output.json`. As of PR #27495, this file is read unconditionally — metrics are available for all job outcomes (success, failure, cancellation, timeout).
+
+| Attribute | Description |
+|-----------|-------------|
+| `gh-aw.tokens.input` | Input tokens consumed |
+| `gh-aw.tokens.output` | Output tokens generated |
+| `gh-aw.tokens.cache_read` | Cache read tokens |
+| `gh-aw.tokens.cache_write` | Cache write tokens |
+| `gh-aw.effective_tokens` | Effective token count (model-adjusted) |
+| `gh-aw.model` | AI model identifier |
+| `gh-aw.engine.id` | Engine identifier |
+| `gh-aw.agent.conclusion` | Agent job conclusion outcome |
+| `gh-aw.error.count` | Number of errors in agent output |
+| `gh-aw.error.messages` | Error messages joined by ` \| ` |
+| `gh-aw.output.item_count` | Number of safe output items produced |
+| `gh-aw.output.item_types` | Comma-separated unique output item types |
+
+Base span attributes (always present): `gh-aw.workflow.name`, `gh-aw.run.id`, `gh-aw.run.attempt`, `gh-aw.run.actor`, `gh-aw.repository`, `gh-aw.staged`, `gh-aw.job.name`, `gh-aw.event_name`
+
+**Implementation**: `actions/setup/js/send_otlp_span.cjs` — `sendConclusionSpan()`
 
 ---
 
@@ -2203,7 +2426,7 @@ const MaxExpressionLineLength LineLength = 120
 | Workflows | `WorkflowID` | User-provided workflow identifiers |
 | AI Engines | `EngineName` | `CopilotEngine`, `ClaudeEngine`, `CodexEngine`, `CustomEngine` |
 | Tool names | `GitHubToolName`, `GitHubToolset` | Typed tool/toolset names |
-| Feature flags | Named string constants | `MCPGatewayFeatureFlag`, `SafeInputsFeatureFlag` |
+| Feature flags | Named string constants | `MCPGatewayFeatureFlag`, `MCPScriptsFeatureFlag` |
 
 **When to use semantic type aliases**:
 - Multiple unrelated concepts share the same primitive type
@@ -2465,6 +2688,10 @@ type Everything interface {
 | `gh aw compile` | Compile to YAML | `gh aw compile workflow.md` |
 | `gh aw validate` | Validate workflow | `gh aw validate workflow.md` |
 | `gh aw safe-outputs` | Test safe outputs | `gh aw safe-outputs --staged` |
+| `gh aw fix` | Run migration codemods | `gh aw fix` |
+| `gh aw audit <run1> <run2>` | Compare firewall behavior across runs | `gh aw audit 12345 67890` |
+| `gh aw audit report` | Cross-run security audit report | `gh aw audit report --format markdown` |
+| `gh aw logs` | Retrieve workflow run logs | `gh aw logs 12345` |
 
 ---
 
@@ -2666,7 +2893,7 @@ See `scratchpad/breaking-cli-rules.md` for the full reference including exit cod
 
 The `.github/agents/` directory contains agent-native instruction files for common development tasks:
 
-- `.github/agents/developer.instructions.md` - Comprehensive developer guide for GitHub Agentic Workflows (applies to `**/*`)
+- `.github/agents/developer.instructions.md` - Developer guide for GitHub Agentic Workflows (applies to `**/*`)
 - `.github/agents/create-safe-output-type.agent.md` - Step-by-step implementation guide for adding new safe output types
 - `.github/agents/custom-engine-implementation.agent.md` - Guide for adding new AI engine integrations
 - `.github/agents/technical-doc-writer.agent.md` - Technical documentation writing standards
@@ -2675,6 +2902,7 @@ These files are loaded automatically by compatible AI tools (e.g., GitHub Copilo
 
 ### Related Documentation
 
+- [Scratchpad Index](./README.md) - Directory index of all specification and documentation files in the `scratchpad/` directory with status and implementation references
 - [Safe Outputs Specification](./safe-outputs-specification.md) - W3C-style formal specification
 - [Validation Architecture](./validation-architecture.md) - Detailed validation patterns
 - [GitHub Actions Security](./github-actions-security-best-practices.md) - Security guidelines
@@ -2731,11 +2959,13 @@ These files are loaded automatically by compatible AI tools (e.g., GitHub Copilo
 - [Gastown Multi-Agent Analysis](./gastown.md) - Conceptual mapping of Gastown orchestration patterns (persistent state, crash recovery, structured handoffs) to gh-aw concepts
 - [mdflow Deep Research](./mdflow.md) - Technical comparison of mdflow and gh-aw: custom engine opportunities, template variable patterns, and import mechanism differences
 - [mdflow Syntax Comparison](./mdflow-comparison.md) - Detailed comparison of mdflow and gh-aw syntax covering 17 aspects: file naming, frontmatter design, templates, imports, security models, and execution patterns
-- [oh-my-opencode Comparison](./oh-my-code.md) - Deep research comparison of oh-my-opencode and gh-aw: architecture, use cases, tool ecosystems, security models, and implementation patterns
+- [oh-my-opencode Comparison](./oh-my-code.md) - Technical comparison of oh-my-opencode and gh-aw: architecture, use cases, tool ecosystems, security models, and implementation patterns
 - [Agent Sessions Terminology Migration](./agent-sessions.md) - Migration plan for renaming "agent task" to "agent session": schema updates, codemod in `fix_codemods.go`, Go/JavaScript code changes, documentation updates, and backward compatibility strategy
 - [Safe Output Handler Factory Pattern](./safe-output-handlers-refactoring.md) - Refactoring status for all 11 safe output handlers to the handler factory pattern (`main(config)` returns a message handler function): per-handler status, testing strategy, and handler manager compatibility
-- [Serena Tools Statistical Analysis](./serena-tools-analysis.md) - Deep statistical analysis of Serena MCP tool usage in workflow run 21560089409: tool adoption rates (26% of registered tools used), call distributions, and unused tool identification
+- [Serena Tools Statistical Analysis](./serena-tools-analysis.md) - Statistical analysis of Serena MCP tool usage in workflow run 21560089409: tool adoption rates (26% of registered tools used), call distributions, and unused tool identification
 - [GitHub API Rate Limit Observability](./github-rate-limit-observability.md) - JSONL artifact logging and OTLP span enrichment for GitHub API rate-limit visibility: `github_rate_limit_logger.cjs` helper, three usage patterns, artifact upload paths, and `jq` debugging commands
+- [WorkQueueOps Design Pattern](../docs/src/content/docs/patterns/workqueue-ops.md) - Four queue strategies (issue checklist, sub-issues, cache-memory, discussion-based) for incremental backlog processing: idempotency requirements, concurrency control, and retry budgets
+- [BatchOps Design Pattern](../docs/src/content/docs/patterns/batch-ops.md) - Four batch strategies (chunked, matrix fan-out, rate-limit-aware, result aggregation) for high-volume parallel processing: shard assignment, partial failure handling, and real-world label migration example
 
 ### External References
 
@@ -2747,6 +2977,48 @@ These files are loaded automatically by compatible AI tools (e.g., GitHub Copilo
 ---
 
 **Document History**:
+- v9.18 (2026-06-20): Maintenance tone scan — `scratchpad/` clean (0 tone issues across all 63 spec files; the strong-marketing scan and the subjective-intensifier scan — `leverage`/`comprehensive`/`robust`/`seamless`/`extensive`/`sophisticated`/`elegant`/`powerful`/etc. — returned no source-text matches, the only directory hits being `no magic` negations in `mdflow.md`/`mdflow-comparison.md` and this file's own Document History, which records prior fixes). Re-scanned the `specs/` directory and fixed 1 non-normative tone issue: `security-architecture-spec.md` (1 fix: example heading "#### Example 6: Comprehensive Sanitization"→"#### Example 6: Combined Threat Sanitization" line 1411 — the five sibling example headings (1–5) each name the specific single threat they demonstrate (`@Mention Neutralization`, `Bot Trigger Protection`, `XML/HTML Tag Conversion`, `URL Filtering and Validation`, `ANSI Escape Code Removal`); Example 6's distinguishing feature is that its input combines all of those threat types at once, so "Combined Threat" is both more specific than the subjective "Comprehensive" and consistent with the sibling naming pattern). Deliberately left untouched in `specs/` (unchanged from v9.16/v9.17): "Production-ready security" (`security-architecture-spec.md` line 144, `-summary.md` line 22) is a defined conformance-level name in the RFC-2119 taxonomy; and the two "comprehensive ... sanitization" occurrences in `security-architecture-spec-validation.md` — the IS-04..IS-09 normative MUST clause (line 84) and its paired ✅ VERIFIED status (line 149, which echoes the requirement's wording) — carry normative meaning and should be revised only by a spec owner. No new spec files since v9.17 (the only commit touching `scratchpad/`/`specs/` since then, `e1d2f30`, was an unrelated docs change). Coverage: 63 scratchpad spec files + 9 specs files = 72 files (the `specs/forecast-compliance-fixtures/README.md` fixture is excluded as non-spec content).
+- v9.17 (2026-06-13): Maintenance tone scan — `scratchpad/` clean (0 tone issues across all 63 spec files; the only marketing-term matches in the directory are inside this file's own Document History, which records prior fixes, and legitimate technical usage such as code identifiers, comments, and engine names like `id: "simple"`). Re-scanned the `specs/` directory and fixed 2 non-normative tone issues that the v9.16 specs pass missed: `security-architecture-spec.md` (1 fix: "Included comprehensive appendices with examples and best practices"→"Included appendices with examples and best practices" line 1909 — a revision-summary bullet, parallel to the v9.16 `security-architecture-spec-summary.md` "8 comprehensive appendices"→"8 appendices" fix); `security-architecture-spec-validation.md` (1 fix: "provides an accurate and comprehensive formalization ... that can be confidently used for"→"provides an accurate formalization ... that can be used for" line 539 — an editorial assessment conclusion; removed the subjective "comprehensive" and the hedge "confidently" while keeping the verifiable "accurate" claim, which the preceding "All major security claims are verifiable" list supports). Deliberately left untouched in `specs/` (unchanged from v9.16): "Production-ready security" (`security-architecture-spec.md` line 144, `-summary.md` line 22) is a defined conformance-level name in the RFC-2119 taxonomy; and "comprehensive input sanitization" inside the IS-04..IS-09 MUST requirements (`security-architecture-spec-validation.md` lines 84, 149) carries normative meaning and should be revised only by a spec owner. Cache-memory at `/tmp/gh-aw/cache-memory/` was not accessible from the analysis sandbox this run; historical context was reconstructed from this Document History instead. Coverage: 63 scratchpad spec files + 9 specs files = 72 files (the `specs/forecast-compliance-fixtures/README.md` fixture is excluded as non-spec content).
+- v9.16 (2026-06-06): Maintenance tone scan — `scratchpad/` clean (0 tone issues across all 64 files; the only marketing-term matches in the directory are inside this file's own Document History, which records prior fixes and is not itself a violation). Expanded the scan to the `specs/` directory (9 files) for the first time this cycle and fixed 2 non-normative tone issues: `aw-harness.md` (1 fix: "Leverages Node 24 features"→"Uses Node 24 features" line 198 — trailing descriptive note on a TypeScript→ES2024 MUST clause; matches the v9.14 "leverage"→"use" pattern); `security-architecture-spec-summary.md` (1 fix: "8 comprehensive appendices"→"8 appendices" line 61 — the count is the concrete metric, matching the v6.1 "Comprehensive"→removed pattern). Deliberately left untouched in `specs/`: "Production-ready security" (`security-architecture-spec.md` line 144, `-summary.md` line 22) is a defined conformance-level name in the spec's RFC-2119 taxonomy, not prose; and "comprehensive input sanitization" inside the IS-04..IS-09 MUST requirements (`security-architecture-spec-validation.md` lines 84, 149) carries normative meaning (it scopes the required coverage) and should be revised only by a spec owner. These are flagged for human review rather than auto-edited. Coverage: 64 scratchpad files + 9 specs files = 73 files.
+- v9.15 (2026-05-30): Maintenance tone scan — fixed 2 tone issues across 2 spec files: `token-budget-guidelines.md` (1 fix: "Scans all lock files comprehensively"→"Scans all lock files" line 242 — removed subjective adverb; the count of files scanned is what matters, matching the v6.1 "Comprehensive"→removed pattern); `engine-review-summary.md` (1 fix: "# Deep Review Summary: Agentic Engine Interface & Implementations"→"# Detailed Review Summary: ..." line 1 — the H1 still used "Deep" after v9.13 corrected "Completed deep review"→"Completed a detailed review" in the same file's body at line 5, matching the v3.8/v9.13 "Deep"→"Detailed" pattern; the dev.md Related Documentation link text already omits the adjective, so no link mismatch is introduced). Documented cross-repository handler consistency in the Safe Outputs System → Common Configuration Patterns section (from PRs #35901 and related: `target-repo` and `allowed-repos` are now honored by all safe-output handlers — including `add-labels`, `remove-labels`, and `assign-to-user` — and handler config is generated into a single `config.json` from the handler registry as the single source of truth, keeping cross-repo routing and auth, including `github-token`, consistent across handlers). Added `allowed-repos` to the Cross-Repository YAML example. Coverage: 64 spec files (no new files).
+- v9.14 (2026-05-22): Maintenance tone scan — fixed 10 "leverage" tone issues across 7 spec files. "Leverage" is corporate-speak that translates to concrete verbs like "use", "reuse", or "adopt" in context: `serena-tools-analysis.md` (2 fixes: heading "### 3. Leverage Unused Capabilities"→"### 3. Use Unused Capabilities" line 218; "doesn't fully leverage their language-aware capabilities"→"doesn't fully use their language-aware capabilities" line 368); `mods/jsonschema-go.md` (2 fixes: "leveraging Go 1.18+ generics for compile-time type safety"→"using Go 1.18+ generics for compile-time type safety" line 53; "3. **Leverage Schema Descriptions**"→"3. **Use Schema Descriptions**" line 147); `gastown.md` (1 fix: "Leverage GitHub as communication layer for gastown agents"→"Use GitHub as the communication layer for gastown agents" line 944); `actions.md` (3 fixes: "Leverages existing bundler infrastructure from workflow compilation"→"Reuses existing bundler infrastructure from workflow compilation" line 44; "**Decision**: Leverage existing `workflow.GetJavaScriptSources()` instead of creating separate bundling system."→"**Decision**: Reuse existing `workflow.GetJavaScriptSources()` instead of creating a separate bundling system." line 323; "**Reuse existing infrastructure**: Leverages the same script registry and bundler used for inline mode"→"**Reuse existing infrastructure**: Uses the same script registry and bundler as inline mode" line 915 — the bullet already led with "Reuse", so "Leverages" was redundant filler); `agents/hierarchical-agents.md` (1 fix: "**Leverage cross-campaign coordination:**"→"**Use cross-campaign coordination:**" line 246); `mdflow.md` (1 fix: "Leverage mdflow's simplicity in gh-aw context"→"Adopt mdflow's minimal-configuration approach in the gh-aw context" line 1355 — "simplicity" is subjective; replaced with the concrete property already used elsewhere in the file); `github-mcp-access-control-specification.md` (1 fix: "Both leverage MCP Gateway's extensible configuration format"→"Both use MCP Gateway's extensible configuration format" line 108). Coverage: 64 spec files (no new files).
+- v9.13 (2026-05-21): Maintenance tone scan — fixed 8 tone issues across 6 spec files: `serena-tools-analysis.md` (2 fixes: "# Serena Tools Usage - Deep Statistical Analysis"→"# Serena Tools Usage - Statistical Analysis" line 1 — "Deep" is redundant when "Statistical Analysis" follows, matches v9.7 "Complete deep dive"→"Complete statistical analysis" pattern; "rather than deep language service features"→"rather than language service features" line 181 — removed subjective intensifier, matches v9.7 "deep exploration"→"multi-step exploration" pattern); `mdflow.md` (2 fixes: "**Status**: Deep Technical Analysis"→"**Status**: Technical Analysis" line 5; "This document provides a deep technical analysis"→"This document provides a technical analysis" line 11 — "deep" is subjective, matches v5.7 "Deep Research Comparison"→"Technical Comparison" pattern); `engine-architecture-review.md` (1 fix: "**Scope**: Deep review of agentic engine interface and implementations"→"**Scope**: Detailed review of agentic engine interface and implementations" line 5 — matches v3.8 "Deep analysis"→"Detailed analysis" pattern); `engine-review-summary.md` (1 fix: "Completed deep review of the agentic engine architecture"→"Completed a detailed review of the agentic engine architecture" line 5 — same v3.8 pattern); `ubuntulatest.md` (1 fix: "due to the extensive software list"→"due to the size of the software list" line 350 — replaced subjective "extensive" with concrete "size", matches v9.10 "Due to the extensive nature of..."→"Given the number of..." pattern). Also updated dev.md Related Documentation description for `serena-tools-analysis.md`: "Deep statistical analysis of Serena MCP"→"Statistical analysis of Serena MCP" line 2962 (consistency with the title fix). Coverage: 64 spec files (no new files).
+- v9.12 (2026-05-20): Maintenance tone scan — fixed 7 tone issues across 4 spec files: `mods/jsonschema-go.md` (2 fixes: "**Enhanced Type Mapping:** Improved handling of pointer types for nullable fields"→"**Type Mapping:** Improved handling of pointer types for nullable fields" line 119 — "Enhanced" is redundant when the same bullet already says "Improved"; "Enhanced default value support"→"Expanded default value support" line 129 — "Enhanced" is comparative with no baseline, "Expanded" describes the concrete change); `oh-my-code.md` (1 fix: "Provide extensive agent capabilities"→"Provide a broad set of agent capabilities" line 23 — "extensive" is subjective; matches the v6.1 "Comprehensive"→removed pattern); `mcp_logs_guardrails.md` (1 fix: "Runs contain extensive tool usage data"→"Runs contain large volumes of tool usage data" line 9 — replaced subjective "extensive" with concrete "large volumes of"); `github-mcp-access-control-specification.md` (3 fixes: "Only read operations allowed (enhanced security)"→"Only read operations allowed (write operations rejected)" line 407 and "Only triggering repository accessible (enhanced security)"→"Only triggering repository accessible (cross-repo access rejected)" line 508 — "enhanced security" is vague; replaced with the specific behavioral guarantee; "fine-grained permissions, enhanced security posture"→"fine-grained permissions and short-lived tokens" line 2341 — replaced vague "enhanced security posture" with one of the specific properties already listed in the surrounding bullets). Coverage: 64 spec files (no new files).
+- v9.11 (2026-05-19): Maintenance tone scan — fixed 3 tone issues across 3 spec files: `labels.md` (1 fix: "Nice-to-have improvements"→"Lower-priority improvements" line 27; matches the v8.0 "nice to have"→"non-blocking" pattern applied to `agents/hierarchical-agents-quickstart.md`); `serena-tools-analysis.md` (1 fix: "## Serena Tool Usage Deep Dive"→"## Serena Tool Usage Analysis" line 47; matches the v3.8 "Deep analysis"→"Detailed analysis" pattern and v9.7 "deep dive"→"statistical analysis" replacement applied to `serena-tools-quick-reference.md`); `ubuntulatest.md` (1 fix: "cannot be perfectly replicated"→"cannot be fully replicated" line 656; removed redundant intensifier — "perfectly" adds no information when contrasting partial vs. complete replication). Coverage: 64 spec files (no new files).
+- v9.10 (2026-05-18): Maintenance tone scan — fixed 4 tone issues across 4 spec files: `testing.md` (1 fix: "extensive testing practices (699 test files, 1,061+ table-driven tests)"→"uses 699 test files and 1,061+ table-driven tests" line 7; "extensive" is subjective when the concrete count is already provided); `html-entity-mention-bypass-fix.md` (1 fix: "Extensive test suite validates all attack vectors"→"Test suite validates all attack vectors" line 137; matches the v6.1 "Comprehensive"→removed pattern); `safe-outputs-specification.md` (1 fix: "Due to the extensive nature of GitHub operations (20+ operation types)"→"Given the number of GitHub operations (20+ operation types)" line 810); `serena-tools-analysis.md` (1 fix: "Serena tools are highly **bandwidth-efficient**"→"Serena tools are **bandwidth-efficient**" line 170; redundant intensifier — preceding line already states "minimal bandwidth"). Coverage: 64 spec files (no new files).
+- v9.9 (2026-05-17): Maintenance tone scan — fixed 1 tone issue: `mcp_logs_guardrails.md` (1 fix: "Returns a simplified list of runs with just the essential fields."→"Returns a list of runs containing only the `database_id`, `workflow_name`, and `status` fields." line 125; removed subjective "essential fields" in favor of explicit field enumeration). Coverage: 63 spec files (no new files).
+- v9.8 (2026-05-16): Maintenance tone scan — fixed 5 tone issues across 2 spec files: `oh-my-code.md` (4 fixes: "**Magic Word Feature**: `ultrawork` or `ulw`"→"**Activation Keyword**: `ultrawork` or `ulw`" line 811, "| **Session persistence** | Instant | Local state, no cold start |"→"| **Session persistence** | Immediate (local file) | Local state, no cold start |" line 1047, "Leverage LSP for instant code intelligence"→"Use LSP for low-latency code lookups" line 1058, "#### 5. Magic Word / Auto-Configuration"→"#### 5. Keyword-Based Auto-Configuration" line 1221); `mdflow.md` (1 fix: "**Zero Config**: Works immediately with `mdflow task.claude.md`"→"**No required configuration**: Runs with `mdflow task.claude.md`" line 202). Coverage: 63 spec files (no new files).
+- v9.7 (2026-05-15): Maintenance tone scan — fixed 9 tone issues across 5 spec files: `oh-my-code.md` (5 fixes: "Deep integration with GitHub API, Issues, PRs, Discussions"→"Native integration with GitHub API, Issues, PRs, Discussions" line 95, "Deep code exploration"→"Code exploration" line 109, "deep exploration"→"multi-step exploration" line 813, "slower, smarter models"→"slower, higher-capability models" line 1056, "Lower barrier to entry, easier for beginners"→"Reduces required configuration; minimal setup for common workflows" line 1231); `mdflow-comparison.md` (1 fix: "Deep integration with Issues, PRs, Actions"→"Native integration with Issues, PRs, Actions" line 781); `adding-new-engines.md` (1 fix: "Full-Featured Engine (With MCP and richer capabilities)"→"Full-Featured Engine (With MCP and additional capabilities)" line 732); `mods/jsonschema-go.md` (1 fix: "for richer tool documentation"→"for more detailed tool documentation" line 148); `serena-tools-quick-reference.md` (1 fix: "Complete deep dive with all metrics"→"Complete statistical analysis with all metrics" line 116). Coverage: 63 spec files (no new files).
+- v9.6 (2026-05-13): Maintenance tone scan — fixed 2 tone issues across 2 spec files: `mdflow.md` (1 fix: "Enterprise-ready with compliance and audit trails."→"GitHub Actions integration provides audit trails, role-based access controls, and version-controlled execution history." — line 309); `oh-my-code.md` (1 fix: "Best tool for each job"→"Tool selection driven by use case rather than overlap" — line 1650). Updated Package Structure section to reflect `architecture.md` (moved `pkg/stats` to Core packages; added `pkg/jsonutil` to Utility packages). Coverage: 63 spec files (no new files).
+- v9.5 (2026-05-10): Maintenance tone scan — fixed 2 tone issues across 2 spec files: `actions.md` (1 fix: "Cannot easily share actions across repositories"→"No mechanism for sharing actions across repositories" — line 35); `gastown.md` (1 fix: "These enhancements would position gh-aw as a full-featured agentic workflow platform capable of both basic automation and complex multi-agent coordination, while maintaining its security-first approach and GitHub-native integration."→"These enhancements would extend gh-aw to support both basic automation and multi-agent coordination, while preserving its existing security model and GitHub-native integration." — line 958). Coverage: 63 spec files (no new files).
+- v9.4 (2026-05-09): Maintenance tone scan — fixed 2 tone issues in `mdflow.md`: "Context gathering is a first-class feature, not an afterthought."→"Context gathering is built into the core syntax through declarative `imports:` resolution." (line 263); "Workflows are first-class GitHub citizens, not external scripts."→"Workflows compile to native GitHub Actions YAML and run inside the GitHub Actions runtime, not as external scripts." (line 301). Coverage: 63 spec files (no new files).
+- v9.3 (2026-05-08): Maintenance tone scan — 0 tone issues found across all 63 spec files. Documented 1 new feature from PR #31007 in Workflow Patterns: `engine.mcp.tool-timeout` now parses Go duration strings and renders as numeric gateway `toolTimeout` seconds (contrasted with string `session-timeout` rendering). Coverage: 63 spec files (no new files).
+- v9.2 (2026-05-07): Maintenance tone scan — fixed 1 tone issue: `workflow-refactoring-patterns.md` (4 fixes: removed gamified "+X points" scoring from Benefits headings). Documented 3 new features from PR #30800: (1) `mcp-gateway.opentelemetry.headers` now accepts string-only format (migration from object format); (2) `aw_context` caller metadata propagation for compiled `workflow_dispatch` workflows (dispatch traceability via `aw_info.json`); (3) activation artifact now includes `aw_info.json` alongside `prompt.txt`. Coverage: 63 spec files (no new files).
+- v9.1 (2026-05-06): Maintenance tone scan — 0 tone issues found across all 63 spec files. No new spec files since v9.0. Coverage: 63 spec files (no new files).
+- v9.0 (2026-05-04): Maintenance tone scan — fixed 1 tone issue: `serena-tools-quick-reference.md` (1 fix: "12.32 KB (2.89% of all data) - highly efficient"→"12.32 KB (2.89% of all data)"). Documented PR #30072 engine domain registry pattern: updated Engine Interface Architecture section ("Adding a new engine" note about `engineDefaultDomains` map in `domains.go`), updated `adding-new-engines.md` with new "Firewall Domain Registration" pattern (Phase 1 checklist item + full code example for `engineDefaultDomains` map and model-specific domain functions). Coverage: 64 spec files (no new files).
+- v8.5 (2026-05-03): Maintenance tone scan — fixed 3 tone issues in `oh-my-code.md`: "Power User Paradise" heading→"Configuration and Usage", "Team Automation Made Safe" heading→"Configuration and Usage", "Relentless execution until completion"→"Continues execution until all tasks complete". Coverage: 64 spec files (no new files).
+- v8.4 (2026-05-02): Maintenance tone scan — fixed 6 tone issues across 3 spec files: `gastown.md` (1 fix: "mature, battle-tested architecture"→"mature architecture with established patterns"), `oh-my-code.md` (4 fixes: "Zero config: Works out of box with sensible defaults"→"Zero configuration: Works with sensible defaults", "Battery included: All tools, agents, hooks pre-configured"→"Pre-configured: All tools, agents, and hooks included", "Magic word: Just type `ultrawork` for full power"→"Simple invocation: Type `ultrawork` to run all agents", "zero learning"→"no configuration required"), `mdflow-comparison.md` (1 fix: "Batteries included - Built-in defaults"→"Pre-configured defaults - Built-in defaults"). Coverage: 64 spec files (no new files).
+- v8.3 (2026-05-01): Maintenance tone scan — fixed 3 tone issues across 2 spec files: `gastown.md` (1 fix: "Based on Gastown's proven patterns"→"Based on patterns from Gastown"), `mdflow.md` (2 fixes: "sensible defaults that work out-of-the-box"→"sensible defaults that require no additional configuration", "By adopting mdflow's proven patterns...we can combine their strengths"→"By adopting mdflow's established patterns...both approaches can address different use cases"). Coverage: 64 spec files (no new files).
+- v8.2 (2026-04-27): Maintenance tone scan — fixed 2 tone issues across 2 spec files: `validation-architecture.md` (1 fix: "Developer-friendly warnings"→"Non-critical diagnostic warnings"), `oh-my-code.md` (1 fix: "Developers who want \"coding on steroids\""→"Developers who want high-throughput automated code assistance"). Coverage: 64 spec files (no new files).
+- v8.1 (2026-04-26): Maintenance tone scan — fixed 4 tone issues across 2 spec files: `oh-my-code.md` (3 fixes: "Smart search with relevance ranking"→"Search with relevance ranking", "**Best of both**: Power of oh-my-opencode..."→"**Combined use**: oh-my-opencode for development, gh-aw for automated workflows", "Best of both worlds"→"Combines local development with automated workflows"), `engine-architecture-review.md` (1 fix: "**Significantly improved**"→"**Improved**"). Coverage: 64 spec files (no new files).
+- v8.0 (2026-04-25): Maintenance tone scan — fixed 4 tone issues across 4 spec files: `file-inlining.md` (1 fix: "Smart email address filtering"→"Email address detection"), `firewall-log-parsing.md` (1 fix: "**Smart caching:**"→"**Result caching:**"), `gastown.md` (1 fix: "**Best of Both Worlds**:"→"**Combining both systems**:"), `agents/hierarchical-agents-quickstart.md` (1 fix: "nice to have"→"non-blocking"). Coverage: 64 spec files (no new files).
+- v7.0 (2026-04-24): Maintenance tone scan — fixed 1 tone issue: `mcp_logs_guardrails.md` (1 fix: "Add more sophisticated query suggestions"→"Add context-aware query suggestions"). Coverage: 64 spec files (no new files).
+- v6.9 (2026-04-23): Maintenance tone scan — fixed 1 tone issue: `agents/hierarchical-agents-quickstart.md` (1 fix: "helps you quickly understand and use"→"explains...and their operational usage"). Coverage: 64 spec files (no new files).
+- v6.8 (2026-04-22): Maintenance tone scan — 0 tone issues found. Documented 4 new features from pending changesets: (1) `label_command` trigger with `status-comment: true` and `reaction: eyes` defaults; (2) GHE support via `configure_gh_for_ghe.sh`; (3) `gh aw audit diff` and `gh aw audit report` commands added to CLI quick reference and Command Categories; (4) container image pinning by digest (PR #27762: `ContainerPin` struct in `pkg/actionpins`, compiler resolves mutable tags to immutable SHA-256 digests). Coverage: 64 spec files (no new files).
+- v6.7 (2026-04-21): Maintenance tone scan — 0 tone issues found. Added Agent Output Metrics section documenting OTLP conclusion span attributes emitted from `agent_output.json` (PR #27495: metrics now emitted on all outcomes including failures and timeouts; new attributes: `gh-aw.error.count`, `gh-aw.error.messages`, `gh-aw.output.item_count`, `gh-aw.output.item_types`). Coverage: 64 spec files (no new files).
+- v6.6 (2026-04-20): Maintenance tone scan — 0 tone issues found across all scratchpad files. Added end-to-end feature testing description to Testing Guidelines section linking to `end-to-end-feature-testing.md`. Coverage: 64 spec files (no new files).
+- v6.5 (2026-04-19): Maintenance tone scan — 0 tone issues found. Documented 2 breaking changes from pending changesets: (1) `app:` → `github-app:` rename (breaking: workflows using `app:` fail validation; migrate with `gh aw fix`); (2) `safe-inputs` → `mcp-scripts` rename (feature flag `SafeInputsFeatureFlag` → `MCPScriptsFeatureFlag`; migrate with `gh aw fix`). Updated Go Type Patterns table: `SafeInputsFeatureFlag` → `MCPScriptsFeatureFlag`. Coverage: 64 spec files (no new files).
+- v6.4 (2026-04-18): Maintenance tone scan — fixed 4 tone issues across 4 spec files: `github-mcp-access-control-specification.md` (1 fix: "Flexible Pattern Matching"→"Wildcard Pattern Matching"), `serena-tools-analysis.md` (1 fix: "Fast, flexible, familiar"→"Fast; broad pattern support; familiar syntax"), `github-actions-security-best-practices.md` (1 fix: "more robust than `ls`"→"avoids word splitting and globbing issues that affect `ls`"), `mdflow.md` (1 fix: "Less flexible context gathering"→"More limited context gathering options"). Coverage: 64 spec files (no new files).
+- v6.3 (2026-04-17): Maintenance tone scan — fixed 3 tone issues across 2 spec files: `testing.md` (2 fixes: "maintains high quality standards"→removed, "provides a solid foundation...immediately useful"→"ensures...scale incrementally"), `guard-policies-specification.md` (1 fix: "provides a solid foundation for guard policies"→"covers guard policies"). Updated Package Structure: added `pkg/agentdrain` and `pkg/actionpins` as Core packages (source: `architecture.md` update 2026-04-17); updated Utility Packages to add `pkg/typeutil`, `pkg/semverutil`, `pkg/stats` and remove non-existent `pkg/mathutil`. Coverage: 64 spec files (no new files).
+- v6.2 (2026-04-16): Maintenance tone scan — fixed 7 tone issues across 7 spec files: `labels.md` (1 fix: "Perfect overlap"→"100% overlap"), `file-inlining.md` (1 fix: "flexible way to include"→"mechanism to include"), `changesets.md` (1 fix: "Flexible Releases"→"Optional Changeset Releases"), `go-type-patterns.md` (1 fix: "flexible configuration"→"configuration"), `github-rate-limit-observability.md` (1 fix: "comprehensive view"→"observe all rate limit categories"), `mdflow.md` (1 fix: "Flexible Context Inclusion"→"Context Inclusion"), `mdflow-comparison.md` (1 fix: "Flexible: Any CLI tool"→"Broad compatibility: Works with any CLI tool"). Coverage: 64 spec files newly scanned.
+- v6.1 (2026-04-15): Maintenance tone scan — fixed 22 tone issues across 16 spec files: `adding-new-engines.md` (1 fix: "comprehensive instructions"→"instructions"), `code-organization.md` (1 fix: "Comprehensive tests"→"Tests"), `mods/jsonschema-go.md` (3 fixes: "Comprehensive error reporting"→"Error reporting", "Comprehensive support for struct tags"→"Support for struct tags", "Comprehensive test coverage"→"Test coverage"), `template-syntax-sanitization.md` (1 fix: "Comprehensive tests in..."→"Tests in..."), `oh-my-code.md` (1 fix: "Comprehensive GitHub API access"→"GitHub API access"), `gastown.md` (1 fix: "Comprehensive trigger system"→"Trigger system"), `guard-policies-specification.md` (2 fixes: "Write Comprehensive Tests"→"Write Tests", "Comprehensive validation with clear error messages"→"Validation with clear error messages"), `artifact-naming-compatibility.md` (1 fix: "Comprehensive tests ensure"→"Tests ensure"), `engine-review-summary.md` (1 fix: "comprehensive test coverage"→"test coverage"), `github-mcp-access-control-specification.md` (1 fix: "Comprehensive compliance test suite"→"Compliance test suite"), `layout.md` (1 fix: "comprehensive reference"→"reference"), `html-entity-mention-bypass-fix.md` (2 fixes: "Comprehensive test suite"→"Test suite", "Comprehensive coverage"→"Coverage"), `firewall-log-parsing.md` (2 fixes: "Comprehensive package documentation"→"Package documentation" in lines 17 and 257), `serena-tools-analysis.md` (2 fixes: "comprehensive statistical analysis"→"statistical analysis", "Perfect Response Rate"→"100% Response Rate"), `gosec.md` (1 fix: "Comprehensive unit tests"→"Unit tests"), `serena-tools-quick-reference.md` (1 fix: "✓ Perfect"→"✓"). Also fixed `dev.md` agent instruction description: "Comprehensive developer guide"→"Developer guide". Coverage: 75 spec files (no new files).
+- v6.0 (2026-04-14): Fixed 12 tone issues across 2 spec files: `engine-architecture-review.md` (10 fixes: "comprehensive documentation have been added to further enhance extensibility"→"documentation have been added to extend the architecture", "Comprehensive MCP support"→"MCP support", "No comprehensive guide existed"→"No guide existed", "Created comprehensive `adding-new-engines.md`"→"Created `adding-new-engines.md`", "Assessment: ✅ **Comprehensive**"→"Assessment: ✅", "No comprehensive developer guide"→"No developer guide", "Developers have comprehensive guidance"→"Developers have implementation guidance", "Create comprehensive guide for adding new engines"→"Create guide for adding new engines", "Comprehensive Engine Implementation Guide"→"Engine Implementation Guide", "Comprehensive testing"→"Testing"), `file-inlining.md` (2 fixes: "Comprehensive testing with unit tests"→"Testing with unit tests", "Comprehensive documentation"→"Documentation"). Added integrity-reactions feature documentation to GitHub MCP Guard Policies section (from PR #26154: `features.integrity-reactions: true`, compiler auto-enables `cli-proxy`, default reaction config, v0.68.2+). Coverage: 75 spec files (no new files).
+- v5.9 (2026-04-13): Maintenance tone scan — fixed 10 tone issues across 2 spec files: `go-type-patterns.md` (1 fix: "Easy refactoring"→"Supports refactoring"), `engine-review-summary.md` (9 fixes: "Completed comprehensive deep review"→"Completed deep review", "No comprehensive guide"→"No guide", "Created comprehensive documentation"→"Created documentation", "Comprehensive Implementation Guide"→"Implementation Guide", "quick access to comprehensive engine documentation"→"quick access to engine documentation", "Create comprehensive guide"→"Create guide", "Comprehensive Testing"→"Testing", "The only gap was comprehensive documentation"→"The only gap was documentation", "The comprehensive guide provides everything needed"→"The guide provides the steps needed"). Coverage: 75 spec files (no new files).
+- v5.8 (2026-04-11): Maintenance tone scan — fixed 9 tone issues across 2 spec files: `engine-review-summary.md` (6 fixes: `### Strengths ⭐⭐⭐⭐⭐`→`### Strengths`, `### Interface Design: ⭐⭐⭐⭐⭐ (5/5)`→`### Interface Design`, removed Rating column from Implementation Quality table and replaced "Comprehensive single-file implementation" with "Single-file implementation", `### Security: ⭐⭐⭐⭐⭐ (5/5)`→`### Security`, `### Testing: ⭐⭐⭐⭐⭐ (5/5)`→`### Testing`, `### Documentation: ⭐⭐⭐⭐⭐ (5/5) - After Improvements`→`### Documentation - After Improvements`), `engine-architecture-review.md` (3 fixes: removed 3 `**Rating**: ⭐⭐⭐⭐⭐ (5/5)` lines from Copilot, Claude, Codex, and Custom engine sections). Coverage: 75 spec files (no new files).
+- v5.7 (2026-04-10): Maintenance tone scan — fixed 4 tone issues across 2 spec files: `oh-my-code.md` (3 fixes: "Deep Research Comparison"→"Technical Comparison", "Comprehensive Analysis"→"Analysis", "deep research comparison between"→"compares"), `mdflow-comparison.md` (1 fix: "detailed syntax comparison"→"syntax comparison"). Updated Related Documentation description for `oh-my-code.md`. Coverage: 75 spec files (no new files).
+- v5.6 (2026-04-09): Fixed 4 broken links in `scratchpad/README.md` (case-sensitive file name corrections: `MCP_LOGS_GUARDRAIL.md`→`mcp_logs_guardrails.md`, `SCHEMA_VALIDATION.md`→`schema-validation.md`, `SECURITY_REVIEW_TEMPLATE_INJECTION.md`→`security_review.md`; `campaigns-files.md` marked removed). Fixed 3 tone issues in `README.md` ("Detailed comparison"→"Comparison", "Detailed analysis"→"Analysis", "Complete deep-dive statistical analysis"→"Statistical analysis"). Updated `README.md` last-updated date. Added `README.md` to Related Documentation. Coverage: 75 spec files (no new files).
+- v5.5 (2026-04-08): Added WorkQueueOps and BatchOps design pattern subsections to Workflow Patterns (from PR #25178: four queue strategies — issue checklist, sub-issues, cache-memory, discussion-based; four batch strategies — chunked, matrix fan-out, rate-limit-aware, result aggregation). Added 2 new Related Documentation links for `docs/src/content/docs/patterns/workqueue-ops.md` and `batch-ops.md`. Coverage: 75 spec files (2 new pattern docs).
+- v5.4 (2026-04-07): Added `gh-aw.github.rate_limit.reset` OTLP span attribute to GitHub API Rate Limit Observability section (from PR #25061: ISO 8601 reset timestamp now included in conclusion spans). Coverage: 73 spec files (no new spec files).
 - v5.3 (2026-04-05): Added GitHub API Rate Limit Observability subsection to MCP Integration (from PR #24694: `github_rate_limit_logger.cjs`, `GithubRateLimitsFilename` constant, artifact upload paths, OTLP span enrichment). Created new spec file `scratchpad/github-rate-limit-observability.md`. Added 1 new Related Documentation link. Coverage: 73 spec files (1 new).
 - v5.2 (2026-04-04): Added Secrets in Custom Steps Validation subsection to Compiler Validation (from PR #24450: `pkg/workflow/strict_mode_steps_validation.go`). Documents `validateStepsSecrets()` behavior in strict vs. non-strict mode, `secrets.GITHUB_TOKEN` exemption, and migration guidance. Coverage: 72 spec files (no new spec files; new Go implementation only).
 - v5.1 (2026-04-03): Maintenance tone scan — 0 tone issues found across 3 previously uncovered spec files. Added 3 new Related Documentation links: `agent-sessions.md` (terminology migration plan), `safe-output-handlers-refactoring.md` (handler factory pattern status), `serena-tools-analysis.md` (Serena tool usage statistics). Coverage: 72 spec files (3 new).

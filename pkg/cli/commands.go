@@ -15,8 +15,8 @@ import (
 
 var commandsLog = logger.New("cli:commands")
 
-// NewWorkflow creates a new workflow markdown file with template content
-func NewWorkflow(workflowName string, verbose bool, force bool, engine string) error {
+// CreateWorkflowMarkdownFile creates a new workflow markdown file with template content
+func CreateWorkflowMarkdownFile(workflowName string, verbose bool, force bool, engine string) error {
 	commandsLog.Printf("Creating new workflow: name=%s, force=%v, engine=%s", workflowName, force, engine)
 
 	// Normalize the workflow name by removing .md extension if present
@@ -44,7 +44,7 @@ func NewWorkflow(workflowName string, verbose bool, force bool, engine string) e
 		return fmt.Errorf("invalid workflows directory path: %w", err)
 	}
 
-	if err := os.MkdirAll(githubWorkflowsDir, 0755); err != nil {
+	if err := os.MkdirAll(githubWorkflowsDir, constants.DirPermPublic); err != nil {
 		commandsLog.Printf("Failed to create workflows directory: %v", err)
 		return fmt.Errorf("failed to create .github/workflows directory: %w", err)
 	}
@@ -70,7 +70,7 @@ func NewWorkflow(workflowName string, verbose bool, force bool, engine string) e
 	template := createWorkflowTemplate(workflowName, engine)
 
 	// Write the template to file with restrictive permissions (owner-only)
-	if err := os.WriteFile(destFile, []byte(template), 0600); err != nil {
+	if err := os.WriteFile(destFile, []byte(template), constants.FilePermSensitive); err != nil {
 		return fmt.Errorf("failed to write workflow file '%s': %w", destFile, err)
 	}
 

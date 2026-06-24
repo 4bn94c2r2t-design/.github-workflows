@@ -11,6 +11,7 @@ import (
 	"github.com/github/gh-aw/pkg/constants"
 	"github.com/github/gh-aw/pkg/logger"
 	"github.com/github/gh-aw/pkg/parser"
+	"github.com/github/gh-aw/pkg/setutil"
 	"github.com/github/gh-aw/pkg/workflow"
 )
 
@@ -28,31 +29,6 @@ func buildWorkflowSpecRef(repoSlug, path, commitSHA, version string) string {
 		workflowSpec += "@" + version
 	}
 	return workflowSpec
-}
-
-// resolveImportPath resolves a relative import path to its full repository path
-// based on the workflow file's location
-func resolveImportPath(importPath string, workflowPath string) string {
-	// If the import path is already a workflowspec format (contains owner/repo), return as-is
-	if isWorkflowSpecFormat(importPath) {
-		return importPath
-	}
-
-	// If the import path is absolute (starts with /), use it as-is (relative to repo root)
-	if after, ok := strings.CutPrefix(importPath, "/"); ok {
-		return after
-	}
-
-	// Otherwise, resolve relative to the workflow file's directory
-	workflowDir := filepath.Dir(workflowPath)
-
-	// Clean the path to normalize it (removes .., ., etc.)
-	fullPath := filepath.Clean(filepath.Join(workflowDir, importPath))
-
-	// Convert back to forward slashes (filepath.Clean uses OS path separator)
-	fullPath = filepath.ToSlash(fullPath)
-
-	return fullPath
 }
 
 // processImportsWithWorkflowSpec processes imports field in frontmatter and replaces local file references
@@ -103,7 +79,7 @@ func processImportsWithWorkflowSpec(content string, workflow *WorkflowSpec, comm
 					continue
 				}
 			}
-			resolvedPath := resolveImportPath(importPath, workflow.WorkflowPath)
+			resolvedPath := resolveImportPath(importPath, filepath.Dir(workflow.WorkflowPath), importPathImportsOpts)
 			importsLog.Printf("Resolved import path: %s -> %s (workflow: %s)", importPath, resolvedPath, workflow.WorkflowPath)
 			workflowSpec := buildWorkflowSpecRef(workflow.RepoSlug, resolvedPath, commitSHA, workflow.Version)
 			importsLog.Printf("Converted import: %s -> %s", importPath, workflowSpec)
@@ -167,18 +143,7 @@ func reconstructWorkflowFileFromMap(frontmatter map[string]any, markdown string)
 	frontmatterStr := strings.TrimSuffix(string(updatedFrontmatter), "\n")
 	frontmatterStr = workflow.UnquoteYAMLKey(frontmatterStr, "on")
 
-	// Reconstruct the file
-	var lines []string
-	lines = append(lines, "---")
-	if frontmatterStr != "" {
-		lines = append(lines, strings.Split(frontmatterStr, "\n")...)
-	}
-	lines = append(lines, "---")
-	if markdown != "" {
-		lines = append(lines, markdown)
-	}
-
-	return strings.Join(lines, "\n"), nil
+	return parser.ReconstructWorkflowFile(frontmatterStr, markdown)
 }
 
 // processIncludesWithWorkflowSpec processes @include directives in content and replaces local file references
@@ -192,7 +157,8 @@ func processIncludesWithWorkflowSpec(content string, workflow *WorkflowSpec, com
 	}
 
 	// Track visited includes to prevent cycles
-	visited := make(map[string]bool)
+	visited := make(map[string]struct {
+	})
 
 	// Use a queue to process files iteratively instead of recursion
 	queue := []string{}
@@ -234,8 +200,9 @@ func processIncludesWithWorkflowSpec(content string, workflow *WorkflowSpec, com
 					importsLog.Printf("Include path exists locally, preserving: %s", filePath)
 					result.WriteString(line + "\n")
 					// Add file to queue for processing nested includes (first visit only)
-					if !visited[filePath] {
-						visited[filePath] = true
+					if !setutil.Contains(visited, filePath) {
+						visited[filePath] = struct {
+						}{}
 						queue = append(queue, filePath)
 					}
 					continue
@@ -243,7 +210,7 @@ func processIncludesWithWorkflowSpec(content string, workflow *WorkflowSpec, com
 			}
 
 			// Resolve the file path relative to the workflow file's directory
-			resolvedPath := resolveImportPath(filePath, workflow.WorkflowPath)
+			resolvedPath := resolveImportPath(filePath, filepath.Dir(workflow.WorkflowPath), importPathImportsOpts)
 
 			// Build workflowspec for this include
 			workflowSpec := buildWorkflowSpecRef(workflow.RepoSlug, resolvedPath, commitSHA, workflow.Version)
@@ -257,8 +224,9 @@ func processIncludesWithWorkflowSpec(content string, workflow *WorkflowSpec, com
 			writeImportDirective(&result, workflowSpec, isOptional)
 
 			// Only enqueue for nested-include processing on the first visit to prevent cycles
-			if !visited[filePath] {
-				visited[filePath] = true
+			if !setutil.Contains(visited, filePath) {
+				visited[filePath] = struct {
+				}{}
 				queue = append(queue, filePath)
 			}
 		} else {
@@ -312,7 +280,7 @@ func processIncludesWithWorkflowSpec(content string, workflow *WorkflowSpec, com
 				nestedFilePath, _ := splitImportPath(includePath)
 
 				// Check for cycle detection
-				if visited[nestedFilePath] {
+				if setutil.Contains(visited, nestedFilePath) {
 					if verbose {
 						fmt.Fprintln(os.Stderr, console.FormatWarningMessage(fmt.Sprintf("Cycle detected for include: %s, skipping", nestedFilePath)))
 					}
@@ -320,7 +288,8 @@ func processIncludesWithWorkflowSpec(content string, workflow *WorkflowSpec, com
 				}
 
 				// Mark as visited and add to queue
-				visited[nestedFilePath] = true
+				visited[nestedFilePath] = struct {
+				}{}
 				queue = append(queue, nestedFilePath)
 			}
 		}
@@ -385,7 +354,7 @@ func processIncludesInContent(content string, workflow *WorkflowSpec, commitSHA 
 			}
 
 			// Resolve the file path relative to the workflow file's directory
-			resolvedPath := resolveImportPath(filePath, workflow.WorkflowPath)
+			resolvedPath := resolveImportPath(filePath, filepath.Dir(workflow.WorkflowPath), importPathImportsOpts)
 
 			// Build workflowspec for this include
 			workflowSpec := buildWorkflowSpecRef(workflow.RepoSlug, resolvedPath, commitSHA, workflow.Version)
@@ -428,12 +397,10 @@ func isLocalFileForUpdate(localWorkflowDir, importPath string) bool {
 	return statErr == nil
 }
 
-// A workflowspec is identified by having an @ version indicator (e.g., owner/repo/path@sha)
-// Simple paths like "shared/mcp/file.md" are NOT workflowspecs and should be processed
+// isWorkflowSpecFormat reports whether path is a workflowspec-style reference.
+// It delegates to parser.IsWorkflowSpec to keep CLI and parser behavior consistent.
 func isWorkflowSpecFormat(path string) bool {
-	// The only reliable indicator of a workflowspec is the @ version separator
-	// Paths like "shared/mcp/arxiv.md" should be treated as local paths, not workflowspecs
-	return strings.Contains(path, "@")
+	return parser.IsWorkflowSpec(path)
 }
 
 // splitImportPath splits "file.md#Section" into ("file.md", "Section").

@@ -1,14 +1,19 @@
 ---
+private: true
+emoji: "🧪"
 description: Daily exploratory testing of audit, logs, and compile tools in gh-aw CLI
 on:
   schedule: daily
   workflow_dispatch:
+max-ai-credits: 1500
+max-daily-ai-credits: 10000
 permissions:
   contents: read
   issues: read
   pull-requests: read
   actions: read
 tools:
+  cli-proxy: true
   agentic-workflows:
   bash: ["*"]
   edit:
@@ -22,8 +27,14 @@ safe-outputs:
 timeout-minutes: 60
 strict: true
 imports:
-  - shared/reporting.md
-  - shared/observability-otlp.md
+  - uses: shared/daily-audit-base.md
+    with:
+      title-prefix: "[cli-tools-test] "
+      expires: 3d
+
+  - shared/otlp.md
+features:
+  gh-aw-detection: true
 ---
 
 # Daily CLI Tools Exploratory Tester
@@ -40,6 +51,22 @@ When problems are detected, create detailed GitHub issues with reproduction step
 **Run ID**: ${{ github.run_id }}
 **Timeout**: 60 minutes
 
+## Token Efficiency Rules
+
+**MANDATORY**: Follow these rules on every tool call to keep token consumption under control.
+
+- **`logs` calls**: Always pass `count: 3` and `max_tokens: 3000`. Never call `logs` without these limits.
+- **`audit` calls**: Prefer auditing 1–2 representative runs rather than every run found.
+- **`compile` calls**: Use targeted compilation of 3 representative workflows instead of bulk compilation when the goal is validation.
+- **Parallel batching**: Combine independent tool calls into a single turn whenever possible (e.g. run 2–3 targeted compiles in parallel rather than sequentially).
+- **Skip redundant variants**: If a test variant (e.g. a second date-range filter) would produce essentially the same signal as one already run, skip it and document the skip reason.
+
+## Command Guardrails (Required)
+
+- Do **NOT** repeatedly retry variations of the same blocked command.
+- If a command fails due to permission/policy, stop that approach immediately and use `report_incomplete` with the blocked command and error.
+- If you hit repeated permission-denied errors for the same action, short-circuit instead of continuing retries.
+
 ## Available Tools
 
 ### Agentic Workflows MCP Server
@@ -48,7 +75,6 @@ You have access to the `agentic-workflows` MCP tool which provides:
 - `audit` - Audit a workflow run and generate detailed report
 - `logs` - Download workflow logs with filtering and analysis
 - `compile` - Compile workflow markdown files to YAML
-- `list` - List all workflows in the repository
 - `status` - Get status and metadata for workflows
 
 **CRITICAL**: Use the MCP tool exclusively - do NOT try to run `gh aw` commands directly via bash as authentication is not configured for direct CLI usage.
@@ -72,7 +98,7 @@ Use the agentic-workflows MCP tool's "status" command to verify the server is op
 Get a comprehensive list of workflows to test:
 
 ```
-Use the agentic-workflows MCP tool's "list" command to enumerate all workflows in the repository.
+Use the agentic-workflows MCP tool's "status" command to enumerate all workflows in the repository.
 ```
 
 Expected output: List of workflow markdown files with metadata
@@ -100,7 +126,7 @@ Document your selections and rationale.
 Test downloading logs from the last 24 hours:
 
 ```
-Use the agentic-workflows "logs" tool to download logs from the last 24 hours (start-date: "-1d")
+Use the agentic-workflows "logs" tool to download logs from the last 24 hours (start-date: "-1d", count: 3, max_tokens: 3000)
 ```
 
 **Validation checks**:
@@ -320,16 +346,19 @@ Create a summary:
 
 ## Phase 4: Test `gh aw compile` Command
 
-### 4.1 Compile All Workflows
+### 4.1 Compile Sample Workflows
 
-Test bulk compilation:
+Test compilation with a targeted sample of representative workflows instead of bulk compiling all workflows. This keeps output tokens bounded.
 
 ```
-Use the agentic-workflows "compile" tool without specifying a workflow (compiles all)
+Select 3 representative workflows from Phase 1.2 (one simple, one complex, one with imports).
+Use the agentic-workflows "compile" tool for each individually.
+After the targeted tests, run one bulk compile (no workflow-name specified)
+to verify overall compilation health.
 ```
 
 **Validation checks**:
-- ✅ All workflows compile successfully
+- ✅ Representative workflows compile successfully
 - ✅ Lock files (.lock.yml) are generated
 - ✅ No compilation errors
 - ✅ Performance is reasonable (time taken)
@@ -410,14 +439,14 @@ Test whether compilation correctly detects changes:
 
 ```bash
 # Record current state
-ls -la .github/workflows/*.lock.yml > /tmp/before.txt
+ls -la .github/workflows/*.lock.yml > /tmp/gh-aw/agent/before.txt
 
 # Compile again without changes
 # Use the "compile" tool to recompile all workflows
 
 # Check if lock files changed
-ls -la .github/workflows/*.lock.yml > /tmp/after.txt
-diff /tmp/before.txt /tmp/after.txt
+ls -la .github/workflows/*.lock.yml > /tmp/gh-aw/agent/after.txt
+diff /tmp/gh-aw/agent/before.txt /tmp/gh-aw/agent/after.txt
 ```
 
 **Expected**: Lock files should not change if markdown source hasn't changed
@@ -520,7 +549,7 @@ Monitor resource consumption during testing:
 
 ```bash
 # Check disk usage
-df -h /tmp/gh-aw/
+df -h /tmp/gh-aw/agent/
 
 # Count log files downloaded
 find /tmp/gh-aw/aw-mcp/logs/ -type f | wc -l

@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+set +o histexpand
+
 # Start Safe Outputs MCP HTTP Server
 # This script starts the safe-outputs MCP server and waits for it to become ready
 
@@ -30,14 +32,20 @@ fi
 # These files are required by safe_outputs_mcp_server_http.cjs and its dependencies
 REQUIRED_DEPS=(
   "safe_outputs_mcp_server_http.cjs"
+  "safe_outputs_mcp_arguments.cjs"
   "mcp_http_transport.cjs"
   "mcp_logger.cjs"
   "safe_outputs_bootstrap.cjs"
   "error_helpers.cjs"
   "safe_outputs_append.cjs"
   "safe_outputs_handlers.cjs"
+  "intent_probe.cjs"
+  "sanitize_title.cjs"
+  "issue_title_dedup.cjs"
   "safe_outputs_tools_loader.cjs"
   "safe_outputs_config.cjs"
+  "safe_outputs_config_redact.cjs"
+  "checkout_manifest.cjs"
 )
 
 MISSING_FILES=()
@@ -103,7 +111,6 @@ for i in {1..60}; do
     echo "Safe Outputs MCP server is ready (attempt $i/60)"
     
     # Print the startup log for debugging
-    echo "::notice::Safe Outputs MCP Server Startup Log"
     echo "::group::Server Log Contents"
     cat /tmp/gh-aw/mcp-logs/safeoutputs/server.log
     echo "::endgroup::"

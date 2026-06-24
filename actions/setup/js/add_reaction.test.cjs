@@ -1,6 +1,6 @@
 // @ts-check
 import { describe, it, expect, beforeEach, vi } from "vitest";
-const { ERR_NOT_FOUND, ERR_VALIDATION } = require("./error_codes.cjs");
+const { ERR_NOT_FOUND, ERR_VALIDATION, ERR_API } = require("./error_codes.cjs");
 
 // Mock the global objects that GitHub Actions provides
 const mockCore = {
@@ -78,6 +78,11 @@ describe("add_reaction", () => {
     await main();
   }
 
+  // Helper to import module helpers directly
+  async function importHelpers() {
+    return import("./add_reaction.cjs?" + Date.now());
+  }
+
   describe("reaction validation", () => {
     it("should use 'eyes' as default reaction when GH_AW_REACTION is not set", async () => {
       await runScript();
@@ -117,6 +122,25 @@ describe("add_reaction", () => {
     });
   });
 
+  describe("REACTION_MAP", () => {
+    it("should export REACTION_MAP with all 8 reaction types", async () => {
+      const { REACTION_MAP } = await importHelpers();
+      expect(Object.keys(REACTION_MAP)).toHaveLength(8);
+    });
+
+    it("should map all reactions to correct GraphQL enum values", async () => {
+      const { REACTION_MAP } = await importHelpers();
+      expect(REACTION_MAP["+1"]).toBe("THUMBS_UP");
+      expect(REACTION_MAP["-1"]).toBe("THUMBS_DOWN");
+      expect(REACTION_MAP["laugh"]).toBe("LAUGH");
+      expect(REACTION_MAP["confused"]).toBe("CONFUSED");
+      expect(REACTION_MAP["heart"]).toBe("HEART");
+      expect(REACTION_MAP["hooray"]).toBe("HOORAY");
+      expect(REACTION_MAP["rocket"]).toBe("ROCKET");
+      expect(REACTION_MAP["eyes"]).toBe("EYES");
+    });
+  });
+
   describe("issue events", () => {
     it("should add reaction to an issue", async () => {
       global.context = {
@@ -141,6 +165,7 @@ describe("add_reaction", () => {
       await runScript();
 
       expect(mockCore.setFailed).toHaveBeenCalledWith(`${ERR_NOT_FOUND}: Issue number not found in event payload`);
+      expect(mockCore.setFailed).toHaveBeenCalledTimes(1);
       expect(mockGithub.request).not.toHaveBeenCalled();
     });
   });
@@ -220,6 +245,22 @@ describe("add_reaction", () => {
       await runScript();
 
       expect(mockCore.setFailed).toHaveBeenCalledWith(`${ERR_VALIDATION}: Review comment ID not found in event payload`);
+    });
+  });
+
+  describe("pull_request_review events", () => {
+    it("should silently skip pull_request_review events", async () => {
+      global.context = {
+        eventName: "pull_request_review",
+        repo: { owner: "testowner", repo: "testrepo" },
+        payload: { pull_request: { number: 999 }, review: { id: 321 } },
+      };
+
+      await runScript();
+
+      expect(mockGithub.request).not.toHaveBeenCalled();
+      expect(mockGithub.graphql).not.toHaveBeenCalled();
+      expect(mockCore.setFailed).not.toHaveBeenCalled();
     });
   });
 
@@ -404,6 +445,28 @@ describe("add_reaction", () => {
   });
 
   describe("unsupported events", () => {
+    it("supports workflow_dispatch with aw_context metadata", async () => {
+      global.context = {
+        eventName: "workflow_dispatch",
+        repo: { owner: "workflow-owner", repo: "workflow-repo" },
+        payload: {
+          inputs: {
+            aw_context: JSON.stringify({
+              event_type: "issue_comment",
+              item_type: "issue",
+              item_number: "123",
+              comment_id: "456",
+              repo: "target-owner/target-repo",
+            }),
+          },
+        },
+      };
+
+      await runScript();
+
+      expect(mockGithub.request).toHaveBeenCalledWith("POST /repos/target-owner/target-repo/issues/comments/456/reactions", expect.objectContaining({ content: "eyes" }));
+    });
+
     it("should fail for unsupported event types", async () => {
       global.context = {
         eventName: "push",
@@ -509,6 +572,243 @@ describe("add_reaction", () => {
       await runScript();
 
       expect(mockCore.setOutput).toHaveBeenCalledWith("reaction-id", "");
+    });
+
+    it("should stringify numeric reaction-id to string", async () => {
+      mockGithub.request.mockResolvedValueOnce({
+        data: { id: 42 },
+      });
+
+      await runScript();
+
+      expect(mockCore.setOutput).toHaveBeenCalledWith("reaction-id", "42");
+    });
+  });
+
+  describe("addReaction (direct)", () => {
+    it("should call github.request with correct endpoint and content", async () => {
+      const { addReaction } = await importHelpers();
+      mockGithub.request.mockResolvedValueOnce({ data: { id: 111 } });
+
+      await addReaction("/repos/owner/repo/issues/1/reactions", "+1");
+
+      expect(mockGithub.request).toHaveBeenCalledWith("POST /repos/owner/repo/issues/1/reactions", {
+        content: "+1",
+        headers: { Accept: "application/vnd.github+json" },
+      });
+      expect(mockCore.setOutput).toHaveBeenCalledWith("reaction-id", "111");
+    });
+
+    it("should set empty reaction-id when response has no id", async () => {
+      const { addReaction } = await importHelpers();
+      mockGithub.request.mockResolvedValueOnce({ data: {} });
+
+      await addReaction("/repos/owner/repo/issues/1/reactions", "eyes");
+
+      expect(mockCore.setOutput).toHaveBeenCalledWith("reaction-id", "");
+    });
+
+    it("should log success message with reaction id", async () => {
+      const { addReaction } = await importHelpers();
+      mockGithub.request.mockResolvedValueOnce({ data: { id: 777 } });
+
+      await addReaction("/repos/owner/repo/issues/1/reactions", "rocket");
+
+      expect(mockCore.info).toHaveBeenCalledWith(expect.stringContaining("rocket"));
+      expect(mockCore.info).toHaveBeenCalledWith(expect.stringContaining("777"));
+    });
+  });
+
+  describe("addDiscussionReaction (direct)", () => {
+    it("should call github.graphql with correct mutation and content", async () => {
+      const { addDiscussionReaction } = await importHelpers();
+      mockGithub.graphql.mockResolvedValueOnce({
+        addReaction: { reaction: { id: "R_abc123", content: "THUMBS_UP" } },
+      });
+
+      await addDiscussionReaction("D_nodeId", "+1");
+
+      expect(mockGithub.graphql).toHaveBeenCalledWith(expect.stringContaining("addReaction"), { subjectId: "D_nodeId", content: "THUMBS_UP" });
+      expect(mockCore.setOutput).toHaveBeenCalledWith("reaction-id", "R_abc123");
+    });
+
+    it("should throw for unknown reaction type", async () => {
+      const { addDiscussionReaction } = await importHelpers();
+
+      await expect(addDiscussionReaction("D_nodeId", "unknown_reaction")).rejects.toThrow("Invalid reaction type for GraphQL");
+    });
+  });
+
+  describe("getDiscussionNodeId (direct)", () => {
+    it("should return node ID for a valid discussion", async () => {
+      const { getDiscussionNodeId } = await importHelpers();
+      mockGithub.graphql.mockResolvedValueOnce({
+        repository: { discussion: { id: "D_node123" } },
+      });
+
+      const id = await getDiscussionNodeId("owner", "repo", 42);
+
+      expect(id).toBe("D_node123");
+      expect(mockGithub.graphql).toHaveBeenCalledWith(expect.stringContaining("discussion(number"), { owner: "owner", repo: "repo", num: 42 });
+    });
+
+    it("should throw ERR_NOT_FOUND when repository is null", async () => {
+      const { getDiscussionNodeId } = await importHelpers();
+      mockGithub.graphql.mockResolvedValueOnce({ repository: null });
+
+      await expect(getDiscussionNodeId("owner", "repo", 99)).rejects.toThrow(ERR_NOT_FOUND);
+    });
+
+    it("should throw ERR_NOT_FOUND when discussion is null", async () => {
+      const { getDiscussionNodeId } = await importHelpers();
+      mockGithub.graphql.mockResolvedValueOnce({ repository: { discussion: null } });
+
+      await expect(getDiscussionNodeId("owner", "repo", 99)).rejects.toThrow(ERR_NOT_FOUND);
+    });
+  });
+
+  describe("handleReactionError (direct)", () => {
+    it("should silently ignore locked errors (status 403 + locked message)", async () => {
+      const { handleReactionError } = await importHelpers();
+      const lockedError = new Error("Issue is locked");
+      lockedError.status = 403;
+
+      handleReactionError(lockedError);
+
+      expect(mockCore.info).toHaveBeenCalledWith(expect.stringContaining("resource is locked"));
+      expect(mockCore.error).not.toHaveBeenCalled();
+      expect(mockCore.setFailed).not.toHaveBeenCalled();
+    });
+
+    it("should call core.error and core.setFailed for non-locked errors", async () => {
+      const { handleReactionError } = await importHelpers();
+
+      handleReactionError(new Error("Some API error"));
+
+      expect(mockCore.error).toHaveBeenCalledWith(expect.stringContaining("Failed to add reaction: Some API error"));
+      expect(mockCore.setFailed).toHaveBeenCalledWith(expect.stringContaining(`${ERR_API}: Failed to add reaction`));
+    });
+  });
+
+  describe("resolveRestEndpoint (direct)", () => {
+    it("should return issues endpoint", async () => {
+      global.context = { eventName: "issues", repo: { owner: "o", repo: "r" }, payload: { issue: { number: 1 } } };
+      const { resolveRestEndpoint } = await importHelpers();
+      expect(resolveRestEndpoint("issues", "o", "r", global.context.payload)).toBe("/repos/o/r/issues/1/reactions");
+    });
+
+    it("should return null and setFailed when issue number is missing", async () => {
+      global.context = { eventName: "issues", repo: { owner: "o", repo: "r" }, payload: {} };
+      const { resolveRestEndpoint } = await importHelpers();
+      expect(resolveRestEndpoint("issues", "o", "r", global.context.payload)).toBeNull();
+      expect(mockCore.setFailed).toHaveBeenCalledWith(expect.stringContaining("Issue number not found"));
+    });
+
+    it("should return issue_comment endpoint", async () => {
+      global.context = { eventName: "issue_comment", repo: { owner: "o", repo: "r" }, payload: { comment: { id: 42 } } };
+      const { resolveRestEndpoint } = await importHelpers();
+      expect(resolveRestEndpoint("issue_comment", "o", "r", global.context.payload)).toBe("/repos/o/r/issues/comments/42/reactions");
+    });
+
+    it("should return null and setFailed when comment id is missing", async () => {
+      global.context = { eventName: "issue_comment", repo: { owner: "o", repo: "r" }, payload: {} };
+      const { resolveRestEndpoint } = await importHelpers();
+      expect(resolveRestEndpoint("issue_comment", "o", "r", global.context.payload)).toBeNull();
+      expect(mockCore.setFailed).toHaveBeenCalledWith(expect.stringContaining("Comment ID not found"));
+    });
+
+    it("should return pull_request endpoint using issues path", async () => {
+      global.context = { eventName: "pull_request", repo: { owner: "o", repo: "r" }, payload: { pull_request: { number: 7 } } };
+      const { resolveRestEndpoint } = await importHelpers();
+      expect(resolveRestEndpoint("pull_request", "o", "r", global.context.payload)).toBe("/repos/o/r/issues/7/reactions");
+    });
+
+    it("should return null and setFailed when PR number is missing", async () => {
+      global.context = { eventName: "pull_request", repo: { owner: "o", repo: "r" }, payload: {} };
+      const { resolveRestEndpoint } = await importHelpers();
+      expect(resolveRestEndpoint("pull_request", "o", "r", global.context.payload)).toBeNull();
+      expect(mockCore.setFailed).toHaveBeenCalledWith(expect.stringContaining("Pull request number not found"));
+    });
+
+    it("should return pull_request_review_comment endpoint", async () => {
+      global.context = { eventName: "pull_request_review_comment", repo: { owner: "o", repo: "r" }, payload: { comment: { id: 55 } } };
+      const { resolveRestEndpoint } = await importHelpers();
+      expect(resolveRestEndpoint("pull_request_review_comment", "o", "r", global.context.payload)).toBe("/repos/o/r/pulls/comments/55/reactions");
+    });
+
+    it("should return null without failure for pull_request_review events", async () => {
+      global.context = { eventName: "pull_request_review", repo: { owner: "o", repo: "r" }, payload: { pull_request: { number: 7 }, review: { id: 88 } } };
+      const { resolveRestEndpoint } = await importHelpers();
+      expect(resolveRestEndpoint("pull_request_review", "o", "r", global.context.payload)).toBeNull();
+      expect(mockCore.setFailed).not.toHaveBeenCalled();
+    });
+
+    it("should return null without failure for pull_request_review even with empty payload", async () => {
+      const { resolveRestEndpoint } = await importHelpers();
+      expect(resolveRestEndpoint("pull_request_review", "o", "r", {})).toBeNull();
+      expect(mockCore.setFailed).not.toHaveBeenCalled();
+      expect(mockCore.error).not.toHaveBeenCalled();
+    });
+
+    it("should return null for discussion events (handled via GraphQL)", async () => {
+      global.context = { eventName: "discussion", repo: { owner: "o", repo: "r" }, payload: { discussion: { number: 3 } } };
+      const { resolveRestEndpoint } = await importHelpers();
+      expect(resolveRestEndpoint("discussion", "o", "r", global.context.payload)).toBeNull();
+      expect(mockCore.setFailed).not.toHaveBeenCalled();
+    });
+
+    it("should return null for unknown events", async () => {
+      global.context = { eventName: "push", repo: { owner: "o", repo: "r" }, payload: {} };
+      const { resolveRestEndpoint } = await importHelpers();
+      expect(resolveRestEndpoint("push", "o", "r", global.context.payload)).toBeNull();
+      expect(mockCore.setFailed).not.toHaveBeenCalled();
+    });
+  });
+
+  describe("handleGraphQLOrUnknownEvent (direct)", () => {
+    beforeEach(() => {
+      mockGithub.graphql.mockImplementation(query => {
+        if (query.includes("query")) {
+          return Promise.resolve({ repository: { discussion: { id: "D_abc" } } });
+        }
+        return Promise.resolve({ addReaction: { reaction: { id: "R_xyz", content: "EYES" } } });
+      });
+    });
+
+    it("should handle discussion event with GraphQL", async () => {
+      global.context = { eventName: "discussion", repo: { owner: "o", repo: "r" }, payload: { discussion: { number: 5 } } };
+      const { handleGraphQLOrUnknownEvent } = await importHelpers();
+      await handleGraphQLOrUnknownEvent("discussion", "o", "r", global.context.payload, "eyes");
+      expect(mockGithub.graphql).toHaveBeenCalledTimes(2);
+      expect(mockCore.setOutput).toHaveBeenCalledWith("reaction-id", "R_xyz");
+    });
+
+    it("should setFailed when discussion number missing", async () => {
+      global.context = { eventName: "discussion", repo: { owner: "o", repo: "r" }, payload: {} };
+      const { handleGraphQLOrUnknownEvent } = await importHelpers();
+      await handleGraphQLOrUnknownEvent("discussion", "o", "r", global.context.payload, "eyes");
+      expect(mockCore.setFailed).toHaveBeenCalledWith(expect.stringContaining("Discussion number not found"));
+    });
+
+    it("should handle discussion_comment event with GraphQL", async () => {
+      global.context = { eventName: "discussion_comment", repo: { owner: "o", repo: "r" }, payload: { comment: { node_id: "DC_abc" } } };
+      const { handleGraphQLOrUnknownEvent } = await importHelpers();
+      await handleGraphQLOrUnknownEvent("discussion_comment", "o", "r", global.context.payload, "heart");
+      expect(mockGithub.graphql).toHaveBeenCalledWith(expect.stringContaining("mutation"), expect.objectContaining({ content: "HEART" }));
+    });
+
+    it("should setFailed when discussion_comment node_id missing", async () => {
+      global.context = { eventName: "discussion_comment", repo: { owner: "o", repo: "r" }, payload: {} };
+      const { handleGraphQLOrUnknownEvent } = await importHelpers();
+      await handleGraphQLOrUnknownEvent("discussion_comment", "o", "r", global.context.payload, "eyes");
+      expect(mockCore.setFailed).toHaveBeenCalledWith(expect.stringContaining("Discussion comment node ID not found"));
+    });
+
+    it("should setFailed for unknown event types", async () => {
+      global.context = { eventName: "push", repo: { owner: "o", repo: "r" }, payload: {} };
+      const { handleGraphQLOrUnknownEvent } = await importHelpers();
+      await handleGraphQLOrUnknownEvent("push", "o", "r", global.context.payload, "eyes");
+      expect(mockCore.setFailed).toHaveBeenCalledWith(expect.stringContaining("Unsupported event type: push"));
     });
   });
 });

@@ -22,6 +22,7 @@ func TestExtractEngineConfig_InlineDefinition(t *testing.T) {
 		expectedModel         string
 		expectedProviderID    string
 		expectedSecret        string
+		expectedPermission    string
 		expectInlineFlag      bool
 		expectedEngineSetting string
 	}{
@@ -51,6 +52,21 @@ func TestExtractEngineConfig_InlineDefinition(t *testing.T) {
 			expectedID:            "codex",
 			expectedVersion:       "0.105.0",
 			expectedEngineSetting: "codex",
+			expectInlineFlag:      true,
+		},
+		{
+			name: "runtime with permission mode",
+			frontmatter: map[string]any{
+				"engine": map[string]any{
+					"permission-mode": "plan",
+					"runtime": map[string]any{
+						"id": "claude",
+					},
+				},
+			},
+			expectedID:            "claude",
+			expectedPermission:    "plan",
+			expectedEngineSetting: "claude",
 			expectInlineFlag:      true,
 		},
 		{
@@ -108,6 +124,7 @@ func TestExtractEngineConfig_InlineDefinition(t *testing.T) {
 			assert.Equal(t, tt.expectedModel, config.Model, "Model should match provider.model")
 			assert.Equal(t, tt.expectedProviderID, config.InlineProviderID, "InlineProviderID should match provider.id")
 			assert.Equal(t, tt.expectedSecret, config.InlineProviderSecret, "InlineProviderSecret should match provider.auth.secret")
+			assert.Equal(t, tt.expectedPermission, config.PermissionMode, "PermissionMode should match engine.permission-mode")
 		})
 	}
 }
@@ -276,4 +293,57 @@ func TestInlineEngineDefinition_UnknownRuntimeID(t *testing.T) {
 		"error should mention the 'runtime.id' field")
 	assert.Contains(t, err.Error(), string(constants.DocsEnginesURL),
 		"error should include the docs URL")
+}
+
+// TestExtractEngineConfig_InlineDefinition_Bare verifies that engine.bare is
+// parsed correctly in the inline engine definition path.
+func TestExtractEngineConfig_InlineDefinition_Bare(t *testing.T) {
+	compiler := NewCompiler()
+
+	t.Run("bare true with inline definition", func(t *testing.T) {
+		frontmatter := map[string]any{
+			"engine": map[string]any{
+				"runtime": map[string]any{
+					"id": "claude",
+				},
+				"bare": true,
+			},
+		}
+
+		_, config := compiler.ExtractEngineConfig(frontmatter)
+		require.NotNil(t, config, "inline definition with bare:true should produce a config")
+		assert.True(t, config.IsInlineDefinition, "Expected inline definition")
+		assert.True(t, config.Bare, "Expected Bare=true for inline definition with bare:true")
+	})
+
+	t.Run("bare false with inline definition", func(t *testing.T) {
+		frontmatter := map[string]any{
+			"engine": map[string]any{
+				"runtime": map[string]any{
+					"id": "codex",
+				},
+				"bare": false,
+			},
+		}
+
+		_, config := compiler.ExtractEngineConfig(frontmatter)
+		require.NotNil(t, config, "inline definition with bare:false should produce a config")
+		assert.True(t, config.IsInlineDefinition, "Expected inline definition")
+		assert.False(t, config.Bare, "Expected Bare=false")
+	})
+
+	t.Run("bare not set defaults to false with inline definition", func(t *testing.T) {
+		frontmatter := map[string]any{
+			"engine": map[string]any{
+				"runtime": map[string]any{
+					"id": "claude",
+				},
+			},
+		}
+
+		_, config := compiler.ExtractEngineConfig(frontmatter)
+		require.NotNil(t, config, "inline definition without bare field should produce a config")
+		assert.True(t, config.IsInlineDefinition, "Expected inline definition")
+		assert.False(t, config.Bare, "Expected Bare=false by default for inline definition")
+	})
 }

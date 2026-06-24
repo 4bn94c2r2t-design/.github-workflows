@@ -1,4 +1,6 @@
 ---
+private: true
+emoji: "🔧"
 description: Scheduled workflow that recursively closes parent issues when all sub-issues are 100% complete
 name: Sub-Issue Closer
 on:
@@ -12,8 +14,12 @@ strict: true
 network:
   allowed:
     - defaults
+imports:
+  - shared/otlp.md
 tools:
+  cli-proxy: true
   github:
+    mode: gh-proxy
     toolsets:
       - issues
 safe-outputs:
@@ -25,6 +31,7 @@ safe-outputs:
     target: "*"
     max: 20
 timeout-minutes: 15
+
 ---
 
 # Sub-Issue Closer 🔒
@@ -39,12 +46,12 @@ Recursively process GitHub issues in repository **${{ github.repository }}** and
 
 ### Step 1: Find Open Parent Issues
 
-Use the GitHub MCP server to search for open issues that have sub-issues. Look for:
+Use `gh issue list` to search for open issues that have sub-issues. Look for:
 - Issues with state = "OPEN"
 - Issues that have tracked issues (sub-issues)
 - Issues that appear to be tracking/parent issues based on their structure
 
-You can use the `search_issues` tool to find issues with sub-issues, or use `list_issues` to get all open issues and filter those with sub-issues.
+Use `gh issue list --repo ${{ github.repository }} --state open --json number,title,body,trackedIssues` to get all open issues and filter those with sub-issues.
 
 ### Step 2: Check Sub-Issue Completion
 
@@ -81,6 +88,9 @@ For each parent issue that is 100% complete:
    ```json
    {"type": "add_comment", "issue_number": 123, "body": "🎉 **Automatically closed by Sub-Issue Closer**\n\nAll sub-issues have been completed. This parent issue is now closed automatically.\n\n**Sub-issues status:** X/X closed (100%)"}
    ```
+   - Every `add_comment` must include `issue_number` set to the parent issue's numeric `number`.
+   - Never emit `add_comment` without a numeric target field (`issue_number`/`item_number`/`pr_number`/`pull_request_number`) when `target: "*"` is configured.
+   - Copy the same parent issue number used in `update_issue` into the matching `add_comment`; do not omit it or rely on event context fallback.
 
 ### Step 5: Report Summary
 
@@ -138,13 +148,9 @@ During processing, maintain clear logging:
 - It complements the existing event-triggered auto-close-parent-issues.yml workflow
 - The event-triggered workflow runs when a sub-issue is closed
 - This scheduled workflow catches any issues that were missed or changed outside the normal flow
-- Use the GitHub MCP server tools to query issues and their relationships
+- Use `gh issue list` and `gh api` to query issues and their relationships
 - Be careful with recursive processing to avoid infinite loops
 - Always verify the completion status before closing an issue
 - Add clear, informative comments when closing issues for transparency
 
-**Important**: If no action is needed after completing your analysis, you **MUST** call the `noop` safe-output tool with a brief explanation. Failing to call any safe-output tool is the most common cause of safe-output workflow failures.
-
-```json
-{"noop": {"message": "No action needed: [brief explanation of what was analyzed and why]"}}
-```
+{{#runtime-import shared/noop-reminder.md}}

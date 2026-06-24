@@ -40,6 +40,7 @@
 package workflow
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -88,7 +89,7 @@ func (c *Compiler) validateExpressionSizes(yamlContent string) error {
 					lineNum+1, actualSize, maxSizeFormatted)
 			}
 
-			return fmt.Errorf("%s", errorMsg)
+			return errors.New(errorMsg)
 		}
 	}
 
@@ -134,7 +135,7 @@ func validateBlockScalarExpressionSizes(lines []string, maxSize int) error {
 
 		if inBlock {
 			// An empty line is part of the block (blank lines are allowed inside block scalars).
-			if len(strings.TrimSpace(line)) == 0 {
+			if strings.TrimSpace(line) == "" {
 				blockSize += len(line) + 1 // +1 for the newline
 				continue
 			}
@@ -185,6 +186,12 @@ func (c *Compiler) validateContainerImages(workflowData *WorkflowData) error {
 	}
 
 	runtimeValidationLog.Printf("Validating container images for %d tools", len(workflowData.Tools))
+
+	// Snapshot daemon availability before iterating so we can detect a
+	// mid-loop transition (available → unavailable) and emit exactly one
+	// warning for it, correctly counted in the compiler's warning total.
+	daemonWasAvailable := isDockerDaemonRunning()
+
 	var errors []string
 	for toolName, toolConfig := range workflowData.Tools {
 		if config, ok := toolConfig.(map[string]any); ok {
@@ -211,13 +218,21 @@ func (c *Compiler) validateContainerImages(workflowData *WorkflowData) error {
 				}
 
 				// Validate the container image exists using docker
-				if err := validateDockerImage(containerImage, c.verbose); err != nil {
+				if err := validateDockerImage(containerImage, c.verbose, c.requireDocker); err != nil {
 					errors = append(errors, fmt.Sprintf("tool '%s': %v", toolName, err))
-				} else if c.verbose {
-					fmt.Fprintln(os.Stderr, console.FormatInfoMessage("✓ Container image validated: "+containerImage))
 				}
 			}
 		}
+	}
+
+	// If the daemon appeared available at the start of the loop but became
+	// unreachable during a pull (requireDocker=false path only), emit a single
+	// visible warning here where we can also increment the warning count.
+	// For requireDocker=true, the per-image errors are already returned below
+	// and surfaced as a warning by the caller — no extra warning is needed.
+	if daemonWasAvailable && !isDockerDaemonRunning() && !c.requireDocker {
+		fmt.Fprintln(os.Stderr, console.FormatWarningMessage("Docker daemon is not running — skipping container image validation"))
+		c.IncrementWarningCount()
 	}
 
 	if len(errors) > 0 {
@@ -240,6 +255,10 @@ func (c *Compiler) validateRuntimePackages(workflowData *WorkflowData) error {
 	runtimeValidationLog.Printf("Validating runtime packages: found %d runtime requirements", len(requirements))
 
 	var errors []string
+	if err := c.validateMCPScriptDependencies(workflowData); err != nil {
+		errors = append(errors, err.Error())
+	}
+
 	for _, req := range requirements {
 		switch req.Runtime.ID {
 		case "node":

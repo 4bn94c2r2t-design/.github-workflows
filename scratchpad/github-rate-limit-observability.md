@@ -51,7 +51,7 @@ Reads `x-ratelimit-*` headers from the REST response. No additional API call. Sk
 await fetchAndLogRateLimit(github, "startup");
 ```
 
-Calls `github.rest.rateLimit.get()` and writes one entry per resource category (core, search, graphql, etc.). Use at job start/end for a comprehensive view.
+Calls `github.rest.rateLimit.get()` and writes one entry per resource category (core, search, graphql, etc.). Use at job start/end to observe all rate limit categories.
 
 ### 3. Automatic wrapping (zero call-site changes)
 
@@ -95,6 +95,7 @@ The artifact has a 1-day retention period.
 | `gh-aw.github.rate_limit.limit` | Total API call quota |
 | `gh-aw.github.rate_limit.used` | API calls consumed |
 | `gh-aw.github.rate_limit.resource` | Resource category (e.g. `core`) |
+| `gh-aw.github.rate_limit.reset` | ISO 8601 timestamp when the rate-limit window resets |
 
 This makes rate-limit headroom at job conclusion time visible in any connected OTLP collector
 or tracing UI without requiring artifact inspection.

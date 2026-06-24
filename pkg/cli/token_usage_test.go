@@ -3,8 +3,11 @@
 package cli
 
 import (
+	"encoding/json"
+	"math"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/github/gh-aw/pkg/testutil"
@@ -21,7 +24,7 @@ func TestParseTokenUsageFile(t *testing.T) {
 		content := `{"timestamp":"2026-04-01T17:56:38.042Z","request_id":"abc-123","provider":"anthropic","model":"claude-sonnet-4-6","path":"/v1/messages","status":200,"streaming":true,"input_tokens":100,"output_tokens":200,"cache_read_tokens":5000,"cache_write_tokens":3000,"duration_ms":2500,"response_bytes":1500}`
 		require.NoError(t, os.WriteFile(filePath, []byte(content+"\n"), 0o644), "should write test file")
 
-		summary, err := parseTokenUsageFile(filePath, nil)
+		summary, err := parseTokenUsageFile(filePath)
 		require.NoError(t, err, "should parse without error")
 		require.NotNil(t, summary, "should return non-nil summary")
 
@@ -50,7 +53,7 @@ func TestParseTokenUsageFile(t *testing.T) {
 {"timestamp":"2026-04-01T17:58:00.000Z","request_id":"3","provider":"anthropic","model":"claude-haiku-4-5","path":"/v1/messages","status":200,"streaming":false,"input_tokens":769,"output_tokens":86,"cache_read_tokens":0,"cache_write_tokens":0,"duration_ms":700,"response_bytes":500}`
 		require.NoError(t, os.WriteFile(filePath, []byte(content+"\n"), 0o644), "should write test file")
 
-		summary, err := parseTokenUsageFile(filePath, nil)
+		summary, err := parseTokenUsageFile(filePath)
 		require.NoError(t, err, "should parse without error")
 		require.NotNil(t, summary, "should return non-nil summary")
 
@@ -66,9 +69,40 @@ func TestParseTokenUsageFile(t *testing.T) {
 		assert.Equal(t, 2, summary.ByModel["claude-sonnet-4-6"].Requests, "sonnet requests")
 		assert.Equal(t, 1, summary.ByModel["claude-haiku-4-5"].Requests, "haiku requests")
 
-		// Check cache efficiency
-		expectedEfficiency := float64(55028) / float64(775+55028)
-		assert.InDelta(t, expectedEfficiency, summary.CacheEfficiency, 0.001, "cache efficiency")
+		assert.InDelta(t, 0.0, summary.CacheEfficiency, 0.001, "cache efficiency is not computed from raw token counts")
+	})
+
+	t.Run("extracts ambient context from first chronological invocation", func(t *testing.T) {
+		tmpDir := testutil.TempDir(t, "token-usage")
+		filePath := filepath.Join(tmpDir, "token-usage.jsonl")
+
+		content := `{"timestamp":"2026-04-01T17:58:00.000Z","request_id":"2","provider":"anthropic","model":"claude-sonnet-4-6","path":"/v1/messages","status":200,"streaming":true,"input_tokens":12,"output_tokens":10,"cache_read_tokens":99,"cache_write_tokens":0,"duration_ms":4000,"response_bytes":3000}
+{"timestamp":"2026-04-01T17:56:00.000Z","request_id":"1","provider":"anthropic","model":"claude-sonnet-4-6","path":"/v1/messages","status":200,"streaming":true,"input_tokens":7,"output_tokens":5,"cache_read_tokens":3,"cache_write_tokens":0,"duration_ms":1000,"response_bytes":500}`
+		require.NoError(t, os.WriteFile(filePath, []byte(content+"\n"), 0o644), "should write test file")
+
+		summary, err := parseTokenUsageFile(filePath)
+		require.NoError(t, err, "should parse without error")
+		require.NotNil(t, summary, "should return non-nil summary")
+		require.NotNil(t, summary.AmbientContext, "ambient context should be present")
+		assert.Equal(t, 7, summary.AmbientContext.InputTokens, "ambient input tokens should come from first invocation")
+		assert.Equal(t, 3, summary.AmbientContext.CachedTokens, "ambient cached tokens should come from first invocation")
+		assert.Equal(t, 0, summary.AmbientContext.EffectiveTokens, "ambient effective tokens are no longer computed")
+	})
+
+	t.Run("ambient context defaults cached tokens to zero when absent", func(t *testing.T) {
+		tmpDir := testutil.TempDir(t, "token-usage")
+		filePath := filepath.Join(tmpDir, "token-usage.jsonl")
+
+		content := `{"timestamp":"2026-04-01T17:56:00.000Z","request_id":"1","provider":"anthropic","model":"claude-sonnet-4-6","path":"/v1/messages","status":200,"streaming":true,"input_tokens":11,"output_tokens":5,"duration_ms":1000,"response_bytes":500}`
+		require.NoError(t, os.WriteFile(filePath, []byte(content+"\n"), 0o644), "should write test file")
+
+		summary, err := parseTokenUsageFile(filePath)
+		require.NoError(t, err, "should parse without error")
+		require.NotNil(t, summary, "should return non-nil summary")
+		require.NotNil(t, summary.AmbientContext, "ambient context should be present")
+		assert.Equal(t, 11, summary.AmbientContext.InputTokens, "ambient input tokens should match")
+		assert.Equal(t, 0, summary.AmbientContext.CachedTokens, "missing cached tokens should default to zero")
+		assert.Equal(t, 0, summary.AmbientContext.EffectiveTokens, "ambient effective tokens are no longer computed")
 	})
 
 	t.Run("empty file returns nil", func(t *testing.T) {
@@ -76,7 +110,7 @@ func TestParseTokenUsageFile(t *testing.T) {
 		filePath := filepath.Join(tmpDir, "token-usage.jsonl")
 		require.NoError(t, os.WriteFile(filePath, []byte(""), 0o644))
 
-		summary, err := parseTokenUsageFile(filePath, nil)
+		summary, err := parseTokenUsageFile(filePath)
 		require.NoError(t, err, "should not error on empty file")
 		assert.Nil(t, summary, "should return nil for empty file")
 	})
@@ -86,7 +120,7 @@ func TestParseTokenUsageFile(t *testing.T) {
 		filePath := filepath.Join(tmpDir, "token-usage.jsonl")
 		require.NoError(t, os.WriteFile(filePath, []byte("\n\n\n"), 0o644))
 
-		summary, err := parseTokenUsageFile(filePath, nil)
+		summary, err := parseTokenUsageFile(filePath)
 		require.NoError(t, err, "should not error on blank-only file")
 		assert.Nil(t, summary, "should return nil for blank-only file")
 	})
@@ -100,7 +134,7 @@ func TestParseTokenUsageFile(t *testing.T) {
 also not json`
 		require.NoError(t, os.WriteFile(filePath, []byte(content+"\n"), 0o644))
 
-		summary, err := parseTokenUsageFile(filePath, nil)
+		summary, err := parseTokenUsageFile(filePath)
 		require.NoError(t, err, "should not error on mixed content")
 		require.NotNil(t, summary, "should return summary from valid lines")
 		assert.Equal(t, 1, summary.TotalRequests, "should count only valid entries")
@@ -108,7 +142,7 @@ also not json`
 	})
 
 	t.Run("file not found returns error", func(t *testing.T) {
-		_, err := parseTokenUsageFile("/nonexistent/path/token-usage.jsonl", nil)
+		_, err := parseTokenUsageFile("/nonexistent/path/token-usage.jsonl")
 		assert.Error(t, err, "should error on missing file")
 	})
 
@@ -119,7 +153,7 @@ also not json`
 		content := `{"timestamp":"2026-04-01T17:56:38.042Z","request_id":"1","provider":"anthropic","model":"","path":"/v1/messages","status":200,"streaming":true,"input_tokens":50,"output_tokens":25,"cache_read_tokens":0,"cache_write_tokens":0,"duration_ms":500,"response_bytes":200}`
 		require.NoError(t, os.WriteFile(filePath, []byte(content+"\n"), 0o644))
 
-		summary, err := parseTokenUsageFile(filePath, nil)
+		summary, err := parseTokenUsageFile(filePath)
 		require.NoError(t, err, "should parse without error")
 		require.NotNil(t, summary, "should return non-nil summary")
 		require.Contains(t, summary.ByModel, "unknown", "should use 'unknown' for empty model")
@@ -149,10 +183,121 @@ func TestFindTokenUsageFile(t *testing.T) {
 		assert.Equal(t, tokenFile, result, "should find file in firewall-audit-logs")
 	})
 
+	t.Run("finds usage artifact token_usage.jsonl", func(t *testing.T) {
+		tmpDir := testutil.TempDir(t, "find-token-usage")
+		usageDir := filepath.Join(tmpDir, "usage", "agent")
+		require.NoError(t, os.MkdirAll(usageDir, 0o755))
+		tokenFile := filepath.Join(usageDir, "token_usage.jsonl")
+		require.NoError(t, os.WriteFile(tokenFile, []byte(`{"input_tokens":1}`+"\n"), 0o644))
+
+		result := findTokenUsageFile(tmpDir)
+		assert.Equal(t, tokenFile, result, "should prefer usage artifact token usage file")
+	})
+
 	t.Run("returns empty string when not found", func(t *testing.T) {
 		tmpDir := testutil.TempDir(t, "find-token-usage")
 		result := findTokenUsageFile(tmpDir)
 		assert.Empty(t, result, "should return empty string when file not found")
+	})
+}
+
+func TestAnalyzeTokenUsageAICOnly(t *testing.T) {
+	t.Run("sums agent and detection usage artifact jsonl files", func(t *testing.T) {
+		tmpDir := testutil.TempDir(t, "analyze-token-usage-aic-only")
+		usageDir := filepath.Join(tmpDir, "usage")
+		require.NoError(t, os.MkdirAll(filepath.Join(usageDir, "agent"), 0o755))
+		require.NoError(t, os.MkdirAll(filepath.Join(usageDir, "detection"), 0o755))
+
+		require.NoError(t, os.WriteFile(
+			filepath.Join(usageDir, "agent_usage.jsonl"),
+			[]byte(`{"ai_credits":1.25}`+"\n"),
+			0o644,
+		))
+		require.NoError(t, os.WriteFile(
+			filepath.Join(usageDir, "detection_usage.jsonl"),
+			[]byte(`{"usage":{"ai_credits":2.5}}`+"\n"),
+			0o644,
+		))
+		require.NoError(t, os.WriteFile(
+			filepath.Join(usageDir, "aw-info.jsonl"),
+			[]byte(`{"note":"ignored"}`+"\n"),
+			0o644,
+		))
+
+		summary, err := analyzeTokenUsageAICOnly(tmpDir, false)
+		require.NoError(t, err)
+		require.NotNil(t, summary)
+		assert.InDelta(t, 3.75, summary.TotalAIC, 1e-9)
+	})
+
+	t.Run("falls back to agent_usage.json when token_usage.jsonl is empty", func(t *testing.T) {
+		tmpDir := testutil.TempDir(t, "analyze-token-usage-aic-only-agent-usage")
+		usageDir := filepath.Join(tmpDir, "usage")
+		agentSubDir := filepath.Join(usageDir, "agent")
+		require.NoError(t, os.MkdirAll(agentSubDir, 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(agentSubDir, "token_usage.jsonl"), []byte(""), 0o644))
+		require.NoError(t, os.WriteFile(
+			filepath.Join(usageDir, "agent_usage.json"),
+			[]byte(`{"input_tokens":5463,"output_tokens":17080,"cache_read_tokens":1440173,"cache_write_tokens":64504,"ambient_context":8424,"ai_credits":94.653,"primary_model":"claude-sonnet-4.6"}`),
+			0o644,
+		))
+
+		summary, err := analyzeTokenUsageAICOnly(tmpDir, false)
+		require.NoError(t, err)
+		require.NotNil(t, summary)
+		assert.InDelta(t, 94.653, summary.TotalAIC, 1e-6)
+	})
+}
+
+func TestExtractUsageRecord(t *testing.T) {
+	t.Run("returns nested usage record", func(t *testing.T) {
+		record := extractUsageRecord(map[string]any{"ai_credits": 1.5})
+		require.NotNil(t, record)
+		assert.InDelta(t, 1.5, record["ai_credits"].(float64), 1e-9)
+	})
+
+	t.Run("returns nil for non-map input", func(t *testing.T) {
+		assert.Nil(t, extractUsageRecord("not-a-map"))
+		assert.Nil(t, extractUsageRecord(nil))
+	})
+}
+
+func TestIsFinite(t *testing.T) {
+	assert.True(t, isFinite(1.25))
+	assert.True(t, isFinite(0))
+	assert.False(t, isFinite(math.NaN()))
+	assert.False(t, isFinite(math.Inf(1)))
+	assert.False(t, isFinite(math.Inf(-1)))
+}
+
+func TestSumAICFromUsageJSONLFiles(t *testing.T) {
+	t.Run("returns error for missing file", func(t *testing.T) {
+		_, _, err := sumAICFromUsageJSONLFiles([]string{filepath.Join(t.TempDir(), "missing.jsonl")})
+		require.Error(t, err)
+	})
+
+	t.Run("ignores malformed and non-aic records", func(t *testing.T) {
+		tmpDir := testutil.TempDir(t, "sum-usage-jsonl-empty")
+		filePath := filepath.Join(tmpDir, "usage.jsonl")
+		require.NoError(t, os.WriteFile(filePath, []byte("not-json\n{}\n"), 0o644))
+
+		total, found, err := sumAICFromUsageJSONLFiles([]string{filePath})
+		require.NoError(t, err)
+		assert.False(t, found)
+		assert.Zero(t, total)
+	})
+
+	t.Run("sums explicit and computed aic across multiple files", func(t *testing.T) {
+		tmpDir := testutil.TempDir(t, "sum-usage-jsonl-mixed")
+		fileOne := filepath.Join(tmpDir, "agent_usage.jsonl")
+		fileTwo := filepath.Join(tmpDir, "detection_usage.jsonl")
+		require.NoError(t, os.WriteFile(fileOne, []byte(`{"ai_credits":1.25}`+"\n"), 0o644))
+		require.NoError(t, os.WriteFile(fileTwo, []byte(`{"provider":"anthropic","model":"claude-sonnet-4-6","input_tokens":1000,"output_tokens":0,"cache_read_tokens":0,"cache_write_tokens":0,"reasoning_tokens":0}`+"\n"), 0o644))
+
+		total, found, err := sumAICFromUsageJSONLFiles([]string{fileOne, fileTwo})
+		require.NoError(t, err)
+		assert.True(t, found)
+		assert.Greater(t, total, 1.25)
 	})
 }
 
@@ -257,31 +402,333 @@ func TestAnalyzeTokenUsage(t *testing.T) {
 		require.NotNil(t, summary, "should return summary")
 		assert.Equal(t, 1, summary.TotalRequests, "should have 1 request")
 		assert.Equal(t, 100, summary.TotalInputTokens, "should have correct input tokens")
+		assert.InDelta(t, 1.575, summary.TotalAIC, 1e-9, "should compute AI Credits from model pricing")
+	})
+
+	t.Run("counts steering events from api-proxy events log", func(t *testing.T) {
+		tmpDir := testutil.TempDir(t, "analyze-token-steering-events")
+		logsDir := filepath.Join(tmpDir, "sandbox", "firewall", "logs", "api-proxy-logs")
+		require.NoError(t, os.MkdirAll(logsDir, 0o755))
+		tokenFile := filepath.Join(logsDir, "token-usage.jsonl")
+		tokenContent := `{"timestamp":"2026-04-01T17:56:38.042Z","request_id":"1","provider":"anthropic","model":"claude-sonnet-4-6","path":"/v1/messages","status":200,"streaming":true,"input_tokens":100,"output_tokens":200,"cache_read_tokens":5000,"cache_write_tokens":3000,"duration_ms":2500,"response_bytes":1500}`
+		require.NoError(t, os.WriteFile(tokenFile, []byte(tokenContent+"\n"), 0o644))
+
+		eventsFile := filepath.Join(logsDir, "events.jsonl")
+		eventsContent := strings.Join([]string{
+			`{"event":"token_steering","message":"[AWF TOKEN WARNING] You have used 80% of your effective token budget. Begin planning to wrap up your current work."}`,
+			`{"type":"token_steering","message":"[AWF TOKEN WARNING] You have used 90% of your effective token budget. Complete your current task and prepare final output."}`,
+			`{"event_name":"timeout_steering","message":"[AWF TIME WARNING] You have used 80% of your allotted run time. Begin planning to wrap up your current work."}`,
+			`{"eventName":"timeout_steering","message":"[AWF TIME WARNING] You have used 90% of your allotted run time. Complete your current task and prepare final output."}`,
+			`{"event":"request.forwarded"}`,
+			`{"event":"token_steering","message":"warn 95%"}`,
+			`{"event":"budget_steering","message":"[AWF TOKEN WARNING] non-spec event name"}`,
+		}, "\n")
+		require.NoError(t, os.WriteFile(eventsFile, []byte(eventsContent+"\n"), 0o644))
+
+		summary, err := analyzeTokenUsage(tmpDir, false)
+		require.NoError(t, err)
+		require.NotNil(t, summary)
+		assert.Equal(t, 4, summary.TotalSteeringEvents, "should count spec-compliant steering events from api-proxy events.jsonl")
+	})
+
+	t.Run("counts steering events from legacy firewall-audit-logs events file", func(t *testing.T) {
+		tmpDir := testutil.TempDir(t, "analyze-token-steering-events-legacy")
+		logsDir := filepath.Join(tmpDir, "firewall-audit-logs", "api-proxy-logs")
+		require.NoError(t, os.MkdirAll(logsDir, 0o755))
+		tokenFile := filepath.Join(logsDir, "token-usage.jsonl")
+		tokenContent := `{"timestamp":"2026-04-01T17:56:38.042Z","request_id":"1","provider":"anthropic","model":"claude-sonnet-4-6","path":"/v1/messages","status":200,"streaming":true,"input_tokens":100,"output_tokens":200,"cache_read_tokens":5000,"cache_write_tokens":3000,"duration_ms":2500,"response_bytes":1500}`
+		require.NoError(t, os.WriteFile(tokenFile, []byte(tokenContent+"\n"), 0o644))
+
+		eventsFile := filepath.Join(logsDir, "events.jsonl")
+		require.NoError(t, os.WriteFile(eventsFile, []byte(`{"event":"token_steering","message":"[AWF TOKEN WARNING] You have used 95% of your effective token budget. Finalize and submit your work now."}`+"\n"), 0o644))
+
+		summary, err := analyzeTokenUsage(tmpDir, false)
+		require.NoError(t, err)
+		require.NotNil(t, summary)
+		assert.Equal(t, 1, summary.TotalSteeringEvents, "should count steering events from legacy events.jsonl")
+	})
+
+	t.Run("falls back to agent_usage.json when token-usage.jsonl is missing", func(t *testing.T) {
+		tmpDir := testutil.TempDir(t, "analyze-agent-usage")
+		agentUsageFile := filepath.Join(tmpDir, "agent_usage.json")
+		content := `{"provider":"anthropic","model":"claude-sonnet-4-6","input_tokens":5944,"output_tokens":8698,"cache_read_tokens":1170605,"cache_write_tokens":86049,"effective_tokens":243846}`
+		require.NoError(t, os.WriteFile(agentUsageFile, []byte(content), 0o644))
+
+		summary, err := analyzeTokenUsage(tmpDir, false)
+		require.NoError(t, err, "should parse agent_usage.json without error")
+		require.NotNil(t, summary, "should return summary from agent_usage.json")
+		assert.Equal(t, 5944, summary.TotalInputTokens, "input tokens should match agent usage")
+		assert.Equal(t, 8698, summary.TotalOutputTokens, "output tokens should match agent usage")
+		assert.Equal(t, 0, summary.TotalEffectiveTokens, "effective tokens are no longer computed")
+		assert.Greater(t, summary.TotalAIC, 0.0, "AI Credits should be recomputed from raw usage")
+		assert.Equal(t, 1, summary.TotalRequests, "agent usage fallback should synthesize one request")
+	})
+
+	t.Run("does not recompute ET from raw usage", func(t *testing.T) {
+		tmpDir := testutil.TempDir(t, "analyze-agent-usage-recompute")
+		agentUsageFile := filepath.Join(tmpDir, "agent_usage.json")
+		content := `{"model":"unknown","input_tokens":10,"output_tokens":5,"cache_read_tokens":0,"cache_write_tokens":0,"effective_tokens":9999}`
+		require.NoError(t, os.WriteFile(agentUsageFile, []byte(content), 0o644))
+
+		summary, err := analyzeTokenUsage(tmpDir, false)
+		require.NoError(t, err, "should parse agent_usage.json without error")
+		require.NotNil(t, summary, "should return summary from agent_usage.json")
+		assert.Equal(t, 0, summary.TotalEffectiveTokens, "ET should not be recomputed")
+		require.Contains(t, summary.ByModel, "unknown")
+		assert.Equal(t, 0, summary.ByModel["unknown"].EffectiveTokens, "per-model ET should remain unset")
+	})
+
+	t.Run("unknown model keeps ET unset", func(t *testing.T) {
+		tmpDir := testutil.TempDir(t, "analyze-agent-usage-unknown-model")
+		awInfoFile := filepath.Join(tmpDir, "aw_info.json")
+		awInfoContent := `{"token_weights":{"multipliers":{"known-model":5}}}`
+		require.NoError(t, os.WriteFile(awInfoFile, []byte(awInfoContent), 0o644))
+
+		agentUsageFile := filepath.Join(tmpDir, "agent_usage.json")
+		agentUsageContent := `{"model":"mystery-model","input_tokens":10,"output_tokens":5,"cache_read_tokens":0,"cache_write_tokens":0}`
+		require.NoError(t, os.WriteFile(agentUsageFile, []byte(agentUsageContent), 0o644))
+
+		summary, err := analyzeTokenUsage(tmpDir, false)
+		require.NoError(t, err, "should parse agent_usage.json with unknown model")
+		require.NotNil(t, summary, "should return summary from agent_usage.json")
+		assert.Equal(t, 0, summary.TotalEffectiveTokens, "effective tokens should remain unset")
+		require.Contains(t, summary.ByModel, "mystery-model")
+		assert.Equal(t, 0, summary.ByModel["mystery-model"].EffectiveTokens, "per-model ET should remain unset")
+	})
+
+	t.Run("custom weights do not affect ET because ET is disabled", func(t *testing.T) {
+		tmpDir := testutil.TempDir(t, "analyze-agent-usage-custom-weights")
+		awInfoFile := filepath.Join(tmpDir, "aw_info.json")
+		awInfoContent := `{"token_weights":{"multipliers":{"unknown":2}}}`
+		require.NoError(t, os.WriteFile(awInfoFile, []byte(awInfoContent), 0o644))
+
+		agentUsageFile := filepath.Join(tmpDir, "agent_usage.json")
+		agentUsageContent := `{"input_tokens":10,"output_tokens":5,"cache_read_tokens":0,"cache_write_tokens":0}`
+		require.NoError(t, os.WriteFile(agentUsageFile, []byte(agentUsageContent), 0o644))
+
+		summary, err := analyzeTokenUsage(tmpDir, false)
+		require.NoError(t, err, "should parse agent_usage.json with custom weights")
+		require.NotNil(t, summary, "should return summary from agent_usage.json")
+		assert.Equal(t, 0, summary.TotalEffectiveTokens, "effective tokens should remain unset")
+		require.Contains(t, summary.ByModel, "unknown", "unknown model bucket should be present")
+		assert.Equal(t, 0, summary.ByModel["unknown"].EffectiveTokens, "per-model effective tokens should remain unset")
+	})
+
+	t.Run("records requested sub-agent models and mismatch when token logs do not show requested model", func(t *testing.T) {
+		tmpDir := testutil.TempDir(t, "analyze-subagent-model-mismatch")
+		logsDir := filepath.Join(tmpDir, "sandbox", "firewall", "logs", "api-proxy-logs")
+		require.NoError(t, os.MkdirAll(logsDir, 0o755))
+		tokenFile := filepath.Join(logsDir, "token-usage.jsonl")
+		tokenContent := `{"timestamp":"2026-04-01T17:56:38.042Z","request_id":"1","provider":"anthropic","model":"claude-sonnet-4-6","path":"/v1/messages","status":200,"streaming":true,"input_tokens":100,"output_tokens":200,"cache_read_tokens":0,"cache_write_tokens":0,"duration_ms":2500,"response_bytes":1500}`
+		require.NoError(t, os.WriteFile(tokenFile, []byte(tokenContent+"\n"), 0o644))
+
+		agentLogContent := `● Agent-alpha(claude-haiku-4.5) Get model name
+● Agent-beta(claude-haiku-4.5) Get model name
+● Agent-gamma(claude-haiku-4.5) Get model name`
+		require.NoError(t, os.WriteFile(filepath.Join(tmpDir, "agent-stdio.log"), []byte(agentLogContent), 0o644))
+
+		summary, err := analyzeTokenUsage(tmpDir, false)
+		require.NoError(t, err)
+		require.NotNil(t, summary)
+		require.Len(t, summary.SubagentModelRequests, 3)
+		require.Len(t, summary.SubagentModelActuals, 1)
+		assert.Equal(t, 3, summary.MismatchCount)
+		assert.Equal(t, "claude-sonnet-4-6", summary.SubagentModelActuals[0].Model)
+		require.Contains(t, summary.Warnings, subagentStdioWarning)
+
+		for _, req := range summary.SubagentModelRequests {
+			assert.Equal(t, "claude-haiku-4.5", req.RequestedModel)
+			assert.Equal(t, 1, req.InvocationCount)
+			assert.Equal(t, "claude-sonnet-4-6", req.EffectiveModel)
+			assert.Equal(t, modelMismatchReasonModelNotObserved, req.ReasonCode)
+		}
+	})
+
+	t.Run("records token-usage-missing reason when sub-agent model request is present but no model actuals exist", func(t *testing.T) {
+		tmpDir := testutil.TempDir(t, "analyze-subagent-model-token-missing")
+		require.NoError(t, os.WriteFile(filepath.Join(tmpDir, "agent_usage.json"), []byte(`{}`), 0o644))
+		require.NoError(t, os.WriteFile(filepath.Join(tmpDir, "agent-stdio.log"), []byte(`● Agent-alpha(claude-haiku-4.5) Get model name`), 0o644))
+
+		summary, err := analyzeTokenUsage(tmpDir, false)
+		require.NoError(t, err)
+		require.NotNil(t, summary)
+		require.Len(t, summary.SubagentModelRequests, 1)
+		assert.Empty(t, summary.SubagentModelActuals)
+		assert.Equal(t, 1, summary.MismatchCount)
+		assert.Equal(t, modelMismatchReasonTokenUsageMissing, summary.SubagentModelRequests[0].ReasonCode)
+		assert.Empty(t, summary.SubagentModelRequests[0].EffectiveModel)
+		require.Contains(t, summary.Warnings, subagentStdioWarning)
+	})
+
+	t.Run("falls back to agent_usage.json in usage subdir when token_usage.jsonl is empty", func(t *testing.T) {
+		// Reproduces the usage-only-mode scenario where the usage artifact has an empty
+		// placeholder token_usage.jsonl but agent_usage.json is now also copied there.
+		tmpDir := testutil.TempDir(t, "analyze-usage-subdir-fallback")
+		// Create the usage artifact directory as gh aw logs would lay it out.
+		usageDir := filepath.Join(tmpDir, "usage")
+		agentSubDir := filepath.Join(usageDir, "agent")
+		require.NoError(t, os.MkdirAll(agentSubDir, 0o755))
+		// Empty placeholder written by the conclusion job fallback line.
+		require.NoError(t, os.WriteFile(filepath.Join(agentSubDir, "token_usage.jsonl"), []byte(""), 0o644))
+		// agent_usage.json now copied to usage/ by buildUsageArtifactUploadSteps.
+		agentUsageContent := `{"input_tokens":5463,"output_tokens":17080,"cache_read_tokens":1440173,"cache_write_tokens":64504,"ambient_context":8424,"ai_credits":94.653,"primary_model":"claude-sonnet-4.6"}`
+		require.NoError(t, os.WriteFile(filepath.Join(usageDir, "agent_usage.json"), []byte(agentUsageContent), 0o644))
+
+		summary, err := analyzeTokenUsage(tmpDir, false)
+		require.NoError(t, err, "should not error when token_usage.jsonl is empty but agent_usage.json present")
+		require.NotNil(t, summary, "should fall back to agent_usage.json")
+		assert.Equal(t, 5463, summary.TotalInputTokens, "input tokens should come from agent_usage.json")
+		assert.Equal(t, 17080, summary.TotalOutputTokens, "output tokens should come from agent_usage.json")
+		// ai_credits from the file should be used directly.
+		assert.InDelta(t, 94.653, summary.TotalAIC, 1e-6, "AIC should be taken from the pre-computed ai_credits field")
+		require.Contains(t, summary.ByModel, "claude-sonnet-4.6", "primary_model should be used for ByModel attribution")
+		assert.InDelta(t, 94.653, summary.ByModel["claude-sonnet-4.6"].AIC, 1e-6, "per-model AIC should match pre-computed ai_credits")
+		require.NotNil(t, summary.AmbientContext, "ambient context should be captured from agent_usage.json")
+		assert.Equal(t, 8424, summary.AmbientContext.InputTokens, "ambient context should use the dedicated ambient_context field")
+	})
+
+	t.Run("captures alias-based sub-agent model requests used by workflow subagents", func(t *testing.T) {
+		tmpDir := testutil.TempDir(t, "analyze-subagent-model-alias")
+		logsDir := filepath.Join(tmpDir, "sandbox", "firewall", "logs", "api-proxy-logs")
+		require.NoError(t, os.MkdirAll(logsDir, 0o755))
+		tokenFile := filepath.Join(logsDir, "token-usage.jsonl")
+		tokenContent := `{"timestamp":"2026-04-01T17:56:38.042Z","request_id":"1","provider":"openai","model":"gpt-5-mini","path":"/v1/messages","status":200,"streaming":true,"input_tokens":100,"output_tokens":200,"cache_read_tokens":0,"cache_write_tokens":0,"duration_ms":2500,"response_bytes":1500}`
+		require.NoError(t, os.WriteFile(tokenFile, []byte(tokenContent+"\n"), 0o644))
+		require.NoError(t, os.WriteFile(filepath.Join(tmpDir, "agent-stdio.log"), []byte(`● workflow-characterizer(small) Classify`), 0o644))
+
+		summary, err := analyzeTokenUsage(tmpDir, false)
+		require.NoError(t, err)
+		require.NotNil(t, summary)
+		require.Len(t, summary.SubagentModelRequests, 1)
+		assert.Equal(t, "small", summary.SubagentModelRequests[0].RequestedModel)
+		assert.Equal(t, "gpt-5-mini", summary.SubagentModelRequests[0].EffectiveModel)
+		assert.Equal(t, modelMismatchReasonModelNotObserved, summary.SubagentModelRequests[0].ReasonCode)
+		assert.Equal(t, 1, summary.MismatchCount)
+		require.Contains(t, summary.Warnings, subagentStdioWarning)
+	})
+}
+
+func TestCorrelateToolCallsWithTokenDelta(t *testing.T) {
+	t.Run("does not assign deltas from token usage", func(t *testing.T) {
+		tmpDir := testutil.TempDir(t, "token-delta")
+		filePath := filepath.Join(tmpDir, "token-usage.jsonl")
+		// Two API calls; tool call happens between them.
+		// ET for first entry (model "unknown", default weights, m=1):
+		//   1.0*1000 + 4.0*50 = 1200
+		// ET for second entry:
+		//   1.0*1500 + 4.0*80 = 1820
+		// Expected delta = 1820 - 1200 = 620
+		content := `{"timestamp":"2026-05-19T21:10:00.000Z","model":"unknown","provider":"test","input_tokens":1000,"output_tokens":50,"cache_read_tokens":0,"cache_write_tokens":0}
+{"timestamp":"2026-05-19T21:10:10.000Z","model":"unknown","provider":"test","input_tokens":1500,"output_tokens":80,"cache_read_tokens":0,"cache_write_tokens":0}`
+		require.NoError(t, os.WriteFile(filePath, []byte(content+"\n"), 0o644))
+
+		toolCalls := []MCPToolCall{
+			{
+				Timestamp:  "2026-05-19T21:10:05.000Z",
+				ServerName: "test-server",
+				ToolName:   "test-tool",
+			},
+		}
+		result := correlateToolCallsWithTokenDelta(toolCalls, filePath)
+		require.Len(t, result, 1)
+		assert.Equal(t, 0, result[0].EffectiveTokenDelta, "effective-token deltas are no longer computed")
+	})
+
+	t.Run("leaves delta zero when tool call has no preceding API call", func(t *testing.T) {
+		tmpDir := testutil.TempDir(t, "token-delta-no-prev")
+		filePath := filepath.Join(tmpDir, "token-usage.jsonl")
+		content := `{"timestamp":"2026-05-19T21:10:10.000Z","model":"unknown","provider":"test","input_tokens":1000,"output_tokens":50,"cache_read_tokens":0,"cache_write_tokens":0}`
+		require.NoError(t, os.WriteFile(filePath, []byte(content+"\n"), 0o644))
+
+		toolCalls := []MCPToolCall{
+			{
+				Timestamp:  "2026-05-19T21:10:05.000Z", // before the only API call
+				ServerName: "test-server",
+				ToolName:   "test-tool",
+			},
+		}
+		result := correlateToolCallsWithTokenDelta(toolCalls, filePath)
+		require.Len(t, result, 1)
+		assert.Equal(t, 0, result[0].EffectiveTokenDelta, "no delta when no preceding API call")
+	})
+
+	t.Run("leaves delta zero when tool call has no following API call", func(t *testing.T) {
+		tmpDir := testutil.TempDir(t, "token-delta-no-next")
+		filePath := filepath.Join(tmpDir, "token-usage.jsonl")
+		content := `{"timestamp":"2026-05-19T21:10:00.000Z","model":"unknown","provider":"test","input_tokens":1000,"output_tokens":50,"cache_read_tokens":0,"cache_write_tokens":0}`
+		require.NoError(t, os.WriteFile(filePath, []byte(content+"\n"), 0o644))
+
+		toolCalls := []MCPToolCall{
+			{
+				Timestamp:  "2026-05-19T21:10:05.000Z", // after the only API call
+				ServerName: "test-server",
+				ToolName:   "test-tool",
+			},
+		}
+		result := correlateToolCallsWithTokenDelta(toolCalls, filePath)
+		require.Len(t, result, 1)
+		assert.Equal(t, 0, result[0].EffectiveTokenDelta, "no delta when no following API call")
+	})
+
+	t.Run("handles empty token usage file path", func(t *testing.T) {
+		toolCalls := []MCPToolCall{{Timestamp: "2026-05-19T21:10:05.000Z", ToolName: "t"}}
+		result := correlateToolCallsWithTokenDelta(toolCalls, "")
+		require.Len(t, result, 1)
+		assert.Equal(t, 0, result[0].EffectiveTokenDelta, "no delta with empty file path")
+	})
+
+	t.Run("keeps deltas zero for multiple sequential tool calls", func(t *testing.T) {
+		tmpDir := testutil.TempDir(t, "token-delta-multi")
+		filePath := filepath.Join(tmpDir, "token-usage.jsonl")
+		// Three API calls, two tool calls between consecutive pairs.
+		content := `{"timestamp":"2026-05-19T21:10:00.000Z","model":"unknown","provider":"test","input_tokens":1000,"output_tokens":50,"cache_read_tokens":0,"cache_write_tokens":0}
+{"timestamp":"2026-05-19T21:10:10.000Z","model":"unknown","provider":"test","input_tokens":1500,"output_tokens":80,"cache_read_tokens":0,"cache_write_tokens":0}
+{"timestamp":"2026-05-19T21:10:20.000Z","model":"unknown","provider":"test","input_tokens":2000,"output_tokens":100,"cache_read_tokens":0,"cache_write_tokens":0}`
+		require.NoError(t, os.WriteFile(filePath, []byte(content+"\n"), 0o644))
+		// ET[0] = 1000 + 4*50 = 1200
+		// ET[1] = 1500 + 4*80 = 1820  → delta1 = 620
+		// ET[2] = 2000 + 4*100 = 2400 → delta2 = 580
+
+		toolCalls := []MCPToolCall{
+			{Timestamp: "2026-05-19T21:10:05.000Z", ServerName: "s", ToolName: "tool-a"},
+			{Timestamp: "2026-05-19T21:10:15.000Z", ServerName: "s", ToolName: "tool-b"},
+		}
+		result := correlateToolCallsWithTokenDelta(toolCalls, filePath)
+		require.Len(t, result, 2)
+		assert.Equal(t, 0, result[0].EffectiveTokenDelta, "delta for tool-a")
+		assert.Equal(t, 0, result[1].EffectiveTokenDelta, "delta for tool-b")
 	})
 }
 
 func TestCacheEfficiency(t *testing.T) {
-	t.Run("zero when no cache reads", func(t *testing.T) {
-		tmpDir := testutil.TempDir(t, "cache-eff")
-		filePath := filepath.Join(tmpDir, "token-usage.jsonl")
-		content := `{"provider":"anthropic","model":"sonnet","input_tokens":100,"output_tokens":50,"cache_read_tokens":0,"cache_write_tokens":0,"duration_ms":100}`
-		require.NoError(t, os.WriteFile(filePath, []byte(content+"\n"), 0o644))
-
-		summary, err := parseTokenUsageFile(filePath, nil)
-		require.NoError(t, err)
-		require.NotNil(t, summary)
-		assert.InDelta(t, 0.0, summary.CacheEfficiency, 0.001, "cache efficiency should be 0 with no cache reads")
-	})
-
-	t.Run("high efficiency with mostly cache reads", func(t *testing.T) {
+	t.Run("remains zero to avoid transforming raw token counts", func(t *testing.T) {
 		tmpDir := testutil.TempDir(t, "cache-eff")
 		filePath := filepath.Join(tmpDir, "token-usage.jsonl")
 		content := `{"provider":"anthropic","model":"sonnet","input_tokens":100,"output_tokens":50,"cache_read_tokens":9900,"cache_write_tokens":0,"duration_ms":100}`
 		require.NoError(t, os.WriteFile(filePath, []byte(content+"\n"), 0o644))
 
-		summary, err := parseTokenUsageFile(filePath, nil)
+		summary, err := parseTokenUsageFile(filePath)
 		require.NoError(t, err)
 		require.NotNil(t, summary)
-		assert.InDelta(t, 0.99, summary.CacheEfficiency, 0.001, "cache efficiency should be ~99%")
+		assert.InDelta(t, 0.0, summary.CacheEfficiency, 0.001, "cache efficiency should remain unset")
 	})
+}
+
+func TestModelTokenUsageReasoningTokensJSONRoundTrip(t *testing.T) {
+	original := ModelTokenUsage{
+		Provider:        "anthropic",
+		InputTokens:     10,
+		OutputTokens:    20,
+		ReasoningTokens: 30,
+	}
+
+	raw, err := json.Marshal(original)
+	require.NoError(t, err)
+	var encoded map[string]any
+	require.NoError(t, json.Unmarshal(raw, &encoded))
+	assert.EqualValues(t, 30, encoded["reasoning_tokens"], "reasoning tokens should be persisted for ET recomputation")
+
+	var decoded ModelTokenUsage
+	require.NoError(t, json.Unmarshal(raw, &decoded))
+	assert.Equal(t, 30, decoded.ReasoningTokens, "reasoning tokens should survive JSON round-trip")
 }

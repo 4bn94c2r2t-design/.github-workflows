@@ -7,6 +7,7 @@ const { generateWorkflowOverview } = require("./generate_workflow_overview.cjs")
 const { logStagedPreviewInfo } = require("./staged_preview.cjs");
 const { validateContextVariables } = require("./validate_context_variables.cjs");
 const validateLockdownRequirements = require("./validate_lockdown_requirements.cjs");
+const { writeMergedModelsJSON } = require("./merge_frontmatter_models.cjs");
 
 /**
  * Generate aw_info.json with workflow run metadata.
@@ -80,37 +81,55 @@ async function main(core, ctx) {
     created_at: new Date().toISOString(),
   };
 
+  const frontmatterSource = process.env.GH_AW_INFO_FRONTMATTER_SOURCE || "";
+  if (frontmatterSource) {
+    awInfo.frontmatter_source = frontmatterSource;
+  }
+
+  const frontmatterEmoji = process.env.GH_AW_INFO_FRONTMATTER_EMOJI || "";
+  if (frontmatterEmoji) {
+    awInfo.frontmatter_emoji = frontmatterEmoji;
+  }
+
+  const bodyModified = process.env.GH_AW_INFO_BODY_MODIFIED;
+  if (bodyModified === "true" || bodyModified === "false") {
+    awInfo.body_modified = bodyModified === "true";
+  }
+
   // Include cli_version only when set (released builds only)
   const cliVersion = process.env.GH_AW_INFO_CLI_VERSION;
   if (cliVersion) {
     awInfo.cli_version = cliVersion;
   }
 
-  // Include custom token weights when set (engine.token-weights in workflow frontmatter).
-  // Deep structure validation is intentionally minimal here: the JSON schema and Go parser
-  // already validate the structure at compile time. We only verify the top-level type to
-  // guard against unexpected env-var values at runtime.
-  const tokenWeightsEnv = process.env.GH_AW_INFO_TOKEN_WEIGHTS;
-  if (tokenWeightsEnv) {
-    try {
-      const tokenWeights = JSON.parse(tokenWeightsEnv);
-      if (tokenWeights !== null && typeof tokenWeights === "object" && !Array.isArray(tokenWeights)) {
-        awInfo.token_weights = tokenWeights;
-      } else {
-        core.warning(`GH_AW_INFO_TOKEN_WEIGHTS must be a JSON object, ignoring`);
-      }
-    } catch {
-      core.warning(`Failed to parse GH_AW_INFO_TOKEN_WEIGHTS: ${tokenWeightsEnv}`);
-    }
+  // Include deployment_state when triggered by a deployment_status event.
+  // This makes the deployment state available to the agent without requiring it to
+  // read the raw event payload, and is propagated to child workflows via aw_context.
+  const deploymentState = ctx.payload?.deployment_status?.state;
+  if (deploymentState && typeof deploymentState === "string") {
+    awInfo.deployment_state = deploymentState;
   }
 
-  // Include aw_context when the workflow was triggered via workflow_dispatch with
-  // the aw_context input set by a calling agentic workflow's dispatch_workflow handler.
+  // Include workflow_run_conclusion when triggered by a workflow_run event.
+  // This makes the triggering run conclusion available to the agent without requiring it
+  // to read the raw event payload, and is propagated to child workflows via aw_context.
+  const workflowRunConclusion = ctx.payload?.workflow_run?.conclusion;
+  if (workflowRunConclusion && typeof workflowRunConclusion === "string") {
+    awInfo.workflow_run_conclusion = workflowRunConclusion;
+  }
+
+  const tokenWeights = parseTokenWeightsFromEnv(core);
+  if (tokenWeights) {
+    awInfo.token_weights = tokenWeights;
+  }
+
+  // Include aw_context when the workflow was triggered by a caller that relayed
+  // orchestration context via workflow inputs or repository_dispatch client payload.
   // Validates JSON format and structure before populating the context key in aw_info.json.
-  const awContextRaw = ctx.payload?.inputs?.aw_context;
-  if (awContextRaw && typeof awContextRaw === "string" && awContextRaw.trim() !== "") {
+  const awContextRaw = ctx.payload?.inputs?.aw_context ?? ctx.payload?.client_payload?.aw_context;
+  if (awContextRaw != null) {
     try {
-      const parsed = JSON.parse(awContextRaw);
+      const parsed = typeof awContextRaw === "string" ? JSON.parse(awContextRaw) : awContextRaw;
 
       // Validate: must be a plain non-null object (not an array or primitive)
       if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
@@ -134,12 +153,13 @@ async function main(core, ctx) {
         }
       }
     } catch {
-      core.warning(`Failed to parse aw_context input as JSON: ${awContextRaw}`);
+      core.warning(`Failed to parse aw_context input as JSON: ${String(awContextRaw)}`);
     }
   }
 
   // Write to /tmp/gh-aw directory to avoid inclusion in PR
   fs.mkdirSync(TMP_GH_AW_PATH, { recursive: true });
+  writeMergedModelsJSON(core);
   const tmpPath = TMP_GH_AW_PATH + "/aw_info.json";
   fs.writeFileSync(tmpPath, JSON.stringify(awInfo, null, 2));
 
@@ -147,11 +167,35 @@ async function main(core, ctx) {
     logStagedPreviewInfo("Generating workflow info in staged mode — no changes applied");
   }
 
+  /**
+   * Parse optional custom token weights from GH_AW_INFO_TOKEN_WEIGHTS.
+   * @param {typeof import('@actions/core')} core
+   * @returns {Record<string, unknown> | null}
+   */
+  function parseTokenWeightsFromEnv(core) {
+    const tokenWeightsEnv = process.env.GH_AW_INFO_TOKEN_WEIGHTS;
+    if (!tokenWeightsEnv) {
+      return null;
+    }
+    try {
+      const tokenWeights = JSON.parse(tokenWeightsEnv);
+      if (tokenWeights !== null && typeof tokenWeights === "object" && !Array.isArray(tokenWeights)) {
+        return tokenWeights;
+      }
+      core.warning(`GH_AW_INFO_TOKEN_WEIGHTS must be a JSON object, ignoring`);
+      return null;
+    } catch {
+      core.warning(`Failed to parse GH_AW_INFO_TOKEN_WEIGHTS: ${tokenWeightsEnv}`);
+      return null;
+    }
+  }
+
   core.info("Generated aw_info.json at: " + tmpPath);
   core.info(JSON.stringify(awInfo, null, 2));
 
-  // Set model as output for reuse in other steps/jobs
+  // Set model and engine_id as outputs for reuse in other steps/jobs
   core.setOutput("model", awInfo.model);
+  core.setOutput("engine_id", awInfo.engine_id);
 
   // Generate workflow overview and write to step summary
   await generateWorkflowOverview(core);

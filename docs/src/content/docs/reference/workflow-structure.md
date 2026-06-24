@@ -28,6 +28,8 @@ tools:
 Read the issue #${{ github.event.issue.number }}. Add a comment to the issue listing useful resources and links.
 ```
 
+A workflow file may optionally include one or more inline sub-agent definitions after the main markdown body. See [Inline Sub-Agents](/gh-aw/reference/inline-sub-agents/) for details.
+
 ## File Organization
 
 Agentic workflows are stored in the `.github/workflows` folder as Markdown files (`*.md`)

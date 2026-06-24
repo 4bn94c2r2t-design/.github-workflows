@@ -14,15 +14,9 @@
 // Use it for any frontmatter field that accepts "${{ inputs.N }}" alongside
 // plain integers (e.g. timeout-minutes).
 //
-// preprocessBoolFieldAsString must be called before YAML unmarshaling so
-// that a struct field typed as *string can store both literal booleans
-// ("true"/"false") and GitHub Actions expression strings.  Free-form
-// string literals that are not expressions are rejected with an error.
-//
-// preprocessIntFieldAsString must be called before YAML unmarshaling so
-// that a struct field typed as *string can store both literal integers
-// and GitHub Actions expression strings.  Free-form string literals that
-// are not expressions are rejected with an error.
+// preprocessBoolFieldAsString and preprocessIntFieldAsString live in
+// config_preprocessing.go. They must be called before YAML unmarshaling so
+// *string fields can accept both literal values and GitHub Actions expressions.
 //
 // # JS side
 //
@@ -36,10 +30,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"strconv"
-	"strings"
 
 	"github.com/github/gh-aw/pkg/logger"
 )
+
+var templatablesLog = logger.New("workflow:templatables")
 
 // TemplatableInt32 represents an integer frontmatter field that also accepts
 // GitHub Actions expression strings (e.g. "${{ inputs.timeout }}").  The
@@ -72,9 +67,11 @@ func (t *TemplatableInt32) UnmarshalJSON(data []byte) error {
 	// Try a JSON string (e.g. "${{ inputs.timeout }}")
 	var s string
 	if err := json.Unmarshal(data, &s); err != nil {
+		templatablesLog.Printf("TemplatableInt32 rejected: not number or string: %s", data)
 		return fmt.Errorf("timeout-minutes must be an integer or a GitHub Actions expression (e.g. '${{ inputs.timeout }}'), got %s", data)
 	}
-	if !strings.HasPrefix(s, "${{") || !strings.HasSuffix(s, "}}") {
+	if !isExpression(s) {
+		templatablesLog.Printf("TemplatableInt32 rejected non-expression string: %q", s)
 		return fmt.Errorf("timeout-minutes must be an integer or a GitHub Actions expression (e.g. '${{ inputs.timeout }}'), got string %q", s)
 	}
 	*t = TemplatableInt32(s)
@@ -99,7 +96,7 @@ func (t *TemplatableInt32) String() string {
 // (i.e. starts with "${{" and ends with "}}").
 func (t *TemplatableInt32) IsExpression() bool {
 	s := string(*t)
-	return strings.HasPrefix(s, "${{") && strings.HasSuffix(s, "}}")
+	return isExpression(s)
 }
 
 // IntValue returns the integer value for numeric literals.
@@ -135,38 +132,43 @@ func (t *TemplatableInt32) Ptr() *TemplatableInt32 {
 	return &v
 }
 
-// preprocessBoolFieldAsString converts the value of a boolean config field
-// to a string before YAML unmarshaling.  This lets struct fields typed as
-// *string accept both literal boolean values (true/false) and GitHub Actions
-// expression strings (e.g. "${{ inputs.draft-prs }}").
-//
-// If the value is a bool it is converted to "true" or "false".
-// If the value is a string it must be a GitHub Actions expression (starts
-// with "${{" and ends with "}}"); any other free-form string is rejected
-// and an error is returned.
-func preprocessBoolFieldAsString(configData map[string]any, fieldName string, log *logger.Logger) error {
-	if configData == nil {
+// TemplatableBool represents a boolean frontmatter field that also accepts
+// GitHub Actions expression strings (e.g. "${{ inputs.enabled }}"). The
+// underlying value is always stored as a string: boolean literals as "true" or
+// "false", expressions verbatim.
+type TemplatableBool string
+
+// MarshalJSON emits a JSON boolean for literal values and a JSON string for
+// GitHub Actions expressions.
+func (t *TemplatableBool) MarshalJSON() ([]byte, error) {
+	switch string(*t) {
+	case "true":
+		return json.Marshal(true)
+	case "false":
+		return json.Marshal(false)
+	default:
+		return json.Marshal(string(*t))
+	}
+}
+
+// String returns the underlying string representation of the value.
+func (t *TemplatableBool) String() string {
+	return string(*t)
+}
+
+// buildTemplatableEnvVar returns a YAML environment variable entry for a
+// templatable field. If value is a GitHub Actions expression it is
+// embedded unquoted so that GitHub Actions can evaluate it at runtime;
+// otherwise the literal string is quoted. Returns nil if value is nil.
+func buildTemplatableEnvVar(envVarName string, value *string) []string {
+	if value == nil {
 		return nil
 	}
-	if val, exists := configData[fieldName]; exists {
-		switch v := val.(type) {
-		case bool:
-			if v {
-				configData[fieldName] = "true"
-			} else {
-				configData[fieldName] = "false"
-			}
-			if log != nil {
-				log.Printf("Converted %s bool to string before unmarshaling", fieldName)
-			}
-		case string:
-			if !strings.HasPrefix(v, "${{") || !strings.HasSuffix(v, "}}") {
-				return fmt.Errorf("field %q must be a boolean or a GitHub Actions expression (e.g. '${{ inputs.flag }}'), got string %q", fieldName, v)
-			}
-			// expression string is already in the correct form
-		}
+	v := *value
+	if isExpression(v) {
+		return []string{fmt.Sprintf("          %s: %s\n", envVarName, v)}
 	}
-	return nil
+	return []string{fmt.Sprintf("          %s: %q\n", envVarName, v)}
 }
 
 // buildTemplatableBoolEnvVar returns a YAML environment variable entry for a
@@ -174,14 +176,7 @@ func preprocessBoolFieldAsString(configData map[string]any, fieldName string, lo
 // embedded unquoted so that GitHub Actions can evaluate it at runtime;
 // otherwise the literal string is quoted. Returns nil if value is nil.
 func buildTemplatableBoolEnvVar(envVarName string, value *string) []string {
-	if value == nil {
-		return nil
-	}
-	v := *value
-	if strings.HasPrefix(v, "${{") {
-		return []string{fmt.Sprintf("          %s: %s\n", envVarName, v)}
-	}
-	return []string{fmt.Sprintf("          %s: %q\n", envVarName, v)}
+	return buildTemplatableEnvVar(envVarName, value)
 }
 
 // AddTemplatableBool adds a templatable boolean field to the handler config.
@@ -208,65 +203,12 @@ func (b *handlerConfigBuilder) AddTemplatableBool(key string, value *string) *ha
 	return b
 }
 
-// preprocessIntFieldAsString converts the value of an integer config field
-// to a string before YAML unmarshaling.  This lets struct fields typed as
-// *string accept both literal integer values and GitHub Actions expression
-// strings (e.g. "${{ inputs.max-issues }}").
-//
-// If the value is an int, int64, float64, or uint64 it is converted to its
-// decimal string representation.
-// If the value is a string it must be a GitHub Actions expression (starts
-// with "${{" and ends with "}}"); any other free-form string is rejected
-// and an error is returned.
-func preprocessIntFieldAsString(configData map[string]any, fieldName string, log *logger.Logger) error {
-	if configData == nil {
-		return nil
-	}
-	if val, exists := configData[fieldName]; exists {
-		switch v := val.(type) {
-		case int:
-			configData[fieldName] = strconv.Itoa(v)
-			if log != nil {
-				log.Printf("Converted %s int to string before unmarshaling", fieldName)
-			}
-		case int64:
-			configData[fieldName] = strconv.FormatInt(v, 10)
-			if log != nil {
-				log.Printf("Converted %s int64 to string before unmarshaling", fieldName)
-			}
-		case float64:
-			configData[fieldName] = strconv.Itoa(int(v))
-			if log != nil {
-				log.Printf("Converted %s float64 to string before unmarshaling", fieldName)
-			}
-		case uint64:
-			configData[fieldName] = strconv.FormatUint(v, 10)
-			if log != nil {
-				log.Printf("Converted %s uint64 to string before unmarshaling", fieldName)
-			}
-		case string:
-			if !strings.HasPrefix(v, "${{") || !strings.HasSuffix(v, "}}") {
-				return fmt.Errorf("field %q must be an integer or a GitHub Actions expression (e.g. '${{ inputs.max }}'), got string %q", fieldName, v)
-			}
-			// expression string is already in the correct form
-		}
-	}
-	return nil
-}
-
 // buildTemplatableIntEnvVar returns a YAML environment variable entry for a
 // templatable integer field. If value is a GitHub Actions expression it is
 // embedded unquoted so that GitHub Actions can evaluate it at runtime;
 // otherwise the literal string is quoted. Returns nil if value is nil.
 func buildTemplatableIntEnvVar(envVarName string, value *string) []string {
-	if value == nil {
-		return nil
-	}
-	v := *value
-	if strings.HasPrefix(v, "${{") {
-		return []string{fmt.Sprintf("          %s: %s\n", envVarName, v)}
-	}
-	return []string{fmt.Sprintf("          %s: %q\n", envVarName, v)}
+	return buildTemplatableEnvVar(envVarName, value)
 }
 
 // AddTemplatableInt adds a templatable integer field to the handler config.
@@ -312,11 +254,4 @@ func templatableIntValue(value *string) int {
 		return n
 	}
 	return 0 // expression strings are not evaluable at compile time
-}
-
-// isExpressionString returns true if s is a complete GitHub Actions expression
-// (i.e. the entire string starts with "${{" and ends with "}}").
-// This is the strict "entire value is an expression" check used for templatable fields.
-func isExpressionString(s string) bool {
-	return strings.HasPrefix(s, "${{") && strings.HasSuffix(s, "}}")
 }

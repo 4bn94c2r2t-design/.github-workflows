@@ -1,4 +1,6 @@
 ---
+private: true
+emoji: "📝"
 description: Reviews and improves technical documentation based on provided topics
 on:
   workflow_dispatch:
@@ -26,18 +28,8 @@ network:
 imports:
   - ../skills/documentation/SKILL.md
   - ../agents/technical-doc-writer.agent.md
-  - uses: shared/qmd.md
-    with:
-      runs-on: aw-gpu-runner-T4
-      gpu: true
-      checkouts:
-        - name: gh-aw
-          pattern: "**/*.{md,mdx}"
-          ignore:
-            - ".git/**"
-            - "node_modules/**"
-          context: "gh-aw project documentation, agent definitions, and workflow authoring instructions"
 
+  - shared/otlp.md
 safe-outputs:
   add-comment:
     max: 1
@@ -47,16 +39,17 @@ safe-outputs:
     labels: [documentation]
     reviewers: copilot
     draft: false
-  upload-asset:
+  upload-artifact:
+    retention-days: 30
   messages:
-    footer: "> 📝 *Documentation by [{workflow_name}]({run_url})*{effective_tokens_suffix}{history_link}"
+    footer: "> 📝 *Documentation by [{workflow_name}]({run_url})*{ai_credits_suffix}{history_link}"
     run-started: "✍️ The Technical Writer begins! [{workflow_name}]({run_url}) is documenting this {event_type}..."
     run-success: "📝 Documentation complete! [{workflow_name}]({run_url}) has written the docs. Clear as crystal! ✨"
     run-failure: "✍️ Writer's block! [{workflow_name}]({run_url}) {status}. The page remains blank..."
 
 steps:
   - name: Setup Node.js
-    uses: actions/setup-node@v6.3.0
+    uses: actions/setup-node@v6.4.0
     with:
       node-version: '24'
       cache: 'npm'
@@ -73,16 +66,19 @@ steps:
     run: npm run build
 
 tools:
+  cli-proxy: true
   cache-memory: true
   repo-memory:
     wiki: true
     description: "Technical documentation library"
   github:
+    mode: gh-proxy
     toolsets: [default]
   edit:
   bash: true
 
 timeout-minutes: 10
+
 
 ---
 
@@ -166,8 +162,4 @@ Keep your feedback specific, actionable, and empathetic. Focus on the most impac
 
 You have access to cache-memory for persistent storage across runs, which you can use to track documentation patterns and improvement suggestions.
 
-**Important**: If no action is needed after completing your analysis, you **MUST** call the `noop` safe-output tool with a brief explanation. Failing to call any safe-output tool is the most common cause of safe-output workflow failures.
-
-```json
-{"noop": {"message": "No action needed: [brief explanation of what was analyzed and why]"}}
-```
+{{#runtime-import shared/noop-reminder.md}}

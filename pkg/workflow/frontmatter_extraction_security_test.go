@@ -9,112 +9,121 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// TestExtractFirewallConfig tests the extraction of firewall configuration from frontmatter
-func TestExtractFirewallConfig(t *testing.T) {
+func TestExtractAgentSandboxConfigVersion(t *testing.T) {
 	compiler := &Compiler{}
 
-	t.Run("extracts ssl-bump boolean field", func(t *testing.T) {
-		firewallObj := map[string]any{
-			"ssl-bump": true,
+	t.Run("extracts sandbox.agent.version from object format", func(t *testing.T) {
+		agentObj := map[string]any{
+			"id":      "awf",
+			"version": "v0.30.1",
 		}
 
-		config := compiler.extractFirewallConfig(firewallObj)
-		require.NotNil(t, config, "Should extract firewall config")
-		assert.True(t, config.Enabled, "Should be enabled")
-		assert.True(t, config.SSLBump, "Should have ssl-bump enabled")
+		config := compiler.extractAgentSandboxConfig(agentObj)
+		require.NotNil(t, config, "Should extract agent sandbox config")
+		assert.Equal(t, "v0.30.1", config.Version, "Should extract sandbox.agent.version")
+	})
+}
+
+func TestExtractAgentSandboxConfigPlatform(t *testing.T) {
+	compiler := &Compiler{}
+
+	t.Run("extracts sandbox.agent.platform from object format", func(t *testing.T) {
+		agentObj := map[string]any{
+			"id":       "awf",
+			"platform": "ghes",
+		}
+
+		config := compiler.extractAgentSandboxConfig(agentObj)
+		require.NotNil(t, config, "Should extract agent sandbox config")
+		assert.Equal(t, "ghes", config.Platform, "Should extract sandbox.agent.platform")
+	})
+}
+
+func TestExtractAgentSandboxConfigNetworkIsolation(t *testing.T) {
+	compiler := &Compiler{}
+
+	t.Run("extracts sandbox.agent.network-isolation from object format", func(t *testing.T) {
+		agentObj := map[string]any{
+			"id":                "awf",
+			"network-isolation": true,
+		}
+
+		config := compiler.extractAgentSandboxConfig(agentObj)
+		require.NotNil(t, config, "Should extract agent sandbox config")
+		assert.True(t, config.NetworkIsolation, "Should extract sandbox.agent.network-isolation")
+	})
+}
+
+func TestExtractAgentSandboxConfigModelFallback(t *testing.T) {
+	compiler := &Compiler{}
+
+	t.Run("extracts sandbox.agent.model-fallback false", func(t *testing.T) {
+		agentObj := map[string]any{
+			"id":             "awf",
+			"model-fallback": false,
+		}
+
+		config := compiler.extractAgentSandboxConfig(agentObj)
+		require.NotNil(t, config, "Should extract agent sandbox config")
+		require.NotNil(t, config.ModelFallback, "Should extract model-fallback")
+		assert.Equal(t, "false", config.ModelFallback.String(), "Should normalize false to string form")
 	})
 
-	t.Run("extracts allow-urls string array", func(t *testing.T) {
-		firewallObj := map[string]any{
-			"ssl-bump": true,
-			"allow-urls": []any{
-				"https://github.com/githubnext/*",
-				"https://api.github.com/repos/*",
-			},
+	t.Run("extracts sandbox.agent.model-fallback true", func(t *testing.T) {
+		agentObj := map[string]any{
+			"id":             "awf",
+			"model-fallback": true,
 		}
 
-		config := compiler.extractFirewallConfig(firewallObj)
-		require.NotNil(t, config, "Should extract firewall config")
-		assert.True(t, config.SSLBump, "Should have ssl-bump enabled")
-		assert.Len(t, config.AllowURLs, 2, "Should have 2 allow-urls")
-		assert.Equal(t, "https://github.com/githubnext/*", config.AllowURLs[0], "First URL should match")
-		assert.Equal(t, "https://api.github.com/repos/*", config.AllowURLs[1], "Second URL should match")
+		config := compiler.extractAgentSandboxConfig(agentObj)
+		require.NotNil(t, config, "Should extract agent sandbox config")
+		require.NotNil(t, config.ModelFallback, "Should extract model-fallback")
+		assert.Equal(t, "true", config.ModelFallback.String(), "Should normalize true to string form")
 	})
 
-	t.Run("extracts all fields together", func(t *testing.T) {
-		firewallObj := map[string]any{
-			"args":       []any{"--custom-arg", "value"},
-			"version":    "v1.0.0",
-			"log-level":  "debug",
-			"ssl-bump":   true,
-			"allow-urls": []any{"https://example.com/*"},
+	t.Run("extracts sandbox.agent.model-fallback expression", func(t *testing.T) {
+		expr := "${{ inputs.model-fallback }}"
+		agentObj := map[string]any{
+			"id":             "awf",
+			"model-fallback": expr,
 		}
 
-		config := compiler.extractFirewallConfig(firewallObj)
-		require.NotNil(t, config, "Should extract firewall config")
-		assert.True(t, config.Enabled, "Should be enabled")
-		assert.Len(t, config.Args, 2, "Should have 2 args")
-		assert.Equal(t, "v1.0.0", config.Version, "Should extract version")
-		assert.Equal(t, "debug", config.LogLevel, "Should extract log-level")
-		assert.True(t, config.SSLBump, "Should have ssl-bump enabled")
-		assert.Len(t, config.AllowURLs, 1, "Should have 1 allow-url")
-		assert.Equal(t, "https://example.com/*", config.AllowURLs[0], "Should extract allow-url")
+		config := compiler.extractAgentSandboxConfig(agentObj)
+		require.NotNil(t, config, "Should extract agent sandbox config")
+		require.NotNil(t, config.ModelFallback, "Should extract model-fallback")
+		assert.Equal(t, expr, config.ModelFallback.String(), "Should preserve expression")
 	})
 
-	t.Run("ssl-bump defaults to false when not specified", func(t *testing.T) {
-		firewallObj := map[string]any{
-			"version": "v1.0.0",
+	t.Run("model-fallback is nil when absent", func(t *testing.T) {
+		agentObj := map[string]any{
+			"id": "awf",
 		}
 
-		config := compiler.extractFirewallConfig(firewallObj)
-		require.NotNil(t, config, "Should extract firewall config")
-		assert.False(t, config.SSLBump, "ssl-bump should default to false")
+		config := compiler.extractAgentSandboxConfig(agentObj)
+		require.NotNil(t, config, "Should extract agent sandbox config")
+		assert.Nil(t, config.ModelFallback, "ModelFallback should be nil when not configured")
 	})
 
-	t.Run("allow-urls defaults to empty when not specified", func(t *testing.T) {
-		firewallObj := map[string]any{
-			"ssl-bump": true,
+	t.Run("model-fallback is nil when value is not a boolean or expression", func(t *testing.T) {
+		agentObj := map[string]any{
+			"id":             "awf",
+			"model-fallback": "not-an-expression",
 		}
 
-		config := compiler.extractFirewallConfig(firewallObj)
-		require.NotNil(t, config, "Should extract firewall config")
-		assert.Nil(t, config.AllowURLs, "allow-urls should be nil when not specified")
+		config := compiler.extractAgentSandboxConfig(agentObj)
+		require.NotNil(t, config, "Should extract agent sandbox config")
+		assert.Nil(t, config.ModelFallback, "ModelFallback should be nil for invalid strings")
 	})
 
-	t.Run("handles non-string values in allow-urls gracefully", func(t *testing.T) {
-		firewallObj := map[string]any{
-			"allow-urls": []any{
-				"https://github.com/*",
-				123, // Invalid: number instead of string
-				"https://api.github.com/*",
-			},
+	t.Run("model-fallback is nil when value is an object", func(t *testing.T) {
+		agentObj := map[string]any{
+			"id":             "awf",
+			"model-fallback": map[string]any{"enabled": false},
 		}
 
-		config := compiler.extractFirewallConfig(firewallObj)
-		require.NotNil(t, config, "Should extract firewall config")
-		assert.Len(t, config.AllowURLs, 2, "Should skip non-string values")
-		assert.Equal(t, "https://github.com/*", config.AllowURLs[0], "First valid URL should be extracted")
-		assert.Equal(t, "https://api.github.com/*", config.AllowURLs[1], "Second valid URL should be extracted")
-	})
-
-	t.Run("handles non-boolean ssl-bump gracefully", func(t *testing.T) {
-		firewallObj := map[string]any{
-			"ssl-bump": "true", // String instead of boolean
-		}
-
-		config := compiler.extractFirewallConfig(firewallObj)
-		require.NotNil(t, config, "Should extract firewall config")
-		assert.False(t, config.SSLBump, "Should ignore non-boolean ssl-bump value")
-	})
-
-	t.Run("handles non-array allow-urls gracefully", func(t *testing.T) {
-		firewallObj := map[string]any{
-			"allow-urls": "https://github.com/*", // String instead of array
-		}
-
-		config := compiler.extractFirewallConfig(firewallObj)
-		require.NotNil(t, config, "Should extract firewall config")
-		assert.Nil(t, config.AllowURLs, "Should ignore non-array allow-urls value")
+		config := compiler.extractAgentSandboxConfig(agentObj)
+		require.NotNil(t, config, "Should extract agent sandbox config")
+		assert.Nil(t, config.ModelFallback, "ModelFallback should be nil for object value")
 	})
 }
 

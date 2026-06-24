@@ -4,11 +4,22 @@ package workflow
 
 import (
 	"fmt"
+	"net"
+	"strconv"
 	"strings"
 	"testing"
 
 	"github.com/github/gh-aw/pkg/constants"
 )
+
+func TestCodexEngine_ResolveLLMProvider_DefaultOpenAI(t *testing.T) {
+	engine := NewCodexEngine()
+
+	asserted := engine.ResolveLLMProvider(&WorkflowData{EngineConfig: &EngineConfig{ID: "codex"}})
+	if asserted != "openai" {
+		t.Fatalf("expected default model-provider to be openai, got %q", asserted)
+	}
+}
 
 func TestCodexEngine(t *testing.T) {
 	engine := NewCodexEngine()
@@ -26,7 +37,7 @@ func TestCodexEngine(t *testing.T) {
 		t.Error("Codex engine should not be experimental")
 	}
 
-	if !engine.SupportsToolsAllowlist() {
+	if !engine.GetCapabilities().ToolsAllowlist {
 		t.Error("Codex engine should support MCP tools")
 	}
 
@@ -49,6 +60,9 @@ func TestCodexEngine(t *testing.T) {
 	if len(steps) > 1 && len(steps[1]) > 0 {
 		if !strings.Contains(steps[1][0], "Install Codex CLI") {
 			t.Errorf("Expected second step to contain 'Install Codex CLI', got '%s'", steps[1][0])
+		}
+		if strings.Contains(strings.Join([]string(steps[1]), "\n"), "NPM_CONFIG_MIN_RELEASE_AGE") {
+			t.Errorf("Expected no npm release-age cooldown env for Codex install, got '%s'", strings.Join([]string(steps[1]), "\n"))
 		}
 	}
 
@@ -76,6 +90,14 @@ func TestCodexEngine(t *testing.T) {
 		t.Errorf("Expected command to contain 'codex' in step content:\n%s", stepContent)
 	}
 
+	if !strings.Contains(stepContent, "command -v node") {
+		t.Errorf("Expected command to resolve node via PATH in step content:\n%s", stepContent)
+	}
+
+	if !strings.Contains(stepContent, "node runtime missing on this runner — check runtimes.node in workflow YAML") {
+		t.Errorf("Expected clear node runtime error guidance in step content:\n%s", stepContent)
+	}
+
 	if !strings.Contains(stepContent, "exec") {
 		t.Errorf("Expected command to contain 'exec' in step content:\n%s", stepContent)
 	}
@@ -92,6 +114,12 @@ func TestCodexEngine(t *testing.T) {
 	// Check environment variables
 	if !strings.Contains(stepContent, "CODEX_API_KEY: ${{ secrets.CODEX_API_KEY || secrets.OPENAI_API_KEY }}") {
 		t.Errorf("Expected CODEX_API_KEY environment variable in step content:\n%s", stepContent)
+	}
+	if strings.Contains(stepContent, "--exclude-env OPENAI_API_KEY") {
+		t.Errorf("OPENAI_API_KEY must remain available to Codex runtime, got:\n%s", stepContent)
+	}
+	if strings.Contains(stepContent, "--exclude-env CODEX_API_KEY") {
+		t.Errorf("CODEX_API_KEY must remain available to Codex runtime, got:\n%s", stepContent)
 	}
 }
 
@@ -160,7 +188,7 @@ func TestCodexEngineExecutionIncludesGitHubAWPrompt(t *testing.T) {
 		if strings.Contains(stepContent, "GH_AW_PROMPT: /tmp/gh-aw/aw-prompts/prompt.txt") {
 			foundPromptEnv = true
 		}
-		if strings.Contains(stepContent, "GH_AW_MCP_CONFIG: /tmp/gh-aw/mcp-config/config.toml") {
+		if strings.Contains(stepContent, "GH_AW_MCP_CONFIG: ${{ runner.temp }}/gh-aw/mcp-config/config.toml") {
 			foundMCPConfigEnv = true
 		}
 	}
@@ -171,6 +199,20 @@ func TestCodexEngineExecutionIncludesGitHubAWPrompt(t *testing.T) {
 
 	if !foundMCPConfigEnv {
 		t.Error("Expected GH_AW_MCP_CONFIG environment variable in codex execution steps")
+	}
+}
+
+func TestCodexEngineExecutionUsesWritableCodexHome(t *testing.T) {
+	engine := NewCodexEngine()
+
+	steps := engine.GetExecutionSteps(&WorkflowData{Name: "test-workflow"}, "/tmp/gh-aw/test.log")
+	if len(steps) == 0 {
+		t.Fatal("Expected at least one execution step")
+	}
+
+	stepContent := strings.Join([]string(steps[0]), "\n")
+	if !strings.Contains(stepContent, "CODEX_HOME: /tmp/gh-aw/mcp-config") {
+		t.Errorf("Expected CODEX_HOME to use writable /tmp path, got:\n%s", stepContent)
 	}
 }
 
@@ -190,13 +232,13 @@ func TestCodexEngineRenderMCPConfig(t *testing.T) {
 			},
 			mcpTools: []string{"github"},
 			expected: []string{
-				"cat > /tmp/gh-aw/mcp-config/config.toml << GH_AW_MCP_CONFIG_NORM_EOF",
+				`cat > "${RUNNER_TEMP}/gh-aw/mcp-config/config.toml" << GH_AW_MCP_CONFIG_NORM_EOF`,
 				"[history]",
 				"persistence = \"none\"",
 				"",
 				"[shell_environment_policy]",
 				"inherit = \"core\"",
-				"include_only = [\"CODEX_API_KEY\", \"GITHUB_PERSONAL_ACCESS_TOKEN\", \"HOME\", \"OPENAI_API_KEY\", \"PATH\"]",
+				"include_only = [\"^CODEX_API_KEY$\", \"^GITHUB_PERSONAL_ACCESS_TOKEN$\", \"^HOME$\", \"^OPENAI_API_KEY$\", \"^PATH$\"]",
 				"",
 				"[mcp_servers.github]",
 				"user_agent = \"test-workflow\"",
@@ -208,7 +250,8 @@ func TestCodexEngineRenderMCPConfig(t *testing.T) {
 				"GH_AW_MCP_CONFIG_NORM_EOF",
 				"",
 				"# Generate JSON config for MCP gateway",
-				"cat << GH_AW_MCP_CONFIG_NORM_EOF | bash ${RUNNER_TEMP}/gh-aw/actions/start_mcp_gateway.sh",
+				"GH_AW_NODE=$(which node 2>/dev/null || command -v node 2>/dev/null || echo node)",
+				"cat << GH_AW_MCP_CONFIG_NORM_EOF | \"$GH_AW_NODE\" \"${RUNNER_TEMP}/gh-aw/actions/start_mcp_gateway.cjs\"",
 				"{",
 				"\"mcpServers\": {",
 				"\"github\": {",
@@ -235,6 +278,19 @@ func TestCodexEngineRenderMCPConfig(t *testing.T) {
 				"}",
 				"}",
 				"GH_AW_MCP_CONFIG_NORM_EOF",
+				"",
+				"# Sync converter output to writable CODEX_HOME for Codex",
+				"mkdir -p /tmp/gh-aw/mcp-config",
+				"cat > \"/tmp/gh-aw/mcp-config/config.toml\" << GH_AW_CODEX_SHELL_POLICY_NORM_EOF",
+				"[shell_environment_policy]",
+				"inherit = \"core\"",
+				"include_only = [\"^CODEX_API_KEY$\", \"^GITHUB_PERSONAL_ACCESS_TOKEN$\", \"^HOME$\", \"^OPENAI_API_KEY$\", \"^PATH$\"]",
+				"GH_AW_CODEX_SHELL_POLICY_NORM_EOF",
+				"cat \"${RUNNER_TEMP}/gh-aw/mcp-config/config.toml\" >> \"/tmp/gh-aw/mcp-config/config.toml\"",
+				"chmod 600 \"/tmp/gh-aw/mcp-config/config.toml\"",
+				"mkdir -p \"${CODEX_HOME}\"",
+				"if [ \"/tmp/gh-aw/mcp-config/config.toml\" != \"${CODEX_HOME}/config.toml\" ]; then cp \"/tmp/gh-aw/mcp-config/config.toml\" \"${CODEX_HOME}/config.toml\"; fi",
+				"chmod 600 \"${CODEX_HOME}/config.toml\"",
 			},
 		},
 	}
@@ -277,6 +333,309 @@ func TestCodexEngineRenderMCPConfig(t *testing.T) {
 						t.Errorf("Line %d mismatch:\nExpected: %s\nActual:   %s", i+1, expectedLine, actualLine)
 					}
 				}
+			}
+		})
+	}
+}
+
+func TestCodexEngineRenderMCPConfigOpenAIProxyProvider(t *testing.T) {
+	engine := NewCodexEngine()
+
+	t.Run("injects openai-proxy provider when firewall is enabled", func(t *testing.T) {
+		tools := map[string]any{}
+		mcpTools := []string{}
+		var yaml strings.Builder
+		workflowData := &WorkflowData{
+			Name: "test-workflow",
+			NetworkPermissions: &NetworkPermissions{
+				Firewall: &FirewallConfig{Enabled: true},
+			},
+		}
+
+		if err := engine.RenderMCPConfig(&yaml, tools, mcpTools, workflowData); err != nil {
+			t.Fatalf("RenderMCPConfig returned unexpected error: %v", err)
+		}
+
+		result := yaml.String()
+		expectedLines := []string{
+			"model_provider = \"openai-proxy\"",
+			"[model_providers.openai-proxy]",
+			"name = \"OpenAI AWF proxy\"",
+			fmt.Sprintf("base_url = \"http://%s:%d\"", constants.AWFAPIProxyContainerIP, constants.ClaudeLLMGatewayPort),
+			"env_key = \"OPENAI_API_KEY\"",
+			"supports_websockets = false",
+		}
+
+		for _, expected := range expectedLines {
+			if !strings.Contains(result, expected) {
+				t.Errorf("Expected MCP config to contain %q, got:\n%s", expected, result)
+			}
+		}
+		if !strings.Contains(result, "awk '") {
+			t.Errorf("Expected firewall-enabled config append to use awk filtering, got:\n%s", result)
+		}
+
+		normalizedResult := normalizeHeredocDelimiters(result)
+		syncStart := strings.Index(normalizedResult, "cat > \"/tmp/gh-aw/mcp-config/config.toml\" << GH_AW_CODEX_SHELL_POLICY_NORM_EOF")
+		if syncStart == -1 {
+			t.Fatalf("Expected config sync heredoc start in generated config, got:\n%s", normalizedResult)
+		}
+
+		syncBodyStart := strings.Index(normalizedResult[syncStart:], "\n")
+		if syncBodyStart == -1 {
+			t.Fatalf("Expected newline after config sync heredoc start, got:\n%s", normalizedResult[syncStart:])
+		}
+		syncBodyOffset := syncStart + syncBodyStart + 1
+
+		syncEnd := strings.Index(normalizedResult[syncBodyOffset:], "\n          GH_AW_CODEX_SHELL_POLICY_NORM_EOF")
+		if syncEnd == -1 {
+			t.Fatalf("Expected config sync heredoc end in generated config, got:\n%s", normalizedResult)
+		}
+
+		syncBlock := normalizedResult[syncBodyOffset : syncBodyOffset+syncEnd]
+		modelProviderIndex := strings.Index(syncBlock, "model_provider = \"openai-proxy\"")
+		shellPolicyIndex := strings.Index(syncBlock, "[shell_environment_policy]")
+		if modelProviderIndex == -1 || shellPolicyIndex == -1 {
+			t.Fatalf("Expected model_provider and shell_environment_policy in sync block, got:\n%s", syncBlock)
+		}
+		if modelProviderIndex > shellPolicyIndex {
+			t.Errorf("Expected model_provider to be emitted before [shell_environment_policy] in sync block, got:\n%s", syncBlock)
+		}
+	})
+
+	t.Run("does not inject openai-proxy provider when firewall is disabled", func(t *testing.T) {
+		tools := map[string]any{}
+		mcpTools := []string{}
+		var yaml strings.Builder
+		workflowData := &WorkflowData{Name: "test-workflow"}
+
+		if err := engine.RenderMCPConfig(&yaml, tools, mcpTools, workflowData); err != nil {
+			t.Fatalf("RenderMCPConfig returned unexpected error: %v", err)
+		}
+
+		result := yaml.String()
+		if strings.Contains(result, "model_provider = \"openai-proxy\"") {
+			t.Errorf("Did not expect openai-proxy provider when firewall is disabled, got:\n%s", result)
+		}
+		if strings.Contains(result, "awk '") {
+			t.Errorf("Did not expect awk filtering when firewall is disabled, got:\n%s", result)
+		}
+	})
+}
+
+func TestCodexEngineOpenAIProxyProviderBaseURL(t *testing.T) {
+	engine := NewCodexEngine()
+	expected := "http://" + net.JoinHostPort(constants.AWFAPIProxyContainerIP, strconv.Itoa(constants.ClaudeLLMGatewayPort))
+
+	if actual := engine.getOpenAIProxyProviderBaseURL(); actual != expected {
+		t.Errorf("Expected OpenAI proxy provider base URL %q, got %q", expected, actual)
+	}
+}
+
+func TestCodexEngineExecutionAddsMountedMCPCLIPathSetup(t *testing.T) {
+	engine := NewCodexEngine()
+	workflowData := &WorkflowData{
+		Name: "test-workflow",
+		ParsedTools: &ToolsConfig{
+			CLIProxy: true,
+		},
+		Tools: map[string]any{
+			"bash": []any{"echo"},
+			"my-mcp-cli": map[string]any{
+				"command": "node",
+				"args":    []any{"index.js"},
+			},
+		},
+		NetworkPermissions: &NetworkPermissions{
+			Allowed: []string{"defaults"},
+			Firewall: &FirewallConfig{
+				Enabled: true,
+			},
+		},
+	}
+
+	steps := engine.GetExecutionSteps(workflowData, "/tmp/test.log")
+	if len(steps) == 0 {
+		t.Fatal("Expected execution step")
+	}
+
+	stepContent := strings.Join([]string(steps[0]), "\n")
+	if !strings.Contains(stepContent, "export PATH=\"${RUNNER_TEMP}/gh-aw/mcp-cli/bin:$PATH\"") {
+		t.Errorf("Expected mounted MCP CLI bin directory in AWF command, got:\n%s", stepContent)
+	}
+	if !strings.Contains(stepContent, "--exclude-env CODEX_API_KEY") {
+		t.Errorf("Expected CODEX_API_KEY to be excluded from AWF container env, got:\n%s", stepContent)
+	}
+	if !strings.Contains(stepContent, "--exclude-env OPENAI_API_KEY") {
+		t.Errorf("Expected OPENAI_API_KEY to be excluded from AWF container env, got:\n%s", stepContent)
+	}
+}
+
+func TestCodexEngineDetectionRunUsesStructuredOutputSchema(t *testing.T) {
+	engine := NewCodexEngine()
+
+	tests := []struct {
+		name                        string
+		isDetectionRun              bool
+		expectStructuredOutputFlags bool
+	}{
+		{
+			name:                        "detection run uses --output-schema and -o flags",
+			isDetectionRun:              true,
+			expectStructuredOutputFlags: true,
+		},
+		{
+			name:                        "agent run does not include structured output flags",
+			isDetectionRun:              false,
+			expectStructuredOutputFlags: false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			workflowData := &WorkflowData{
+				Name:           "test-workflow",
+				IsDetectionRun: tt.isDetectionRun,
+				NetworkPermissions: &NetworkPermissions{
+					Allowed: []string{"defaults"},
+					Firewall: &FirewallConfig{
+						Enabled: true,
+					},
+				},
+				Tools: map[string]any{
+					"bash": []any{"*"},
+				},
+			}
+
+			steps := engine.GetExecutionSteps(workflowData, "/tmp/test.log")
+			if len(steps) == 0 {
+				t.Fatal("Expected execution step")
+			}
+
+			stepContent := strings.Join([]string(steps[0]), "\n")
+
+			// Detection runs should use --output-schema and -o flags for structured output
+			hasOutputSchema := strings.Contains(stepContent, "--output-schema")
+			hasOutputFile := strings.Contains(stepContent, detectionResultFilePath)
+			hasSchemaWrite := strings.Contains(stepContent, detectionSchemaFilePath)
+
+			if tt.expectStructuredOutputFlags {
+				if !hasOutputSchema {
+					t.Errorf("Detection run: expected --output-schema in command, got:\n%s", stepContent)
+				}
+				if !hasOutputFile {
+					t.Errorf("Detection run: expected result file path %q in command, got:\n%s", detectionResultFilePath, stepContent)
+				}
+				if !hasSchemaWrite {
+					t.Errorf("Detection run: expected schema file path %q in command, got:\n%s", detectionSchemaFilePath, stepContent)
+				}
+				if !strings.Contains(stepContent, detectionResultFilePath+" --prompt-file") {
+					t.Errorf("Detection run: expected space separator between -o result file and --prompt-file, got:\n%s", stepContent)
+				}
+			} else {
+				if hasOutputSchema {
+					t.Errorf("Agent run: expected no --output-schema in command, got:\n%s", stepContent)
+				}
+				if hasOutputFile {
+					t.Errorf("Agent run: expected no result file path %q in command, got:\n%s", detectionResultFilePath, stepContent)
+				}
+			}
+
+			// For detection runs, verify the schema includes required threat detection fields
+			if tt.expectStructuredOutputFlags {
+				for _, field := range []string{"prompt_injection", "secret_leak", "malicious_patch", "reasons"} {
+					if !strings.Contains(stepContent, field) {
+						t.Errorf("Detection run: expected schema to contain field %q, got:\n%s", field, stepContent)
+					}
+				}
+			}
+
+			// Ensure response_schema (old config flag) is never used in any mode
+			if strings.Contains(stepContent, "response_schema") {
+				t.Errorf("Expected no legacy response_schema config flag in command, got:\n%s", stepContent)
+			}
+		})
+	}
+}
+
+func TestCodexEngineDetectionRunChainsSchemaWriteBeforeCodexWithoutAWF(t *testing.T) {
+	engine := NewCodexEngine()
+
+	workflowData := &WorkflowData{
+		Name:           "test-workflow",
+		IsDetectionRun: true,
+		NetworkPermissions: &NetworkPermissions{
+			Allowed: []string{"defaults"},
+			Firewall: &FirewallConfig{
+				Enabled: false,
+			},
+		},
+		Tools: map[string]any{
+			"bash": []any{"*"},
+		},
+	}
+
+	steps := engine.GetExecutionSteps(workflowData, "/tmp/test.log")
+	if len(steps) == 0 {
+		t.Fatal("Expected execution step")
+	}
+
+	stepContent := strings.Join([]string(steps[0]), "\n")
+	if !strings.Contains(stepContent, fmt.Sprintf("> %s && ", detectionSchemaFilePath)) {
+		t.Errorf("Expected non-AWF detection command to chain schema write with && before codex, got:\n%s", stepContent)
+	}
+}
+
+func TestCodexEngineExecutionPassesModelEnvVarIntoAWFStep(t *testing.T) {
+	engine := NewCodexEngine()
+
+	tests := []struct {
+		name             string
+		safeOutputs      *SafeOutputsConfig
+		expectedModelEnv string
+	}{
+		{
+			name:             "agent job uses agent model env var",
+			safeOutputs:      &SafeOutputsConfig{},
+			expectedModelEnv: constants.EnvVarModelAgentCodex,
+		},
+		{
+			name:             "detection job uses detection model env var",
+			safeOutputs:      nil,
+			expectedModelEnv: constants.EnvVarModelDetectionCodex,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			workflowData := &WorkflowData{
+				Name: "test-workflow",
+				NetworkPermissions: &NetworkPermissions{
+					Allowed: []string{"defaults"},
+					Firewall: &FirewallConfig{
+						Enabled: true,
+					},
+				},
+				Tools: map[string]any{
+					"bash": []any{"echo"},
+				},
+				SafeOutputs: tt.safeOutputs,
+			}
+
+			steps := engine.GetExecutionSteps(workflowData, "/tmp/test.log")
+			if len(steps) == 0 {
+				t.Fatal("Expected execution step")
+			}
+
+			stepContent := strings.Join([]string(steps[0]), "\n")
+			expectedEnvLine := tt.expectedModelEnv + ": ${{ vars." + tt.expectedModelEnv + " || vars.GH_AW_DEFAULT_MODEL_CODEX || '" + constants.CodexDefaultModel + "' }}"
+			if !strings.Contains(stepContent, expectedEnvLine) {
+				t.Errorf("Expected model env var to be included in AWF step env:\n%s", stepContent)
+			}
+
+			expectedModelFlag := fmt.Sprintf("${%s:+ --model \"$%s\"}", tt.expectedModelEnv, tt.expectedModelEnv)
+			if !strings.Contains(stepContent, expectedModelFlag) {
+				t.Errorf("Expected AWF command to use %s for --model shell expansion:\n%s", tt.expectedModelEnv, stepContent)
 			}
 		})
 	}
@@ -407,7 +766,7 @@ func TestCodexEngineRenderMCPConfigUserAgentFromConfig(t *testing.T) {
 	}
 }
 
-func TestSanitizeIdentifier(t *testing.T) {
+func TestSanitizeArtifactIdentifier(t *testing.T) {
 	tests := []struct {
 		name     string
 		input    string
@@ -467,9 +826,9 @@ func TestSanitizeIdentifier(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			result := SanitizeIdentifier(tt.input)
+			result := SanitizeArtifactIdentifier(tt.input)
 			if result != tt.expected {
-				t.Errorf("SanitizeIdentifier(%q) = %q, expected %q", tt.input, result, tt.expected)
+				t.Errorf("SanitizeArtifactIdentifier(%q) = %q, expected %q", tt.input, result, tt.expected)
 			}
 		})
 	}
@@ -775,7 +1134,7 @@ func TestCodexEngineWebSearch(t *testing.T) {
 func TestCodexEngineWebFetch(t *testing.T) {
 	engine := NewCodexEngine()
 
-	t.Run("fetch tool disabled by default when tool not specified", func(t *testing.T) {
+	t.Run("disables fetch by default when web-fetch tool not specified", func(t *testing.T) {
 		workflowData := &WorkflowData{
 			Name: "test-workflow",
 		}
@@ -848,5 +1207,80 @@ func TestCodexEngineWithExpressionVersion(t *testing.T) {
 	// Should NOT embed expression directly in npm install command
 	if strings.Contains(installStep, "@openai/codex@"+expressionVersion) {
 		t.Errorf("Expression should NOT be embedded directly in npm install command, got:\n%s", installStep)
+	}
+}
+
+func TestCodexEngineGetHarnessScriptName(t *testing.T) {
+	engine := NewCodexEngine()
+	if engine.GetHarnessScriptName() != "codex_harness.cjs" {
+		t.Errorf("Expected 'codex_harness.cjs', got '%s'", engine.GetHarnessScriptName())
+	}
+}
+
+func TestCodexEngineExecutionUsesHarness(t *testing.T) {
+	engine := NewCodexEngine()
+
+	workflowData := &WorkflowData{
+		Name: "test-workflow",
+	}
+	steps := engine.GetExecutionSteps(workflowData, "test-log")
+	if len(steps) != 1 {
+		t.Fatalf("Expected 1 step for Codex execution, got %d", len(steps))
+	}
+
+	stepContent := strings.Join([]string(steps[0]), "\n")
+
+	// Default execution should use the codex_harness.cjs
+	if !strings.Contains(stepContent, "codex_harness.cjs") {
+		t.Errorf("Expected codex_harness.cjs in execution step, got:\n%s", stepContent)
+	}
+
+	// Harness should appear before the prompt file argument
+	harnessIdx := strings.Index(stepContent, "codex_harness.cjs")
+	promptFileIdx := strings.Index(stepContent, "--prompt-file")
+	if harnessIdx == -1 {
+		t.Fatal("Could not find codex_harness.cjs in step")
+	}
+	if promptFileIdx == -1 {
+		t.Fatal("Could not find --prompt-file in step")
+	}
+	if harnessIdx > promptFileIdx {
+		t.Error("Expected codex_harness.cjs to appear before --prompt-file")
+	}
+
+	// Should use --prompt-file instead of $INSTRUCTION when harness is active
+	if !strings.Contains(stepContent, "--prompt-file") {
+		t.Errorf("Expected --prompt-file in harness-wrapped execution step, got:\n%s", stepContent)
+	}
+	if strings.Contains(stepContent, "\"$INSTRUCTION\"") {
+		t.Errorf("Expected no $INSTRUCTION variable when harness is active, got:\n%s", stepContent)
+	}
+}
+
+func TestCodexEngineExecutionCustomHarness(t *testing.T) {
+	engine := NewCodexEngine()
+
+	workflowData := &WorkflowData{
+		Name: "test-workflow",
+		EngineConfig: &EngineConfig{
+			ID:            "codex",
+			HarnessScript: "custom_codex_harness.cjs",
+		},
+	}
+	steps := engine.GetExecutionSteps(workflowData, "test-log")
+	if len(steps) != 1 {
+		t.Fatalf("Expected 1 step for Codex execution, got %d", len(steps))
+	}
+
+	stepContent := strings.Join([]string(steps[0]), "\n")
+
+	// Should use custom harness script
+	if !strings.Contains(stepContent, "custom_codex_harness.cjs") {
+		t.Errorf("Expected custom_codex_harness.cjs in execution step, got:\n%s", stepContent)
+	}
+
+	// Should NOT use the default harness path
+	if strings.Contains(stepContent, "actions/codex_harness.cjs") {
+		t.Errorf("Expected default harness path to be overridden, got:\n%s", stepContent)
 	}
 }

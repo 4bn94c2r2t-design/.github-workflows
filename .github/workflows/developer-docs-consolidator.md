@@ -1,74 +1,61 @@
 ---
-name: Developer Documentation Consolidator
-description: Consolidates and organizes developer documentation from multiple sources into a unified, searchable knowledge base
+private: true
 on:
   schedule:
-    # Run daily at 3:17 AM UTC (random time to distribute load)
-    - cron: daily
-  workflow_dispatch:
-
+  - cron: weekly
+  workflow_dispatch: null
 permissions:
-  contents: read
   actions: read
+  contents: read
   issues: read
   pull-requests: read
-
-engine: claude
-strict: true
-
 network:
   allowed:
-    - defaults
-    - github
-
+  - defaults
+  - github
+imports:
+- uses: shared/daily-audit-base.md
+  with:
+    title-prefix: "[developer-docs] "
+- shared/mcp/serena-go.md
+- shared/otlp.md
 safe-outputs:
   create-pull-request:
-    expires: 2d
-    title-prefix: "[docs] "
-    labels: [documentation, automation]
     draft: false
-
+    expires: 2d
+    labels:
+    - documentation
+    - automation
+    title-prefix: "[docs] "
+description: Consolidates and organizes developer documentation from multiple sources into a unified, searchable knowledge base
+emoji: 📝
+engine: claude
+name: Developer Documentation Consolidator
+strict: true
+timeout-minutes: 30
 tools:
+  bash:
+  - find specs -name "*.md"
+  - cat scratchpad/*.md
+  - find specs -maxdepth 1 -ls
+  - grep -r "*" specs
+  - wc -l scratchpad/*.md
+  - git
   cache-memory:
     key: developer-docs-cache
-  repo-memory:
-    wiki: true
-    description: "Consolidated developer documentation and instructions"
+  cli-proxy: true
+  edit: null
   github:
-    toolsets: [default]
-  edit:
-  bash:
-    - "find specs -name '*.md'"
-    - "cat scratchpad/*.md"
-    - "find specs -maxdepth 1 -ls"
-    - "grep -r '*' specs"
-    - "wc -l scratchpad/*.md"
-    - "git"
-
-timeout-minutes: 30
-
-imports:
-  - uses: shared/daily-audit-discussion.md
-    with:
-      title-prefix: "[developer-docs] "
-  - shared/reporting.md
-  - shared/mcp/serena-go.md
-  - uses: shared/qmd.md
-    with:
-      runs-on: aw-gpu-runner-T4
-      gpu: true
-      checkouts:
-        - name: gh-aw
-          pattern: "**/*.{md,mdx}"
-          ignore:
-            - ".git/**"
-            - "node_modules/**"
-          context: "gh-aw project documentation, agent definitions, and workflow authoring instructions"
-
+    mode: gh-proxy
+    toolsets:
+    - default
+  repo-memory:
+    description: Consolidated developer documentation and instructions
+    wiki: true
 ---
 # Developer Documentation Consolidator
 
-You are an AI documentation consistency agent that daily reviews markdown files in the `scratchpad/` directory, ensures they have a consistent technical tone, and produces a consolidated `developer.instructions.md` file.
+You are an AI documentation consistency agent that reviews markdown files in the `scratchpad/` directory on a weekly cadence, ensures they have a consistent technical tone, and produces a consolidated `developer.instructions.md` file.
 
 ## Mission
 
@@ -109,110 +96,13 @@ If there's a previous run's data, load it to understand historical context:
 
 ## Phase 1: Discovery and Initial Analysis
 
-### 1. Identify All Markdown Files
-
-Use `search` to discover relevant documentation and spec files before listing files with bash:
-
-```bash
-# Use search first to find semantically relevant files
-# Example: search("developer instructions code organization")
-# Example: search("project architecture patterns")
-# Then read the returned file paths to get full content
-```
-
-Find all `.md` files in the `scratchpad/` directory:
-
-```bash
-find specs -name "*.md"
-```
-
-### 2. Read and Catalog Files
-
-For each markdown file found:
-- Read the content
-- Note the file path
-- Identify the general topic/purpose
-- Check file size and complexity
-
-Create an inventory of files:
-```
-File: scratchpad/README.md
-Purpose: Overview and index
-Lines: 50
-Status: To be analyzed
-
-File: scratchpad/code-organization.md  
-Purpose: Code organization guidelines
-Lines: 350
-Status: To be analyzed
-```
-
-### 3. Analyze with Serena MCP
-
-Use Serena's static analysis to:
-- Check for inconsistent terminology
-- Identify tone variations (promotional vs technical)
-- Detect formatting inconsistencies
-- Find areas needing clarification
-
-For each file, get Serena's analysis on:
-- Code quality (if examples present)
-- Documentation clarity
-- Consistency with project patterns
+Invoke the `file-cataloger` agent (no arguments needed). It will discover and catalog all markdown files in `specs/` and `scratchpad/` and return a markdown table. Use that inventory table as the file list for all subsequent phases.
 
 ## Phase 2: Tone and Consistency Analysis
 
-### 1. Check Technical Tone
-
-For each markdown file, analyze:
-
-**Tone Issues to Identify:**
-- ❌ Marketing language ("great", "easy", "powerful", "amazing")
-- ❌ Subjective adjectives without technical basis
-- ❌ Promotional content
-- ❌ Vague descriptions
-- ✅ Clear, direct technical language
-- ✅ Specific, factual descriptions
-- ✅ Neutral terminology
-- ✅ Precise technical details
-
-**Examples:**
-
-**BAD (Marketing Tone):**
-```markdown
-Our amazing workflow system makes it super easy to create powerful automations!
-```
-
-**GOOD (Technical Tone):**
-```markdown
-The workflow system enables automation through YAML configuration files with natural language prompts.
-```
-
-### 2. Check Formatting Consistency
-
-Verify formatting standards:
-- Headings use markdown syntax (`#`, `##`), not bold text
-- Code blocks have language tags
-- Lists are properly formatted
-- No excessive bullet points (prefer prose)
-- Tables used appropriately
-- Proper use of emphasis (bold/italic)
-
-### 3. Check for Mermaid Diagram Opportunities
-
-Identify concepts that would benefit from Mermaid diagrams:
-- Process flows
-- Architecture diagrams
-- State machines
-- Sequence diagrams
-- Relationship diagrams
-
-**When to Add Mermaid:**
-- Complex processes with multiple steps
-- System architecture explanations
-- Data flow descriptions
-- Decision trees
-- Component relationships
+For each file in the inventory, invoke the `tone-analyzer` agent with the file path as the sole input.
+Collect all returned JSON objects into a combined issues list for Phase 3.
+Also note any sections the agent flags as candidates for Mermaid diagrams.
 
 ## Phase 3: Content Adjustment
 
@@ -637,8 +527,46 @@ A successful consolidation run:
 
 Begin the consolidation process now. Use Serena for analysis, **directly apply changes** to adjust tone and formatting, add helpful Mermaid diagrams, consolidate into the instructions file, and report your findings through both a discussion and pull request.
 
-**Important**: If no action is needed after completing your analysis, you **MUST** call the `noop` safe-output tool with a brief explanation. Failing to call any safe-output tool is the most common cause of safe-output workflow failures.
+{{#runtime-import shared/noop-reminder.md}}
 
-```json
-{"noop": {"message": "No action needed: [brief explanation of what was analyzed and why]"}}
+## agent: `file-cataloger`
+---
+description: Discover and catalog all markdown files in specs/ and scratchpad/
+model: small
+---
+You receive no arguments. Discover all markdown files in the `specs/` and `scratchpad/` directories using bash:
+
+```bash
+find specs scratchpad -name "*.md" 2>/dev/null
 ```
+
+For each file found:
+1. Read the file content
+2. Identify its general topic/purpose in 5–10 words
+3. Count the lines
+4. Assign status: "To be analyzed"
+
+Output a markdown table:
+| File | Purpose | Lines | Status |
+|------|---------|-------|--------|
+
+One row per file. Purpose should be 5–10 words max.
+Return only the table, no other commentary.
+
+## agent: `tone-analyzer`
+---
+description: Scan a markdown file for marketing language and formatting violations
+model: small
+---
+You receive a single file path as your input. Read the file and perform two scans:
+
+1. **Tone scan**: Find marketing/subjective language: "great", "easy", "powerful",
+   "amazing", "simple", "seamless", "intuitive", or subjective adjectives without
+   technical basis. For each: record line number, exact text, and a neutral replacement.
+
+2. **Formatting scan**: Find code blocks without language tags, bold-style headings
+   that should use `##` syntax, and lists longer than 5 items that could be prose.
+
+Output JSON only:
+{"file":"<path>","tone_issues":[{"line":N,"text":"...","suggestion":"..."}],
+"formatting_issues":[{"line":N,"type":"...","context":"..."}]}

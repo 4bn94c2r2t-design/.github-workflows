@@ -1,10 +1,11 @@
 ---
+private: true
+emoji: "✅"
 name: Daily Rendering Scripts Verifier
 description: Daily verification that the engine-specific log parser and rendering scripts correctly handle real agentic workflow output files
 on:
   schedule: daily
   workflow_dispatch:
-  skip-if-match: 'is:pr is:open in:title "[rendering-scripts]"'
 
 permissions:
   contents: read
@@ -17,7 +18,6 @@ engine: claude
 strict: true
 
 tools:
-  agentic-workflows:
   cache-memory: true
   bash:
     - "ls*"
@@ -27,27 +27,38 @@ tools:
     - "jq*"
     - "node *"
     - "npm*"
+    - "npx *"
+    - "make *"
     - "cd *"
+    - "mkdir *"
     - "head*"
     - "tail*"
     - "wc*"
   edit:
-  github:
-    toolsets: [default, repos, pull_requests]
-
-safe-outputs:
-  create-pull-request:
-    expires: 3d
-    title-prefix: "[rendering-scripts] "
-    labels: [rendering, javascript, automated-fix]
-    reviewers: [copilot]
-
 timeout-minutes: 30
 
 imports:
-  - shared/activation-app.md
-  - shared/reporting.md
-  - shared/observability-otlp.md
+  - uses: shared/meta-analysis-base.md
+    with:
+      toolsets: [default, repos, pull_requests]
+  - uses: shared/skip-if-issue-open.md
+    with:
+      title-prefix: "[rendering-scripts]"
+      kind: "pr"
+  - uses: shared/daily-pr-base.md
+    with:
+      title-prefix: "[rendering-scripts] "
+      expires: "3d"
+      labels: [rendering, javascript, automated-fix]
+      reviewers: [copilot]
+  - uses: shared/daily-audit-base.md
+    with:
+      title-prefix: "[rendering-scripts] "
+      expires: 3d
+
+  - shared/otlp.md
+features:
+  gh-aw-detection: true
 ---
 
 # Daily Rendering Scripts Verifier
@@ -115,7 +126,7 @@ find "$RUN_DIR" -type f | head -30
 ```
 
 From `aw_info.json` identify:
-- **Engine**: `copilot`, `claude`, `codex`, `gemini`, or `custom`
+- **Engine**: `copilot`, `claude`, `codex`, `gemini`, `crush`, or `custom`
 - **Agent output file**: look for `agent-stdio.log` in the run directory or files inside `agent_output/`
 
 Determine `AGENT_OUTPUT_FILE` and `ENGINE` for the next phase.
@@ -135,7 +146,7 @@ Note the engine type, total tokens, and any errors in the audit output.
 Create a test harness that mocks GitHub Actions globals and runs the engine-specific parser:
 
 ```bash
-cat > /tmp/gh-aw-parser-harness.cjs << 'EOF'
+cat > /tmp/gh-aw/agent-parser-harness.cjs << 'EOF'
 // @ts-check
 "use strict";
 
@@ -208,7 +219,7 @@ Run the parser harness against the real agent output:
 
 ```bash
 # Replace these with the actual values discovered in Phase 2:
-#   ENGINE: one of copilot, claude, codex, gemini, custom
+#   ENGINE: one of copilot, claude, codex, gemini, crush, custom
 #   AGENT_OUTPUT_FILE: e.g. /tmp/gh-aw/aw-mcp/logs/run-12345678/agent-stdio.log
 
 cd ${{ github.workspace }}/actions/setup/js
@@ -218,7 +229,7 @@ AGENT_OUTPUT_FILE="$(find /tmp/gh-aw/aw-mcp/logs/run-* -name 'agent-stdio.log' -
 echo "Engine: $ENGINE"
 echo "Agent output file: $AGENT_OUTPUT_FILE"
 
-node /tmp/gh-aw-parser-harness.cjs "$AGENT_OUTPUT_FILE" "$ENGINE"
+node /tmp/gh-aw/agent-parser-harness.cjs "$AGENT_OUTPUT_FILE" "$ENGINE"
 echo "Exit code: $?"
 ```
 
@@ -229,7 +240,7 @@ Capture the full output and exit code. A non-zero exit code or `[ERROR]`/`[FAILU
 Test the `render_template.cjs` rendering logic with known cases:
 
 ```bash
-cat > /tmp/gh-aw-render-test.cjs << 'EOF'
+cat > /tmp/gh-aw/agent-render-test.cjs << 'EOF'
 // @ts-check
 "use strict";
 
@@ -290,7 +301,7 @@ console.log("\nResults:", passed, "passed,", failed, "failed");
 EOF
 
 cd ${{ github.workspace }}/actions/setup/js
-node /tmp/gh-aw-render-test.cjs
+node /tmp/gh-aw/agent-render-test.cjs
 echo "Render test exit code: $?"
 ```
 
@@ -341,8 +352,8 @@ If you found parser or rendering issues:
 3. **Verify the fix resolves the issue**:
    ```bash
    cd ${{ github.workspace }}/actions/setup/js
-   node /tmp/gh-aw-parser-harness.cjs "$AGENT_OUTPUT_FILE" "$ENGINE"
-   node /tmp/gh-aw-render-test.cjs
+   node /tmp/gh-aw/agent-parser-harness.cjs "$AGENT_OUTPUT_FILE" "$ENGINE"
+   node /tmp/gh-aw/agent-render-test.cjs
    ```
 
 4. **Run the existing test suite** to ensure no regressions:
@@ -368,8 +379,4 @@ If you found parser or rendering issues:
 - **Be safe**: Never execute code extracted from workflow logs; only run the rendering scripts against log content
 - **No PR if no issues**: Only create a pull request when concrete rendering failures are found and fixed
 
-**Important**: If no action is needed after completing your analysis, you **MUST** call the `noop` safe-output tool with a brief explanation. Failing to call any safe-output tool is the most common cause of safe-output workflow failures.
-
-```json
-{"noop": {"message": "No action needed: [brief explanation of what was analyzed and why]"}}
-```
+{{#runtime-import shared/noop-reminder.md}}

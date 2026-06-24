@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+set +o histexpand
+
 # Setup Action
 # Copies activation job files to the agent environment
 #
@@ -59,7 +61,22 @@ if [ ! -w "${RUNNER_TEMP}" ]; then
   exit 1
 fi
 
-debug_log "Using RUNNER_TEMP: ${RUNNER_TEMP} (writable: yes)"
+# Detect tree collision: RUNNER_TEMP must not resolve to /tmp.
+# gh-aw mounts ${RUNNER_TEMP}/gh-aw read-only (setup tree) and /tmp/gh-aw read-write
+# (runtime tree). When RUNNER_TEMP=/tmp both paths collapse into /tmp/gh-aw, giving
+# the agent write access to compiled scripts, prompts, and MCP configs that must stay
+# immutable. Fail fast here rather than silently running with a broken security boundary.
+RESOLVED_RUNNER_TEMP="$(cd "${RUNNER_TEMP}" && pwd -P)"
+if [ -z "${RESOLVED_RUNNER_TEMP}" ]; then
+  echo "::error::Failed to resolve canonical path for RUNNER_TEMP: ${RUNNER_TEMP}"
+  exit 1
+fi
+if [ "${RESOLVED_RUNNER_TEMP%/}" = "/tmp" ]; then
+  echo "::error::RUNNER_TEMP resolves to /tmp, which conflicts with gh-aw's runtime tree (/tmp/gh-aw). Please configure your self-hosted runner with a different temp directory to maintain security isolation. See: https://docs.github.com/en/actions/hosting-your-own-runners"
+  exit 1
+fi
+
+debug_log "Using RUNNER_TEMP: ${RUNNER_TEMP} (resolved: ${RESOLVED_RUNNER_TEMP}, writable: yes)"
 
 # Get destination from input or use default
 DESTINATION="${INPUT_DESTINATION:-${GH_AW_ROOT}/actions}"
@@ -158,19 +175,6 @@ fi
 
 echo "Successfully copied ${FILE_COUNT} files to ${DESTINATION}"
 
-# Export model multipliers JSON as GH_AW_MODEL_MULTIPLIERS environment variable.
-# This makes the per-model effective token multipliers available to JavaScript
-# actions running in subsequent steps so they can compute Effective Tokens (ET).
-MODEL_MULTIPLIERS_FILE="${DESTINATION}/model_multipliers.json"
-if [ -f "${MODEL_MULTIPLIERS_FILE}" ] && [ -n "${GITHUB_ENV:-}" ]; then
-  {
-    echo "GH_AW_MODEL_MULTIPLIERS<<EOF_MODEL_MULTIPLIERS"
-    cat "${MODEL_MULTIPLIERS_FILE}"
-    echo "EOF_MODEL_MULTIPLIERS"
-  } >> "${GITHUB_ENV}"
-  debug_log "Exported GH_AW_MODEL_MULTIPLIERS from ${MODEL_MULTIPLIERS_FILE}"
-fi
-
 # Copy prompt markdown files to their expected directory
 PROMPTS_DEST="${GH_AW_ROOT}/prompts"
 debug_log "Copying prompt markdown files to ${PROMPTS_DEST}"
@@ -206,6 +210,7 @@ MCP_SCRIPTS_FILES=(
   "mcp_scripts_tool_factory.cjs"
   "mcp_scripts_validation.cjs"
   "mcp_server_core.cjs"
+  "mcp_dependencies_manager.cjs"
   "mcp_logger.cjs"
   "mcp_http_transport.cjs"
   "mcp_http_server_runner.cjs"
@@ -213,9 +218,12 @@ MCP_SCRIPTS_FILES=(
   "mcp_handler_python.cjs"
   "mcp_handler_go.cjs"
   "mcp_handler_javascript.cjs"
+  "mcp_handler_process.cjs"
   "read_buffer.cjs"
   "generate_mcp_scripts_config.cjs"
   "setup_globals.cjs"
+  "runtime_features.cjs"
+  "github_rate_limit_logger.cjs"
   "error_helpers.cjs"
   "error_codes.cjs"
   "constants.cjs"
@@ -257,12 +265,18 @@ create_dir "${SAFE_OUTPUTS_DEST}"
 SAFE_OUTPUTS_FILES=(
   "safe_outputs_mcp_server.cjs"
   "safe_outputs_mcp_server_http.cjs"
+  "safe_outputs_mcp_arguments.cjs"
   "safe_outputs_bootstrap.cjs"
   "safe_outputs_tools_loader.cjs"
   "safe_outputs_config.cjs"
+  "safe_outputs_config_redact.cjs"
   "safe_outputs_handlers.cjs"
+  "symlink_guard.cjs"
+  "intent_probe.cjs"
+  "allowed_extensions_helpers.cjs"
   "safe_outputs_append.cjs"
   "mcp_server_core.cjs"
+  "mcp_dependencies_manager.cjs"
   "mcp_logger.cjs"
   "mcp_http_transport.cjs"
   "mcp_http_server_runner.cjs"
@@ -270,28 +284,37 @@ SAFE_OUTPUTS_FILES=(
   "mcp_handler_shell.cjs"
   "mcp_handler_go.cjs"
   "mcp_handler_javascript.cjs"
+  "mcp_handler_process.cjs"
   "read_buffer.cjs"
   "mcp_scripts_validation.cjs"
   "messages.cjs"
   "messages_core.cjs"
   "messages_footer.cjs"
+  "compact_numbers.cjs"
+  "model_aliases.cjs"
+  "messages_header.cjs"
   "messages_run_status.cjs"
   "messages_staged.cjs"
   "messages_close_discussion.cjs"
-  "effective_tokens.cjs"
+  "threat_detection_warning.cjs"
+  "model_costs.cjs"
   "estimate_tokens.cjs"
   "generate_git_patch.cjs"
   "generate_git_bundle.cjs"
+  "git_patch_utils.cjs"
   "get_base_branch.cjs"
   "get_current_branch.cjs"
   "normalize_branch_name.cjs"
   "write_large_content_to_file.cjs"
   "generate_compact_schema.cjs"
   "setup_globals.cjs"
+  "runtime_features.cjs"
+  "github_rate_limit_logger.cjs"
   "error_helpers.cjs"
   "error_codes.cjs"
   "constants.cjs"
   "git_helpers.cjs"
+  "checkout_manifest.cjs"
   "github_api_helpers.cjs"
   "find_repo_checkout.cjs"
   "mcp_enhanced_errors.cjs"
@@ -302,11 +325,22 @@ SAFE_OUTPUTS_FILES=(
   "handler_auth.cjs"
   "missing_messages_helper.cjs"
   "firewall_blocked_domains.cjs"
+  "render_template.cjs"
+  "ai_credits_context.cjs"
+  "numeric_limits.cjs"
+  "is_truthy.cjs"
+  "template_branch.cjs"
   "gateway_difc_filtered.cjs"
   "missing_info_formatter.cjs"
+  "sanitize_content.cjs"
   "sanitize_content_core.cjs"
+  "slash_command_matcher.cjs"
+  "sanitize_title.cjs"
+  "issue_title_dedup.cjs"
+  "levenshtein_distance.cjs"
   "markdown_code_region_balancer.cjs"
   "temporary_id.cjs"
+  "invocation_context_helpers.cjs"
 )
 
 SAFE_OUTPUTS_COUNT=0
@@ -347,8 +381,12 @@ else
   echo "::warning::Safe-outputs MCP entry point not found: safe-outputs-mcp-server.cjs"
 fi
 
-# Copy safe_outputs_tools.json to tools.json (required by safe-outputs server)
+# Copy safe_outputs_tools.json to both canonical and runtime names
 if [ -f "${JS_SOURCE_DIR}/safe_outputs_tools.json" ]; then
+  cp "${JS_SOURCE_DIR}/safe_outputs_tools.json" "${SAFE_OUTPUTS_DEST}/safe_outputs_tools.json"
+  debug_log "Copied safe-outputs tools definition: safe_outputs_tools.json"
+  SAFE_OUTPUTS_COUNT=$((SAFE_OUTPUTS_COUNT + 1))
+
   cp "${JS_SOURCE_DIR}/safe_outputs_tools.json" "${SAFE_OUTPUTS_DEST}/tools.json"
   debug_log "Copied safe-outputs tools definition: tools.json"
   SAFE_OUTPUTS_COUNT=$((SAFE_OUTPUTS_COUNT + 1))
@@ -364,40 +402,32 @@ if [ ! -f "${SAFE_OUTPUTS_DEST}/config.json" ]; then
   debug_log "Created empty config.json for safe-outputs server"
 fi
 
-echo "Successfully copied ${SAFE_OUTPUTS_COUNT} safe-outputs files to ${SAFE_OUTPUTS_DEST}"
-
-# Install @actions/github package if any safe output uses a per-handler github-token.
-# handler_auth.cjs needs getOctokit() from @actions/github to create a new Octokit
-# instance when a handler has its own token (for cross-repo operations, project tokens, etc.).
-if [ "${SAFE_OUTPUT_CUSTOM_TOKENS_ENABLED}" = "true" ]; then
-  echo "Custom tokens enabled - installing @actions/github package in ${DESTINATION}..."
-  cd "${DESTINATION}"
-
-  # Check if npm is available
-  if ! command -v npm &> /dev/null; then
-    echo "::error::npm is not available. Cannot install @actions/github package."
-    exit 1
-  fi
-
-  # Create a minimal package.json if it doesn't exist
-  if [ ! -f "package.json" ]; then
-    echo '{"private": true}' > package.json
-  fi
-
-  # Install @actions/github package
-  npm install --no-save --loglevel=error @actions/github@^7.0.0 2>&1 | grep -v "npm WARN" || true
-  if [ -d "node_modules/@actions/github" ]; then
-    echo "✓ Successfully installed @actions/github package"
-  else
-    echo "::error::Failed to install @actions/github package"
-    exit 1
-  fi
-
-  # Return to original directory
-  cd - > /dev/null
+# Copy configure_git_credentials.sh to safeoutputs so the gh-aw-node container can run it
+# The container's entrypoint (start_safe_outputs_mcp.sh) calls this script to configure
+# git identity and safe.directory
+GIT_CREDENTIALS_SCRIPT="${SH_SOURCE_DIR}/configure_git_credentials.sh"
+if [ -f "${GIT_CREDENTIALS_SCRIPT}" ]; then
+  cp "${GIT_CREDENTIALS_SCRIPT}" "${SAFE_OUTPUTS_DEST}/configure_git_credentials.sh"
+  chmod +x "${SAFE_OUTPUTS_DEST}/configure_git_credentials.sh"
+  debug_log "Copied git credentials script to safe-outputs: configure_git_credentials.sh"
 else
-  debug_log "Custom tokens not enabled - skipping @actions/github installation"
+  echo "::error::configure_git_credentials.sh not found at ${GIT_CREDENTIALS_SCRIPT}"
+  exit 1
 fi
+
+# Copy start_safe_outputs_mcp.sh to safeoutputs so the gh-aw-node container entrypoint can run it
+# This script configures git (via configure_git_credentials.sh) and launches the MCP server
+START_SAFE_OUTPUTS_SCRIPT="${SH_SOURCE_DIR}/start_safe_outputs_mcp.sh"
+if [ -f "${START_SAFE_OUTPUTS_SCRIPT}" ]; then
+  cp "${START_SAFE_OUTPUTS_SCRIPT}" "${SAFE_OUTPUTS_DEST}/start_safe_outputs_mcp.sh"
+  chmod +x "${SAFE_OUTPUTS_DEST}/start_safe_outputs_mcp.sh"
+  debug_log "Copied safe-outputs entrypoint script: start_safe_outputs_mcp.sh"
+else
+  echo "::error::start_safe_outputs_mcp.sh not found at ${START_SAFE_OUTPUTS_SCRIPT}"
+  exit 1
+fi
+
+echo "Successfully copied ${SAFE_OUTPUTS_COUNT} safe-outputs files to ${SAFE_OUTPUTS_DEST}"
 
 # Send OTLP job setup span when configured (non-fatal).
 # Delegates to action_setup_otlp.cjs (same file used by actions/setup/index.js)
@@ -405,7 +435,7 @@ fi
 # Skipped when GH_AW_SKIP_SETUP_OTLP=1 because index.js will send the span itself.
 if [ -z "${GH_AW_SKIP_SETUP_OTLP}" ] && command -v node &>/dev/null && [ -f "${DESTINATION}/action_setup_otlp.cjs" ]; then
   debug_log "Sending OTLP setup span..."
-  SETUP_START_MS="${SETUP_START_MS}" INPUT_TRACE_ID="${INPUT_TRACE_ID:-}" node "${DESTINATION}/action_setup_otlp.cjs" || true
+  SETUP_START_MS="${SETUP_START_MS}" INPUT_TRACE_ID="${INPUT_TRACE_ID:-}" INPUT_PARENT_SPAN_ID="${INPUT_PARENT_SPAN_ID:-}" INPUT_JOB_NAME="${INPUT_JOB_NAME:-}" node "${DESTINATION}/action_setup_otlp.cjs" || true
   debug_log "OTLP setup span step complete"
 fi
 

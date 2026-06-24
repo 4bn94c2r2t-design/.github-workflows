@@ -4,6 +4,7 @@ package workflow
 
 import (
 	"encoding/json"
+	"math"
 	"strings"
 	"testing"
 
@@ -112,9 +113,9 @@ func TestAddHandlerManagerConfigEnvVar(t *testing.T) {
 							Max: strPtr("5"),
 						},
 					},
-					Status: testBoolPtr(true),
-					Title:  testBoolPtr(true),
-					Body:   testBoolPtr(true),
+					Status: new(true),
+					Title:  new(true),
+					Body:   new(true),
 				},
 			},
 			checkContains: []string{
@@ -450,6 +451,27 @@ func TestAddHandlerManagerConfigEnvVar(t *testing.T) {
 			expectedKeys: []string{"dispatch_workflow"},
 		},
 		{
+			name: "dispatch_repository config",
+			safeOutputs: &SafeOutputsConfig{
+				DispatchRepository: &DispatchRepositoryConfig{
+					Tools: map[string]*DispatchRepositoryToolConfig{
+						"example_tool": {
+							Description: "Test dispatch",
+							Workflow:    "test-workflow",
+							EventType:   "test_event",
+							Repository:  "github/example",
+							Max:         strPtr("1"),
+						},
+					},
+				},
+			},
+			checkContains: []string{
+				"GH_AW_SAFE_OUTPUTS_HANDLER_CONFIG",
+			},
+			checkJSON:    true,
+			expectedKeys: []string{"dispatch_repository"},
+		},
+		{
 			name: "update_discussion config",
 			safeOutputs: &SafeOutputsConfig{
 				UpdateDiscussions: &UpdateDiscussionsConfig{
@@ -590,6 +612,21 @@ func TestAddHandlerManagerConfigEnvVar(t *testing.T) {
 			expectedKeys: []string{"upload_asset"},
 		},
 		{
+			name: "upload_artifact config",
+			safeOutputs: &SafeOutputsConfig{
+				UploadArtifact: &UploadArtifactConfig{
+					MaxUploads:   1,
+					MaxSizeBytes: 104857600,
+					AllowedPaths: []string{"output/**"},
+				},
+			},
+			checkContains: []string{
+				"GH_AW_SAFE_OUTPUTS_HANDLER_CONFIG",
+			},
+			checkJSON:    true,
+			expectedKeys: []string{"upload_artifact"},
+		},
+		{
 			name: "update_release config",
 			safeOutputs: &SafeOutputsConfig{
 				UpdateRelease: &UpdateReleaseConfig{
@@ -650,6 +687,21 @@ func TestAddHandlerManagerConfigEnvVar(t *testing.T) {
 			},
 			checkJSON:    true,
 			expectedKeys: []string{"set_issue_type"},
+		},
+		{
+			name: "set_issue_field config",
+			safeOutputs: &SafeOutputsConfig{
+				SetIssueField: &SetIssueFieldConfig{
+					BaseSafeOutputConfig: BaseSafeOutputConfig{
+						Max: strPtr("1"),
+					},
+				},
+			},
+			checkContains: []string{
+				"GH_AW_SAFE_OUTPUTS_HANDLER_CONFIG",
+			},
+			checkJSON:    true,
+			expectedKeys: []string{"set_issue_field"},
 		},
 		{
 			name: "noop config",
@@ -726,6 +778,70 @@ func TestAddHandlerManagerConfigEnvVar(t *testing.T) {
 			},
 			checkJSON:    true,
 			expectedKeys: []string{"missing_data"},
+		},
+		{
+			name: "report_incomplete config",
+			safeOutputs: &SafeOutputsConfig{
+				ReportIncomplete: &ReportIncompleteConfig{
+					BaseSafeOutputConfig: BaseSafeOutputConfig{
+						Max: strPtr("5"),
+					},
+				},
+			},
+			checkContains: []string{
+				"GH_AW_SAFE_OUTPUTS_HANDLER_CONFIG",
+			},
+			checkJSON:    true,
+			expectedKeys: []string{"report_incomplete"},
+		},
+		{
+			name: "merge_pull_request config",
+			safeOutputs: &SafeOutputsConfig{
+				MergePullRequest: &MergePullRequestConfig{
+					BaseSafeOutputConfig: BaseSafeOutputConfig{
+						Max: strPtr("1"),
+					},
+					RequiredLabels:  []string{"automerge"},
+					AllowedBranches: []string{"feature/*", "fix/*"},
+				},
+			},
+			checkContains: []string{
+				"GH_AW_SAFE_OUTPUTS_HANDLER_CONFIG",
+			},
+			checkJSON:    true,
+			expectedKeys: []string{"merge_pull_request"},
+		},
+		{
+			name: "create_check_run config",
+			safeOutputs: &SafeOutputsConfig{
+				CreateCheckRun: &CreateCheckRunConfig{
+					BaseSafeOutputConfig: BaseSafeOutputConfig{
+						Max: strPtr("1"),
+					},
+					Name: "Copilot Analysis",
+				},
+			},
+			checkContains: []string{
+				"GH_AW_SAFE_OUTPUTS_HANDLER_CONFIG",
+			},
+			checkJSON:    true,
+			expectedKeys: []string{"create_check_run"},
+		},
+		{
+			name: "comment_memory config",
+			safeOutputs: &SafeOutputsConfig{
+				CommentMemory: &CommentMemoryConfig{
+					BaseSafeOutputConfig: BaseSafeOutputConfig{
+						Max: strPtr("1"),
+					},
+					MemoryID: "test-memory",
+				},
+			},
+			checkContains: []string{
+				"GH_AW_SAFE_OUTPUTS_HANDLER_CONFIG",
+			},
+			checkJSON:    true,
+			expectedKeys: []string{"comment_memory"},
 		},
 	}
 
@@ -870,7 +986,8 @@ func TestHandlerConfigReviewers(t *testing.T) {
 		Name: "Test Workflow",
 		SafeOutputs: &SafeOutputsConfig{
 			CreatePullRequests: &CreatePullRequestsConfig{
-				Reviewers: []string{"user1", "user2", "copilot"},
+				Reviewers:     []string{"user1", "user2", "copilot"},
+				TeamReviewers: []string{"team-a", "team-b"},
 			},
 		},
 	}
@@ -903,6 +1020,103 @@ func TestHandlerConfigReviewers(t *testing.T) {
 				assert.Equal(t, "user1", reviewerSlice[0])
 				assert.Equal(t, "user2", reviewerSlice[1])
 				assert.Equal(t, "copilot", reviewerSlice[2])
+
+				teamReviewers, ok := prConfig["team_reviewers"]
+				require.True(t, ok, "Should have team_reviewers field")
+
+				teamReviewerSlice, ok := teamReviewers.([]any)
+				require.True(t, ok, "team_reviewers should be an array")
+				assert.Len(t, teamReviewerSlice, 2, "Should have 2 team reviewers")
+				assert.Equal(t, "team-a", teamReviewerSlice[0])
+				assert.Equal(t, "team-b", teamReviewerSlice[1])
+			}
+		}
+	}
+}
+
+func TestHandlerConfigAddReviewerTeamReviewers(t *testing.T) {
+	compiler := NewCompiler()
+
+	workflowData := &WorkflowData{
+		Name: "Test Workflow",
+		SafeOutputs: &SafeOutputsConfig{
+			AddReviewer: &AddReviewerConfig{
+				AllowedReviewers:     []string{"user1"},
+				AllowedTeamReviewers: []string{"team-a"},
+			},
+		},
+	}
+
+	var steps []string
+	compiler.addHandlerManagerConfigEnvVar(&steps, workflowData)
+
+	for _, step := range steps {
+		if strings.Contains(step, "GH_AW_SAFE_OUTPUTS_HANDLER_CONFIG") {
+			parts := strings.Split(step, "GH_AW_SAFE_OUTPUTS_HANDLER_CONFIG: ")
+			if len(parts) == 2 {
+				jsonStr := strings.TrimSpace(parts[1])
+				jsonStr = strings.Trim(jsonStr, "\"")
+				jsonStr = strings.ReplaceAll(jsonStr, "\\\"", "\"")
+
+				var config map[string]map[string]any
+				err := json.Unmarshal([]byte(jsonStr), &config)
+				require.NoError(t, err, "Handler config JSON should be valid")
+
+				reviewerConfig, ok := config["add_reviewer"]
+				require.True(t, ok, "Should have add_reviewer handler")
+
+				teamReviewers, ok := reviewerConfig["allowed_team_reviewers"]
+				require.True(t, ok, "Should have allowed_team_reviewers field")
+
+				teamReviewerSlice, ok := teamReviewers.([]any)
+				require.True(t, ok, "allowed_team_reviewers should be an array")
+				assert.Len(t, teamReviewerSlice, 1, "Should have 1 allowed team reviewer")
+				assert.Equal(t, "team-a", teamReviewerSlice[0])
+			}
+		}
+	}
+}
+
+// TestHandlerConfigAssignees tests assignees configuration in create_pull_request
+func TestHandlerConfigAssignees(t *testing.T) {
+	compiler := NewCompiler()
+
+	workflowData := &WorkflowData{
+		Name: "Test Workflow",
+		SafeOutputs: &SafeOutputsConfig{
+			CreatePullRequests: &CreatePullRequestsConfig{
+				Assignees: []string{"user1", "user2"},
+			},
+		},
+	}
+
+	var steps []string
+	compiler.addHandlerManagerConfigEnvVar(&steps, workflowData)
+
+	// Extract and validate JSON
+	for _, step := range steps {
+		if strings.Contains(step, "GH_AW_SAFE_OUTPUTS_HANDLER_CONFIG") {
+			parts := strings.Split(step, "GH_AW_SAFE_OUTPUTS_HANDLER_CONFIG: ")
+			if len(parts) == 2 {
+				jsonStr := strings.TrimSpace(parts[1])
+				jsonStr = strings.Trim(jsonStr, "\"")
+				jsonStr = strings.ReplaceAll(jsonStr, "\\\"", "\"")
+
+				var config map[string]map[string]any
+				err := json.Unmarshal([]byte(jsonStr), &config)
+				require.NoError(t, err, "Handler config JSON should be valid")
+
+				prConfig, ok := config["create_pull_request"]
+				require.True(t, ok, "Should have create_pull_request handler")
+
+				assignees, ok := prConfig["assignees"]
+				require.True(t, ok, "Should have assignees field")
+
+				assigneeSlice, ok := assignees.([]any)
+				require.True(t, ok, "Assignees should be an array")
+				assert.Len(t, assigneeSlice, 2, "Should have 2 assignees")
+				assert.Equal(t, "user1", assigneeSlice[0])
+				assert.Equal(t, "user2", assigneeSlice[1])
 			}
 		}
 	}
@@ -926,6 +1140,17 @@ func TestHandlerConfigBooleanFields(t *testing.T) {
 			},
 			checkField: "add_comment",
 			checkKey:   "hide_older_comments",
+			expected:   true,
+		},
+		{
+			name: "add comment discussions opt-in",
+			safeOutputs: &SafeOutputsConfig{
+				AddComments: &AddCommentsConfig{
+					Discussions: boolPtr(true),
+				},
+			},
+			checkField: "add_comment",
+			checkKey:   "discussions",
 			expected:   true,
 		},
 		{
@@ -960,6 +1185,17 @@ func TestHandlerConfigBooleanFields(t *testing.T) {
 			checkField: "create_pull_request",
 			checkKey:   "draft",
 			expected:   true, // AddTemplatableBool converts "true" string to JSON boolean
+		},
+		{
+			name: "create discussion minimum body length",
+			safeOutputs: &SafeOutputsConfig{
+				CreateDiscussions: &CreateDiscussionsConfig{
+					MinBodyLength: 200,
+				},
+			},
+			checkField: "create_discussion",
+			checkKey:   "min_body_length",
+			expected:   float64(200),
 		},
 	}
 
@@ -1075,6 +1311,69 @@ func TestHandlerConfigUpdateFields(t *testing.T) {
 	}
 }
 
+func TestUpdatePullRequestUpdateBranchHandlerConfig(t *testing.T) {
+	tests := []struct {
+		name         string
+		updateBranch *bool
+		expected     bool
+	}{
+		{
+			name:         "defaults update_branch to false",
+			updateBranch: nil,
+			expected:     false,
+		},
+		{
+			name:         "sets update_branch true when configured",
+			updateBranch: testBoolPtr(true),
+			expected:     true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			compiler := NewCompiler()
+
+			workflowData := &WorkflowData{
+				Name: "Test Workflow",
+				SafeOutputs: &SafeOutputsConfig{
+					UpdatePullRequests: &UpdatePullRequestsConfig{
+						UpdateBranch: tt.updateBranch,
+					},
+				},
+			}
+
+			var steps []string
+			compiler.addHandlerManagerConfigEnvVar(&steps, workflowData)
+			foundHandlerConfig := false
+
+			for _, step := range steps {
+				if strings.Contains(step, "GH_AW_SAFE_OUTPUTS_HANDLER_CONFIG") {
+					foundHandlerConfig = true
+					parts := strings.Split(step, "GH_AW_SAFE_OUTPUTS_HANDLER_CONFIG: ")
+					if len(parts) == 2 {
+						jsonStr := strings.TrimSpace(parts[1])
+						jsonStr = strings.Trim(jsonStr, "\"")
+						jsonStr = strings.ReplaceAll(jsonStr, "\\\"", "\"")
+
+						var config map[string]map[string]any
+						err := json.Unmarshal([]byte(jsonStr), &config)
+						require.NoError(t, err)
+
+						updatePRConfig, ok := config["update_pull_request"]
+						require.True(t, ok, "Expected update_pull_request config")
+
+						updateBranchValue, ok := updatePRConfig["update_branch"]
+						require.True(t, ok, "Expected update_branch key in update_pull_request config")
+						assert.Equal(t, tt.expected, updateBranchValue)
+					}
+				}
+			}
+
+			require.True(t, foundHandlerConfig, "Expected GH_AW_SAFE_OUTPUTS_HANDLER_CONFIG in generated steps")
+		})
+	}
+}
+
 // TestEmptySafeOutputsConfig tests behavior with no safe outputs
 func TestEmptySafeOutputsConfig(t *testing.T) {
 	compiler := NewCompiler()
@@ -1131,6 +1430,98 @@ func TestHandlerConfigTargetRepo(t *testing.T) {
 	}
 }
 
+func TestHandlerConfigClosePullRequestTargetRepo(t *testing.T) {
+	compiler := NewCompiler()
+
+	workflowData := &WorkflowData{
+		Name: "Test Workflow",
+		SafeOutputs: &SafeOutputsConfig{
+			ClosePullRequests: &ClosePullRequestsConfig{
+				BaseSafeOutputConfig: BaseSafeOutputConfig{
+					Max: strPtr("1"),
+				},
+				SafeOutputTargetConfig: SafeOutputTargetConfig{
+					Target:         "*",
+					TargetRepoSlug: "${{ needs.input_parser.outputs.repo }}",
+				},
+			},
+		},
+	}
+
+	var steps []string
+	compiler.addHandlerManagerConfigEnvVar(&steps, workflowData)
+
+	for _, step := range steps {
+		if strings.Contains(step, "GH_AW_SAFE_OUTPUTS_HANDLER_CONFIG") {
+			parts := strings.Split(step, "GH_AW_SAFE_OUTPUTS_HANDLER_CONFIG: ")
+			if len(parts) == 2 {
+				jsonStr := strings.TrimSpace(parts[1])
+				jsonStr = strings.Trim(jsonStr, "\"")
+				jsonStr = strings.ReplaceAll(jsonStr, "\\\"", "\"")
+
+				var config map[string]map[string]any
+				err := json.Unmarshal([]byte(jsonStr), &config)
+				require.NoError(t, err)
+
+				closePRConfig, ok := config["close_pull_request"]
+				require.True(t, ok)
+
+				targetRepo, ok := closePRConfig["target-repo"]
+				require.True(t, ok)
+				assert.Equal(t, "${{ needs.input_parser.outputs.repo }}", targetRepo)
+
+				target, ok := closePRConfig["target"]
+				require.True(t, ok)
+				assert.Equal(t, "*", target)
+			}
+		}
+	}
+}
+
+func TestHandlerConfigCreateCheckRunTarget(t *testing.T) {
+	compiler := NewCompiler()
+
+	workflowData := &WorkflowData{
+		Name: "Test Workflow",
+		SafeOutputs: &SafeOutputsConfig{
+			CreateCheckRun: &CreateCheckRunConfig{
+				BaseSafeOutputConfig: BaseSafeOutputConfig{
+					Max: strPtr("1"),
+				},
+				Target: "*",
+			},
+		},
+	}
+
+	var steps []string
+	compiler.addHandlerManagerConfigEnvVar(&steps, workflowData)
+
+	foundHandlerConfig := false
+	for _, step := range steps {
+		if strings.Contains(step, "GH_AW_SAFE_OUTPUTS_HANDLER_CONFIG") {
+			foundHandlerConfig = true
+			parts := strings.Split(step, "GH_AW_SAFE_OUTPUTS_HANDLER_CONFIG: ")
+			if len(parts) == 2 {
+				jsonStr := strings.TrimSpace(parts[1])
+				jsonStr = strings.Trim(jsonStr, "\"")
+				jsonStr = strings.ReplaceAll(jsonStr, "\\\"", "\"")
+
+				var config map[string]map[string]any
+				err := json.Unmarshal([]byte(jsonStr), &config)
+				require.NoError(t, err)
+
+				checkRunConfig, ok := config["create_check_run"]
+				require.True(t, ok)
+
+				target, ok := checkRunConfig["target"]
+				require.True(t, ok)
+				assert.Equal(t, "*", target)
+			}
+		}
+	}
+	require.True(t, foundHandlerConfig, "Expected GH_AW_SAFE_OUTPUTS_HANDLER_CONFIG in generated steps")
+}
+
 // TestHandlerConfigPatchSize tests max patch size configuration
 func TestHandlerConfigPatchSize(t *testing.T) {
 	tests := []struct {
@@ -1141,7 +1532,7 @@ func TestHandlerConfigPatchSize(t *testing.T) {
 		{
 			name:         "default patch size",
 			maxPatchSize: 0,
-			expectedSize: 1024,
+			expectedSize: 4096,
 		},
 		{
 			name:         "custom patch size",
@@ -1193,15 +1584,211 @@ func TestHandlerConfigPatchSize(t *testing.T) {
 	}
 }
 
-// testBoolPtr is a helper function for bool pointers in config tests
-func testBoolPtr(b bool) *bool {
-	return &b
+// TestHandlerConfigPatchFiles tests that the max-patch-files configuration is
+// propagated into the create_pull_request handler config (regression for the
+// hardcoded 100-file limit for long-running branches with multi-commit patches).
+func TestHandlerConfigPatchFiles(t *testing.T) {
+	tests := []struct {
+		name              string
+		maxPatchFiles     int
+		expectedFileLimit int
+	}{
+		{
+			name:              "default file limit",
+			maxPatchFiles:     0,
+			expectedFileLimit: 100,
+		},
+		{
+			name:              "custom file limit",
+			maxPatchFiles:     500,
+			expectedFileLimit: 500,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			compiler := NewCompiler()
+
+			workflowData := &WorkflowData{
+				Name: "Test Workflow",
+				SafeOutputs: &SafeOutputsConfig{
+					MaximumPatchFiles: tt.maxPatchFiles,
+					CreatePullRequests: &CreatePullRequestsConfig{
+						TitlePrefix: "[PR] ",
+					},
+				},
+			}
+
+			var steps []string
+			compiler.addHandlerManagerConfigEnvVar(&steps, workflowData)
+
+			found := false
+			for _, step := range steps {
+				if strings.Contains(step, "GH_AW_SAFE_OUTPUTS_HANDLER_CONFIG") {
+					parts := strings.Split(step, "GH_AW_SAFE_OUTPUTS_HANDLER_CONFIG: ")
+					if len(parts) == 2 {
+						jsonStr := strings.TrimSpace(parts[1])
+						jsonStr = strings.Trim(jsonStr, "\"")
+						jsonStr = strings.ReplaceAll(jsonStr, "\\\"", "\"")
+
+						var config map[string]map[string]any
+						err := json.Unmarshal([]byte(jsonStr), &config)
+						require.NoError(t, err)
+
+						prConfig, ok := config["create_pull_request"]
+						require.True(t, ok, "create_pull_request handler config should exist")
+
+						maxFiles, ok := prConfig["max_patch_files"]
+						require.True(t, ok, "max_patch_files should be present in handler config")
+						assert.InDelta(t, float64(tt.expectedFileLimit), maxFiles, 0.0001, "max_patch_files should match expected value")
+						found = true
+					}
+				}
+			}
+			assert.True(t, found, "GH_AW_SAFE_OUTPUTS_HANDLER_CONFIG step should be present")
+		})
+	}
 }
 
-// testStringPtr is a helper function for string pointers in config tests
-func testStringPtr(s string) *string {
-	return &s
+// TestParseSafeOutputsMaxPatchFiles tests that the top-level safe-outputs
+// `max-patch-files` config option is parsed into MaximumPatchFiles.
+func TestParseSafeOutputsMaxPatchFiles(t *testing.T) {
+	tests := []struct {
+		name     string
+		value    any
+		expected int
+	}{
+		{name: "int value", value: 250, expected: 250},
+		{name: "uint64 value", value: uint64(300), expected: 300},
+		{name: "float value", value: 150.0, expected: 150},
+		{name: "zero falls back to default", value: 0, expected: 100},
+		{name: "negative falls back to default", value: -5, expected: 100},
+		// Overflow / out-of-range guards: values that would wrap or produce
+		// undefined results when narrowed to int must be clamped or rejected,
+		// not silently treated as 0 (which would fall back to the default).
+		{name: "uint64 max clamps to MaxInt", value: uint64(math.MaxUint64), expected: math.MaxInt},
+		{name: "huge float ignored (out of int range)", value: 1e30, expected: 100},
+		{name: "negative huge float ignored", value: -1e30, expected: 100},
+		{name: "NaN ignored", value: math.NaN(), expected: 100},
+		{name: "+Inf ignored", value: math.Inf(1), expected: 100},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			compiler := NewCompiler()
+			frontmatter := map[string]any{
+				"safe-outputs": map[string]any{
+					"max-patch-files":     tt.value,
+					"create-pull-request": map[string]any{},
+				},
+			}
+			cfg := compiler.extractSafeOutputsConfig(frontmatter)
+			require.NotNil(t, cfg, "safe outputs config should be parsed")
+			assert.Equal(t, tt.expected, cfg.MaximumPatchFiles, "MaximumPatchFiles should match expected value")
+		})
+	}
 }
+
+func TestHandlerConfigCreatePullRequestPatchLimitsOverrideGlobals(t *testing.T) {
+	compiler := NewCompiler()
+
+	workflowData := &WorkflowData{
+		Name: "Test Workflow",
+		SafeOutputs: &SafeOutputsConfig{
+			MaximumPatchSize:  4096,
+			MaximumPatchFiles: 800,
+			CreatePullRequests: &CreatePullRequestsConfig{
+				MaxPatchSize:  2048,
+				MaxPatchFiles: 300,
+			},
+		},
+	}
+
+	var steps []string
+	compiler.addHandlerManagerConfigEnvVar(&steps, workflowData)
+
+	found := false
+	for _, step := range steps {
+		if !strings.Contains(step, "GH_AW_SAFE_OUTPUTS_HANDLER_CONFIG") {
+			continue
+		}
+		parts := strings.Split(step, "GH_AW_SAFE_OUTPUTS_HANDLER_CONFIG: ")
+		if len(parts) != 2 {
+			continue
+		}
+		jsonStr := strings.TrimSpace(parts[1])
+		jsonStr = strings.Trim(jsonStr, "\"")
+		jsonStr = strings.ReplaceAll(jsonStr, "\\\"", "\"")
+
+		var config map[string]map[string]any
+		err := json.Unmarshal([]byte(jsonStr), &config)
+		require.NoError(t, err)
+
+		prConfig, ok := config["create_pull_request"]
+		require.True(t, ok, "create_pull_request handler config should exist")
+
+		maxSize, ok := prConfig["max_patch_size"]
+		require.True(t, ok, "max_patch_size should be present in handler config")
+		assert.InDelta(t, float64(2048), maxSize, 0.0001, "create-pull-request max_patch_size should use per-handler override")
+
+		maxFiles, ok := prConfig["max_patch_files"]
+		require.True(t, ok, "max_patch_files should be present in handler config")
+		assert.InDelta(t, float64(300), maxFiles, 0.0001, "create-pull-request max_patch_files should use per-handler override")
+		found = true
+	}
+
+	assert.True(t, found, "GH_AW_SAFE_OUTPUTS_HANDLER_CONFIG step should be present")
+}
+
+func TestHandlerConfigPushToPullRequestBranchPatchSizeOverridesGlobal(t *testing.T) {
+	compiler := NewCompiler()
+
+	workflowData := &WorkflowData{
+		Name: "Test Workflow",
+		SafeOutputs: &SafeOutputsConfig{
+			MaximumPatchSize: 4096,
+			PushToPullRequestBranch: &PushToPullRequestBranchConfig{
+				MaxPatchSize: 2048,
+			},
+		},
+	}
+
+	var steps []string
+	compiler.addHandlerManagerConfigEnvVar(&steps, workflowData)
+
+	found := false
+	for _, step := range steps {
+		if !strings.Contains(step, "GH_AW_SAFE_OUTPUTS_HANDLER_CONFIG") {
+			continue
+		}
+		parts := strings.Split(step, "GH_AW_SAFE_OUTPUTS_HANDLER_CONFIG: ")
+		if len(parts) != 2 {
+			continue
+		}
+		jsonStr := strings.TrimSpace(parts[1])
+		jsonStr = strings.Trim(jsonStr, "\"")
+		jsonStr = strings.ReplaceAll(jsonStr, "\\\"", "\"")
+
+		var config map[string]map[string]any
+		err := json.Unmarshal([]byte(jsonStr), &config)
+		require.NoError(t, err)
+
+		pushConfig, ok := config["push_to_pull_request_branch"]
+		require.True(t, ok, "push_to_pull_request_branch handler config should exist")
+
+		maxSize, ok := pushConfig["max_patch_size"]
+		require.True(t, ok, "max_patch_size should be present in handler config")
+		assert.InDelta(t, float64(2048), maxSize, 0.0001, "push-to-pull-request-branch max_patch_size should use per-handler override")
+		found = true
+	}
+
+	assert.True(t, found, "GH_AW_SAFE_OUTPUTS_HANDLER_CONFIG step should be present")
+}
+
+// testBoolPtr is a helper function for bool pointers in config tests
+func testBoolPtr(b bool) *bool { return new(b) }
+
+// testStringPtr is a helper function for string pointers in config tests
+func testStringPtr(s string) *string { return new(s) }
 
 // TestAutoEnabledHandlers tests that missing_tool and missing_data
 // are automatically enabled even when not explicitly configured.
@@ -1309,10 +1896,16 @@ func TestAutoEnabledHandlers(t *testing.T) {
 // TestCreatePullRequestBaseBranch tests the base-branch field configuration
 func TestCreatePullRequestBaseBranch(t *testing.T) {
 	tests := []struct {
-		name                    string
-		baseBranch              string
-		expectedBaseBranch      string
-		shouldHaveBaseBranchKey bool
+		name                             string
+		baseBranch                       string
+		allowedBaseBranches              []string
+		allowedBranches                  []string
+		expectedBaseBranch               string
+		shouldHaveBaseBranchKey          bool
+		expectedAllowedBaseBranches      []string
+		shouldHaveAllowedBaseBranchesKey bool
+		expectedAllowedBranches          []string
+		shouldHaveAllowedBranchesKey     bool
 	}{
 		{
 			name:                    "custom base branch",
@@ -1332,6 +1925,18 @@ func TestCreatePullRequestBaseBranch(t *testing.T) {
 			expectedBaseBranch:      "release/v1.0",
 			shouldHaveBaseBranchKey: true,
 		},
+		{
+			name:                             "allowed base branches list",
+			baseBranch:                       "main",
+			allowedBaseBranches:              []string{"release/*", "main"},
+			allowedBranches:                  []string{"feature/*", "fix/*"},
+			expectedBaseBranch:               "main",
+			shouldHaveBaseBranchKey:          true,
+			expectedAllowedBaseBranches:      []string{"release/*", "main"},
+			shouldHaveAllowedBaseBranchesKey: true,
+			expectedAllowedBranches:          []string{"feature/*", "fix/*"},
+			shouldHaveAllowedBranchesKey:     true,
+		},
 	}
 
 	for _, tt := range tests {
@@ -1345,7 +1950,9 @@ func TestCreatePullRequestBaseBranch(t *testing.T) {
 						BaseSafeOutputConfig: BaseSafeOutputConfig{
 							Max: strPtr("1"),
 						},
-						BaseBranch: tt.baseBranch,
+						BaseBranch:          tt.baseBranch,
+						AllowedBaseBranches: tt.allowedBaseBranches,
+						AllowedBranches:     tt.allowedBranches,
 					},
 				},
 			}
@@ -1378,11 +1985,91 @@ func TestCreatePullRequestBaseBranch(t *testing.T) {
 						} else {
 							require.False(t, ok, "base_branch should NOT be in config when no custom value set")
 						}
+
+						allowedBaseBranches, ok := prConfig["allowed_base_branches"]
+						if tt.shouldHaveAllowedBaseBranchesKey {
+							require.True(t, ok, "allowed_base_branches should be in config")
+							allowedSlice, ok := allowedBaseBranches.([]any)
+							require.True(t, ok, "allowed_base_branches should be an array")
+							require.Len(t, allowedSlice, len(tt.expectedAllowedBaseBranches), "allowed_base_branches length should match")
+							for i, expected := range tt.expectedAllowedBaseBranches {
+								assert.Equal(t, expected, allowedSlice[i], "allowed_base_branches element should match")
+							}
+						} else {
+							require.False(t, ok, "allowed_base_branches should NOT be in config when no values set")
+						}
+
+						allowedBranches, ok := prConfig["allowed_branches"]
+						if tt.shouldHaveAllowedBranchesKey {
+							require.True(t, ok, "allowed_branches should be in config")
+							allowedSlice, ok := allowedBranches.([]any)
+							require.True(t, ok, "allowed_branches should be an array")
+							require.Len(t, allowedSlice, len(tt.expectedAllowedBranches), "allowed_branches length should match")
+							for i, expected := range tt.expectedAllowedBranches {
+								assert.Equal(t, expected, allowedSlice[i], "allowed_branches element should match")
+							}
+						} else {
+							require.False(t, ok, "allowed_branches should NOT be in config when no values set")
+						}
 					}
 				}
 			}
 		})
 	}
+}
+
+func TestCreatePullRequestFallbackLabels(t *testing.T) {
+	compiler := NewCompiler()
+
+	workflowData := &WorkflowData{
+		Name: "Test Workflow",
+		SafeOutputs: &SafeOutputsConfig{
+			CreatePullRequests: &CreatePullRequestsConfig{
+				BaseSafeOutputConfig: BaseSafeOutputConfig{
+					Max: strPtr("1"),
+				},
+				FallbackLabels: []string{"failure", "automated"},
+			},
+		},
+	}
+
+	var steps []string
+	compiler.addHandlerManagerConfigEnvVar(&steps, workflowData)
+	require.NotEmpty(t, steps, "Steps should be generated")
+	validated := false
+
+	for _, step := range steps {
+		if strings.Contains(step, "GH_AW_SAFE_OUTPUTS_HANDLER_CONFIG") {
+			parts := strings.Split(step, "GH_AW_SAFE_OUTPUTS_HANDLER_CONFIG: ")
+			if len(parts) != 2 {
+				continue
+			}
+
+			jsonStr := strings.TrimSpace(parts[1])
+			jsonStr = strings.Trim(jsonStr, "\"")
+			jsonStr = strings.ReplaceAll(jsonStr, "\\\"", "\"")
+
+			var config map[string]map[string]any
+			err := json.Unmarshal([]byte(jsonStr), &config)
+			require.NoError(t, err, "Config JSON should be valid")
+
+			prConfig, ok := config["create_pull_request"]
+			require.True(t, ok, "create_pull_request config should exist")
+
+			fallbackLabelsRaw, ok := prConfig["fallback_labels"]
+			require.True(t, ok, "fallback_labels should be in config")
+
+			fallbackLabels, ok := fallbackLabelsRaw.([]any)
+			require.True(t, ok, "fallback_labels should be an array")
+			require.Len(t, fallbackLabels, 2, "fallback_labels should have expected length")
+			assert.Equal(t, "failure", fallbackLabels[0], "first fallback label should match")
+			assert.Equal(t, "automated", fallbackLabels[1], "second fallback label should match")
+			validated = true
+			break
+		}
+	}
+
+	require.True(t, validated, "fallback_labels validation should run when handler config env var is present")
 }
 
 // TestHandlerConfigAssignToUser tests assign_to_user configuration
@@ -1936,4 +2623,799 @@ func TestAddHandlerManagerConfigEnvVar_CallWorkflow(t *testing.T) {
 	require.True(t, ok, "workflow_files should be a map")
 	assert.Equal(t, "./.github/workflows/worker-a.lock.yml", filesMap["worker-a"], "worker-a path should match")
 	assert.Equal(t, "./.github/workflows/worker-b.lock.yml", filesMap["worker-b"], "worker-b path should match")
+}
+
+// TestProtectedFilesExclude verifies that the _protected_files_exclude sentinel key is
+// used at compile time to filter manifest files and is NOT forwarded to the runtime config.
+func TestProtectedFilesExclude(t *testing.T) {
+	tests := []struct {
+		name               string
+		excludeFiles       []string
+		wantExcludedFromPF []string // files that must NOT be in the final protected_files list
+		wantPresentInPF    []string // files that must still be in the protected_files list
+	}{
+		{
+			name:               "exclude AGENTS.md from create-pull-request",
+			excludeFiles:       []string{"AGENTS.md"},
+			wantExcludedFromPF: []string{"AGENTS.md"},
+			wantPresentInPF:    []string{"package.json", "go.mod", "CODEOWNERS", "DESIGN.md"},
+		},
+		{
+			name:               "exclude multiple files",
+			excludeFiles:       []string{"AGENTS.md", "CLAUDE.md"},
+			wantExcludedFromPF: []string{"AGENTS.md", "CLAUDE.md"},
+			wantPresentInPF:    []string{"package.json", "go.mod"},
+		},
+		{
+			name:               "empty exclude list leaves defaults intact",
+			excludeFiles:       nil,
+			wantExcludedFromPF: nil,
+			wantPresentInPF:    []string{"package.json", "go.mod"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			compiler := NewCompiler()
+			workflowData := &WorkflowData{
+				Name: "Test Workflow",
+				SafeOutputs: &SafeOutputsConfig{
+					CreatePullRequests: &CreatePullRequestsConfig{
+						BaseSafeOutputConfig:  BaseSafeOutputConfig{Max: strPtr("1")},
+						ProtectedFilesExclude: tt.excludeFiles,
+					},
+				},
+			}
+
+			var steps []string
+			compiler.addHandlerManagerConfigEnvVar(&steps, workflowData)
+			require.NotEmpty(t, steps, "should produce config steps")
+
+			stepsContent := strings.Join(steps, "")
+			require.Contains(t, stepsContent, "GH_AW_SAFE_OUTPUTS_HANDLER_CONFIG", "should produce handler config")
+
+			// Extract JSON
+			var configJSON string
+			for _, step := range steps {
+				if strings.Contains(step, "GH_AW_SAFE_OUTPUTS_HANDLER_CONFIG") {
+					parts := strings.Split(step, "GH_AW_SAFE_OUTPUTS_HANDLER_CONFIG: ")
+					require.Len(t, parts, 2, "should be able to split env var line")
+					configJSON = strings.TrimSpace(parts[1])
+					configJSON = strings.Trim(configJSON, "\"")
+					configJSON = strings.ReplaceAll(configJSON, "\\\"", "\"")
+				}
+			}
+			require.NotEmpty(t, configJSON, "should have extracted JSON")
+
+			var config map[string]map[string]any
+			require.NoError(t, json.Unmarshal([]byte(configJSON), &config), "config JSON should be valid")
+
+			prConfig, ok := config["create_pull_request"]
+			require.True(t, ok, "should have create_pull_request config")
+
+			// Sentinel key must NOT appear in the final runtime config
+			_, hasSentinel := prConfig["_protected_files_exclude"]
+			assert.False(t, hasSentinel, "_protected_files_exclude sentinel must not appear in runtime config")
+
+			// Check protected_files list
+			pfRaw, ok := prConfig["protected_files"]
+			require.True(t, ok, "should have protected_files field")
+			pfAny, ok := pfRaw.([]any)
+			require.True(t, ok, "protected_files should be a slice")
+			pfStrings := make([]string, 0, len(pfAny))
+			for _, v := range pfAny {
+				if s, ok := v.(string); ok {
+					pfStrings = append(pfStrings, s)
+				}
+			}
+
+			for _, excluded := range tt.wantExcludedFromPF {
+				assert.NotContains(t, pfStrings, excluded,
+					"excluded file %q should not appear in protected_files", excluded)
+			}
+			for _, present := range tt.wantPresentInPF {
+				assert.Contains(t, pfStrings, present,
+					"non-excluded file %q should still appear in protected_files", present)
+			}
+		})
+	}
+}
+
+// TestProtectedFilesExcludePushToPRBranch verifies the same exclusion logic for
+// the push_to_pull_request_branch handler.
+func TestProtectedFilesExcludePushToPRBranch(t *testing.T) {
+	compiler := NewCompiler()
+	workflowData := &WorkflowData{
+		Name: "Test Workflow",
+		SafeOutputs: &SafeOutputsConfig{
+			PushToPullRequestBranch: &PushToPullRequestBranchConfig{
+				ProtectedFilesExclude: []string{"AGENTS.md"},
+			},
+		},
+	}
+
+	var steps []string
+	compiler.addHandlerManagerConfigEnvVar(&steps, workflowData)
+	require.NotEmpty(t, steps, "should produce config steps")
+
+	var configJSON string
+	for _, step := range steps {
+		if strings.Contains(step, "GH_AW_SAFE_OUTPUTS_HANDLER_CONFIG") {
+			parts := strings.Split(step, "GH_AW_SAFE_OUTPUTS_HANDLER_CONFIG: ")
+			require.Len(t, parts, 2, "should split env var line")
+			configJSON = strings.TrimSpace(parts[1])
+			configJSON = strings.Trim(configJSON, "\"")
+			configJSON = strings.ReplaceAll(configJSON, "\\\"", "\"")
+		}
+	}
+	require.NotEmpty(t, configJSON, "should have extracted JSON")
+
+	var config map[string]map[string]any
+	require.NoError(t, json.Unmarshal([]byte(configJSON), &config), "config JSON should be valid")
+
+	pushConfig, ok := config["push_to_pull_request_branch"]
+	require.True(t, ok, "should have push_to_pull_request_branch config")
+
+	_, hasSentinel := pushConfig["_protected_files_exclude"]
+	assert.False(t, hasSentinel, "_protected_files_exclude sentinel must not appear in runtime config")
+
+	pfRaw, ok := pushConfig["protected_files"]
+	require.True(t, ok, "should have protected_files field")
+	pfAny, ok := pfRaw.([]any)
+	require.True(t, ok, "protected_files should be a slice")
+	pfStrings := make([]string, 0, len(pfAny))
+	for _, v := range pfAny {
+		if s, ok := v.(string); ok {
+			pfStrings = append(pfStrings, s)
+		}
+	}
+	assert.NotContains(t, pfStrings, "AGENTS.md", "AGENTS.md should be excluded from protected_files")
+	assert.Contains(t, pfStrings, "package.json", "package.json should still be in protected_files")
+
+	// Dot-folder prefixes are no longer in protected_path_prefixes — they are
+	// covered by the general protect_top_level_dot_folders rule.
+	_, hasProtectedPathPrefixes := pushConfig["protected_path_prefixes"]
+	assert.False(t, hasProtectedPathPrefixes, "protected_path_prefixes should be absent: dot-folders are covered by protect_top_level_dot_folders")
+}
+
+// TestGetDotFolderExcludes verifies that getDotFolderExcludes correctly identifies
+// top-level dot-folder path prefixes from an exclusion list.
+func TestGetDotFolderExcludes(t *testing.T) {
+	tests := []struct {
+		name         string
+		excludeFiles []string
+		want         []string
+	}{
+		{
+			name:         "empty input returns nil",
+			excludeFiles: nil,
+			want:         nil,
+		},
+		{
+			name:         "no dot-folder entries",
+			excludeFiles: []string{"AGENTS.md", "CLAUDE.md", "go.mod"},
+			want:         nil,
+		},
+		{
+			name:         "single dot-folder prefix",
+			excludeFiles: []string{".agents/"},
+			want:         []string{".agents/"},
+		},
+		{
+			name:         "mixed files and dot-folder prefixes",
+			excludeFiles: []string{"AGENTS.md", ".agents/", "go.mod", ".cursor/"},
+			want:         []string{".agents/", ".cursor/"},
+		},
+		{
+			name:         "dot-file without trailing slash is not a dot-folder",
+			excludeFiles: []string{".env"},
+			want:         nil,
+		},
+		{
+			name:         "dot alone is not a valid dot-folder",
+			excludeFiles: []string{"./"},
+			want:         nil,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := getDotFolderExcludes(tt.excludeFiles)
+			if len(tt.want) == 0 {
+				assert.Empty(t, got, "expected no dot-folder excludes")
+			} else {
+				assert.Equal(t, tt.want, got, "dot-folder excludes should match expected list")
+			}
+		})
+	}
+}
+
+// extractHandlerManagerConfigJSON compiles a minimal workflow with both
+// create_pull_request and push_to_pull_request_branch handlers and returns the
+// decoded handler-config map, ready for per-handler assertions.
+func extractHandlerManagerConfigJSON(t *testing.T) map[string]map[string]any {
+	t.Helper()
+	compiler := NewCompiler()
+	workflowData := &WorkflowData{
+		Name: "Test Workflow",
+		SafeOutputs: &SafeOutputsConfig{
+			CreatePullRequests: &CreatePullRequestsConfig{
+				BaseSafeOutputConfig: BaseSafeOutputConfig{Max: strPtr("1")},
+			},
+			PushToPullRequestBranch: &PushToPullRequestBranchConfig{},
+		},
+	}
+
+	var steps []string
+	compiler.addHandlerManagerConfigEnvVar(&steps, workflowData)
+	require.NotEmpty(t, steps, "should produce config steps")
+
+	var configJSON string
+	for _, step := range steps {
+		if strings.Contains(step, "GH_AW_SAFE_OUTPUTS_HANDLER_CONFIG") {
+			parts := strings.Split(step, "GH_AW_SAFE_OUTPUTS_HANDLER_CONFIG: ")
+			require.Len(t, parts, 2, "should split env var line")
+			configJSON = strings.TrimSpace(parts[1])
+			configJSON = strings.Trim(configJSON, "\"")
+			configJSON = strings.ReplaceAll(configJSON, "\\\"", "\"")
+		}
+	}
+	require.NotEmpty(t, configJSON, "should have extracted JSON")
+
+	var config map[string]map[string]any
+	require.NoError(t, json.Unmarshal([]byte(configJSON), &config), "config JSON should be valid")
+	return config
+}
+
+// TestProtectTopLevelDotFolders verifies that protect_top_level_dot_folders is always
+// set to true in both create_pull_request and push_to_pull_request_branch handler configs.
+func TestProtectTopLevelDotFolders(t *testing.T) {
+	config := extractHandlerManagerConfigJSON(t)
+
+	for _, handlerName := range []string{"create_pull_request", "push_to_pull_request_branch"} {
+		handlerCfg, ok := config[handlerName]
+		require.True(t, ok, "%s handler should be present", handlerName)
+		val, exists := handlerCfg["protect_top_level_dot_folders"]
+		assert.True(t, exists, "%s: protect_top_level_dot_folders should be present", handlerName)
+		assert.Equal(t, true, val, "%s: protect_top_level_dot_folders should be true", handlerName)
+	}
+}
+
+func TestInjectCheckoutMappingForWildcardTargetRepo(t *testing.T) {
+	t.Run("injects mapping when target-repo is wildcard", func(t *testing.T) {
+		data := &WorkflowData{
+			CheckoutConfigs: []*CheckoutConfig{
+				{Repository: "octocat/Hello-World", Path: "./hello-world"},
+				{Repository: "octocat/Spoon-Knife", Path: "./spoon-knife"},
+			},
+		}
+		handlerCfg := map[string]any{"target-repo": "*"}
+		injectCheckoutMapping("create_pull_request", handlerCfg, data)
+		mapping, ok := handlerCfg["checkout_mapping"].(map[string]string)
+		require.True(t, ok, "checkout_mapping should be a map[string]string")
+		assert.Equal(t, "hello-world", mapping["octocat/hello-world"])
+		assert.Equal(t, "spoon-knife", mapping["octocat/spoon-knife"])
+	})
+
+	t.Run("skips when target-repo is not wildcard", func(t *testing.T) {
+		data := &WorkflowData{
+			CheckoutConfigs: []*CheckoutConfig{
+				{Repository: "octocat/Hello-World", Path: "./hello-world"},
+			},
+		}
+		handlerCfg := map[string]any{"target-repo": "octocat/Hello-World"}
+		injectCheckoutMapping("create_pull_request", handlerCfg, data)
+		_, ok := handlerCfg["checkout_mapping"]
+		assert.False(t, ok, "checkout_mapping should not be injected for non-wildcard")
+	})
+
+	t.Run("skips wiki checkouts", func(t *testing.T) {
+		data := &WorkflowData{
+			CheckoutConfigs: []*CheckoutConfig{
+				{Repository: "octocat/Hello-World", Path: "./hello-world", Wiki: true},
+			},
+		}
+		handlerCfg := map[string]any{"target-repo": "*"}
+		injectCheckoutMapping("create_pull_request", handlerCfg, data)
+		_, ok := handlerCfg["checkout_mapping"]
+		assert.False(t, ok, "checkout_mapping should not include wiki checkouts")
+	})
+
+	t.Run("skips unrelated handlers", func(t *testing.T) {
+		data := &WorkflowData{
+			CheckoutConfigs: []*CheckoutConfig{
+				{Repository: "octocat/Hello-World", Path: "./hello-world"},
+			},
+		}
+		handlerCfg := map[string]any{"target-repo": "*"}
+		injectCheckoutMapping("create_issue", handlerCfg, data)
+		_, ok := handlerCfg["checkout_mapping"]
+		assert.False(t, ok, "checkout_mapping should not be injected for unrelated handlers")
+	})
+}
+
+func TestHandlerConfigInjectsCurrentCheckoutPatchWorkspacePath(t *testing.T) {
+	compiler := NewCompiler()
+	workflowData := &WorkflowData{
+		Name: "Test Workflow",
+		CheckoutConfigs: []*CheckoutConfig{
+			{
+				Repository: "caido/proxy-frontend",
+				Path:       "./proxy-frontend",
+				Current:    true,
+			},
+		},
+		SafeOutputs: &SafeOutputsConfig{
+			CreatePullRequests: &CreatePullRequestsConfig{
+				BaseSafeOutputConfig: BaseSafeOutputConfig{Max: strPtr("1")},
+				TargetRepoSlug:       "caido/proxy-frontend",
+			},
+			PushToPullRequestBranch: &PushToPullRequestBranchConfig{
+				TargetRepoSlug: "caido/proxy-frontend",
+			},
+		},
+	}
+
+	var steps []string
+	compiler.addHandlerManagerConfigEnvVar(&steps, workflowData)
+	require.NotEmpty(t, steps, "should produce config steps")
+
+	var configJSON string
+	for _, step := range steps {
+		if strings.Contains(step, "GH_AW_SAFE_OUTPUTS_HANDLER_CONFIG") {
+			parts := strings.Split(step, "GH_AW_SAFE_OUTPUTS_HANDLER_CONFIG: ")
+			require.Len(t, parts, 2, "should split env var line")
+			configJSON = strings.TrimSpace(parts[1])
+			configJSON = strings.Trim(configJSON, "\"")
+			configJSON = strings.ReplaceAll(configJSON, "\\\"", "\"")
+		}
+	}
+	require.NotEmpty(t, configJSON, "should have extracted JSON")
+
+	var config map[string]map[string]any
+	require.NoError(t, json.Unmarshal([]byte(configJSON), &config), "config JSON should be valid")
+
+	for _, handlerName := range []string{"create_pull_request", "push_to_pull_request_branch"} {
+		handlerCfg, ok := config[handlerName]
+		require.True(t, ok, "%s handler should be present", handlerName)
+		assert.Equal(t, "proxy-frontend", handlerCfg["patch_workspace_path"])
+		assert.Equal(t, "caido/proxy-frontend", handlerCfg["current_checkout_repo"])
+	}
+}
+
+// TestProtectTopLevelMdFiles verifies that well-known top-level Markdown files
+// (README.md, CONTRIBUTING.md, CHANGELOG.md, SECURITY.md, CODE_OF_CONDUCT.md) are
+// always included in the protected_files list in both handler configs.
+func TestProtectTopLevelMdFiles(t *testing.T) {
+	config := extractHandlerManagerConfigJSON(t)
+
+	expectedFiles := []string{"README.md", "CONTRIBUTING.md", "CHANGELOG.md", "SECURITY.md", "CODE_OF_CONDUCT.md"}
+	for _, handlerName := range []string{"create_pull_request", "push_to_pull_request_branch"} {
+		handlerCfg, ok := config[handlerName]
+		require.True(t, ok, "%s handler should be present", handlerName)
+		rawFiles, exists := handlerCfg["protected_files"]
+		require.True(t, exists, "%s: protected_files should be present", handlerName)
+		filesSlice, ok := rawFiles.([]any)
+		require.True(t, ok, "%s: protected_files should be a slice", handlerName)
+		fileSet := make(map[string]bool, len(filesSlice))
+		for _, f := range filesSlice {
+			if s, ok := f.(string); ok {
+				fileSet[s] = true
+			}
+		}
+		for _, expectedFile := range expectedFiles {
+			assert.True(t, fileSet[expectedFile], "%s: protected_files should contain %s", handlerName, expectedFile)
+		}
+	}
+}
+
+// TestProtectedDotFolderExcludes verifies that when a dot-folder prefix is excluded via
+// ProtectedFilesExclude, the runtime config receives a protected_dot_folder_excludes list.
+func TestProtectedDotFolderExcludes(t *testing.T) {
+	compiler := NewCompiler()
+	workflowData := &WorkflowData{
+		Name: "Test Workflow",
+		SafeOutputs: &SafeOutputsConfig{
+			CreatePullRequests: &CreatePullRequestsConfig{
+				BaseSafeOutputConfig:  BaseSafeOutputConfig{Max: strPtr("1")},
+				ProtectedFilesExclude: []string{"AGENTS.md", ".agents/", ".cursor/"},
+			},
+		},
+	}
+
+	var steps []string
+	compiler.addHandlerManagerConfigEnvVar(&steps, workflowData)
+	require.NotEmpty(t, steps, "should produce config steps")
+
+	var configJSON string
+	for _, step := range steps {
+		if strings.Contains(step, "GH_AW_SAFE_OUTPUTS_HANDLER_CONFIG") {
+			parts := strings.Split(step, "GH_AW_SAFE_OUTPUTS_HANDLER_CONFIG: ")
+			require.Len(t, parts, 2, "should split env var line")
+			configJSON = strings.TrimSpace(parts[1])
+			configJSON = strings.Trim(configJSON, "\"")
+			configJSON = strings.ReplaceAll(configJSON, "\\\"", "\"")
+		}
+	}
+	require.NotEmpty(t, configJSON, "should have extracted JSON")
+
+	var config map[string]map[string]any
+	require.NoError(t, json.Unmarshal([]byte(configJSON), &config), "config JSON should be valid")
+
+	prConfig, ok := config["create_pull_request"]
+	require.True(t, ok, "should have create_pull_request config")
+
+	// Sentinel key must not leak into runtime config
+	_, hasSentinel := prConfig["_protected_files_exclude"]
+	assert.False(t, hasSentinel, "_protected_files_exclude sentinel must not appear in runtime config")
+
+	// Non-dot-folder excludes must not be in protected_dot_folder_excludes
+	raw, exists := prConfig["protected_dot_folder_excludes"]
+	require.True(t, exists, "protected_dot_folder_excludes should be present")
+	excludesAny, ok := raw.([]any)
+	require.True(t, ok, "protected_dot_folder_excludes should be a slice")
+	excludes := make([]string, 0, len(excludesAny))
+	for _, v := range excludesAny {
+		if s, ok := v.(string); ok {
+			excludes = append(excludes, s)
+		}
+	}
+	assert.Contains(t, excludes, ".agents/", ".agents/ should be in protected_dot_folder_excludes")
+	assert.Contains(t, excludes, ".cursor/", ".cursor/ should be in protected_dot_folder_excludes")
+	assert.NotContains(t, excludes, "AGENTS.md", "non-dot-folder files must not be in protected_dot_folder_excludes")
+}
+
+// TestNoProtectedDotFolderExcludesWhenNoneDotFolderExcluded verifies that
+// protected_dot_folder_excludes is absent when the exclusion list has no dot-folder prefixes.
+func TestNoProtectedDotFolderExcludesWhenNoneDotFolderExcluded(t *testing.T) {
+	compiler := NewCompiler()
+	workflowData := &WorkflowData{
+		Name: "Test Workflow",
+		SafeOutputs: &SafeOutputsConfig{
+			CreatePullRequests: &CreatePullRequestsConfig{
+				BaseSafeOutputConfig:  BaseSafeOutputConfig{Max: strPtr("1")},
+				ProtectedFilesExclude: []string{"AGENTS.md", "CLAUDE.md"},
+			},
+		},
+	}
+
+	var steps []string
+	compiler.addHandlerManagerConfigEnvVar(&steps, workflowData)
+	require.NotEmpty(t, steps, "should produce config steps")
+
+	var configJSON string
+	for _, step := range steps {
+		if strings.Contains(step, "GH_AW_SAFE_OUTPUTS_HANDLER_CONFIG") {
+			parts := strings.Split(step, "GH_AW_SAFE_OUTPUTS_HANDLER_CONFIG: ")
+			require.Len(t, parts, 2, "should split env var line")
+			configJSON = strings.TrimSpace(parts[1])
+			configJSON = strings.Trim(configJSON, "\"")
+			configJSON = strings.ReplaceAll(configJSON, "\\\"", "\"")
+		}
+	}
+	require.NotEmpty(t, configJSON, "should have extracted JSON")
+
+	var config map[string]map[string]any
+	require.NoError(t, json.Unmarshal([]byte(configJSON), &config), "config JSON should be valid")
+
+	prConfig, ok := config["create_pull_request"]
+	require.True(t, ok, "should have create_pull_request config")
+
+	_, exists := prConfig["protected_dot_folder_excludes"]
+	assert.False(t, exists, "protected_dot_folder_excludes should be absent when no dot-folders excluded")
+}
+
+// TestCreateReportIncompleteIssueTemplatableBool tests that create-issue in report-incomplete
+// correctly handles literal booleans and GitHub Actions expressions.
+func TestCreateReportIncompleteIssueTemplatableBool(t *testing.T) {
+	compiler := NewCompiler()
+
+	extractHandlerConfig := func(t *testing.T, safeOutputs *SafeOutputsConfig) map[string]any {
+		t.Helper()
+		workflowData := &WorkflowData{Name: "Test", SafeOutputs: safeOutputs}
+		var steps []string
+		compiler.addHandlerManagerConfigEnvVar(&steps, workflowData)
+		for _, step := range steps {
+			if strings.Contains(step, "GH_AW_SAFE_OUTPUTS_HANDLER_CONFIG") {
+				parts := strings.Split(step, "GH_AW_SAFE_OUTPUTS_HANDLER_CONFIG: ")
+				if len(parts) == 2 {
+					jsonStr := strings.TrimSpace(parts[1])
+					jsonStr = strings.Trim(jsonStr, "\"")
+					jsonStr = strings.ReplaceAll(jsonStr, "\\\"", "\"")
+					var config map[string]any
+					require.NoError(t, json.Unmarshal([]byte(jsonStr), &config), "config JSON should be valid")
+					return config
+				}
+			}
+		}
+		return nil
+	}
+
+	t.Run("create-issue nil (default) includes handler", func(t *testing.T) {
+		config := extractHandlerConfig(t, &SafeOutputsConfig{
+			ReportIncomplete: &ReportIncompleteConfig{},
+		})
+		require.NotNil(t, config)
+		_, hasHandler := config["create_report_incomplete_issue"]
+		assert.True(t, hasHandler, "create_report_incomplete_issue should be present when create-issue is nil (default)")
+	})
+
+	t.Run("create-issue true includes handler without create-issue field", func(t *testing.T) {
+		trueVal := "true"
+		config := extractHandlerConfig(t, &SafeOutputsConfig{
+			ReportIncomplete: &ReportIncompleteConfig{CreateIssue: &trueVal},
+		})
+		require.NotNil(t, config)
+		handlerCfg, hasHandler := config["create_report_incomplete_issue"]
+		require.True(t, hasHandler, "create_report_incomplete_issue should be present when create-issue is true")
+		handlerMap, ok := handlerCfg.(map[string]any)
+		require.True(t, ok)
+		_, hasCreateIssueField := handlerMap["create-issue"]
+		assert.False(t, hasCreateIssueField, "create-issue field should not be in handler config for literal true")
+	})
+
+	t.Run("create-issue false excludes handler", func(t *testing.T) {
+		falseVal := "false"
+		config := extractHandlerConfig(t, &SafeOutputsConfig{
+			ReportIncomplete: &ReportIncompleteConfig{CreateIssue: &falseVal},
+		})
+		require.NotNil(t, config)
+		_, hasHandler := config["create_report_incomplete_issue"]
+		assert.False(t, hasHandler, "create_report_incomplete_issue should be absent when create-issue is false")
+	})
+
+	t.Run("create-issue expression includes handler with create-issue expression field", func(t *testing.T) {
+		expr := "${{ inputs.create-incomplete-issue }}"
+		config := extractHandlerConfig(t, &SafeOutputsConfig{
+			ReportIncomplete: &ReportIncompleteConfig{CreateIssue: &expr},
+		})
+		require.NotNil(t, config)
+		handlerCfg, hasHandler := config["create_report_incomplete_issue"]
+		require.True(t, hasHandler, "create_report_incomplete_issue should be present when create-issue is an expression")
+		handlerMap, ok := handlerCfg.(map[string]any)
+		require.True(t, ok)
+		// Note: the JSON key is "create-issue" (hyphen); the JS handler manager normalises
+		// hyphens to underscores at runtime, so handlers see "create_issue".
+		createIssueVal, hasCreateIssueField := handlerMap["create-issue"]
+		assert.True(t, hasCreateIssueField, "create-issue field should be in handler config for expression")
+		assert.Equal(t, expr, createIssueVal, "create-issue field should carry the expression string")
+	})
+}
+
+// TestPRPolicyFieldsExpressionsPassThrough verifies that GitHub Actions expression strings
+// set on protected-files and patch-format are emitted verbatim into the handler config.
+// This enables reusable workflow_call workflows to parameterise these policy fields per caller.
+func TestPRPolicyFieldsExpressionsPassThrough(t *testing.T) {
+	t.Parallel()
+
+	protectedFilesExpr := "${{ inputs.protected-files-policy }}"
+	patchFormatExpr := "${{ inputs.patch-format }}"
+
+	tests := []struct {
+		name          string
+		safeOutputs   *SafeOutputsConfig
+		handlerKey    string
+		wantProtected string
+		wantFormat    string
+	}{
+		{
+			name: "create-pull-request: expression values pass through",
+			safeOutputs: &SafeOutputsConfig{
+				CreatePullRequests: &CreatePullRequestsConfig{
+					BaseSafeOutputConfig: BaseSafeOutputConfig{Max: strPtr("1")},
+					ManifestFilesPolicy:  &protectedFilesExpr,
+					PatchFormat:          patchFormatExpr,
+				},
+			},
+			handlerKey:    "create_pull_request",
+			wantProtected: protectedFilesExpr,
+			wantFormat:    patchFormatExpr,
+		},
+		{
+			name: "push-to-pull-request-branch: expression values pass through",
+			safeOutputs: &SafeOutputsConfig{
+				PushToPullRequestBranch: &PushToPullRequestBranchConfig{
+					BaseSafeOutputConfig: BaseSafeOutputConfig{Max: strPtr("1")},
+					ManifestFilesPolicy:  &protectedFilesExpr,
+					PatchFormat:          patchFormatExpr,
+				},
+			},
+			handlerKey:    "push_to_pull_request_branch",
+			wantProtected: protectedFilesExpr,
+			wantFormat:    patchFormatExpr,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			compiler := NewCompiler()
+			workflowData := &WorkflowData{
+				Name:        "Test Workflow",
+				SafeOutputs: tt.safeOutputs,
+			}
+
+			var steps []string
+			compiler.addHandlerManagerConfigEnvVar(&steps, workflowData)
+			require.NotEmpty(t, steps, "should produce config steps")
+
+			// Extract handler-config JSON
+			var configJSON string
+			for _, step := range steps {
+				if strings.Contains(step, "GH_AW_SAFE_OUTPUTS_HANDLER_CONFIG") {
+					parts := strings.Split(step, "GH_AW_SAFE_OUTPUTS_HANDLER_CONFIG: ")
+					require.Len(t, parts, 2, "should split env var line")
+					configJSON = strings.TrimSpace(parts[1])
+					configJSON = strings.Trim(configJSON, "\"")
+					configJSON = strings.ReplaceAll(configJSON, "\\\"", "\"")
+				}
+			}
+			require.NotEmpty(t, configJSON, "should have extracted JSON")
+
+			var config map[string]map[string]any
+			require.NoError(t, json.Unmarshal([]byte(configJSON), &config), "config JSON should be valid")
+
+			handlerConfig, ok := config[tt.handlerKey]
+			require.True(t, ok, "should have %s config", tt.handlerKey)
+
+			// protected_files_policy must contain the expression verbatim
+			pfPolicy, ok := handlerConfig["protected_files_policy"]
+			require.True(t, ok, "should have protected_files_policy field")
+			assert.Equal(t, tt.wantProtected, pfPolicy, "protected_files_policy should contain the expression")
+
+			// patch_format must contain the expression verbatim
+			patchFmt, ok := handlerConfig["patch_format"]
+			require.True(t, ok, "should have patch_format field")
+			assert.Equal(t, tt.wantFormat, patchFmt, "patch_format should contain the expression")
+		})
+	}
+}
+
+func TestCreatePullRequestProtectedFilesPolicyDefault(t *testing.T) {
+	t.Parallel()
+
+	compiler := NewCompiler()
+	workflowData := &WorkflowData{
+		Name: "Test Workflow",
+		SafeOutputs: &SafeOutputsConfig{
+			CreatePullRequests: &CreatePullRequestsConfig{
+				BaseSafeOutputConfig: BaseSafeOutputConfig{Max: strPtr("1")},
+			},
+		},
+	}
+	var steps []string
+	compiler.addHandlerManagerConfigEnvVar(&steps, workflowData)
+	require.NotEmpty(t, steps, "should produce config steps")
+
+	var configJSON string
+	for _, step := range steps {
+		if strings.Contains(step, "GH_AW_SAFE_OUTPUTS_HANDLER_CONFIG") {
+			parts := strings.Split(step, "GH_AW_SAFE_OUTPUTS_HANDLER_CONFIG: ")
+			require.Len(t, parts, 2, "should split env var line")
+			configJSON = strings.TrimSpace(parts[1])
+			configJSON = strings.Trim(configJSON, "\"")
+			configJSON = strings.ReplaceAll(configJSON, "\\\"", "\"")
+		}
+	}
+	require.NotEmpty(t, configJSON, "should have extracted JSON")
+
+	var config map[string]map[string]any
+	require.NoError(t, json.Unmarshal([]byte(configJSON), &config), "config JSON should be valid")
+
+	handlerCfg, ok := config["create_pull_request"]
+	require.True(t, ok, "create_pull_request handler config should be present")
+	assert.Equal(t, "request_review", handlerCfg["protected_files_policy"], "default protected-files mode should be request_review")
+}
+
+// TestDispatchWorkflowRelayInjectsDispatchCompatibleRef verifies that when a workflow_call
+// trigger is present and dispatch_workflow safe-outputs are configured, the compiler injects
+// needs.activation.outputs.target_ref (the dispatch-compatible branch/tag ref) — not
+// needs.activation.outputs.target_checkout_ref (the SHA) — as the target-ref for dispatch.
+// Sending a SHA to createWorkflowDispatch causes "No ref found for: <sha>" errors.
+func TestDispatchWorkflowRelayInjectsDispatchCompatibleRef(t *testing.T) {
+	compiler := NewCompiler(WithVersion("dev"))
+	compiler.SetActionMode(ActionModeDev)
+
+	safeOutputs := &SafeOutputsConfig{
+		DispatchWorkflow: &DispatchWorkflowConfig{
+			BaseSafeOutputConfig: BaseSafeOutputConfig{Max: strPtr("1")},
+			Workflows:            []string{"repo-worker"},
+		},
+	}
+
+	data := &WorkflowData{
+		Name: "test-relay",
+		On: `"on":
+  workflow_call:
+  workflow_dispatch:`,
+		SafeOutputs: safeOutputs,
+		AI:          "copilot",
+	}
+
+	var steps []string
+	compiler.addHandlerManagerConfigEnvVar(&steps, data)
+	require.NotEmpty(t, steps, "should produce at least one step env var")
+
+	stepsContent := strings.Join(steps, "\n")
+
+	// target_ref (dispatch-compatible branch/tag) must be injected
+	assert.Contains(t, stepsContent, "needs.activation.outputs.target_ref",
+		"dispatch target-ref must use needs.activation.outputs.target_ref (branch/tag ref)")
+
+	// target_checkout_ref (SHA) must NOT be used as the dispatch ref
+	assert.NotContains(t, stepsContent, "target_checkout_ref",
+		"dispatch target-ref must NOT use target_checkout_ref (commit SHA)")
+}
+
+// TestReportFailureAsIssueWithCategoriesFilter tests that report-failure-as-issue
+// parsing supports both bool (legacy) and array of category strings
+func TestReportFailureAsIssueWithCategoriesFilter(t *testing.T) {
+	tests := []struct {
+		name                     string
+		reportValue              any
+		expectBool               *bool
+		expectCategories         []string
+		expectExcludedCategories []string
+	}{
+		{
+			name:        "boolean true",
+			reportValue: true,
+			expectBool:  boolPtr(true),
+		},
+		{
+			name:        "boolean false",
+			reportValue: false,
+			expectBool:  boolPtr(false),
+		},
+		{
+			name:             "array of categories",
+			reportValue:      []any{"agent_failure", "missing_safe_outputs"},
+			expectCategories: []string{"agent_failure", "missing_safe_outputs"},
+		},
+		{
+			name:             "array with one category",
+			reportValue:      []any{"agent_failure"},
+			expectCategories: []string{"agent_failure"},
+		},
+		{
+			name:                     "array with excluded categories",
+			reportValue:              []any{"!inference_access_error", "!ai_credits_rate_limit_error"},
+			expectExcludedCategories: []string{"inference_access_error", "ai_credits_rate_limit_error"},
+		},
+		{
+			name:                     "array with mixed include and exclude categories",
+			reportValue:              []any{"agent_failure", "missing_safe_outputs", "!unknown_model_ai_credits"},
+			expectCategories:         []string{"agent_failure", "missing_safe_outputs"},
+			expectExcludedCategories: []string{"unknown_model_ai_credits"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			compiler := NewCompiler()
+
+			// Simulate the parsing by calling extractSafeOutputsConfig
+			frontmatter := map[string]any{
+				"safe-outputs": map[string]any{
+					"report-failure-as-issue": tt.reportValue,
+					"create-issue":            nil, // Enable safe outputs
+				},
+			}
+
+			config := compiler.extractSafeOutputsConfig(frontmatter)
+			require.NotNil(t, config, "SafeOutputsConfig should be created")
+
+			if tt.expectBool != nil {
+				reportBool, ok := config.ReportFailureAsIssue.(bool)
+				require.True(t, ok, "ReportFailureAsIssue should be bool")
+				assert.Equal(t, *tt.expectBool, reportBool, "Boolean value should match")
+			}
+
+			if len(tt.expectCategories) > 0 {
+				assert.Equal(t, tt.expectCategories, config.ReportFailureAsIssueCategories, "Categories should match")
+			}
+			if len(tt.expectExcludedCategories) > 0 {
+				assert.Equal(t, tt.expectExcludedCategories, config.ReportFailureAsIssueExcludedCategories, "Excluded categories should match")
+			}
+		})
+	}
 }

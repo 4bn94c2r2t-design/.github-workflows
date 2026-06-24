@@ -3,6 +3,7 @@
 package cli
 
 import (
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
@@ -15,13 +16,13 @@ import (
 	"github.com/goccy/go-yaml"
 )
 
-// mockSHAResolver is a test double for workflow.ActionSHAResolver that returns a fixed SHA
+// mockSHAResolver is a test double for workflow.SHAResolver that returns a fixed SHA
 type mockSHAResolver struct {
 	sha string
 	err error
 }
 
-func (m *mockSHAResolver) ResolveSHA(_, _ string) (string, error) {
+func (m *mockSHAResolver) ResolveSHA(_ context.Context, _, _ string) (string, error) {
 	return m.sha, m.err
 }
 func TestEnsureCopilotSetupSteps(t *testing.T) {
@@ -161,10 +162,10 @@ func TestEnsureCopilotSetupSteps(t *testing.T) {
 			}
 
 			// Call the function
-			err = ensureCopilotSetupSteps(tt.verbose, workflow.ActionModeDev, "dev")
+			err = ensureCopilotSetupSteps(context.Background(), tt.verbose, workflow.ActionModeDev, "dev")
 
 			if (err != nil) != tt.wantErr {
-				t.Errorf("ensureCopilotSetupSteps() error = %v, wantErr %v", err, tt.wantErr)
+				t.Errorf("ensureCopilotSetupSteps(context.Background()) error = %v, wantErr %v", err, tt.wantErr)
 				return
 			}
 
@@ -307,9 +308,9 @@ func TestEnsureCopilotSetupStepsFilePermissions(t *testing.T) {
 		t.Fatalf("Failed to change to temp directory: %v", err)
 	}
 
-	err = ensureCopilotSetupSteps(false, workflow.ActionModeDev, "dev")
+	err = ensureCopilotSetupSteps(context.Background(), false, workflow.ActionModeDev, "dev")
 	if err != nil {
-		t.Fatalf("ensureCopilotSetupSteps() failed: %v", err)
+		t.Fatalf("ensureCopilotSetupSteps(context.Background()) failed: %v", err)
 	}
 
 	// Check file permissions
@@ -407,9 +408,9 @@ func TestEnsureCopilotSetupStepsDirectoryCreation(t *testing.T) {
 	}
 
 	// Call function when .github/workflows doesn't exist
-	err = ensureCopilotSetupSteps(false, workflow.ActionModeDev, "dev")
+	err = ensureCopilotSetupSteps(context.Background(), false, workflow.ActionModeDev, "dev")
 	if err != nil {
-		t.Fatalf("ensureCopilotSetupSteps() failed: %v", err)
+		t.Fatalf("ensureCopilotSetupSteps(context.Background()) failed: %v", err)
 	}
 
 	// Verify directory structure was created
@@ -451,9 +452,9 @@ func TestEnsureCopilotSetupSteps_ReleaseMode(t *testing.T) {
 
 	// Call function with release mode
 	testVersion := "v1.2.3"
-	err = ensureCopilotSetupSteps(false, workflow.ActionModeRelease, testVersion)
+	err = ensureCopilotSetupSteps(context.Background(), false, workflow.ActionModeRelease, testVersion)
 	if err != nil {
-		t.Fatalf("ensureCopilotSetupSteps() failed: %v", err)
+		t.Fatalf("ensureCopilotSetupSteps(context.Background()) failed: %v", err)
 	}
 
 	// Read generated file
@@ -505,9 +506,9 @@ func TestEnsureCopilotSetupSteps_DevMode(t *testing.T) {
 	}
 
 	// Call function with dev mode
-	err = ensureCopilotSetupSteps(false, workflow.ActionModeDev, "dev")
+	err = ensureCopilotSetupSteps(context.Background(), false, workflow.ActionModeDev, "dev")
 	if err != nil {
-		t.Fatalf("ensureCopilotSetupSteps() failed: %v", err)
+		t.Fatalf("ensureCopilotSetupSteps(context.Background()) failed: %v", err)
 	}
 
 	// Read generated file
@@ -545,9 +546,9 @@ func TestEnsureCopilotSetupSteps_CreateWithReleaseMode(t *testing.T) {
 
 	// Create new file with release mode and specific version
 	testVersion := "v2.0.0"
-	err = ensureCopilotSetupSteps(false, workflow.ActionModeRelease, testVersion)
+	err = ensureCopilotSetupSteps(context.Background(), false, workflow.ActionModeRelease, testVersion)
 	if err != nil {
-		t.Fatalf("ensureCopilotSetupSteps() failed: %v", err)
+		t.Fatalf("ensureCopilotSetupSteps(context.Background()) failed: %v", err)
 	}
 
 	setupStepsPath := filepath.Join(".github", "workflows", "copilot-setup-steps.yml")
@@ -584,9 +585,9 @@ func TestEnsureCopilotSetupSteps_CreateWithDevMode(t *testing.T) {
 	}
 
 	// Create new file with dev mode
-	err = ensureCopilotSetupSteps(false, workflow.ActionModeDev, "dev")
+	err = ensureCopilotSetupSteps(context.Background(), false, workflow.ActionModeDev, "dev")
 	if err != nil {
-		t.Fatalf("ensureCopilotSetupSteps() failed: %v", err)
+		t.Fatalf("ensureCopilotSetupSteps(context.Background()) failed: %v", err)
 	}
 
 	setupStepsPath := filepath.Join(".github", "workflows", "copilot-setup-steps.yml")
@@ -609,6 +610,36 @@ func TestEnsureCopilotSetupSteps_CreateWithDevMode(t *testing.T) {
 	}
 	if strings.Contains(contentStr, "actions/checkout") {
 		t.Errorf("Did not expect checkout step in dev mode")
+	}
+}
+
+func TestEnsureCopilotSetupSteps_UsesWorkflowDirEnvOverride(t *testing.T) {
+	tmpDir := t.TempDir()
+	originalDir, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("Failed to get current directory: %v", err)
+	}
+	defer func() { _ = os.Chdir(originalDir) }()
+
+	if err := os.Chdir(tmpDir); err != nil {
+		t.Fatalf("Failed to change to temp directory: %v", err)
+	}
+
+	t.Setenv("GH_AW_WORKFLOWS_DIR", filepath.Join("custom", "dir"))
+
+	err = ensureCopilotSetupSteps(context.Background(), false, workflow.ActionModeDev, "dev")
+	if err != nil {
+		t.Fatalf("ensureCopilotSetupSteps(context.Background()) failed: %v", err)
+	}
+
+	overridePath := filepath.Join("custom", "dir", "copilot-setup-steps.yml")
+	if _, err := os.Stat(overridePath); err != nil {
+		t.Fatalf("Expected %s to exist: %v", overridePath, err)
+	}
+
+	defaultPath := filepath.Join(".github", "workflows", "copilot-setup-steps.yml")
+	if _, err := os.Stat(defaultPath); !os.IsNotExist(err) {
+		t.Fatalf("Expected default path %s to not exist when override is set", defaultPath)
 	}
 }
 
@@ -650,9 +681,9 @@ jobs:
 
 	// Call with release mode - should render instructions instead of modifying
 	testVersion := "v3.0.0"
-	err = ensureCopilotSetupSteps(false, workflow.ActionModeRelease, testVersion)
+	err = ensureCopilotSetupSteps(context.Background(), false, workflow.ActionModeRelease, testVersion)
 	if err != nil {
-		t.Fatalf("ensureCopilotSetupSteps() failed: %v", err)
+		t.Fatalf("ensureCopilotSetupSteps(context.Background()) failed: %v", err)
 	}
 
 	// Read file - should remain unchanged
@@ -714,9 +745,9 @@ jobs:
 	}
 
 	// Call with dev mode - should render instructions instead of modifying
-	err = ensureCopilotSetupSteps(false, workflow.ActionModeDev, "dev")
+	err = ensureCopilotSetupSteps(context.Background(), false, workflow.ActionModeDev, "dev")
 	if err != nil {
-		t.Fatalf("ensureCopilotSetupSteps() failed: %v", err)
+		t.Fatalf("ensureCopilotSetupSteps(context.Background()) failed: %v", err)
 	}
 
 	// Read file - should remain unchanged
@@ -774,7 +805,7 @@ jobs:
   copilot-setup-steps:
     runs-on: ubuntu-latest
     steps:
-      - uses: github/gh-aw/actions/setup-cli@v1.0.0
+      - uses: github/gh-aw-actions/setup-cli@v1.0.0
         with:
           version: v1.0.0
 `
@@ -784,9 +815,9 @@ jobs:
 	}
 
 	// Attempt to update - should skip
-	err = ensureCopilotSetupSteps(false, workflow.ActionModeRelease, "v2.0.0")
+	err = ensureCopilotSetupSteps(context.Background(), false, workflow.ActionModeRelease, "v2.0.0")
 	if err != nil {
-		t.Fatalf("ensureCopilotSetupSteps() failed: %v", err)
+		t.Fatalf("ensureCopilotSetupSteps(context.Background()) failed: %v", err)
 	}
 
 	// Read file - should be unchanged
@@ -841,9 +872,9 @@ jobs:
 	}
 
 	// Attempt to update - should skip
-	err = ensureCopilotSetupSteps(false, workflow.ActionModeDev, "dev")
+	err = ensureCopilotSetupSteps(context.Background(), false, workflow.ActionModeDev, "dev")
 	if err != nil {
-		t.Fatalf("ensureCopilotSetupSteps() failed: %v", err)
+		t.Fatalf("ensureCopilotSetupSteps(context.Background()) failed: %v", err)
 	}
 
 	// Verify file content matches expected (should be unchanged)
@@ -886,7 +917,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
       - name: Install gh-aw extension
-        uses: github/gh-aw/actions/setup-cli@v1.0.0
+        uses: github/gh-aw-actions/setup-cli@v1.0.0
         with:
           version: v1.0.0
       - name: Verify gh-aw installation
@@ -898,9 +929,9 @@ jobs:
 	}
 
 	// Upgrade to v2.0.0
-	err = upgradeCopilotSetupSteps(false, workflow.ActionModeRelease, "v2.0.0")
+	err = upgradeCopilotSetupSteps(context.Background(), false, workflow.ActionModeRelease, "v2.0.0")
 	if err != nil {
-		t.Fatalf("upgradeCopilotSetupSteps() failed: %v", err)
+		t.Fatalf("upgradeCopilotSetupSteps(context.Background()) failed: %v", err)
 	}
 
 	// Read updated file
@@ -939,9 +970,9 @@ func TestUpgradeCopilotSetupSteps_NoFile(t *testing.T) {
 	}
 
 	// Attempt to upgrade when file doesn't exist - should create new file
-	err = upgradeCopilotSetupSteps(false, workflow.ActionModeRelease, "v2.0.0")
+	err = upgradeCopilotSetupSteps(context.Background(), false, workflow.ActionModeRelease, "v2.0.0")
 	if err != nil {
-		t.Fatalf("upgradeCopilotSetupSteps() failed: %v", err)
+		t.Fatalf("upgradeCopilotSetupSteps(context.Background()) failed: %v", err)
 	}
 
 	// Verify file was created with the new version
@@ -994,9 +1025,9 @@ jobs:
 	}
 
 	// Attempt upgrade in dev mode - should not modify file
-	err = upgradeCopilotSetupSteps(false, workflow.ActionModeDev, "dev")
+	err = upgradeCopilotSetupSteps(context.Background(), false, workflow.ActionModeDev, "dev")
 	if err != nil {
-		t.Fatalf("upgradeCopilotSetupSteps() failed: %v", err)
+		t.Fatalf("upgradeCopilotSetupSteps(context.Background()) failed: %v", err)
 	}
 
 	// Verify file was not changed (dev mode doesn't upgrade curl-based installs)
@@ -1019,7 +1050,7 @@ func TestUpgradeSetupCliVersionInContent(t *testing.T) {
 		content       string
 		actionMode    workflow.ActionMode
 		version       string
-		resolver      workflow.ActionSHAResolver
+		resolver      workflow.SHAResolver
 		expectUpgrade bool
 		validate      func(*testing.T, string)
 	}{
@@ -1034,7 +1065,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
       - name: Install gh-aw extension
-        uses: github/gh-aw/actions/setup-cli@v1.0.0
+        uses: github/gh-aw-actions/setup-cli@v1.0.0
         with:
           version: v1.0.0
 `,
@@ -1043,7 +1074,7 @@ jobs:
 			resolver:      nil,
 			expectUpgrade: true,
 			validate: func(t *testing.T, got string) {
-				if !strings.Contains(got, "uses: github/gh-aw/actions/setup-cli@v2.0.0") {
+				if !strings.Contains(got, "uses: github/gh-aw-actions/setup-cli@v2.0.0") {
 					t.Errorf("Expected updated uses: line, got:\n%s", got)
 				}
 				if !strings.Contains(got, "version: v2.0.0") {
@@ -1067,7 +1098,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Install gh-aw extension
-        uses: github/gh-aw/actions/setup-cli@v1.0.0
+        uses: github/gh-aw-actions/setup-cli@v1.0.0
         with:
           version: v1.0.0
 `,
@@ -1076,7 +1107,7 @@ jobs:
 			resolver:      &mockSHAResolver{sha: "bd9c0ca491e6334a2797ef56ad6ee89958d54ab9"},
 			expectUpgrade: true,
 			validate: func(t *testing.T, got string) {
-				want := "uses: github/gh-aw/actions/setup-cli@bd9c0ca491e6334a2797ef56ad6ee89958d54ab9 # v2.0.0"
+				want := "uses: github/gh-aw-actions/setup-cli@bd9c0ca491e6334a2797ef56ad6ee89958d54ab9 # v2.0.0"
 				if !strings.Contains(got, want) {
 					t.Errorf("Expected unquoted SHA-pinned uses: line %q, got:\n%s", want, got)
 				}
@@ -1095,7 +1126,7 @@ jobs:
   copilot-setup-steps:
     steps:
       - name: Install gh-aw extension
-        uses: "github/gh-aw/actions/setup-cli@oldsha # v0.53.2"
+        uses: "github/gh-aw-actions/setup-cli@oldsha # v0.53.2"
         with:
           version: v0.53.2
 `,
@@ -1107,7 +1138,7 @@ jobs:
 				if strings.Contains(got, `"github/gh-aw`) {
 					t.Errorf("Quotes must be stripped from uses: value, got:\n%s", got)
 				}
-				if !strings.Contains(got, "uses: github/gh-aw/actions/setup-cli@v2.0.0") {
+				if !strings.Contains(got, "uses: github/gh-aw-actions/setup-cli@v2.0.0") {
 					t.Errorf("Expected updated unquoted uses: line, got:\n%s", got)
 				}
 				if !strings.Contains(got, "version: v2.0.0") {
@@ -1132,7 +1163,7 @@ jobs:
 			content: `jobs:
   copilot-setup-steps:
     steps:
-      - uses: github/gh-aw/actions/setup-cli@v1.0.0
+      - uses: github/gh-aw-actions/setup-cli@v1.0.0
         with:
           version: v1.0.0
 `,
@@ -1147,7 +1178,7 @@ jobs:
   copilot-setup-steps:
     steps:
       - name: Install gh-aw extension
-        uses: github/gh-aw/actions/setup-cli@cb7966564184443e601bd6135d5fbb534300070e # v0.58.0
+        uses: github/gh-aw-actions/setup-cli@cb7966564184443e601bd6135d5fbb534300070e # v0.58.0
         with:
           version: v0.53.6
 `,
@@ -1156,7 +1187,7 @@ jobs:
 			resolver:      &mockSHAResolver{sha: "newsha123"},
 			expectUpgrade: true,
 			validate: func(t *testing.T, got string) {
-				if !strings.Contains(got, "uses: github/gh-aw/actions/setup-cli@newsha123 # v0.60.0") {
+				if !strings.Contains(got, "uses: github/gh-aw-actions/setup-cli@newsha123 # v0.60.0") {
 					t.Errorf("Expected updated SHA-pinned uses: line, got:\n%s", got)
 				}
 				if !strings.Contains(got, "version: v0.60.0") {
@@ -1176,7 +1207,7 @@ jobs:
   copilot-setup-steps:
     steps:
       - name: Install gh-aw extension
-        uses: github/gh-aw/actions/setup-cli@v0.58.0
+        uses: github/gh-aw-actions/setup-cli@v0.58.0
         with:
           version: v0.53.6
 `,
@@ -1185,7 +1216,7 @@ jobs:
 			resolver:      nil,
 			expectUpgrade: true,
 			validate: func(t *testing.T, got string) {
-				if !strings.Contains(got, "uses: github/gh-aw/actions/setup-cli@v0.60.0") {
+				if !strings.Contains(got, "uses: github/gh-aw-actions/setup-cli@v0.60.0") {
 					t.Errorf("Expected updated uses: line, got:\n%s", got)
 				}
 				if !strings.Contains(got, "version: v0.60.0") {
@@ -1200,9 +1231,9 @@ jobs:
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			upgraded, got, err := upgradeSetupCliVersionInContent([]byte(tt.content), tt.actionMode, tt.version, tt.resolver)
+			upgraded, got, err := upgradeSetupCliVersionInContent(context.Background(), []byte(tt.content), tt.actionMode, tt.version, tt.resolver)
 			if err != nil {
-				t.Fatalf("upgradeSetupCliVersionInContent() error: %v", err)
+				t.Fatalf("upgradeSetupCliVersionInContent(context.Background()) error: %v", err)
 			}
 			if upgraded != tt.expectUpgrade {
 				t.Errorf("upgraded = %v, want %v", upgraded, tt.expectUpgrade)
@@ -1256,7 +1287,7 @@ jobs:
 
       # Step 2 comment — this step should be updated.
       - name: Install gh-aw extension
-        uses: github/gh-aw/actions/setup-cli@v1.0.0
+        uses: github/gh-aw-actions/setup-cli@v1.0.0
         with:
           version: v1.0.0
           extra-param: keep-me # this param must not be touched
@@ -1294,7 +1325,7 @@ jobs:
 
       # Step 2 comment — this step should be updated.
       - name: Install gh-aw extension
-        uses: github/gh-aw/actions/setup-cli@v2.0.0
+        uses: github/gh-aw-actions/setup-cli@v2.0.0
         with:
           version: v2.0.0
           extra-param: keep-me # this param must not be touched
@@ -1304,9 +1335,9 @@ jobs:
         run: echo "hello" # inline run comment
 `
 
-	upgraded, got, err := upgradeSetupCliVersionInContent([]byte(input), workflow.ActionModeRelease, "v2.0.0", nil)
+	upgraded, got, err := upgradeSetupCliVersionInContent(context.Background(), []byte(input), workflow.ActionModeRelease, "v2.0.0", nil)
 	if err != nil {
-		t.Fatalf("upgradeSetupCliVersionInContent() error: %v", err)
+		t.Fatalf("upgradeSetupCliVersionInContent(context.Background()) error: %v", err)
 	}
 	if !upgraded {
 		t.Fatal("Expected upgrade to occur")
@@ -1378,7 +1409,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
       - name: Install gh-aw extension
-        uses: github/gh-aw/actions/setup-cli@v1.0.0
+        uses: github/gh-aw-actions/setup-cli@v1.0.0
         with:
           version: v1.0.0
 `
@@ -1390,9 +1421,9 @@ jobs:
 	// upgradeSetupCliVersionInContent with a SHA resolver — the result must be unquoted
 	sha := "bd9c0ca491e6334a2797ef56ad6ee89958d54ab9"
 	resolver := &mockSHAResolver{sha: sha}
-	upgraded, updated, err := upgradeSetupCliVersionInContent([]byte(existingContent), workflow.ActionModeRelease, "v2.0.0", resolver)
+	upgraded, updated, err := upgradeSetupCliVersionInContent(context.Background(), []byte(existingContent), workflow.ActionModeRelease, "v2.0.0", resolver)
 	if err != nil {
-		t.Fatalf("upgradeSetupCliVersionInContent() error: %v", err)
+		t.Fatalf("upgradeSetupCliVersionInContent(context.Background()) error: %v", err)
 	}
 	if !upgraded {
 		t.Fatal("Expected upgrade to occur")
@@ -1401,7 +1432,7 @@ jobs:
 	updatedStr := string(updated)
 
 	// The uses: line must be unquoted
-	wantUses := "uses: github/gh-aw/actions/setup-cli@" + sha + " # v2.0.0"
+	wantUses := "uses: github/gh-aw-actions/setup-cli@" + sha + " # v2.0.0"
 	if !strings.Contains(updatedStr, wantUses) {
 		t.Errorf("Expected unquoted uses: line %q, got:\n%s", wantUses, updatedStr)
 	}
@@ -1435,7 +1466,7 @@ func TestGetActionRef(t *testing.T) {
 		name        string
 		actionMode  workflow.ActionMode
 		version     string
-		resolver    workflow.ActionSHAResolver
+		resolver    workflow.SHAResolver
 		expectedRef string
 	}{
 		{
@@ -1470,9 +1501,9 @@ func TestGetActionRef(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			ref := getActionRef(tt.actionMode, tt.version, tt.resolver)
+			ref := getActionRef(context.Background(), tt.actionMode, tt.version, tt.resolver)
 			if ref != tt.expectedRef {
-				t.Errorf("getActionRef() = %q, want %q", ref, tt.expectedRef)
+				t.Errorf("getActionRef(context.Background()) = %q, want %q", ref, tt.expectedRef)
 			}
 		})
 	}

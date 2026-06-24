@@ -12,7 +12,7 @@
 # - Collect performance metrics
 
 imports:
-  - shared/jqschema.md
+  - ../skills/jqschema/SKILL.md
 
 tools:
   cache-memory: true
@@ -23,30 +23,51 @@ steps:
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     run: |
-      # Download workflow runs for the ci workflow
-      gh run list --repo ${{ github.repository }} --workflow=ci.yml --limit 100 --json databaseId,status,conclusion,createdAt,updatedAt,displayTitle,headBranch,event,url,workflowDatabaseId,number > /tmp/ci-runs.json
+      # Download workflow runs for split CI workflows (ci, cgo, cjs)
+      gh run list --repo "$GITHUB_REPOSITORY" --workflow=ci.yml --limit 30 --json databaseId,status,conclusion,createdAt,updatedAt,displayTitle,headBranch,event,url,workflowDatabaseId,number > /tmp/gh-aw/agent/ci-runs-ci.json
+      gh run list --repo "$GITHUB_REPOSITORY" --workflow=cgo.yml --limit 30 --json databaseId,status,conclusion,createdAt,updatedAt,displayTitle,headBranch,event,url,workflowDatabaseId,number > /tmp/gh-aw/agent/ci-runs-cgo.json
+      gh run list --repo "$GITHUB_REPOSITORY" --workflow=cjs.yml --limit 30 --json databaseId,status,conclusion,createdAt,updatedAt,displayTitle,headBranch,event,url,workflowDatabaseId,number > /tmp/gh-aw/agent/ci-runs-cjs.json
+      jq -s 'add | sort_by(.createdAt) | reverse | .[0:60]' /tmp/gh-aw/agent/ci-runs-ci.json /tmp/gh-aw/agent/ci-runs-cgo.json /tmp/gh-aw/agent/ci-runs-cjs.json > /tmp/gh-aw/agent/ci-runs.json
       
       # Create directory for artifacts
-      mkdir -p /tmp/ci-artifacts
+      mkdir -p /tmp/gh-aw/agent/ci-artifacts
       
-      # Download artifacts from recent runs (last 5 successful runs)
-      echo "Downloading artifacts from recent CI runs..."
-      gh run list --repo ${{ github.repository }} --workflow=ci.yml --status success --limit 5 --json databaseId | jq -r '.[].databaseId' | while read -r run_id; do
+      # Download artifacts from recent successful runs across split workflows
+      echo "Downloading artifacts from recent CI/cgo/cjs runs..."
+      {
+        gh run list --repo "$GITHUB_REPOSITORY" --workflow=ci.yml --status success --limit 2 --json databaseId
+        gh run list --repo "$GITHUB_REPOSITORY" --workflow=cgo.yml --status success --limit 2 --json databaseId
+        gh run list --repo "$GITHUB_REPOSITORY" --workflow=cjs.yml --status success --limit 2 --json databaseId
+      } | jq -s 'add | .[].databaseId' -r | while read -r run_id; do
         echo "Processing run $run_id"
-        gh run download "$run_id" --repo ${{ github.repository }} --dir "/tmp/ci-artifacts/$run_id" 2>/dev/null || echo "No artifacts for run $run_id"
+        gh run download "$run_id" --repo "$GITHUB_REPOSITORY" --dir "/tmp/gh-aw/agent/ci-artifacts/$run_id" 2>/dev/null || echo "No artifacts for run $run_id"
       done
       
-      echo "CI runs data saved to /tmp/ci-runs.json"
-      echo "Artifacts saved to /tmp/ci-artifacts/"
+      echo "CI runs data saved to /tmp/gh-aw/agent/ci-runs.json"
+      echo "Artifacts saved to /tmp/gh-aw/agent/ci-artifacts/"
       
-      # Summarize downloaded artifacts
-      echo "## Downloaded Artifacts" >> "$GITHUB_STEP_SUMMARY"
-      find /tmp/ci-artifacts -type f -name "*.txt" -o -name "*.html" -o -name "*.json" | head -20 | while read -r f; do
-        echo "- $(basename "$f")" >> "$GITHUB_STEP_SUMMARY"
-      done
+  - name: Build CI summary for optimization analysis
+    run: |
+      jq '
+      def safe_duration:
+        if (.createdAt and .updatedAt) then
+          ((.updatedAt | fromdateiso8601) - (.createdAt | fromdateiso8601))
+        else null end;
+      {
+        generated_at: now | todateiso8601,
+        total_runs: length,
+        status_counts: (group_by(.status) | map({status: .[0].status, count: length})),
+        conclusion_counts: (map(select(.conclusion != null)) | group_by(.conclusion) | map({conclusion: .[0].conclusion, count: length})),
+        branch_counts: (group_by(.headBranch) | map({branch: .[0].headBranch, count: length}) | sort_by(-.count) | .[0:10]),
+        avg_duration_seconds: ([.[] | safe_duration | select(. != null)] | if length > 0 then (add / length) else null end),
+        top_recent_failures: ([.[] | select(.conclusion == "failure" or .conclusion == "cancelled") | {id: .databaseId, run_number: .number, title: .displayTitle, branch: .headBranch, event: .event, url: .url, updated_at: .updatedAt}] | sort_by(.updated_at) | reverse | .[0:10])
+      }' /tmp/gh-aw/agent/ci-runs.json > /tmp/gh-aw/agent/ci-summary.json
+
+      echo "## CI Summary" >> "$GITHUB_STEP_SUMMARY"
+      jq -r '"- runs analyzed: \(.total_runs)\n- avg duration (sec): \(.avg_duration_seconds // "n/a")\n- recent failure records: \(.top_recent_failures | length)"' /tmp/gh-aw/agent/ci-summary.json >> "$GITHUB_STEP_SUMMARY"
   
   - name: Setup Node.js
-    uses: actions/setup-node@v6.3.0
+    uses: actions/setup-node@v6.4.0
     with:
       node-version: "24"
       cache: npm
@@ -58,32 +79,71 @@ steps:
       go-version-file: go.mod
       cache: true
   
-  - name: Install development dependencies
-    run: make deps-dev
-  
-  - name: Run linter
-    run: make lint
-  
-  - name: Lint error messages
-    run: make lint-errors
-  
-  - name: Install npm dependencies
-    run: npm ci
-    working-directory: ./actions/setup/js
-  
-  - name: Build code
-    run: make build
-  
-  - name: Recompile workflows
+  # Pre-flight validation. All steps run non-fatally so the agent can analyze
+  # broken CI state instead of the job dying before the agent starts. Each
+  # step's exit code and tail of output are recorded under
+  # /tmp/gh-aw/agent/validation/ and summarized in validation-status.json.
+  - name: Pre-flight validation (non-fatal)
+    id: preflight
+    continue-on-error: true
     env:
       GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-    run: make recompile
-  
-  - name: Run unit tests
-    continue-on-error: true
     run: |
-      mkdir -p /tmp/gh-aw
-      go test -v -json -count=1 -timeout=3m -tags '!integration' -run='^Test' ./... | tee /tmp/gh-aw/test-results.json
+      set +e
+      mkdir -p /tmp/gh-aw/agent/validation
+      STATUS_FILE=/tmp/gh-aw/agent/validation/validation-status.json
+      echo '{"steps":[]}' > "$STATUS_FILE"
+
+      run_step() {
+        local name="$1"; shift
+        local workdir="$1"; shift
+        local log="/tmp/gh-aw/agent/validation/${name}.log"
+        echo "::group::preflight: $name"
+        echo "+ $*" | tee "$log"
+        if [ -n "$workdir" ]; then
+          (cd "$workdir" && "$@") >>"$log" 2>&1
+        else
+          "$@" >>"$log" 2>&1
+        fi
+        local code=$?
+        echo "::endgroup::"
+        echo "preflight: $name exit=$code"
+        # tail kept short so the agent can read all logs cheaply
+        tail -c 8000 "$log" > "${log}.tail"
+        jq --arg n "$name" --arg log "$log" --argjson code "$code" \
+           '.steps += [{name:$n, exit_code:$code, log:$log, ok:($code==0)}]' \
+           "$STATUS_FILE" > "$STATUS_FILE.tmp" && mv "$STATUS_FILE.tmp" "$STATUS_FILE"
+      }
+
+      run_step deps-dev    ""                       make deps-dev
+      run_step lint        ""                       make lint
+      run_step lint-errors ""                       make lint-errors
+      run_step npm-ci      ./actions/setup/js       npm ci
+      run_step build       ""                       make build
+      run_step recompile   ""                       make recompile
+
+      mkdir -p /tmp/gh-aw/agent
+      go test -v -json -count=1 -timeout=3m -tags '!integration' -run='^Test' ./... \
+        | tee /tmp/gh-aw/agent/test-results.json >/dev/null
+      TEST_EXIT=${PIPESTATUS[0]}
+      jq --argjson code "$TEST_EXIT" \
+         '.steps += [{name:"test-unit", exit_code:$code, log:"/tmp/gh-aw/agent/test-results.json", ok:($code==0)}]' \
+         "$STATUS_FILE" > "$STATUS_FILE.tmp" && mv "$STATUS_FILE.tmp" "$STATUS_FILE"
+
+      # Summary line for the agent and step summary
+      OK=$(jq '[.steps[] | select(.ok)] | length' "$STATUS_FILE")
+      TOTAL=$(jq '.steps | length' "$STATUS_FILE")
+      FAILED=$(jq -r '[.steps[] | select(.ok|not) | .name] | join(",")' "$STATUS_FILE")
+      echo "preflight summary: $OK/$TOTAL ok; failed=[$FAILED]"
+      {
+        echo "## Pre-flight validation"
+        echo ""
+        echo "- passed: $OK / $TOTAL"
+        echo "- failed: ${FAILED:-none}"
+      } >> "$GITHUB_STEP_SUMMARY"
+
+      # Always succeed: the agent owns the decision about how to react.
+      exit 0
 ---
 
 # CI Data Analysis
@@ -92,22 +152,32 @@ Pre-downloaded CI run data and artifacts are available for analysis:
 
 ## Available Data
 
-1. **CI Runs**: `/tmp/ci-runs.json`
-   - Last 100 workflow runs with status, timing, and metadata
-   
-2. **Artifacts**: `/tmp/ci-artifacts/`
+1. **CI Runs**: `/tmp/gh-aw/agent/ci-runs.json`
+   - Last 60 workflow runs with status, timing, and metadata from `ci.yml`, `cgo.yml`, and `cjs.yml`
+
+2. **CI Summary**: `/tmp/gh-aw/agent/ci-summary.json`
+   - Pre-computed totals, failure patterns, branch distribution, and average duration
+    
+3. **Artifacts**: `/tmp/gh-aw/agent/ci-artifacts/`
    - Coverage reports and benchmark results from recent successful runs
    - **Fuzz test results**: `*/fuzz-results/*.txt` - Output from fuzz tests
    - **Fuzz corpus data**: `*/fuzz-results/corpus/*` - Input corpus for each fuzz test
    
-3. **CI Configuration**: `.github/workflows/ci.yml`
-   - Current CI workflow configuration
+4. **CI Configuration**:
+   - `.github/workflows/ci.yml`
+   - `.github/workflows/cgo.yml`
+   - `.github/workflows/cjs.yml`
    
-4. **Cache Memory**: `/tmp/cache-memory/`
+5. **Cache Memory**: `/tmp/gh-aw/cache-memory/`
    - Historical analysis data from previous runs
    
-5. **Test Results**: `/tmp/gh-aw/test-results.json`
+6. **Test Results**: `/tmp/gh-aw/agent/test-results.json`
    - JSON output from Go unit tests with performance and timing data
+
+7. **Pre-flight Validation Status**: `/tmp/gh-aw/agent/validation/validation-status.json`
+   - Per-step exit codes for `deps-dev`, `lint`, `lint-errors`, `npm-ci`, `build`, `recompile`, `test-unit`
+   - Per-step logs at `/tmp/gh-aw/agent/validation/<step>.log` (full) and `<step>.log.tail` (last 8KB)
+   - Steps are run non-fatally — if any of them failed, **that is itself a high-priority CI problem** the coach should investigate and fix.
 
 ## Test Case Locations
 
@@ -121,23 +191,40 @@ Go test cases are located throughout the repository:
 
 ## Environment Setup
 
-The workflow has already completed:
-- ✅ **Linting**: Dev dependencies installed, linters run successfully
-- ✅ **Building**: Code built with `make build`, lock files compiled with `make recompile`
-- ✅ **Testing**: Unit tests run (with performance data collected in JSON format)
+The workflow has attempted (non-fatally) to:
+- Install dev dependencies (`make deps-dev`)
+- Lint (`make lint`, `make lint-errors`)
+- Install JS deps (`npm ci` in `actions/setup/js`)
+- Build (`make build`)
+- Recompile lock files (`make recompile`)
+- Run unit tests (`go test ... -tags '!integration'`)
 
-This means you can:
+**Each step may have failed**. Check `/tmp/gh-aw/agent/validation/validation-status.json` first:
+
+```bash
+jq '.steps[] | {name, exit_code, ok}' /tmp/gh-aw/agent/validation/validation-status.json
+# For any failed step, read the tail of its log:
+cat /tmp/gh-aw/agent/validation/<step>.log.tail
+```
+
+If pre-flight validation is broken, fixing it is the most valuable thing the coach can do this run — it unblocks all future CI runs. You can still:
 - Make changes to code or configuration files
-- Validate changes immediately by running `make lint`, `make build`, or `make test-unit`
-- Ensure proposed optimizations don't break functionality before creating a PR
+- Re-run only the steps you affected (e.g., `make lint` after JS edits, `make recompile` after workflow markdown edits)
+- Ensure proposed changes don't break functionality before creating a PR
 
 ## Analyzing Run Data
 
-Parse the downloaded CI runs data:
+Start with the pre-computed summary:
+
+```bash
+cat /tmp/gh-aw/agent/ci-summary.json | jq .
+```
+
+Only use raw run data for deeper validation:
 
 ```bash
 # Analyze run data
-cat /tmp/ci-runs.json | jq '
+cat /tmp/gh-aw/agent/ci-runs.json | jq '
 {
   total_runs: length,
   by_status: group_by(.status) | map({status: .[0].status, count: length}),
@@ -160,7 +247,7 @@ Examine downloaded artifacts for insights:
 
 ```bash
 # List downloaded artifacts
-find /tmp/ci-artifacts -type f -name "*.txt" -o -name "*.html" -o -name "*.json"
+find /tmp/gh-aw/agent/ci-artifacts -type f -name "*.txt" -o -name "*.html" -o -name "*.json"
 
 # Analyze coverage reports if available
 # Check benchmark results for performance trends
@@ -172,8 +259,8 @@ Check cache memory for previous analyses:
 
 ```bash
 # Read previous optimization recommendations
-if [ -f /tmp/cache-memory/ci-coach/last-analysis.json ]; then
-  cat /tmp/cache-memory/ci-coach/last-analysis.json
+if [ -f /tmp/gh-aw/cache-memory/ci-coach/last-analysis.json ]; then
+  cat /tmp/gh-aw/cache-memory/ci-coach/last-analysis.json
 fi
 
 # Check if previous recommendations were implemented

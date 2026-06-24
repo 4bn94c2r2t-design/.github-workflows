@@ -123,14 +123,19 @@ function logRateLimitFromResponse(response, operation) {
  * Use this for a point-in-time snapshot at the start or end of a script,
  * rather than after every individual API call.
  *
+ * Returns the core rate-limit snapshot so callers can use a single API call
+ * for both logging and in-memory rate-limit tracking.
+ *
  * @param {any} github - The github object injected by actions/github-script
  * @param {string} [operation="fetch"] - Label recorded in each log entry
+ * @returns {Promise<{remaining:number,limit:number,used:number,reset:string}|null>}
+ *   Core rate-limit data, or null if the call fails or the core resource is absent.
  */
 async function fetchAndLogRateLimit(github, operation = "fetch") {
   try {
     const response = await github.rest.rateLimit.get();
     const resources = response?.data?.resources;
-    if (!resources) return;
+    if (!resources) return null;
 
     const timestamp = new Date().toISOString();
     for (const [resource, data] of Object.entries(resources)) {
@@ -148,9 +153,66 @@ async function fetchAndLogRateLimit(github, operation = "fetch") {
       };
       appendEntry(entry);
     }
+
+    const coreData = resources.core;
+    if (!coreData || typeof coreData !== "object") return null;
+    const remaining = Number(coreData.remaining);
+    const limit = Number(coreData.limit);
+    const used = Number(coreData.used);
+    const resetSeconds = Number(coreData.reset);
+    if (!Number.isFinite(remaining) || !Number.isFinite(limit) || !Number.isFinite(used) || !Number.isFinite(resetSeconds)) {
+      return null;
+    }
+    return {
+      remaining,
+      limit,
+      used,
+      reset: new Date(resetSeconds * 1000).toISOString(),
+    };
   } catch (err) {
     core.warning(`github_rate_limit_logger: fetchAndLogRateLimit failed: ${getErrorMessage(err)}`);
+    return null;
   }
+}
+
+/**
+ * Log a retry attempt to the JSONL log file, capturing any rate-limit headers
+ * present in the error response so that retry storms can be correlated with
+ * quota exhaustion in post-run analysis.
+ *
+ * Call this from {@link withRetry} immediately before sleeping on a retry attempt.
+ *
+ * @param {any} error - The error that triggered the retry
+ * @param {string} operation - Human-readable name of the failing operation
+ * @param {number} attempt - Retry attempt number (1-based; 1 = first retry)
+ * @param {number} delayMs - How long the caller will sleep before the next try
+ */
+function logRetryEvent(error, operation, attempt, delayMs) {
+  const headers = error?.response?.headers ?? error?.headers ?? {};
+  const status = error?.response?.status ?? error?.status ?? null;
+
+  /** @type {Record<string, unknown>} */
+  const entry = {
+    timestamp: new Date().toISOString(),
+    source: "retry",
+    operation,
+    attempt,
+    delay_ms: delayMs,
+  };
+
+  if (status != null) entry.status = status;
+
+  const remaining = headers["x-ratelimit-remaining"];
+  const limit = headers["x-ratelimit-limit"];
+  const reset = headers["x-ratelimit-reset"];
+  const resource = headers["x-ratelimit-resource"];
+
+  if (remaining !== undefined) entry.remaining = parseInt(remaining, 10);
+  if (limit !== undefined) entry.limit = parseInt(limit, 10);
+  if (reset) entry.reset = parseResetTimestamp(reset);
+  if (resource) entry.resource = resource;
+
+  appendEntry(entry);
 }
 
 /**
@@ -183,11 +245,23 @@ function createRateLimitAwareGithub(github) {
       get(target, method) {
         const fn = target[method];
         if (typeof fn !== "function") return fn;
-        return async (/** @type {any[]} */ ...args) => {
+        const wrapper = async (/** @type {any[]} */ ...args) => {
           const response = await fn.apply(target, args);
           logRateLimitFromResponse(response, `${namespaceName}.${String(method)}`);
           return response;
         };
+        // Wrap the wrapper in a Proxy so that Octokit-specific property accesses
+        // (e.g. .endpoint, used by github.paginate()) fall back to the original fn.
+        // Without this, github.paginate(github.rest.checks.listForRef, ...) throws
+        // "route.endpoint is not a function" because the wrapper does not have
+        // the .endpoint decorator that Octokit endpoint methods carry.
+        return new Proxy(wrapper, {
+          get(wrapperTarget, prop) {
+            const own = Reflect.get(wrapperTarget, prop);
+            if (own !== undefined) return own;
+            return Reflect.get(fn, prop);
+          },
+        });
       },
     });
   }
@@ -213,6 +287,7 @@ function createRateLimitAwareGithub(github) {
 module.exports = {
   logRateLimitFromResponse,
   fetchAndLogRateLimit,
+  logRetryEvent,
   createRateLimitAwareGithub,
   GITHUB_RATE_LIMITS_JSONL_PATH,
 };

@@ -11,9 +11,11 @@ import (
 	"strings"
 
 	"charm.land/huh/v2"
+
 	"github.com/github/gh-aw/pkg/console"
 	"github.com/github/gh-aw/pkg/constants"
 	"github.com/github/gh-aw/pkg/logger"
+	"github.com/github/gh-aw/pkg/setutil"
 	"github.com/github/gh-aw/pkg/styles"
 	"github.com/github/gh-aw/pkg/workflow"
 )
@@ -251,7 +253,7 @@ func (b *InteractiveWorkflowBuilder) generateWorkflow(force bool) error {
 
 	// Create .github/workflows directory if it doesn't exist
 	githubWorkflowsDir := filepath.Join(workingDir, constants.GetWorkflowDir())
-	if err := os.MkdirAll(githubWorkflowsDir, 0755); err != nil {
+	if err := os.MkdirAll(githubWorkflowsDir, constants.DirPermPublic); err != nil {
 		return fmt.Errorf("failed to create .github/workflows directory: %w", err)
 	}
 
@@ -284,7 +286,7 @@ func (b *InteractiveWorkflowBuilder) generateWorkflow(force bool) error {
 	content := b.generateWorkflowContent()
 
 	// Write the workflow to file with owner-only read/write permissions (0600) for security best practices
-	if err := os.WriteFile(destFile, []byte(content), 0600); err != nil {
+	if err := os.WriteFile(destFile, []byte(content), constants.FilePermSensitive); err != nil {
 		return fmt.Errorf("failed to write workflow file '%s': %w", destFile, err)
 	}
 
@@ -591,7 +593,8 @@ func detectNetworkFromRepo() []string {
 		return nil
 	}
 
-	seen := map[string]bool{}
+	seen := map[string]struct {
+	}{}
 	for _, m := range repoLanguageMarkers {
 		var found bool
 		if strings.ContainsAny(m.file, "*?[") {
@@ -602,8 +605,9 @@ func detectNetworkFromRepo() []string {
 			_, err := os.Stat(filepath.Join(cwd, m.file))
 			found = err == nil
 		}
-		if found && !seen[m.bucket] {
-			seen[m.bucket] = true
+		if found && !setutil.Contains(seen, m.bucket) {
+			seen[m.bucket] = struct {
+			}{}
 		}
 	}
 
