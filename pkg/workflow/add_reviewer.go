@@ -10,7 +10,11 @@ var addReviewerLog = logger.New("workflow:add_reviewer")
 type AddReviewerConfig struct {
 	BaseSafeOutputConfig   `yaml:",inline"`
 	SafeOutputTargetConfig `yaml:",inline"`
-	Reviewers              []string `yaml:"reviewers,omitempty"` // Optional list of allowed reviewers. If omitted, any reviewers are allowed.
+	SafeOutputFilterConfig `yaml:",inline"`
+	AllowedReviewers       []string `yaml:"allowed-reviewers,omitempty"`      // Allowed reviewer usernames (preferred)
+	AllowedTeamReviewers   []string `yaml:"allowed-team-reviewers,omitempty"` // Allowed team reviewer slugs (preferred)
+	Reviewers              []string `yaml:"reviewers,omitempty"`              // Deprecated: use allowed-reviewers
+	TeamReviewers          []string `yaml:"team-reviewers,omitempty"`         // Deprecated: use allowed-team-reviewers
 }
 
 // parseAddReviewerConfig handles add-reviewer configuration
@@ -20,10 +24,26 @@ func (c *Compiler) parseAddReviewerConfig(outputMap map[string]any) *AddReviewer
 		return nil
 	}
 
-	addReviewerLog.Print("Parsing add-reviewer configuration")
-
 	// Get config data for pre-processing before YAML unmarshaling
 	configData, _ := outputMap["add-reviewer"].(map[string]any)
+
+	// Pre-process reviewers fields to convert single string to array BEFORE unmarshaling
+	if configData != nil {
+		for _, key := range []string{"allowed-reviewers", "reviewers"} {
+			if val, exists := configData[key]; exists {
+				if str, ok := val.(string); ok {
+					configData[key] = []string{str}
+				}
+			}
+		}
+		for _, key := range []string{"allowed-team-reviewers", "team-reviewers"} {
+			if val, exists := configData[key]; exists {
+				if str, ok := val.(string); ok {
+					configData[key] = []string{str}
+				}
+			}
+		}
+	}
 
 	// Pre-process templatable int fields
 	if err := preprocessIntFieldAsString(configData, "max", addReviewerLog); err != nil {
@@ -31,12 +51,13 @@ func (c *Compiler) parseAddReviewerConfig(outputMap map[string]any) *AddReviewer
 		return nil
 	}
 
-	// Unmarshal into typed config struct
-	var config AddReviewerConfig
-	if err := unmarshalConfig(outputMap, "add-reviewer", &config, addReviewerLog); err != nil {
+	config := parseConfigScaffold(outputMap, "add-reviewer", addReviewerLog, func(err error) *AddReviewerConfig {
 		addReviewerLog.Printf("Failed to unmarshal config: %v", err)
 		// For backward compatibility, handle nil/empty config
-		config = AddReviewerConfig{}
+		return &AddReviewerConfig{}
+	})
+	if config == nil {
+		return nil
 	}
 
 	// Set default max if not specified
@@ -44,7 +65,15 @@ func (c *Compiler) parseAddReviewerConfig(outputMap map[string]any) *AddReviewer
 		config.Max = defaultIntStr(3)
 	}
 
-	addReviewerLog.Printf("Parsed add-reviewer config: allowed_reviewers=%d, target=%s", len(config.Reviewers), config.Target)
+	// Fallback from deprecated field names to preferred names
+	if len(config.AllowedReviewers) == 0 {
+		config.AllowedReviewers = config.Reviewers
+	}
+	if len(config.AllowedTeamReviewers) == 0 {
+		config.AllowedTeamReviewers = config.TeamReviewers
+	}
 
-	return &config
+	addReviewerLog.Printf("Parsed add-reviewer config: allowed_reviewers=%d, target=%s", len(config.AllowedReviewers), config.Target)
+
+	return config
 }

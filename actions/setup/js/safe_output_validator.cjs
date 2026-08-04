@@ -4,10 +4,11 @@
 const fs = require("fs");
 const { sanitizeLabelContent } = require("./sanitize_label_content.cjs");
 const { getErrorMessage } = require("./error_helpers.cjs");
+const { matchesSimpleGlob } = require("./glob_pattern_helpers.cjs");
 
 /**
  * Load and parse the safe outputs configuration from config.json
- * @returns {object} The parsed configuration object
+ * @returns {any} The parsed configuration object
  */
 function loadSafeOutputsConfig() {
   const configPath = `${process.env.RUNNER_TEMP}/gh-aw/safeoutputs/config.json`;
@@ -82,7 +83,7 @@ function validateBody(body, fieldName = "body", required = false) {
 /**
  * Validate and sanitize an array of labels
  * @param {any} labels - The labels to validate
- * @param {string[]|undefined} allowedLabels - Optional list of allowed labels
+ * @param {string[]|undefined} allowedLabels - Optional list of allowed label patterns (supports glob patterns like "team-*", "area/*")
  * @param {number} maxCount - Maximum number of labels allowed
  * @param {string[]|undefined} blockedPatterns - Optional list of blocked label patterns (supports glob patterns like "~*", "*[bot]")
  * @returns {{valid: boolean, value?: string[], error?: string}} Validation result
@@ -102,7 +103,6 @@ function validateLabels(labels, allowedLabels = undefined, maxCount = 3, blocked
   // Filter out blocked labels first (security boundary)
   let validLabels = labels;
   if (blockedPatterns && blockedPatterns.length > 0) {
-    const { matchesSimpleGlob } = require("./glob_pattern_helpers.cjs");
     const blockedLabels = [];
     validLabels = labels.filter(label => {
       const labelStr = String(label).trim();
@@ -119,7 +119,10 @@ function validateLabels(labels, allowedLabels = undefined, maxCount = 3, blocked
 
   // Filter labels based on allowed list if provided
   if (allowedLabels && allowedLabels.length > 0) {
-    validLabels = validLabels.filter(label => allowedLabels.includes(label));
+    validLabels = validLabels.filter(label => {
+      const labelStr = String(label).trim();
+      return allowedLabels.some(pattern => matchesSimpleGlob(labelStr, pattern));
+    });
   }
 
   // Sanitize and deduplicate labels
@@ -163,7 +166,7 @@ function validateMaxCount(envValue, configDefault, fallbackDefault = 1) {
   }
 
   const parsed = parseInt(envValue, 10);
-  if (isNaN(parsed) || parsed < 1) {
+  if (Number.isNaN(parsed) || parsed < 1) {
     return {
       valid: false,
       error: `Invalid max value: ${envValue}. Must be a positive integer`,

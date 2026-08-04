@@ -3,118 +3,397 @@
 package workflow
 
 import (
+	"os"
+	"path/filepath"
 	"testing"
 
+	"github.com/github/gh-aw/pkg/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
-// TestExtractFirewallConfig tests the extraction of firewall configuration from frontmatter
-func TestExtractFirewallConfig(t *testing.T) {
+func TestExtractAgentSandboxConfigVersion(t *testing.T) {
 	compiler := &Compiler{}
 
-	t.Run("extracts ssl-bump boolean field", func(t *testing.T) {
-		firewallObj := map[string]any{
-			"ssl-bump": true,
+	t.Run("extracts sandbox.agent.version from object format", func(t *testing.T) {
+		agentObj := map[string]any{
+			"id":      "awf",
+			"version": "v0.30.1",
 		}
 
-		config := compiler.extractFirewallConfig(firewallObj)
-		require.NotNil(t, config, "Should extract firewall config")
-		assert.True(t, config.Enabled, "Should be enabled")
-		assert.True(t, config.SSLBump, "Should have ssl-bump enabled")
+		config := compiler.extractAgentSandboxConfig(agentObj)
+		require.NotNil(t, config, "Should extract agent sandbox config")
+		assert.Equal(t, "v0.30.1", config.Version, "Should extract sandbox.agent.version")
+	})
+}
+
+func TestExtractAgentSandboxConfigPlatform(t *testing.T) {
+	compiler := &Compiler{}
+
+	t.Run("extracts sandbox.agent.platform from object format", func(t *testing.T) {
+		agentObj := map[string]any{
+			"id":       "awf",
+			"platform": "ghes",
+		}
+
+		config := compiler.extractAgentSandboxConfig(agentObj)
+		require.NotNil(t, config, "Should extract agent sandbox config")
+		assert.Equal(t, "ghes", config.Platform, "Should extract sandbox.agent.platform")
+	})
+}
+
+func TestExtractAgentSandboxConfigSudo(t *testing.T) {
+	compiler := &Compiler{}
+
+	t.Run("extracts sandbox.agent.sudo: false as network isolation mode", func(t *testing.T) {
+		agentObj := map[string]any{
+			"id":   "awf",
+			"sudo": false,
+		}
+
+		config := compiler.extractAgentSandboxConfig(agentObj)
+		require.NotNil(t, config, "Should extract agent sandbox config")
+		assert.True(t, config.NetworkIsolation, "sudo: false should enable network isolation (NetworkIsolation=true)")
+		assert.False(t, config.SudoExplicitlyEnabled, "sudo: false should not set SudoExplicitlyEnabled")
 	})
 
-	t.Run("extracts allow-urls string array", func(t *testing.T) {
-		firewallObj := map[string]any{
-			"ssl-bump": true,
-			"allow-urls": []any{
-				"https://github.com/githubnext/*",
-				"https://api.github.com/repos/*",
+	t.Run("extracts sandbox.agent.sudo: true as normal mode with SudoExplicitlyEnabled", func(t *testing.T) {
+		agentObj := map[string]any{
+			"id":   "awf",
+			"sudo": true,
+		}
+
+		config := compiler.extractAgentSandboxConfig(agentObj)
+		require.NotNil(t, config, "Should extract agent sandbox config")
+		assert.False(t, config.NetworkIsolation, "sudo: true should disable network isolation (NetworkIsolation=false)")
+		assert.True(t, config.SudoExplicitlyEnabled, "sudo: true should set SudoExplicitlyEnabled")
+	})
+
+	t.Run("sudo omitted defaults to network isolation mode", func(t *testing.T) {
+		agentObj := map[string]any{
+			"id": "awf",
+		}
+
+		config := compiler.extractAgentSandboxConfig(agentObj)
+		require.NotNil(t, config, "Should extract agent sandbox config")
+		assert.True(t, config.NetworkIsolation, "omitting sudo should default to network isolation (NetworkIsolation=true)")
+		assert.False(t, config.SudoExplicitlyEnabled, "omitting sudo should not set SudoExplicitlyEnabled")
+	})
+}
+
+func TestExtractAgentSandboxConfigLegacySecurity(t *testing.T) {
+	compiler := &Compiler{}
+
+	t.Run("extracts sandbox.agent.legacy-security: enable", func(t *testing.T) {
+		agentObj := map[string]any{
+			"id":              "awf",
+			"legacy-security": "enable",
+		}
+
+		config := compiler.extractAgentSandboxConfig(agentObj)
+		require.NotNil(t, config, "Should extract agent sandbox config")
+		assert.True(t, config.LegacySecurity, "legacy-security: enable should set LegacySecurity=true")
+	})
+
+	t.Run("ignores invalid legacy-security value", func(t *testing.T) {
+		agentObj := map[string]any{
+			"id":              "awf",
+			"legacy-security": "disable",
+		}
+
+		config := compiler.extractAgentSandboxConfig(agentObj)
+		require.NotNil(t, config, "Should extract agent sandbox config")
+		assert.False(t, config.LegacySecurity, "legacy-security: disable should not set LegacySecurity")
+	})
+
+	t.Run("legacy-security omitted defaults to false (strict mode)", func(t *testing.T) {
+		agentObj := map[string]any{
+			"id": "awf",
+		}
+
+		config := compiler.extractAgentSandboxConfig(agentObj)
+		require.NotNil(t, config, "Should extract agent sandbox config")
+		assert.False(t, config.LegacySecurity, "omitting legacy-security should default to strict mode (LegacySecurity=false)")
+	})
+}
+
+func TestExtractAgentSandboxConfigModelFallback(t *testing.T) {
+	compiler := &Compiler{}
+
+	t.Run("extracts sandbox.agent.model-fallback false", func(t *testing.T) {
+		agentObj := map[string]any{
+			"id":             "awf",
+			"model-fallback": false,
+		}
+
+		config := compiler.extractAgentSandboxConfig(agentObj)
+		require.NotNil(t, config, "Should extract agent sandbox config")
+		require.NotNil(t, config.ModelFallback, "Should extract model-fallback")
+		assert.Equal(t, "false", config.ModelFallback.String(), "Should normalize false to string form")
+	})
+
+	t.Run("extracts sandbox.agent.model-fallback true", func(t *testing.T) {
+		agentObj := map[string]any{
+			"id":             "awf",
+			"model-fallback": true,
+		}
+
+		config := compiler.extractAgentSandboxConfig(agentObj)
+		require.NotNil(t, config, "Should extract agent sandbox config")
+		require.NotNil(t, config.ModelFallback, "Should extract model-fallback")
+		assert.Equal(t, "true", config.ModelFallback.String(), "Should normalize true to string form")
+	})
+
+	t.Run("extracts sandbox.agent.model-fallback expression", func(t *testing.T) {
+		expr := "${{ inputs.model-fallback }}"
+		agentObj := map[string]any{
+			"id":             "awf",
+			"model-fallback": expr,
+		}
+
+		config := compiler.extractAgentSandboxConfig(agentObj)
+		require.NotNil(t, config, "Should extract agent sandbox config")
+		require.NotNil(t, config.ModelFallback, "Should extract model-fallback")
+		assert.Equal(t, expr, config.ModelFallback.String(), "Should preserve expression")
+	})
+
+	t.Run("model-fallback is nil when absent", func(t *testing.T) {
+		agentObj := map[string]any{
+			"id": "awf",
+		}
+
+		config := compiler.extractAgentSandboxConfig(agentObj)
+		require.NotNil(t, config, "Should extract agent sandbox config")
+		assert.Nil(t, config.ModelFallback, "ModelFallback should be nil when not configured")
+	})
+
+	t.Run("model-fallback is nil when value is not a boolean or expression", func(t *testing.T) {
+		agentObj := map[string]any{
+			"id":             "awf",
+			"model-fallback": "not-an-expression",
+		}
+
+		config := compiler.extractAgentSandboxConfig(agentObj)
+		require.NotNil(t, config, "Should extract agent sandbox config")
+		assert.Nil(t, config.ModelFallback, "ModelFallback should be nil for invalid strings")
+	})
+
+	t.Run("model-fallback is nil when value is an object", func(t *testing.T) {
+		agentObj := map[string]any{
+			"id":             "awf",
+			"model-fallback": map[string]any{"enabled": false},
+		}
+
+		config := compiler.extractAgentSandboxConfig(agentObj)
+		require.NotNil(t, config, "Should extract agent sandbox config")
+		assert.Nil(t, config.ModelFallback, "ModelFallback should be nil for object value")
+	})
+}
+
+func TestExtractAgentSandboxConfigTokenSteering(t *testing.T) {
+	compiler := &Compiler{}
+
+	t.Run("extracts sandbox.agent.token-steering false", func(t *testing.T) {
+		config := compiler.extractAgentSandboxConfig(map[string]any{
+			"id":             "awf",
+			"token-steering": false,
+		})
+
+		require.NotNil(t, config)
+		require.NotNil(t, config.TokenSteering)
+		assert.False(t, *config.TokenSteering)
+	})
+
+	t.Run("token-steering is nil when absent", func(t *testing.T) {
+		config := compiler.extractAgentSandboxConfig(map[string]any{"id": "awf"})
+
+		require.NotNil(t, config)
+		assert.Nil(t, config.TokenSteering)
+	})
+}
+
+func TestExtractAgentSandboxConfigMemory(t *testing.T) {
+	compiler := &Compiler{}
+
+	t.Run("extracts sandbox.agent.memory string", func(t *testing.T) {
+		agentObj := map[string]any{
+			"id":     "awf",
+			"memory": "48g",
+		}
+
+		config := compiler.extractAgentSandboxConfig(agentObj)
+		require.NotNil(t, config, "Should extract agent sandbox config")
+		assert.Equal(t, "48g", config.Memory, "Should extract sandbox.agent.memory")
+	})
+
+	t.Run("memory is empty when absent", func(t *testing.T) {
+		agentObj := map[string]any{
+			"id": "awf",
+		}
+
+		config := compiler.extractAgentSandboxConfig(agentObj)
+		require.NotNil(t, config, "Should extract agent sandbox config")
+		assert.Empty(t, config.Memory, "Memory should be empty when not configured")
+	})
+
+	t.Run("ignores non-string memory value", func(t *testing.T) {
+		agentObj := map[string]any{
+			"id":     "awf",
+			"memory": 48,
+		}
+
+		config := compiler.extractAgentSandboxConfig(agentObj)
+		require.NotNil(t, config, "Should extract agent sandbox config")
+		assert.Empty(t, config.Memory, "Memory should be empty for non-string value")
+	})
+}
+
+func TestCompileWorkflowPassesSandboxAgentMemoryToAWF(t *testing.T) {
+	tmpDir := testutil.TempDir(t, "sandbox-agent-memory-*")
+	workflowPath := filepath.Join(tmpDir, "memory-limit.md")
+
+	workflowContent := `---
+on: workflow_dispatch
+permissions:
+  contents: read
+engine: copilot
+sandbox:
+  agent:
+    memory: 48g
+---
+
+# Memory limit
+`
+
+	require.NoError(t, os.WriteFile(workflowPath, []byte(workflowContent), 0o644))
+
+	compiler := NewCompiler()
+	require.NoError(t, compiler.CompileWorkflow(workflowPath))
+
+	lockPath := filepath.Join(tmpDir, "memory-limit.lock.yml")
+	lockContent, err := os.ReadFile(lockPath)
+	require.NoError(t, err, "expected compiled lock file to be generated")
+
+	lockYAML := string(lockContent)
+	assert.Contains(t, lockYAML, "--memory-limit", "compiled lock file should include --memory-limit flag")
+	assert.Regexp(t, `--memory-limit\s+48g`, lockYAML, "compiled lock file should pass --memory-limit 48g to AWF")
+}
+
+func TestExtractDefaultAiCreditsPricingFromModels(t *testing.T) {
+	t.Run("extracts zero pricing for self-hosted BYOK model", func(t *testing.T) {
+		frontmatter := map[string]any{
+			"models": map[string]any{
+				"default-ai-credits-pricing": map[string]any{
+					"input":  float64(0),
+					"output": float64(0),
+				},
 			},
 		}
 
-		config := compiler.extractFirewallConfig(firewallObj)
-		require.NotNil(t, config, "Should extract firewall config")
-		assert.True(t, config.SSLBump, "Should have ssl-bump enabled")
-		assert.Len(t, config.AllowURLs, 2, "Should have 2 allow-urls")
-		assert.Equal(t, "https://github.com/githubnext/*", config.AllowURLs[0], "First URL should match")
-		assert.Equal(t, "https://api.github.com/repos/*", config.AllowURLs[1], "Second URL should match")
+		pricing := extractDefaultAiCreditsPricingFromModels(frontmatter)
+		require.NotNil(t, pricing, "Should extract default-ai-credits-pricing")
+		assert.InDelta(t, 0.0, pricing.Input, 1e-9, "Input should be 0")
+		assert.InDelta(t, 0.0, pricing.Output, 1e-9, "Output should be 0")
 	})
 
-	t.Run("extracts all fields together", func(t *testing.T) {
-		firewallObj := map[string]any{
-			"args":       []any{"--custom-arg", "value"},
-			"version":    "v1.0.0",
-			"log-level":  "debug",
-			"ssl-bump":   true,
-			"allow-urls": []any{"https://example.com/*"},
-		}
-
-		config := compiler.extractFirewallConfig(firewallObj)
-		require.NotNil(t, config, "Should extract firewall config")
-		assert.True(t, config.Enabled, "Should be enabled")
-		assert.Len(t, config.Args, 2, "Should have 2 args")
-		assert.Equal(t, "v1.0.0", config.Version, "Should extract version")
-		assert.Equal(t, "debug", config.LogLevel, "Should extract log-level")
-		assert.True(t, config.SSLBump, "Should have ssl-bump enabled")
-		assert.Len(t, config.AllowURLs, 1, "Should have 1 allow-url")
-		assert.Equal(t, "https://example.com/*", config.AllowURLs[0], "Should extract allow-url")
-	})
-
-	t.Run("ssl-bump defaults to false when not specified", func(t *testing.T) {
-		firewallObj := map[string]any{
-			"version": "v1.0.0",
-		}
-
-		config := compiler.extractFirewallConfig(firewallObj)
-		require.NotNil(t, config, "Should extract firewall config")
-		assert.False(t, config.SSLBump, "ssl-bump should default to false")
-	})
-
-	t.Run("allow-urls defaults to empty when not specified", func(t *testing.T) {
-		firewallObj := map[string]any{
-			"ssl-bump": true,
-		}
-
-		config := compiler.extractFirewallConfig(firewallObj)
-		require.NotNil(t, config, "Should extract firewall config")
-		assert.Nil(t, config.AllowURLs, "allow-urls should be nil when not specified")
-	})
-
-	t.Run("handles non-string values in allow-urls gracefully", func(t *testing.T) {
-		firewallObj := map[string]any{
-			"allow-urls": []any{
-				"https://github.com/*",
-				123, // Invalid: number instead of string
-				"https://api.github.com/*",
+	t.Run("extracts non-zero pricing", func(t *testing.T) {
+		frontmatter := map[string]any{
+			"models": map[string]any{
+				"default-ai-credits-pricing": map[string]any{
+					"input":       float64(3.0),
+					"output":      float64(15.0),
+					"cache_read":  float64(0.3),
+					"cache_write": float64(3.0),
+				},
 			},
 		}
 
-		config := compiler.extractFirewallConfig(firewallObj)
-		require.NotNil(t, config, "Should extract firewall config")
-		assert.Len(t, config.AllowURLs, 2, "Should skip non-string values")
-		assert.Equal(t, "https://github.com/*", config.AllowURLs[0], "First valid URL should be extracted")
-		assert.Equal(t, "https://api.github.com/*", config.AllowURLs[1], "Second valid URL should be extracted")
+		pricing := extractDefaultAiCreditsPricingFromModels(frontmatter)
+		require.NotNil(t, pricing, "Should extract default-ai-credits-pricing")
+		assert.InDelta(t, 3.0, pricing.Input, 1e-9, "Input should be 3.0")
+		assert.InDelta(t, 15.0, pricing.Output, 1e-9, "Output should be 15.0")
+		require.NotNil(t, pricing.CachedInput, "CachedInput should be extracted when cache_read is set")
+		require.NotNil(t, pricing.CacheWrite, "CacheWrite should be extracted when cache_write is set")
+		assert.InDelta(t, 0.3, *pricing.CachedInput, 1e-9, "CachedInput should be 0.3")
+		assert.InDelta(t, 3.0, *pricing.CacheWrite, 1e-9, "CacheWrite should be 3.0")
 	})
 
-	t.Run("handles non-boolean ssl-bump gracefully", func(t *testing.T) {
-		firewallObj := map[string]any{
-			"ssl-bump": "true", // String instead of boolean
+	t.Run("default-ai-credits-pricing is nil when absent", func(t *testing.T) {
+		frontmatter := map[string]any{
+			"models": map[string]any{},
 		}
 
-		config := compiler.extractFirewallConfig(firewallObj)
-		require.NotNil(t, config, "Should extract firewall config")
-		assert.False(t, config.SSLBump, "Should ignore non-boolean ssl-bump value")
+		pricing := extractDefaultAiCreditsPricingFromModels(frontmatter)
+		assert.Nil(t, pricing, "Should be nil when default-ai-credits-pricing is absent")
 	})
 
-	t.Run("handles non-array allow-urls gracefully", func(t *testing.T) {
-		firewallObj := map[string]any{
-			"allow-urls": "https://github.com/*", // String instead of array
+	t.Run("default-ai-credits-pricing is nil when models is absent", func(t *testing.T) {
+		frontmatter := map[string]any{}
+
+		pricing := extractDefaultAiCreditsPricingFromModels(frontmatter)
+		assert.Nil(t, pricing, "Should be nil when models is absent")
+	})
+
+	t.Run("default-ai-credits-pricing is nil when value is not an object", func(t *testing.T) {
+		frontmatter := map[string]any{
+			"models": map[string]any{
+				"default-ai-credits-pricing": "not-an-object",
+			},
 		}
 
-		config := compiler.extractFirewallConfig(firewallObj)
-		require.NotNil(t, config, "Should extract firewall config")
-		assert.Nil(t, config.AllowURLs, "Should ignore non-array allow-urls value")
+		pricing := extractDefaultAiCreditsPricingFromModels(frontmatter)
+		assert.Nil(t, pricing, "Should be nil for non-object value")
+	})
+
+	t.Run("extracts integer pricing values via toFloat64", func(t *testing.T) {
+		frontmatter := map[string]any{
+			"models": map[string]any{
+				"default-ai-credits-pricing": map[string]any{
+					"input":  int(2),
+					"output": int(10),
+				},
+			},
+		}
+
+		pricing := extractDefaultAiCreditsPricingFromModels(frontmatter)
+		require.NotNil(t, pricing, "Should extract default-ai-credits-pricing")
+		assert.InDelta(t, 2.0, pricing.Input, 1e-9, "Input should be 2")
+		assert.InDelta(t, 10.0, pricing.Output, 1e-9, "Output should be 10")
+	})
+}
+
+func TestResolveDefaultAiCreditsPricing(t *testing.T) {
+	t.Run("falls back to imported default pricing when main is absent", func(t *testing.T) {
+		frontmatter := map[string]any{}
+		imported := map[string]any{
+			"input":  5.0,
+			"output": 25.0,
+		}
+
+		pricing := resolveDefaultAiCreditsPricing(frontmatter, imported)
+		require.NotNil(t, pricing)
+		assert.InDelta(t, 5.0, pricing.Input, 1e-9)
+		assert.InDelta(t, 25.0, pricing.Output, 1e-9)
+	})
+
+	t.Run("main workflow pricing overrides imported default pricing", func(t *testing.T) {
+		frontmatter := map[string]any{
+			"models": map[string]any{
+				"default-ai-credits-pricing": map[string]any{
+					"input":  1.0,
+					"output": 2.0,
+				},
+			},
+		}
+		imported := map[string]any{
+			"input":  5.0,
+			"output": 25.0,
+		}
+
+		pricing := resolveDefaultAiCreditsPricing(frontmatter, imported)
+		require.NotNil(t, pricing)
+		assert.InDelta(t, 1.0, pricing.Input, 1e-9)
+		assert.InDelta(t, 2.0, pricing.Output, 1e-9)
 	})
 }
 

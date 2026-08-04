@@ -5,18 +5,16 @@ sidebar:
   order: 5
 ---
 
-Agentic workflows consist of two parts: the **YAML frontmatter** (compiled into the lock file; changes require recompilation) and the **markdown body** (loaded at runtime; changes take effect immediately). This lets you iterate on AI instructions without recompilation while maintaining strict control over security-sensitive configuration.
+Agentic workflows have two parts: the **YAML frontmatter**, which is compiled into the lock file and requires recompilation when changed, and the **markdown body**, which is loaded at runtime and takes effect on the next run. This lets you iterate on instructions quickly while keeping security-sensitive configuration behind compilation.
 
 See [Creating Agentic Workflows](/gh-aw/setup/creating-workflows/) for guidance on creating workflows with AI assistance.
 
+> [!TIP]
+> Working in `github/gh-aw` itself? Treat any edit under `.github/workflows/*.md` as a cue to run `make recompile` before committing. CI checks the generated `.lock.yml` files for drift, so this is the safest default even when you're only changing markdown instructions. For early feedback while iterating locally, you can run `gh aw compile --watch --schedule-seed github/gh-aw`, then finish with `make recompile`.
+
 ## Editing Without Recompilation
 
-> [!TIP]
-> You can edit the **markdown body** directly on GitHub.com or in any editor without recompiling. Changes take effect on the next workflow run.
-
-### What You Can Edit
-
-The markdown body is loaded at runtime from the original `.md` file. You can freely edit task instructions, output templates, conditional logic ("If X, then do Y"), context explanations, and examples.
+You can edit the **markdown body** directly on GitHub.com or in any editor without recompiling. That includes task instructions, output templates, conditional guidance, context, and examples.
 
 ### Example: Adding Instructions
 
@@ -60,28 +58,14 @@ For priority, consider:
 ```
 
 ✅ This change takes effect immediately without recompilation.
+In `github/gh-aw`, still run `make recompile` before committing so CI sees fresh `.lock.yml` files alongside the markdown change.
 
 ## Editing With Recompilation Required
 
 > [!WARNING]
-> Changes to the **YAML frontmatter** always require recompilation. These are security-sensitive configuration options.
+> Changes to the **YAML frontmatter** always require recompilation because they affect security-sensitive configuration.
 
-### What Requires Recompilation
-
-Any changes to the frontmatter configuration between `---` markers:
-
-- **Triggers** (`on:`): Event types, filters, schedules
-- **Permissions** (`permissions:`): Repository access levels
-- **Tools** (`tools:`): Tool configurations, MCP servers, allowed tools
-- **Network** (`network:`): Allowed domains, firewall rules
-- **Safe outputs** (`safe-outputs:`): Output types, threat detection
-- **MCP Scripts** (`mcp-scripts:`): Custom MCP tools defined inline
-- **Runtimes** (`runtimes:`): Node, Python, Go version overrides
-- **Imports** (`imports:`): Shared configuration files
-- **Custom jobs** (`jobs:`): Additional workflow jobs
-- **Engine** (`engine:`): AI engine selection (copilot, claude, codex)
-- **Timeout** (`timeout-minutes:`): Maximum execution time
-- **Roles** (`roles:`): Permission requirements for actors
+Any change between the `---` markers requires recompilation, including triggers (`on:`), permissions, tools, network settings, safe outputs, MCP scripts, runtimes, imports, custom jobs, engine selection, timeouts, and roles.
 
 ### Example: Adding a Tool (Requires Recompilation)
 
@@ -109,11 +93,9 @@ tools:
 
 ⚠️ Run `gh aw compile my-workflow` before committing this change.
 
-## Expressions and Environment Variables
+## Expressions in Markdown
 
-### Allowed Expressions
-
-You can safely use these expressions in markdown without recompilation:
+You can use these expressions in markdown without recompilation:
 
 ```markdown
 # Process Issue
@@ -130,8 +112,6 @@ Repository: ${{ github.repository }}
 
 These expressions are evaluated at runtime and validated for security. See [Templating](/gh-aw/reference/templating/) for the complete list of allowed expressions.
 
-### Prohibited Expressions
-
 Arbitrary expressions are blocked for security. This will fail at runtime:
 
 ```markdown
@@ -141,6 +121,31 @@ Run this command: ${{ github.event.comment.body }}
 
 Use `steps.sanitized.outputs.text` for sanitized user input instead.
 
+## Recompiling with a Stable Schedule Seed
+
+If a workflow uses fuzzy schedules such as `daily`, `weekly`, or `every 2h`, recompilation can change the generated cron output when the compiler derives its scatter seed from repository metadata that differs across clones.
+
+For shared repositories, pass a canonical repository slug with `--schedule-seed` so every contributor generates the same cron expressions:
+
+```bash
+gh aw compile --schedule-seed github/gh-aw
+```
+
+The repository `Makefile` uses this pattern in `make recompile`:
+
+```bash
+make recompile
+```
+
+Use a fixed seed whenever deterministic schedule output matters, especially for workflows committed to version control.
+
+## Quick Rule of Thumb
+
+- Edit the markdown body for instruction changes.
+- Recompile after any frontmatter change.
+- Use `--schedule-seed` or a project `make recompile` target when fuzzy schedules must compile deterministically across contributors.
+- Use sanitized step outputs instead of raw user input in expressions.
+
 ## Related Documentation
 
 - [Workflow Structure](/gh-aw/reference/workflow-structure/) - Overall file organization
@@ -148,3 +153,4 @@ Use `steps.sanitized.outputs.text` for sanitized user input instead.
 - [Markdown Reference](/gh-aw/reference/markdown/) - Writing effective instructions
 - [Compilation Process](/gh-aw/reference/compilation-process/) - How compilation works
 - [Templating](/gh-aw/reference/templating/) - Expression syntax and substitution
+- [Workshop](https://github.com/githubnext/gh-aw-workshop) - Hands-on exercises for building and editing workflows

@@ -174,52 +174,6 @@ func TestGenerateCustomScriptToolDefinition(t *testing.T) {
 }
 
 // TestScriptToolsInFilteredJSON verifies scripts appear in the filtered tools JSON
-func TestScriptToolsInFilteredJSON(t *testing.T) {
-	workflowData := &WorkflowData{
-		SafeOutputs: &SafeOutputsConfig{
-			Scripts: map[string]*SafeScriptConfig{
-				"my-custom-handler": {
-					Description: "A custom script handler",
-					Inputs: map[string]*InputDefinition{
-						"target": {
-							Description: "Target to process",
-							Required:    true,
-							Type:        "string",
-						},
-					},
-					Script: "return async (m) => ({ success: true });",
-				},
-			},
-		},
-	}
-
-	toolsJSON, err := generateFilteredToolsJSON(workflowData, ".github/workflows/test.md")
-	require.NoError(t, err, "Should generate tools JSON without error")
-
-	var tools []map[string]any
-	err = json.Unmarshal([]byte(toolsJSON), &tools)
-	require.NoError(t, err, "Tools JSON should be parseable")
-
-	var customTool map[string]any
-	for _, tool := range tools {
-		if name, ok := tool["name"].(string); ok && name == "my_custom_handler" {
-			customTool = tool
-			break
-		}
-	}
-	require.NotNil(t, customTool, "Should find my_custom_handler tool in tools JSON")
-	assert.Equal(t, "A custom script handler", customTool["description"], "Description should match")
-
-	inputSchema, ok := customTool["inputSchema"].(map[string]any)
-	require.True(t, ok, "Should have inputSchema")
-
-	properties, ok := inputSchema["properties"].(map[string]any)
-	require.True(t, ok, "Should have properties")
-	assert.Contains(t, properties, "target", "Should have target property")
-}
-
-// TestGenerateSafeOutputScriptContent verifies that the handler body is wrapped with config
-// destructuring and a handler function — users write only the handler body.
 func TestGenerateSafeOutputScriptContent(t *testing.T) {
 	scriptConfig := &SafeScriptConfig{
 		Script: "core.info(`Channel: ${item.channel}`); return { success: true };",
@@ -305,13 +259,14 @@ func TestBuildCustomScriptFilesStep(t *testing.T) {
 		},
 	}
 
-	steps := buildCustomScriptFilesStep(scripts, "")
+	steps, err := buildCustomScriptFilesStep(scripts)
 
+	require.NoError(t, err, "Should not return error for valid scripts")
 	require.NotEmpty(t, steps, "Should produce steps")
 
 	fullYAML := strings.Join(steps, "")
 
-	assert.Contains(t, fullYAML, "Setup Safe Outputs Custom Scripts", "Should have setup step name")
+	assert.Contains(t, fullYAML, "Configure Safe Outputs Custom Scripts", "Should have configure step name")
 	assert.Contains(t, fullYAML, "safe_output_script_my_handler.cjs", "Should reference the output filename")
 	// Verify heredoc delimiter follows the randomized GH_AW_SAFE_OUTPUT_SCRIPT_MY_HANDLER_<hex>_EOF format
 	delimRE := regexp.MustCompile(`GH_AW_SAFE_OUTPUT_SCRIPT_MY_HANDLER_[0-9a-f]{16}_EOF`)
@@ -327,10 +282,12 @@ func TestBuildCustomScriptFilesStep(t *testing.T) {
 
 // TestBuildCustomScriptFilesStepEmpty verifies nil return for empty scripts
 func TestBuildCustomScriptFilesStepEmpty(t *testing.T) {
-	steps := buildCustomScriptFilesStep(nil, "")
+	steps, err := buildCustomScriptFilesStep(nil)
+	require.NoError(t, err, "Should not return error for nil scripts")
 	assert.Nil(t, steps, "Should return nil for empty scripts")
 
-	stepsEmpty := buildCustomScriptFilesStep(map[string]*SafeScriptConfig{}, "")
+	stepsEmpty, err := buildCustomScriptFilesStep(map[string]*SafeScriptConfig{})
+	require.NoError(t, err, "Should not return error for empty map")
 	assert.Nil(t, stepsEmpty, "Should return nil for empty map")
 }
 
@@ -349,7 +306,8 @@ func TestHandlerManagerStepIncludesScriptsEnvVar(t *testing.T) {
 		},
 	}
 
-	steps := compiler.buildHandlerManagerStep(workflowData)
+	steps, err := compiler.buildHandlerManagerStep(workflowData)
+	require.NoError(t, err)
 	fullYAML := strings.Join(steps, "")
 
 	assert.Contains(t, fullYAML, "GH_AW_SAFE_OUTPUT_SCRIPTS", "Should include GH_AW_SAFE_OUTPUT_SCRIPTS env var")
@@ -366,7 +324,8 @@ func TestHandlerManagerStepNoScriptsEnvVar(t *testing.T) {
 		},
 	}
 
-	steps := compiler.buildHandlerManagerStep(workflowData)
+	steps, err := compiler.buildHandlerManagerStep(workflowData)
+	require.NoError(t, err)
 	fullYAML := strings.Join(steps, "")
 
 	assert.NotContains(t, fullYAML, "GH_AW_SAFE_OUTPUT_SCRIPTS", "Should not include GH_AW_SAFE_OUTPUT_SCRIPTS env var when no scripts")

@@ -503,11 +503,16 @@ func TestParseFirewallLogIptablesDropped(t *testing.T) {
 		t.Errorf("1.2.3.4:443 Blocked: got %d, want 2", stats.Blocked)
 	}
 
-	// "-" should only appear for entries where both domain and destIPPort are "-"
-	if stats, ok := analysis.RequestsByDomain["-"]; !ok {
-		t.Error("\"-\" should be in RequestsByDomain for truly-unknown entries")
+	// Entries where both domain and destIPPort are "-" should use the unknownDomain sentinel.
+	if stats, ok := analysis.RequestsByDomain[unknownDomain]; !ok {
+		t.Errorf("%q should be in RequestsByDomain for truly-unknown entries", unknownDomain)
 	} else if stats.Blocked != 1 {
-		t.Errorf("\"-\" Blocked: got %d, want 1", stats.Blocked)
+		t.Errorf("%q Blocked: got %d, want 1", unknownDomain, stats.Blocked)
+	}
+
+	// "-" should NOT appear as a key in RequestsByDomain after the sentinel replacement.
+	if _, ok := analysis.RequestsByDomain["-"]; ok {
+		t.Error("\"-\" should not be in RequestsByDomain; it should be replaced by the unknownDomain sentinel")
 	}
 
 	// BlockedDomains should include the real IPs, not just "-"
@@ -520,6 +525,52 @@ func TestParseFirewallLogIptablesDropped(t *testing.T) {
 	}
 	if !blockedSet["1.2.3.4:443"] {
 		t.Error("BlockedDomains should contain 1.2.3.4:443 (iptables-dropped fallback)")
+	}
+	// Neither the "-" placeholder nor the unknownDomain sentinel should appear in BlockedDomains.
+	if blockedSet["-"] {
+		t.Error("BlockedDomains should NOT contain \"-\" placeholder")
+	}
+	if blockedSet[unknownDomain] {
+		t.Errorf("BlockedDomains should NOT contain %q sentinel", unknownDomain)
+	}
+}
+
+func TestParseFirewallLogUnknownAllowedDomain(t *testing.T) {
+	// Verify that when both domain and destIPPort are "-" and the request is classified as
+	// allowed, the unknownDomain sentinel is excluded from AllowedDomains.
+	// This is an unlikely but possible edge case (e.g. Squid internally marks a
+	// packet as allowed before iptables drops it at the network layer).
+	tempDir := testutil.TempDir(t, "test-*")
+
+	// Status 200 + TCP_TUNNEL:HIER_DIRECT = allowed; domain and destIPPort both "-"
+	testLogContent := `1761332530.474 172.30.0.20:35288 - - - - 200 TCP_TUNNEL:HIER_DIRECT - "-"
+`
+	logPath := filepath.Join(tempDir, "firewall.log")
+	err := os.WriteFile(logPath, []byte(testLogContent), 0644)
+	if err != nil {
+		t.Fatalf("Failed to create test firewall.log: %v", err)
+	}
+
+	analysis, err := parseFirewallLog(logPath, false)
+	if err != nil {
+		t.Fatalf("Failed to parse firewall log: %v", err)
+	}
+
+	if analysis.AllowedRequests != 1 {
+		t.Errorf("AllowedRequests: got %d, want 1", analysis.AllowedRequests)
+	}
+
+	// The unknownDomain sentinel should appear in RequestsByDomain but NOT in AllowedDomains.
+	if stats, ok := analysis.RequestsByDomain[unknownDomain]; !ok {
+		t.Errorf("%q should be in RequestsByDomain", unknownDomain)
+	} else if stats.Allowed != 1 {
+		t.Errorf("%q Allowed: got %d, want 1", unknownDomain, stats.Allowed)
+	}
+
+	for _, d := range analysis.AllowedDomains {
+		if d == unknownDomain || d == "-" {
+			t.Errorf("AllowedDomains should NOT contain %q placeholder/sentinel", d)
+		}
 	}
 }
 
@@ -918,18 +969,14 @@ func TestExtractFirewallFromAgentLogNoFile(t *testing.T) {
 
 func TestFirewallAnalysisAddMetricsMergesDomains(t *testing.T) {
 	base := &FirewallAnalysis{
-		TotalRequests:    2,
-		AllowedRequests:  1,
-		BlockedRequests:  1,
+		AnalysisBase:     AnalysisBase{TotalRequests: 2, AllowedRequests: 1, BlockedRequests: 1},
 		RequestsByDomain: map[string]DomainRequestStats{},
 	}
 	base.SetBlockedDomains([]string{"blocked-a.com"})
 	base.SetAllowedDomains([]string{"allowed-a.com"})
 
 	other := &FirewallAnalysis{
-		TotalRequests:    2,
-		AllowedRequests:  1,
-		BlockedRequests:  1,
+		AnalysisBase:     AnalysisBase{TotalRequests: 2, AllowedRequests: 1, BlockedRequests: 1},
 		RequestsByDomain: map[string]DomainRequestStats{},
 	}
 	other.SetBlockedDomains([]string{"blocked-b.com"})
@@ -958,18 +1005,114 @@ func TestFirewallAnalysisAddMetricsMergesDomains(t *testing.T) {
 	}
 }
 
+// TestAnalyzeFirewallLogsSandboxSquidSubdir verifies that analyzeFirewallLogs
+// correctly finds access.log in the sandbox/firewall/logs/squid-logs/ subdirectory.
+// AWF writes Squid logs to {proxy-logs-dir}/squid-logs/access.log, so after the
+// agent artifact is downloaded and flattened the path is:
+// {runDir}/sandbox/firewall/logs/squid-logs/access.log
+func TestAnalyzeFirewallLogsSandboxSquidSubdir(t *testing.T) {
+	tmpDir := testutil.TempDir(t, "test-sandbox-squid-*")
+
+	squidLogsDir := filepath.Join(tmpDir, "sandbox", "firewall", "logs", "squid-logs")
+	if err := os.MkdirAll(squidLogsDir, 0755); err != nil {
+		t.Fatalf("Failed to create squid-logs directory: %v", err)
+	}
+
+	logContent := `1761332530.474 172.30.0.20:35288 api.enterprise.githubcopilot.com:443 140.82.112.22:443 1.1 CONNECT 200 TCP_TUNNEL:HIER_DIRECT api.enterprise.githubcopilot.com:443 "-"
+1761332531.123 172.30.0.20:35289 blocked.example.com:443 140.82.112.23:443 1.1 CONNECT 403 NONE_NONE:HIER_NONE blocked.example.com:443 "-"
+1761332532.456 172.30.0.20:35290 api.github.com:443 140.82.112.5:443 1.1 CONNECT 200 TCP_TUNNEL:HIER_DIRECT api.github.com:443 "-"
+`
+	if err := os.WriteFile(filepath.Join(squidLogsDir, "access.log"), []byte(logContent), 0644); err != nil {
+		t.Fatalf("Failed to write access.log: %v", err)
+	}
+
+	analysis, err := analyzeFirewallLogs(tmpDir, false)
+	if err != nil {
+		t.Fatalf("analyzeFirewallLogs failed: %v", err)
+	}
+	if analysis == nil {
+		t.Fatal("Expected firewall analysis but got nil - access.log in squid-logs/ subdirectory was not found")
+	}
+
+	if analysis.TotalRequests != 3 {
+		t.Errorf("TotalRequests: got %d, want 3", analysis.TotalRequests)
+	}
+	if analysis.AllowedRequests != 2 {
+		t.Errorf("AllowedRequests: got %d, want 2", analysis.AllowedRequests)
+	}
+	if analysis.BlockedRequests != 1 {
+		t.Errorf("BlockedRequests: got %d, want 1", analysis.BlockedRequests)
+	}
+	if len(analysis.BlockedDomains) != 1 || analysis.BlockedDomains[0] != "blocked.example.com:443" {
+		t.Errorf("BlockedDomains: got %v, want [blocked.example.com:443]", analysis.BlockedDomains)
+	}
+}
+
+// TestAnalyzeFirewallLogsSandboxFallbackToTopLevel verifies that when sandbox/firewall/logs/
+// exists but has no squid-logs/ subdirectory, analyzeFirewallLogs falls back to looking for
+// *.log files directly in sandbox/firewall/logs/ (backward compatibility for older AWF layout).
+func TestAnalyzeFirewallLogsSandboxFallbackToTopLevel(t *testing.T) {
+	tmpDir := testutil.TempDir(t, "test-sandbox-fallback-*")
+
+	sandboxLogsDir := filepath.Join(tmpDir, "sandbox", "firewall", "logs")
+	if err := os.MkdirAll(sandboxLogsDir, 0755); err != nil {
+		t.Fatalf("Failed to create sandbox/firewall/logs directory: %v", err)
+	}
+
+	logContent := `1761332530.474 172.30.0.20:35288 api.github.com:443 140.82.112.5:443 1.1 CONNECT 200 TCP_TUNNEL:HIER_DIRECT api.github.com:443 "-"
+`
+	if err := os.WriteFile(filepath.Join(sandboxLogsDir, "access.log"), []byte(logContent), 0644); err != nil {
+		t.Fatalf("Failed to write access.log: %v", err)
+	}
+
+	analysis, err := analyzeFirewallLogs(tmpDir, false)
+	if err != nil {
+		t.Fatalf("analyzeFirewallLogs failed: %v", err)
+	}
+	if analysis == nil {
+		t.Fatal("Expected firewall analysis but got nil")
+	}
+	if analysis.TotalRequests != 1 {
+		t.Errorf("TotalRequests: got %d, want 1", analysis.TotalRequests)
+	}
+}
+
+func TestAnalyzeFirewallLogsSandboxEmptySquidSubdirFallsBackToTopLevel(t *testing.T) {
+	tmpDir := testutil.TempDir(t, "test-sandbox-empty-squid-subdir-*")
+
+	sandboxLogsDir := filepath.Join(tmpDir, "sandbox", "firewall", "logs")
+	if err := os.MkdirAll(filepath.Join(sandboxLogsDir, "squid-logs"), 0755); err != nil {
+		t.Fatalf("Failed to create sandbox/firewall/logs directories: %v", err)
+	}
+
+	logContent := `1761332530.474 172.30.0.20:35288 api.github.com:443 140.82.112.5:443 1.1 CONNECT 200 TCP_TUNNEL:HIER_DIRECT api.github.com:443 "-"
+`
+	if err := os.WriteFile(filepath.Join(sandboxLogsDir, "access.log"), []byte(logContent), 0644); err != nil {
+		t.Fatalf("Failed to write access.log: %v", err)
+	}
+
+	analysis, err := analyzeFirewallLogs(tmpDir, false)
+	if err != nil {
+		t.Fatalf("analyzeFirewallLogs failed: %v", err)
+	}
+	if analysis == nil {
+		t.Fatal("Expected firewall analysis but got nil")
+	}
+	if analysis.TotalRequests != 1 {
+		t.Errorf("TotalRequests: got %d, want 1", analysis.TotalRequests)
+	}
+}
+
 func TestFirewallAnalysisAddMetricsDeduplicatesDomains(t *testing.T) {
 	base := &FirewallAnalysis{
-		TotalRequests:    1,
-		BlockedRequests:  1,
+		AnalysisBase:     AnalysisBase{TotalRequests: 1, BlockedRequests: 1},
 		RequestsByDomain: map[string]DomainRequestStats{},
 	}
 	base.SetBlockedDomains([]string{"chatgpt.com"})
 
 	// Same domain added again (e.g. from two different log sources)
 	other := &FirewallAnalysis{
-		TotalRequests:    1,
-		BlockedRequests:  1,
+		AnalysisBase:     AnalysisBase{TotalRequests: 1, BlockedRequests: 1},
 		RequestsByDomain: map[string]DomainRequestStats{},
 	}
 	other.SetBlockedDomains([]string{"chatgpt.com"})

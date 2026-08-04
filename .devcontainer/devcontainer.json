@@ -8,30 +8,29 @@
       "extensions": [
         "golang.go",
         "GitHub.copilot-chat",
-        "GitHub.copilot",
-        "github.vscode-github-actions",
-        "astro-build.astro-vscode",
-        "DavidAnson.vscode-markdownlint"
+        "GitHub.copilot"
       ]
     },
     "codespaces": {
       "repositories": {
-        "github/gh-aw": {
+        "gh-aw": {
           "permissions": {
             "actions": "write",
+            "checks": "write",
             "contents": "write",
-            "discussions": "read",
-            "issues": "read",
+            "discussions": "write",
+            "issues": "write",
             "pull-requests": "write",
             "workflows": "write"
           }
         },
-        "githubnext/gh-aw": {
+        "github/gh-aw": {
           "permissions": {
             "actions": "write",
+            "checks": "write",
             "contents": "write",
-            "discussions": "read",
-            "issues": "read",
+            "discussions": "write",
+            "issues": "write",
             "pull-requests": "write",
             "workflows": "write"
           }
@@ -42,12 +41,12 @@
   "features": {
     "ghcr.io/anthropics/devcontainer-features/claude-code:1.0": {},
     "ghcr.io/devcontainers/features/copilot-cli:latest": {},
-    "ghcr.io/devcontainers/features/docker-in-docker:2": {},
+    "ghcr.io/devcontainers/features/docker-in-docker:4.0.0": {},
     "ghcr.io/devcontainers/features/git-lfs:1": {},
     "ghcr.io/devcontainers/features/github-cli:1": {},
-    "ghcr.io/devcontainers/features/node:1": {
+    "ghcr.io/devcontainers/features/node:2.1.0": {
       "version": "24"
     }
   },
-  "postCreateCommand": "curl -fsSL https://raw.githubusercontent.com/github/gh-aw/refs/heads/main/install-gh-aw.sh | bash"
+  "postCreateCommand": "bash .devcontainer/upgrade-tools.sh \u0026\u0026 curl -fsSL https://raw.githubusercontent.com/github/gh-aw/refs/heads/main/install-gh-aw.sh | bash"
 }

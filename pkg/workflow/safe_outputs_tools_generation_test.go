@@ -3,7 +3,8 @@
 package workflow
 
 import (
-	"encoding/json"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -202,46 +203,37 @@ func TestAddRepoParameterIfNeededSpecificTargetRepoNoAllowedRepos(t *testing.T) 
 	assert.False(t, hasRepo, "repo parameter should NOT be added when target-repo is specific and no allowed-repos")
 }
 
-func TestGenerateFilteredToolsJSONUpdateIssueWithWildcardTargetRepo(t *testing.T) {
-	data := &WorkflowData{
-		SafeOutputs: &SafeOutputsConfig{
-			UpdateIssues: &UpdateIssuesConfig{
-				UpdateEntityConfig: UpdateEntityConfig{
-					SafeOutputTargetConfig: SafeOutputTargetConfig{
-						TargetRepoSlug: "*",
-					},
-				},
+func TestAddRepoParameterIfNeededClosePullRequestWithAllowedRepos(t *testing.T) {
+	tool := map[string]any{
+		"name": "close_pull_request",
+		"inputSchema": map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"body": map[string]any{"type": "string"},
 			},
 		},
 	}
 
-	result, err := generateFilteredToolsJSON(data, ".github/workflows/test.md")
-	require.NoError(t, err, "generateFilteredToolsJSON should not error")
-
-	var tools []map[string]any
-	require.NoError(t, json.Unmarshal([]byte(result), &tools), "Result should be valid JSON")
-
-	// Find update_issue tool
-	var updateIssueTool map[string]any
-	for _, tool := range tools {
-		if tool["name"] == "update_issue" {
-			updateIssueTool = tool
-			break
-		}
+	safeOutputs := &SafeOutputsConfig{
+		ClosePullRequests: &ClosePullRequestsConfig{
+			SafeOutputTargetConfig: SafeOutputTargetConfig{
+				TargetRepoSlug: "org/default-repo",
+				AllowedRepos:   []string{"org/other-repo"},
+			},
+		},
 	}
-	require.NotNil(t, updateIssueTool, "update_issue tool should be present when target-repo is wildcard")
 
-	// Verify repo parameter is in the schema
-	inputSchema, ok := updateIssueTool["inputSchema"].(map[string]any)
-	require.True(t, ok, "inputSchema should be present")
-	properties, ok := inputSchema["properties"].(map[string]any)
-	require.True(t, ok, "properties should be present")
-	_, hasRepo := properties["repo"]
-	assert.True(t, hasRepo, "repo parameter should be added to update_issue when target-repo is wildcard")
+	addRepoParameterIfNeeded(tool, "close_pull_request", safeOutputs)
+
+	inputSchema := tool["inputSchema"].(map[string]any)
+	properties := inputSchema["properties"].(map[string]any)
+
+	repoProp, ok := properties["repo"].(map[string]any)
+	require.True(t, ok, "repo property should be added")
+	assert.Equal(t, "string", repoProp["type"], "repo type should be string")
+	assert.Contains(t, repoProp["description"].(string), "org/default-repo", "description should include default repo")
 }
 
-// TestParseUpdateIssuesConfigWithWildcardTargetRepo tests that parseUpdateIssuesConfig
-// returns a non-nil config when target-repo is "*".
 func TestParseUpdateIssuesConfigWithWildcardTargetRepo(t *testing.T) {
 	compiler := &Compiler{}
 	outputMap := map[string]any{
@@ -266,7 +258,7 @@ func TestGenerateDispatchWorkflowToolBasic(t *testing.T) {
 		},
 	}
 
-	tool := generateDispatchWorkflowTool("deploy-app", workflowInputs)
+	tool := generateDispatchWorkflowTool("deploy-app", workflowInputs, nil)
 
 	assert.Equal(t, "deploy_app", tool["name"], "Tool name should be normalized")
 	assert.Equal(t, "deploy-app", tool["_workflow_name"], "Internal workflow name should be preserved")
@@ -286,7 +278,7 @@ func TestGenerateDispatchWorkflowToolBasic(t *testing.T) {
 
 // TestGenerateDispatchWorkflowToolEmptyInputs tests dispatch workflow tool with no inputs.
 func TestGenerateDispatchWorkflowToolEmptyInputs(t *testing.T) {
-	tool := generateDispatchWorkflowTool("simple-workflow", make(map[string]any))
+	tool := generateDispatchWorkflowTool("simple-workflow", make(map[string]any), nil)
 
 	assert.Equal(t, "simple_workflow", tool["name"], "Name should be normalized")
 
@@ -321,7 +313,7 @@ func TestGenerateDispatchWorkflowToolRequiredSorted(t *testing.T) {
 
 	// Run multiple times to catch non-determinism from map iteration
 	for i := range 10 {
-		tool := generateDispatchWorkflowTool("cleanup-worker", workflowInputs)
+		tool := generateDispatchWorkflowTool("cleanup-worker", workflowInputs, nil)
 
 		inputSchema, ok := tool["inputSchema"].(map[string]any)
 		require.True(t, ok, "inputSchema should be present (iteration %d)", i)
@@ -334,217 +326,439 @@ func TestGenerateDispatchWorkflowToolRequiredSorted(t *testing.T) {
 	}
 }
 
-// TestCheckAllEnabledToolsPresentAllMatch tests that no error is returned when all enabled tools are present.
-func TestCheckAllEnabledToolsPresentAllMatch(t *testing.T) {
-	enabledTools := map[string]bool{
-		"create_issue": true,
-		"add_comment":  true,
+// TestGenerateDispatchWorkflowToolWithAllowedRefs tests that a 'ref' parameter is injected
+// into the tool schema when allowed-refs is configured. This ensures the agent can supply
+// a target ref that is validated against the configured glob patterns by the runtime handler.
+func TestGenerateDispatchWorkflowToolWithAllowedRefs(t *testing.T) {
+	workflowInputs := map[string]any{
+		"model": map[string]any{
+			"description": "Model to run",
+			"type":        "string",
+			"required":    true,
+		},
 	}
-	filteredTools := []map[string]any{
-		{"name": "create_issue"},
-		{"name": "add_comment"},
+	allowedRefs := []string{"silencer/*", "refs/heads/main"}
+
+	tool := generateDispatchWorkflowTool("t3000-unit-tests", workflowInputs, allowedRefs)
+
+	assert.Equal(t, "t3000_unit_tests", tool["name"], "Tool name should be normalized")
+
+	inputSchema, ok := tool["inputSchema"].(map[string]any)
+	require.True(t, ok, "inputSchema should be present")
+
+	properties, ok := inputSchema["properties"].(map[string]any)
+	require.True(t, ok, "properties should be present")
+
+	// ref property should be injected
+	refProp, ok := properties["ref"].(map[string]any)
+	require.True(t, ok, "ref property should exist when allowed-refs is configured")
+	assert.Equal(t, "string", refProp["type"], "ref property should be a string")
+	assert.Contains(t, refProp["description"].(string), "silencer/*", "ref description should mention allowed patterns")
+	assert.Contains(t, refProp["description"].(string), "refs/heads/main", "ref description should mention all allowed patterns")
+
+	// ref should not be in required (it is optional)
+	required, hasRequired := inputSchema["required"].([]string)
+	if hasRequired {
+		assert.NotContains(t, required, "ref", "ref should not be required")
 	}
 
-	err := checkAllEnabledToolsPresent(enabledTools, filteredTools)
-	assert.NoError(t, err, "should not error when all enabled tools are present")
+	// description should mention the allowed patterns
+	desc := tool["description"].(string)
+	assert.Contains(t, desc, "silencer/*", "tool description should mention allowed ref patterns")
 }
 
-// TestCheckAllEnabledToolsPresentMissing tests that an error is returned when a tool is missing.
-func TestCheckAllEnabledToolsPresentMissing(t *testing.T) {
-	enabledTools := map[string]bool{
-		"create_issue":     true,
-		"nonexistent_tool": true,
-	}
-	filteredTools := []map[string]any{
-		{"name": "create_issue"},
-	}
-
-	err := checkAllEnabledToolsPresent(enabledTools, filteredTools)
-	require.Error(t, err, "should error when an enabled tool is missing from filtered tools")
-	assert.Contains(t, err.Error(), "nonexistent_tool", "error should mention the missing tool")
-	assert.Contains(t, err.Error(), "compiler error", "error should be labelled as a compiler error")
-	assert.Contains(t, err.Error(), "report this issue to the developer", "error should instruct user to report")
-}
-
-// TestCheckAllEnabledToolsPresentEmpty tests that no error is returned when there are no enabled tools.
-func TestCheckAllEnabledToolsPresentEmpty(t *testing.T) {
-	err := checkAllEnabledToolsPresent(map[string]bool{}, []map[string]any{})
-	assert.NoError(t, err, "should not error with empty inputs")
-}
-
-// TestCheckAllEnabledToolsPresentMultipleMissing tests that multiple missing tools are all reported.
-func TestCheckAllEnabledToolsPresentMultipleMissing(t *testing.T) {
-	enabledTools := map[string]bool{
-		"tool_a": true,
-		"tool_b": true,
-		"tool_c": true,
-	}
-	filteredTools := []map[string]any{
-		{"name": "tool_a"},
-	}
-
-	err := checkAllEnabledToolsPresent(enabledTools, filteredTools)
-	require.Error(t, err, "should error when multiple enabled tools are missing")
-	assert.Contains(t, err.Error(), "tool_b", "error should mention tool_b")
-	assert.Contains(t, err.Error(), "tool_c", "error should mention tool_c")
-}
-
-// TestGenerateFilteredToolsJSONWithStandardOutputs tests that standard safe outputs produce
-// the expected tools in the filtered output (regression test for the completeness check).
-func TestGenerateFilteredToolsJSONWithStandardOutputs(t *testing.T) {
-	data := &WorkflowData{
-		SafeOutputs: &SafeOutputsConfig{
-			CreateIssues: &CreateIssuesConfig{},
-			MissingData:  &MissingDataConfig{},
-			// MissingTool is the built-in safe-output type that lets the AI report that a
-			// requested tool is unavailable; it is distinct from "a tool definition that is missing".
-			MissingTool: &MissingToolConfig{},
-			// NoOp (null) is the built-in fallback safe-output type for transparency.
-			NoOp: &NoOpConfig{},
+// TestGenerateDispatchWorkflowToolNoRefWithoutAllowedRefs tests that no 'ref' property
+// is added when allowed-refs is not configured (nil or empty).
+func TestGenerateDispatchWorkflowToolNoRefWithoutAllowedRefs(t *testing.T) {
+	workflowInputs := map[string]any{
+		"platform": map[string]any{
+			"description": "Target platform",
+			"type":        "string",
+			"required":    true,
 		},
 	}
 
-	result, err := generateFilteredToolsJSON(data, ".github/workflows/test.md")
-	require.NoError(t, err, "should not error when all standard tools are present in static JSON")
+	for _, allowedRefs := range [][]string{nil, {}} {
+		tool := generateDispatchWorkflowTool("build-workflow", workflowInputs, allowedRefs)
 
-	var tools []map[string]any
-	require.NoError(t, json.Unmarshal([]byte(result), &tools), "result should be valid JSON")
+		inputSchema, ok := tool["inputSchema"].(map[string]any)
+		require.True(t, ok, "inputSchema should be present")
 
-	toolNames := make(map[string]bool)
-	for _, tool := range tools {
-		if name, ok := tool["name"].(string); ok {
-			toolNames[name] = true
-		}
+		properties, ok := inputSchema["properties"].(map[string]any)
+		require.True(t, ok, "properties should be present")
+
+		_, hasRef := properties["ref"]
+		assert.False(t, hasRef, "ref property should not be present when allowed-refs is not configured")
+
+		required, ok := inputSchema["required"].([]string)
+		require.True(t, ok, "required should be present for required workflow input")
+		assert.Equal(t, []string{"platform"}, required, "required should only include workflow inputs, not ref")
 	}
-	assert.True(t, toolNames["create_issue"], "create_issue should be present")
-	assert.True(t, toolNames["missing_data"], "missing_data should be present")
-	assert.True(t, toolNames["missing_tool"], "missing_tool should be present")
-	assert.True(t, toolNames["noop"], "noop should be present")
 }
 
-// TestGenerateFilteredToolsJSONCustomJobs tests that custom job tools are included in filtered output.
-func TestGenerateFilteredToolsJSONCustomJobs(t *testing.T) {
+// TestComputeRequiredFieldRemovalsCloseDiscussion verifies that allow-body: false for
+// close-discussion produces a required field removal for the body field.
+func TestComputeRequiredFieldRemovalsCloseDiscussion(t *testing.T) {
+	f := false
+	removals := computeRequiredFieldRemovals(&SafeOutputsConfig{
+		CloseDiscussions: &CloseDiscussionsConfig{
+			AllowBody: &f,
+		},
+	})
+
+	require.Contains(t, removals, "close_discussion", "expected close_discussion key")
+	assert.Equal(t, []string{"body"}, removals["close_discussion"])
+	assert.NotContains(t, removals, "close_issue", "close_issue should not be affected")
+}
+
+// TestComputeRequiredFieldRemovalsCloseIssue verifies that allow-body: false for
+// close-issue produces a required field removal for the body field.
+func TestComputeRequiredFieldRemovalsCloseIssue(t *testing.T) {
+	f := false
+	removals := computeRequiredFieldRemovals(&SafeOutputsConfig{
+		CloseIssues: &CloseIssuesConfig{
+			AllowBody: &f,
+		},
+	})
+
+	require.Contains(t, removals, "close_issue", "expected close_issue key")
+	assert.Equal(t, []string{"body"}, removals["close_issue"])
+	assert.NotContains(t, removals, "close_discussion", "close_discussion should not be affected")
+}
+
+// TestComputeRequiredFieldRemovalsAllowBodyTrue verifies that allow-body: true
+// does NOT produce any required field removals.
+func TestComputeRequiredFieldRemovalsAllowBodyTrue(t *testing.T) {
+	tr := true
+	removals := computeRequiredFieldRemovals(&SafeOutputsConfig{
+		CloseDiscussions: &CloseDiscussionsConfig{
+			AllowBody: &tr,
+		},
+		CloseIssues: &CloseIssuesConfig{
+			AllowBody: &tr,
+		},
+	})
+
+	assert.Empty(t, removals, "no removals expected when allow-body is true")
+}
+
+// TestComputeRequiredFieldRemovalsNilConfig verifies that a nil config returns empty removals.
+func TestComputeRequiredFieldRemovalsNilConfig(t *testing.T) {
+	removals := computeRequiredFieldRemovals(nil)
+	assert.Empty(t, removals)
+}
+
+// TestComputeRequiredFieldRemovals_BothFalse verifies that allow-body: false on both tools
+// produces removals for both.
+func TestComputeRequiredFieldRemovals_BothFalse(t *testing.T) {
+	f := false
+	removals := computeRequiredFieldRemovals(&SafeOutputsConfig{
+		CloseDiscussions: &CloseDiscussionsConfig{AllowBody: &f},
+		CloseIssues:      &CloseIssuesConfig{AllowBody: &f},
+	})
+
+	assert.Equal(t, []string{"body"}, removals["close_discussion"])
+	assert.Equal(t, []string{"body"}, removals["close_issue"])
+}
+
+func TestComputeRequiredFieldAdditionsRequireTemporaryID(t *testing.T) {
+	additions := computeRequiredFieldAdditions(&SafeOutputsConfig{
+		CreateIssues:       &CreateIssuesConfig{RequireTemporaryID: true},
+		CreatePullRequests: &CreatePullRequestsConfig{RequireTemporaryID: true},
+	})
+
+	require.Contains(t, additions, "create_issue")
+	require.Contains(t, additions, "create_pull_request")
+	assert.Equal(t, []string{"temporary_id"}, additions["create_issue"])
+	assert.Equal(t, []string{"temporary_id"}, additions["create_pull_request"])
+}
+
+func TestComputeRequiredFieldAdditionsDisabledByDefault(t *testing.T) {
+	additions := computeRequiredFieldAdditions(&SafeOutputsConfig{
+		CreateIssues:       &CreateIssuesConfig{},
+		CreatePullRequests: &CreatePullRequestsConfig{},
+	})
+	assert.Empty(t, additions)
+}
+
+func TestComputeRequiredFieldAdditionsIssueIntentDefaultDisabled(t *testing.T) {
+	additions := computeRequiredFieldAdditions(&SafeOutputsConfig{
+		CloseIssues:   &CloseIssuesConfig{},
+		AssignToUser:  &AssignToUserConfig{},
+		AssignToAgent: &AssignToAgentConfig{},
+	})
+
+	assert.NotContains(t, additions, "close_issue")
+	assert.NotContains(t, additions, "assign_to_user")
+	assert.NotContains(t, additions, "assign_to_agent")
+}
+
+func TestComputeRequiredFieldAdditionsIssueIntentOptIn(t *testing.T) {
+	enabled := true
+	additions := computeRequiredFieldAdditions(&SafeOutputsConfig{
+		CloseIssues:   &CloseIssuesConfig{BaseSafeOutputConfig: BaseSafeOutputConfig{IssueIntent: &enabled}},
+		AssignToUser:  &AssignToUserConfig{BaseSafeOutputConfig: BaseSafeOutputConfig{IssueIntent: &enabled}},
+		AssignToAgent: &AssignToAgentConfig{BaseSafeOutputConfig: BaseSafeOutputConfig{IssueIntent: &enabled}},
+	})
+
+	assert.Equal(t, []string{"rationale", "confidence"}, additions["close_issue"])
+	assert.Equal(t, []string{"rationale", "confidence"}, additions["assign_to_user"])
+	assert.Equal(t, []string{"rationale", "confidence"}, additions["assign_to_agent"])
+}
+
+// TestComputePropertyInjectionsOmittedStateReason verifies that when close-issue has no
+// state-reason configured, state_reason is injected with all three supported values.
+func TestComputePropertyInjectionsOmittedStateReason(t *testing.T) {
+	injections := computePropertyInjections(&SafeOutputsConfig{
+		CloseIssues: &CloseIssuesConfig{},
+	})
+
+	require.Contains(t, injections, "close_issue")
+	require.Contains(t, injections["close_issue"], "state_reason")
+	prop, ok := injections["close_issue"]["state_reason"].(map[string]any)
+	require.True(t, ok, "state_reason should be a property map")
+	assert.Equal(t, "string", prop["type"])
+	assert.Equal(t, []string{"completed", "not_planned", "duplicate"}, prop["enum"])
+}
+
+// TestComputePropertyInjectionsListStateReason verifies that a list state-reason injects
+// only the configured values into the state_reason enum.
+func TestComputePropertyInjectionsListStateReason(t *testing.T) {
+	injections := computePropertyInjections(&SafeOutputsConfig{
+		CloseIssues: &CloseIssuesConfig{
+			AllowedStateReason: []string{"not_planned", "duplicate"},
+		},
+	})
+
+	require.Contains(t, injections, "close_issue")
+	prop, ok := injections["close_issue"]["state_reason"].(map[string]any)
+	require.True(t, ok)
+	assert.Equal(t, []string{"not_planned", "duplicate"}, prop["enum"])
+}
+
+// TestComputePropertyInjectionsScalarStateReason verifies that a scalar state-reason does
+// NOT inject state_reason (the agent cannot choose).
+func TestComputePropertyInjectionsScalarStateReason(t *testing.T) {
+	injections := computePropertyInjections(&SafeOutputsConfig{
+		CloseIssues: &CloseIssuesConfig{
+			StateReason: "not_planned",
+		},
+	})
+
+	assert.NotContains(t, injections, "close_issue", "scalar state-reason should not inject state_reason into tool schema")
+}
+
+// TestComputePropertyInjectionsNilConfig verifies that nil config returns empty map.
+func TestComputePropertyInjectionsNilConfig(t *testing.T) {
+	injections := computePropertyInjections(nil)
+	assert.Empty(t, injections)
+}
+
+// TestComputePropertyInjectionsNilCloseIssues verifies that nil close issues returns empty map.
+func TestComputePropertyInjectionsNilCloseIssues(t *testing.T) {
+	injections := computePropertyInjections(&SafeOutputsConfig{})
+	assert.Empty(t, injections)
+}
+
+// TestPreprocessStateReasonListSlice verifies that a []any slice is converted to allowed-state-reason.
+func TestPreprocessStateReasonListSlice(t *testing.T) {
+	configData := map[string]any{
+		"state-reason": []any{"not_planned", "duplicate"},
+	}
+	result := preprocessStateReasonList(configData, configData["state-reason"], nil)
+	assert.True(t, result)
+	assert.NotContains(t, configData, "state-reason", "state-reason key should be removed")
+	assert.Equal(t, []string{"not_planned", "duplicate"}, configData["allowed-state-reason"])
+}
+
+// TestPreprocessStateReasonListStringSlice verifies that a []string slice is converted to allowed-state-reason.
+func TestPreprocessStateReasonListStringSlice(t *testing.T) {
+	configData := map[string]any{
+		"state-reason": []string{"completed", "not_planned"},
+	}
+	result := preprocessStateReasonList(configData, configData["state-reason"], nil)
+	assert.True(t, result)
+	assert.NotContains(t, configData, "state-reason")
+	assert.Equal(t, []string{"completed", "not_planned"}, configData["allowed-state-reason"])
+}
+
+// TestPreprocessStateReasonListScalarNotConverted verifies that a scalar string is not touched.
+func TestPreprocessStateReasonListScalarNotConverted(t *testing.T) {
+	configData := map[string]any{
+		"state-reason": "not_planned",
+	}
+	result := preprocessStateReasonList(configData, configData["state-reason"], nil)
+	assert.False(t, result)
+	assert.Equal(t, "not_planned", configData["state-reason"], "scalar should remain unchanged")
+	assert.NotContains(t, configData, "state-reasons")
+}
+
+// TestPreprocessStateReasonListEmptyAnySlice verifies that an empty []any leaves configData unchanged.
+// An empty list must not silently escalate to unrestricted (omitted) mode.
+func TestPreprocessStateReasonListEmptyAnySlice(t *testing.T) {
+	configData := map[string]any{
+		"state-reason": []any{},
+	}
+	result := preprocessStateReasonList(configData, configData["state-reason"], nil)
+	assert.False(t, result, "empty []any slice should return false")
+	assert.Contains(t, configData, "state-reason", "state-reason key must be preserved")
+	assert.NotContains(t, configData, "allowed-state-reason")
+}
+
+// TestPreprocessStateReasonListEmptyStringSlice verifies that an empty []string leaves configData unchanged.
+func TestPreprocessStateReasonListEmptyStringSlice(t *testing.T) {
+	configData := map[string]any{
+		"state-reason": []string{},
+	}
+	result := preprocessStateReasonList(configData, configData["state-reason"], nil)
+	assert.False(t, result, "empty []string slice should return false")
+	assert.Contains(t, configData, "state-reason", "state-reason key must be preserved")
+	assert.NotContains(t, configData, "allowed-state-reason")
+}
+
+// TestPreprocessStateReasonListAllNonStringElements verifies that a []any with no string elements
+// leaves configData unchanged, preventing a silent escalation to unrestricted mode.
+func TestPreprocessStateReasonListAllNonStringElements(t *testing.T) {
+	configData := map[string]any{
+		"state-reason": []any{42, true, nil},
+	}
+	result := preprocessStateReasonList(configData, configData["state-reason"], nil)
+	assert.False(t, result, "all-non-string []any should return false")
+	assert.Contains(t, configData, "state-reason", "state-reason key must be preserved")
+	assert.NotContains(t, configData, "allowed-state-reason")
+}
+
+// TestComputePropertyInjectionsFiltersInvalidStateReasons verifies that invalid values in
+// AllowedStateReason are silently dropped so only supported API values reach the tool schema.
+func TestComputePropertyInjectionsFiltersInvalidStateReasons(t *testing.T) {
+	injections := computePropertyInjections(&SafeOutputsConfig{
+		CloseIssues: &CloseIssuesConfig{
+			AllowedStateReason: []string{"not_planned", "wontfix", "done"},
+		},
+	})
+
+	require.Contains(t, injections, "close_issue")
+	prop, ok := injections["close_issue"]["state_reason"].(map[string]any)
+	require.True(t, ok)
+	// "wontfix" and "done" are invalid; only "not_planned" survives.
+	assert.Equal(t, []string{"not_planned"}, prop["enum"])
+}
+
+// TestComputePropertyInjectionsAllInvalidFallsBackToFullSet verifies that when ALL configured
+// values are invalid, computePropertyInjections falls back to the full supported set so the
+// tool schema remains functional.
+func TestComputePropertyInjectionsAllInvalidFallsBackToFullSet(t *testing.T) {
+	injections := computePropertyInjections(&SafeOutputsConfig{
+		CloseIssues: &CloseIssuesConfig{
+			AllowedStateReason: []string{"done", "wontfix"},
+		},
+	})
+
+	require.Contains(t, injections, "close_issue")
+	prop, ok := injections["close_issue"]["state_reason"].(map[string]any)
+	require.True(t, ok)
+	assert.Equal(t, closeIssueStateReasonValues, prop["enum"])
+}
+
+func TestComputePropertyInjectionsAddsDataSchemaForBodyTypes(t *testing.T) {
+	injections := computePropertyInjections(&SafeOutputsConfig{
+		DataEnabled: true,
+		NormalizedDataSchema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"verdict": map[string]any{"type": "string"},
+			},
+			"additionalProperties": false,
+		},
+	})
+
+	for _, typeName := range dataSchemaBodyTypes {
+		require.Contains(t, injections, typeName)
+		prop, ok := injections[typeName]["data"].(map[string]any)
+		require.True(t, ok)
+		assert.Equal(t, "object", prop["type"])
+	}
+}
+
+func TestComputePropertyInjectionsAddsGenericDataForBodyTypes(t *testing.T) {
+	injections := computePropertyInjections(&SafeOutputsConfig{DataEnabled: true})
+
+	for _, typeName := range dataSchemaBodyTypes {
+		require.Contains(t, injections, typeName)
+		prop, ok := injections[typeName]["data"].(map[string]any)
+		require.True(t, ok)
+		assert.Equal(t, "#/0/inputSchema/$defs/structured_data", prop["$ref"])
+	}
+}
+
+// TestGenerateDynamicTools_DispatchWorkflow_YAMLExtension verifies that generateDynamicTools
+// correctly sets the .yaml extension in WorkflowFiles when the target workflow uses a .yaml file.
+func TestGenerateDynamicTools_DispatchWorkflow_YAMLExtension(t *testing.T) {
+	tmpDir := t.TempDir()
+	awDir := filepath.Join(tmpDir, ".github", "aw")
+	workflowsDir := filepath.Join(tmpDir, ".github", "workflows")
+	require.NoError(t, os.MkdirAll(awDir, 0755))
+	require.NoError(t, os.MkdirAll(workflowsDir, 0755))
+
+	// Create a .yaml workflow (not .yml) with a workflow_dispatch trigger
+	yamlWorkflow := "name: Deploy\non:\n  workflow_dispatch:\n    inputs:\n      env:\n        description: Environment\n        type: string\n"
+	require.NoError(t, os.WriteFile(filepath.Join(workflowsDir, "deploy.yaml"), []byte(yamlWorkflow), 0644))
+
+	markdownPath := filepath.Join(awDir, "gateway.md")
+
 	data := &WorkflowData{
 		SafeOutputs: &SafeOutputsConfig{
-			Jobs: map[string]*SafeJobConfig{
-				"my_job": {
-					Description: "My custom job",
-					Inputs: map[string]*InputDefinition{
-						"input1": {
-							Type:        "string",
-							Description: "First input",
-							Required:    true,
-						},
-					},
-				},
+			DispatchWorkflow: &DispatchWorkflowConfig{
+				Workflows: []string{"deploy"},
 			},
 		},
 	}
 
-	result, err := generateFilteredToolsJSON(data, ".github/workflows/test.md")
-	require.NoError(t, err, "generateFilteredToolsJSON should not error")
+	tools, err := generateDynamicTools(data, markdownPath)
+	require.NoError(t, err)
 
-	var tools []map[string]any
-	require.NoError(t, json.Unmarshal([]byte(result), &tools), "Result should be valid JSON")
+	// WorkflowFiles must use .yaml, not .yml
+	require.NotNil(t, data.SafeOutputs.DispatchWorkflow.WorkflowFiles)
+	assert.Equal(t, ".yaml", data.SafeOutputs.DispatchWorkflow.WorkflowFiles["deploy"],
+		"WorkflowFiles extension must be .yaml when only .yaml exists")
 
-	require.Len(t, tools, 1, "Should have exactly 1 tool")
-	assert.Equal(t, "my_job", tools[0]["name"], "Tool name should match job name")
-	assert.Equal(t, "My custom job", tools[0]["description"], "Description should match")
+	// A tool must have been generated for the workflow
+	require.Len(t, tools, 1, "one tool expected for the dispatch workflow")
+	assert.Equal(t, "deploy", tools[0]["_workflow_name"])
 }
 
-// TestGenerateFilteredToolsJSONSortsCustomJobs tests that custom jobs are sorted deterministically.
-func TestGenerateFilteredToolsJSONSortsCustomJobs(t *testing.T) {
+// TestGenerateDynamicTools_CallWorkflow_YAMLExtension verifies that generateDynamicTools
+// correctly sets the .yaml extension in the WorkflowFiles relative path for call_workflow.
+func TestGenerateDynamicTools_CallWorkflow_YAMLExtension(t *testing.T) {
+	tmpDir := t.TempDir()
+	awDir := filepath.Join(tmpDir, ".github", "aw")
+	workflowsDir := filepath.Join(tmpDir, ".github", "workflows")
+	require.NoError(t, os.MkdirAll(awDir, 0755))
+	require.NoError(t, os.MkdirAll(workflowsDir, 0755))
+
+	// Create a .yaml reusable workflow (workflow_call trigger)
+	yamlWorkflow := "name: Worker\non:\n  workflow_call:\n    inputs:\n      task:\n        description: Task to run\n        type: string\n"
+	require.NoError(t, os.WriteFile(filepath.Join(workflowsDir, "worker.yaml"), []byte(yamlWorkflow), 0644))
+
+	markdownPath := filepath.Join(awDir, "gateway.md")
+
 	data := &WorkflowData{
 		SafeOutputs: &SafeOutputsConfig{
-			Jobs: map[string]*SafeJobConfig{
-				"z_job": {Description: "Z job"},
-				"a_job": {Description: "A job"},
-				"m_job": {Description: "M job"},
+			CallWorkflow: &CallWorkflowConfig{
+				Workflows: []string{"worker"},
 			},
 		},
 	}
 
-	result, err := generateFilteredToolsJSON(data, ".github/workflows/test.md")
-	require.NoError(t, err, "generateFilteredToolsJSON should not error")
+	tools, err := generateDynamicTools(data, markdownPath)
+	require.NoError(t, err)
 
-	var tools []map[string]any
-	require.NoError(t, json.Unmarshal([]byte(result), &tools), "Result should be valid JSON")
+	// WorkflowFiles relative path must use .yaml, not .yml
+	require.NotNil(t, data.SafeOutputs.CallWorkflow.WorkflowFiles)
+	assert.Equal(t, "./.github/workflows/worker.yaml", data.SafeOutputs.CallWorkflow.WorkflowFiles["worker"],
+		"WorkflowFiles path must end in .yaml when only .yaml exists")
 
-	require.Len(t, tools, 3, "Should have 3 tools")
-	assert.Equal(t, "a_job", tools[0]["name"], "First tool should be a_job (alphabetical)")
-	assert.Equal(t, "m_job", tools[1]["name"], "Second tool should be m_job")
-	assert.Equal(t, "z_job", tools[2]["name"], "Third tool should be z_job")
-}
-
-// TestGenerateFilteredToolsJSONIncludesPushRepoMemoryWithRepoMemoryConfig tests that
-// push_repo_memory is included in the filtered tools when RepoMemoryConfig is present.
-func TestGenerateFilteredToolsJSONIncludesPushRepoMemoryWithRepoMemoryConfig(t *testing.T) {
-	data := &WorkflowData{
-		SafeOutputs: &SafeOutputsConfig{},
-		RepoMemoryConfig: &RepoMemoryConfig{
-			Memories: []RepoMemoryEntry{
-				{ID: "default", MaxFileSize: 10240, MaxPatchSize: 10240, MaxFileCount: 100},
-			},
-		},
-	}
-
-	result, err := generateFilteredToolsJSON(data, ".github/workflows/test.md")
-	require.NoError(t, err, "generateFilteredToolsJSON should not error")
-
-	var tools []map[string]any
-	require.NoError(t, json.Unmarshal([]byte(result), &tools), "Result should be valid JSON")
-
-	toolNames := make(map[string]bool)
-	for _, tool := range tools {
-		if name, ok := tool["name"].(string); ok {
-			toolNames[name] = true
-		}
-	}
-	assert.True(t, toolNames["push_repo_memory"], "push_repo_memory should be present when RepoMemoryConfig is set")
-}
-
-// TestGenerateFilteredToolsJSONExcludesPushRepoMemoryWithoutRepoMemoryConfig tests that
-// push_repo_memory is NOT included in the filtered tools when RepoMemoryConfig is absent.
-func TestGenerateFilteredToolsJSONExcludesPushRepoMemoryWithoutRepoMemoryConfig(t *testing.T) {
-	data := &WorkflowData{
-		SafeOutputs: &SafeOutputsConfig{
-			CreateIssues: &CreateIssuesConfig{},
-		},
-		RepoMemoryConfig: nil,
-	}
-
-	result, err := generateFilteredToolsJSON(data, ".github/workflows/test.md")
-	require.NoError(t, err, "generateFilteredToolsJSON should not error")
-
-	var tools []map[string]any
-	require.NoError(t, json.Unmarshal([]byte(result), &tools), "Result should be valid JSON")
-
-	for _, tool := range tools {
-		name, _ := tool["name"].(string)
-		assert.NotEqual(t, "push_repo_memory", name, "push_repo_memory should NOT be present when RepoMemoryConfig is nil")
-	}
-}
-
-// TestGenerateFilteredToolsJSONExcludesPushRepoMemoryWithEmptyMemories tests that
-// push_repo_memory is NOT included when RepoMemoryConfig has an empty Memories slice.
-func TestGenerateFilteredToolsJSONExcludesPushRepoMemoryWithEmptyMemories(t *testing.T) {
-	data := &WorkflowData{
-		SafeOutputs: &SafeOutputsConfig{
-			MissingData: &MissingDataConfig{},
-		},
-		RepoMemoryConfig: &RepoMemoryConfig{
-			Memories: []RepoMemoryEntry{},
-		},
-	}
-
-	result, err := generateFilteredToolsJSON(data, ".github/workflows/test.md")
-	require.NoError(t, err, "generateFilteredToolsJSON should not error")
-
-	var tools []map[string]any
-	require.NoError(t, json.Unmarshal([]byte(result), &tools), "Result should be valid JSON")
-
-	for _, tool := range tools {
-		name, _ := tool["name"].(string)
-		assert.NotEqual(t, "push_repo_memory", name, "push_repo_memory should NOT be present when Memories is empty")
-	}
+	// A tool must have been generated for the call workflow
+	require.Len(t, tools, 1, "one tool expected for the call workflow")
+	assert.Equal(t, "worker", tools[0]["_call_workflow_name"])
 }

@@ -11,6 +11,40 @@ import (
 	"github.com/github/gh-aw/pkg/testutil"
 )
 
+func TestNewTrialCommandCloneRepoFlagDescription(t *testing.T) {
+	cmd := NewTrialCommand(func(string) error { return nil })
+	cloneRepoFlag := cmd.Flags().Lookup("clone-repo")
+	if cloneRepoFlag == nil {
+		t.Fatal("Expected 'clone-repo' flag to be defined")
+	}
+
+	if strings.Contains(cloneRepoFlag.Usage, "Alternative to --logical-repo") {
+		t.Errorf("Expected clone-repo help text to avoid describing itself as an alternative to logical-repo, got: %s", cloneRepoFlag.Usage)
+	}
+
+	if !strings.Contains(cloneRepoFlag.Usage, "Clone the contents of the specified repository") {
+		t.Errorf("Expected clone-repo help text to describe clone behavior, got: %s", cloneRepoFlag.Usage)
+	}
+}
+
+func TestNewTrialCommandNoArgsErrorIncludesExample(t *testing.T) {
+	cmd := NewTrialCommand(func(string) error { return nil })
+	cmd.SetArgs(nil)
+
+	err := cmd.Execute()
+	if err == nil {
+		t.Fatal("expected an error when no workflow specification is provided")
+	}
+
+	if !strings.Contains(err.Error(), "missing workflow specification") {
+		t.Fatalf("expected missing workflow specification error, got: %s", err)
+	}
+
+	if !strings.Contains(err.Error(), "Example:") {
+		t.Fatalf("expected trial usage error to include an Example section, got: %s", err)
+	}
+}
+
 // Test the host repo slug processing logic with dot notation
 func TestHostRepoSlugProcessing(t *testing.T) {
 	testCases := []struct {
@@ -58,9 +92,18 @@ func TestHostRepoSlugProcessing(t *testing.T) {
 // TestCloneRepoWithVersion tests that parseRepoSpec correctly handles version specifications
 // and that the version is properly passed to cloneRepoContentsIntoHost
 func TestCloneRepoWithVersion(t *testing.T) {
+	setHostEnv := func(t *testing.T, ghHost string) {
+		t.Helper()
+		t.Setenv("GITHUB_SERVER_URL", "")
+		t.Setenv("GITHUB_ENTERPRISE_HOST", "")
+		t.Setenv("GITHUB_HOST", "")
+		t.Setenv("GH_HOST", ghHost)
+	}
+
 	tests := []struct {
 		name            string
 		cloneRepoSpec   string
+		ghHost          string
 		expectedSlug    string
 		expectedVersion string
 		shouldError     bool
@@ -101,15 +144,27 @@ func TestCloneRepoWithVersion(t *testing.T) {
 		{
 			name:            "GitHub URL with tag",
 			cloneRepoSpec:   "https://github.com/owner/repo@v2.1.0",
+			ghHost:          "",
 			expectedSlug:    "owner/repo",
 			expectedVersion: "v2.1.0",
 			shouldError:     false,
 			description:     "Should parse GitHub URL with tag",
 		},
+		{
+			name:            "GHES URL with tag",
+			cloneRepoSpec:   "https://example.ghe.com/owner/repo@v2.1.0",
+			ghHost:          "example.ghe.com",
+			expectedSlug:    "owner/repo",
+			expectedVersion: "v2.1.0",
+			shouldError:     false,
+			description:     "Should parse GHES URL with tag when GH_HOST is configured",
+		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			setHostEnv(t, tt.ghHost)
+
 			repoSpec, err := parseRepoSpec(tt.cloneRepoSpec)
 
 			if tt.shouldError {
@@ -280,10 +335,52 @@ steps:
     uses: actions/checkout@v5
     with:
       repository: preserve/repo
+      fetch-depth: 0
+---`,
+			description: "Should merge repository parameter into existing with clause without duplication",
+		},
+		{
+			name:            "preserve existing with clause with keys before with",
+			logicalRepoSlug: "preserve/repo",
+			inputContent: `---
+steps:
+  - name: Checkout with delayed with
+    uses: actions/checkout@v5
+    id: checkout-step
     with:
       fetch-depth: 0
 ---`,
-			description: "Should add repository parameter even if with clause already exists (will create duplicate with blocks)",
+			expectedContent: `---
+steps:
+  - name: Checkout with delayed with
+    uses: actions/checkout@v5
+    id: checkout-step
+    with:
+      repository: preserve/repo
+      fetch-depth: 0
+---`,
+			description: "Should update existing with clause even when it appears after other step keys",
+		},
+		{
+			name:            "replace existing with repository and support quoted checkout uses",
+			logicalRepoSlug: "owner/new-repo",
+			inputContent: `---
+steps:
+  - name: Checkout quoted
+    uses: "actions/checkout@v5"
+    with:
+      repository: owner/old-repo
+      ref: main
+---`,
+			expectedContent: `---
+steps:
+  - name: Checkout quoted
+    uses: "actions/checkout@v5"
+    with:
+      repository: owner/new-repo
+      ref: main
+---`,
+			description: "Should update existing repository field and match quoted checkout uses values",
 		},
 		{
 			name:            "combined replacements",
@@ -352,6 +449,154 @@ steps:
 # Simple Workflow
 No modifications needed.`,
 			description: "Should leave workflow unchanged if no replacements needed",
+		},
+		{
+			name:            "inline list-item form without with block",
+			logicalRepoSlug: "owner/trial-repo",
+			inputContent: `---
+steps:
+  - uses: actions/checkout@v4
+  - name: Build
+    run: make build
+---`,
+			expectedContent: `---
+steps:
+  - uses: actions/checkout@v4
+    with:
+      repository: owner/trial-repo
+  - name: Build
+    run: make build
+---`,
+			description: "Should add with.repository when checkout uses the inline list-item form",
+		},
+		{
+			name:            "inline list-item form with existing with block",
+			logicalRepoSlug: "owner/trial-repo",
+			inputContent: `---
+steps:
+  - uses: actions/checkout@v4
+    with:
+      fetch-depth: 0
+  - name: Build
+    run: make build
+---`,
+			expectedContent: `---
+steps:
+  - uses: actions/checkout@v4
+    with:
+      repository: owner/trial-repo
+      fetch-depth: 0
+  - name: Build
+    run: make build
+---`,
+			description: "Should merge repository into existing with block for inline list-item form",
+		},
+		{
+			name:            "inline list-item form with existing repository in with block",
+			logicalRepoSlug: "owner/new-repo",
+			inputContent: `---
+steps:
+  - uses: actions/checkout@v4
+    with:
+      repository: owner/old-repo
+      ref: main
+  - name: Build
+    run: make build
+---`,
+			expectedContent: `---
+steps:
+  - uses: actions/checkout@v4
+    with:
+      repository: owner/new-repo
+      ref: main
+  - name: Build
+    run: make build
+---`,
+			description: "Should replace existing repository in with block for inline list-item form",
+		},
+		{
+			name:            "inline list-item form with inline comment",
+			logicalRepoSlug: "owner/trial-repo",
+			inputContent: `---
+steps:
+  - uses: actions/checkout@v4 # checkout the source
+  - name: Build
+    run: make build
+---`,
+			expectedContent: `---
+steps:
+  - uses: actions/checkout@v4 # checkout the source
+    with:
+      repository: owner/trial-repo
+  - name: Build
+    run: make build
+---`,
+			description: "Should handle inline list-item form with a trailing comment",
+		},
+		{
+			name:            "inline list-item form with single-quoted uses value",
+			logicalRepoSlug: "owner/trial-repo",
+			inputContent: `---
+steps:
+  - uses: 'actions/checkout@v4'
+    with:
+      fetch-depth: 1
+  - name: Build
+    run: make build
+---`,
+			expectedContent: `---
+steps:
+  - uses: 'actions/checkout@v4'
+    with:
+      repository: owner/trial-repo
+      fetch-depth: 1
+  - name: Build
+    run: make build
+---`,
+			description: "Should handle inline list-item form with single-quoted uses value",
+		},
+		{
+			name:            "inline list-item form at zero base indentation",
+			logicalRepoSlug: "owner/trial-repo",
+			inputContent: `---
+steps:
+- uses: actions/checkout@v4
+- name: Build
+  run: make build
+---`,
+			expectedContent: `---
+steps:
+- uses: actions/checkout@v4
+  with:
+    repository: owner/trial-repo
+- name: Build
+  run: make build
+---`,
+			description: "Should handle inline list-item form when step items start at column 0",
+		},
+		{
+			name:            "mixed inline and block checkout steps",
+			logicalRepoSlug: "owner/trial-repo",
+			inputContent: `---
+steps:
+  - uses: actions/checkout@v4
+  - name: Checkout again
+    uses: actions/checkout@v4
+    with:
+      ref: develop
+---`,
+			expectedContent: `---
+steps:
+  - uses: actions/checkout@v4
+    with:
+      repository: owner/trial-repo
+  - name: Checkout again
+    uses: actions/checkout@v4
+    with:
+      repository: owner/trial-repo
+      ref: develop
+---`,
+			description: "Should handle both inline list-item and block-mapping checkout steps in the same workflow",
 		},
 	}
 

@@ -199,6 +199,15 @@ func TestBuildLabelCommandCondition(t *testing.T) {
 	}
 }
 
+func TestBuildDispatchLabelCommandCondition(t *testing.T) {
+	condition, err := buildDispatchLabelCommandCondition([]string{"cloclo"}, []string{"issues"})
+	require.NoError(t, err)
+	rendered := condition.Render()
+	assert.NotContains(t, rendered, "github.event_name")
+	assert.Contains(t, rendered, "fromJSON(github.event.inputs.aw_context || '{}').event_type == 'issues'")
+	assert.Contains(t, rendered, "fromJSON(github.event.inputs.aw_context || '{}').trigger_label == 'cloclo'")
+}
+
 // TestLabelCommandWorkflowCompile verifies that a workflow with label_command trigger
 // compiles to a valid GitHub Actions workflow with:
 //   - label-based events (issues, pull_request, discussion) in the on: section
@@ -298,6 +307,101 @@ Deploy the application because label "deploy" was added.
 	agentJob, hasAgent := jobs["agent"].(map[string]any)
 	require.True(t, hasAgent, "workflow should have an agent job")
 	_ = agentJob // presence check is sufficient
+}
+
+func TestLabelCommandWorkflowCompileCombinesCustomIf(t *testing.T) {
+	tempDir := t.TempDir()
+
+	workflowContent := `---
+name: Label Command Custom If Test
+on:
+  label_command:
+    name: state:approved
+engine: copilot
+if: ${{ github.event.issue.state == 'open' }}
+---
+
+Run when the state:approved label is added to an open issue.
+`
+
+	workflowPath := filepath.Join(tempDir, "label-command-custom-if.md")
+	err := os.WriteFile(workflowPath, []byte(workflowContent), 0644)
+	require.NoError(t, err, "failed to write test workflow")
+
+	compiler := NewCompiler()
+	err = compiler.CompileWorkflow(workflowPath)
+	require.NoError(t, err, "CompileWorkflow() should not error")
+
+	lockFilePath := stringutil.MarkdownToLockFile(workflowPath)
+	lockContent, err := os.ReadFile(lockFilePath)
+	require.NoError(t, err, "failed to read lock file")
+
+	var workflow map[string]any
+	err = yaml.Unmarshal(lockContent, &workflow)
+	require.NoError(t, err, "failed to parse lock file as YAML")
+
+	jobs, ok := workflow["jobs"].(map[string]any)
+	require.True(t, ok, "workflow should have jobs")
+
+	activation, ok := jobs["activation"].(map[string]any)
+	require.True(t, ok, "workflow should have an activation job")
+
+	activationIf, ok := activation["if"].(string)
+	require.True(t, ok, "activation job should have an if condition")
+	assert.Contains(t, activationIf, "needs.pre_activation.outputs.activated == 'true'")
+	assert.Contains(t, activationIf, "github.event.label.name == 'state:approved'")
+	assert.Contains(t, activationIf, "github.event.issue.state == 'open'")
+}
+
+func TestSlashAndLabelCommandWorkflowCompileCombinesCustomIf(t *testing.T) {
+	tempDir := t.TempDir()
+
+	workflowContent := `---
+name: Slash + Label Command Custom If Test
+on:
+  slash_command: triage
+  label_command:
+    name: state:approved
+engine: copilot
+if: ${{ github.event.issue.state == 'open' }}
+---
+
+Run for /triage comments or state:approved labels on open issues.
+`
+
+	workflowPath := filepath.Join(tempDir, "slash-and-label-command-custom-if.md")
+	err := os.WriteFile(workflowPath, []byte(workflowContent), 0644)
+	require.NoError(t, err, "failed to write test workflow")
+
+	compiler := NewCompiler()
+	err = compiler.CompileWorkflow(workflowPath)
+	require.NoError(t, err, "CompileWorkflow() should not error")
+
+	lockFilePath := stringutil.MarkdownToLockFile(workflowPath)
+	lockContent, err := os.ReadFile(lockFilePath)
+	require.NoError(t, err, "failed to read lock file")
+
+	var workflow map[string]any
+	err = yaml.Unmarshal(lockContent, &workflow)
+	require.NoError(t, err, "failed to parse lock file as YAML")
+
+	jobs, ok := workflow["jobs"].(map[string]any)
+	require.True(t, ok, "workflow should have jobs")
+
+	activation, ok := jobs["activation"].(map[string]any)
+	require.True(t, ok, "workflow should have an activation job")
+
+	activationIf, ok := activation["if"].(string)
+	require.True(t, ok, "activation job should have an if condition")
+	assert.Contains(t, activationIf, "needs.pre_activation.outputs.activated == 'true'")
+	assert.Contains(t, activationIf, "github.event.label.name == 'state:approved'")
+	assert.True(
+		t,
+		strings.Contains(activationIf, "startsWith(github.event.comment.body, '/triage ')") ||
+			strings.Contains(activationIf, "startsWith(github.event.comment.body, '/triage\\n')"),
+		"activation if should include slash command prefix guard for /triage",
+	)
+	assert.Contains(t, activationIf, "github.event.issue.state == 'open'")
 }
 
 // TestLabelCommandWorkflowCompileShorthand verifies the "label-command <name>" string shorthand.
@@ -451,7 +555,7 @@ This should fail validation.
 	compiler := NewCompiler()
 	err = compiler.CompileWorkflow(workflowPath)
 	require.Error(t, err, "CompileWorkflow() should error when label_command is combined with non-label issues trigger")
-	assert.Contains(t, err.Error(), "label_command", "error should mention label_command")
+	require.ErrorContains(t, err, "label_command", "error should mention label_command")
 }
 
 // TestLabelCommandRemoveLabelDisabled verifies that setting remove_label: false in the object form
@@ -565,4 +669,76 @@ Deploy the application because label "deploy" was added.
 	// The remove_trigger_label step should be present (default behavior)
 	assert.Contains(t, lockStr, "remove_trigger_label",
 		"compiled workflow should contain remove_trigger_label step when remove_label is not specified (default true)")
+}
+
+func TestLabelCommandWorkflowCompileDecentralizedStrategy(t *testing.T) {
+	tempDir := t.TempDir()
+	workflowContent := `---
+name: Label Command Decentralized
+on:
+  label_command:
+    name: ci-doctor
+    events: [pull_request]
+    strategy: decentralized
+  pull_request:
+    types: [opened]
+engine: copilot
+---
+
+Run CI diagnostics.
+`
+
+	workflowPath := filepath.Join(tempDir, "label-command-decentralized.md")
+	require.NoError(t, os.WriteFile(workflowPath, []byte(workflowContent), 0644))
+
+	compiler := NewCompiler()
+	require.NoError(t, compiler.CompileWorkflow(workflowPath))
+
+	lockFilePath := stringutil.MarkdownToLockFile(workflowPath)
+	lockContent, err := os.ReadFile(lockFilePath)
+	require.NoError(t, err)
+	lockStr := string(lockContent)
+
+	require.Contains(t, lockStr, "pull_request:\n    types:\n      - opened")
+	require.Contains(t, lockStr, "workflow_dispatch:")
+	require.Contains(t, lockStr, "item_number:")
+	require.NotContains(t, lockStr, "pull_request:\n    types: [labeled]")
+	require.Contains(t, lockStr, "fromJSON(github.event.inputs.aw_context || '{}').event_type == 'pull_request'")
+	require.Contains(t, lockStr, "fromJSON(github.event.inputs.aw_context || '{}').trigger_label == 'ci-doctor'")
+}
+
+// TestLabelCommandDecentralizedPreActivationPullRequestsReadPermission verifies that the
+// pre_activation job is auto-granted pull-requests: read when label_command uses
+// strategy: decentralized with events including pull_request.
+// This is required because check_membership.cjs calls the pulls API to verify PR provenance.
+func TestLabelCommandDecentralizedPreActivationPullRequestsReadPermission(t *testing.T) {
+	tempDir := t.TempDir()
+	workflowContent := `---
+name: Label Command Decentralized PR Permission
+on:
+  label_command:
+    name: ci-doctor
+    events: [pull_request]
+    strategy: decentralized
+engine: copilot
+---
+
+Run CI diagnostics.
+`
+
+	workflowPath := filepath.Join(tempDir, "label-command-decentralized-perm.md")
+	require.NoError(t, os.WriteFile(workflowPath, []byte(workflowContent), 0644))
+
+	compiler := NewCompiler()
+	require.NoError(t, compiler.CompileWorkflow(workflowPath))
+
+	lockFilePath := stringutil.MarkdownToLockFile(workflowPath)
+	lockContent, err := os.ReadFile(lockFilePath)
+	require.NoError(t, err)
+	lockStr := string(lockContent)
+
+	preActivationSection := extractJobSection(lockStr, "pre_activation")
+	require.NotEmpty(t, preActivationSection, "expected pre_activation job in lock file")
+	require.Contains(t, preActivationSection, "pull-requests: read",
+		"pre_activation job should have pull-requests: read for decentralized label_command with pull_request events")
 }

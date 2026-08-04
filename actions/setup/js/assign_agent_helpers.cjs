@@ -1,24 +1,61 @@
 // @ts-check
 /// <reference types="@actions/github-script" />
+// @safe-outputs-exempt SEC-004 — body fields are read-only API context, never written back
 
 const { getErrorMessage } = require("./error_helpers.cjs");
+const { getPromptPath, renderTemplateFromFile } = require("./messages_core.cjs");
 
 /**
- * Shared helper functions for assigning coding agents (like Copilot) to issues
- * These functions use GraphQL to properly assign bot actors that cannot be assigned via gh CLI
- *
- * NOTE: All functions use the built-in `github` global object for authentication.
- * The token must be set at the step level via the `github-token` parameter in GitHub Actions.
- * This approach is required for compatibility with actions/github-script@v8.
+ * Shared helper functions for assigning coding agents (like Copilot) to issues.
+ * These functions use GitHub REST APIs.
  */
 
 /**
- * Map agent names to their GitHub bot login names
- * @type {Record<string, string>}
+ * Map agent names to their GitHub bot login aliases.
+ * Keep the most common/current alias first so logs have a stable primary name.
+ * @type {Record<string, string[]>}
  */
 const AGENT_LOGIN_NAMES = {
-  copilot: "copilot-swe-agent",
+  // Prefer [bot] aliases first so assignability checks and assignment requests
+  // use the canonical bot login when both plain and [bot] aliases exist.
+  copilot: ["copilot-swe-agent[bot]", "github-copilot-enterprise[bot]", "github-copilot[bot]", "copilot-swe-agent", "github-copilot-enterprise", "github-copilot"],
 };
+
+/**
+ * Normalize a GitHub login for internal matching.
+ * @param {string} login
+ * @returns {string}
+ */
+function normalizeLogin(login) {
+  return login.startsWith("@") ? login.slice(1) : login;
+}
+
+/**
+ * Reverse lookup of assignee aliases to canonical agent names.
+ * @type {Record<string, string>}
+ */
+const AGENT_NAME_BY_LOGIN = Object.fromEntries(Object.entries(AGENT_LOGIN_NAMES).flatMap(([agentName, logins]) => logins.map(login => [normalizeLogin(login), agentName])));
+
+/**
+ * GitHub can surface bots either via type="Bot" or a [bot] login suffix.
+ * Check both because assignee responses are not always consistent across endpoints.
+ * @param {{login?: string, type?: string}|null|undefined} assignee
+ * @returns {boolean}
+ */
+function isBotAssignee(assignee) {
+  return assignee?.type === "Bot" || Boolean(assignee?.login?.endsWith("[bot]"));
+}
+
+/**
+ * Return the known GitHub login aliases for an agent.
+ * @param {string} agentName
+ * @returns {string[]}
+ */
+function getAgentLogins(agentName) {
+  const logins = AGENT_LOGIN_NAMES[agentName];
+  if (!logins) return [];
+  return logins;
+}
 
 /**
  * Check if an assignee is a known coding agent (bot)
@@ -27,234 +64,296 @@ const AGENT_LOGIN_NAMES = {
  */
 function getAgentName(assignee) {
   // Normalize: remove @ prefix if present
-  const normalized = assignee.startsWith("@") ? assignee.slice(1) : assignee;
+  const normalized = normalizeLogin(assignee);
 
   // Check if it's a known agent
   if (AGENT_LOGIN_NAMES[normalized]) {
     return normalized;
   }
+  return AGENT_NAME_BY_LOGIN[normalized] || null;
+}
 
-  return null;
+/**
+ * Parse and validate an issue/PR number for assignee REST endpoints.
+ * @param {number|string|null|undefined} issueNumber
+ * @param {string} contextLabel
+ * @returns {number}
+ */
+function parseIssueNumber(issueNumber, contextLabel) {
+  const parsedIssueNumber = Number(issueNumber);
+  if (!Number.isInteger(parsedIssueNumber) || parsedIssueNumber <= 0) {
+    throw new Error(`Invalid issue number for ${contextLabel}: received '${String(issueNumber)}', expected a positive integer`);
+  }
+  return parsedIssueNumber;
 }
 
 /**
  * Return list of coding agent bot login names that are currently available as assignable actors
- * (intersection of suggestedActors and known AGENT_LOGIN_NAMES values)
+ * in this repository, preferring issue-scoped checks when issue/PR context is available
+ * and falling back to repository-scoped checks.
  * @param {string} owner
  * @param {string} repo
+ * @param {number|string|null} [issueNumber]
+ * @param {Object} [githubClient] - Authenticated GitHub client (defaults to global github)
  * @returns {Promise<string[]>}
  */
-async function getAvailableAgentLogins(owner, repo) {
-  const query = `
-    query($owner: String!, $repo: String!) {
-      repository(owner: $owner, name: $repo) {
-        suggestedActors(first: 100, capabilities: CAN_BE_ASSIGNED) {
-          nodes { ... on Bot { login __typename } }
-        }
+async function getAvailableAgentLogins(owner, repo, issueNumber = null, githubClient = github) {
+  // Deduplicate defensively so future alias additions across agents do not duplicate REST lookups.
+  const knownValues = [...new Set(Object.values(AGENT_LOGIN_NAMES).flat())];
+  const available = [];
+  for (const login of knownValues) {
+    try {
+      await validateAssigneeAlias(owner, repo, login, issueNumber, githubClient);
+      available.push(login);
+    } catch (e) {
+      const status = e && typeof e === "object" && "status" in e ? e.status : undefined;
+      if (status !== 404) {
+        core.info(`Failed to check assignability for ${login}: ${getErrorMessage(e)}`);
       }
     }
-  `;
+  }
+  return available.sort();
+}
+
+/**
+ * Validate whether an assignee alias can be assigned in the repository context.
+ * Prefer issue-level assignability checks when issue/PR number is available because
+ * some agent bots are not surfaced by repository-scoped checks.
+ * @param {string} owner
+ * @param {string} repo
+ * @param {string} assignee
+ * @param {number|string|null} issueNumber
+ * @param {Object} githubClient
+ */
+async function validateAssigneeAlias(owner, repo, assignee, issueNumber, githubClient) {
+  const parsedIssueNumber = parseIssueNumber(issueNumber, "assignee check");
+  if (typeof githubClient?.request !== "function") {
+    throw new Error("GitHub client does not support request() method required for REST issue assignee checks");
+  }
+  core.info(`Checking assignee alias ${assignee} via issue-scoped endpoint for ${owner}/${repo}#${parsedIssueNumber}`);
+  await githubClient.request("GET /repos/{owner}/{repo}/issues/{issue_number}/assignees/{assignee}", {
+    owner,
+    repo,
+    issue_number: parsedIssueNumber,
+    assignee,
+  });
+  core.info(`Assignee alias ${assignee} is assignable via issue-scoped check`);
+}
+
+/**
+ * Return assignable bot logins from the repository assignee list.
+ * @param {string} owner
+ * @param {string} repo
+ * @param {Object} [githubClient]
+ * @returns {Promise<string[]>}
+ */
+async function getAssignableBots(owner, repo, githubClient = github) {
   try {
-    const response = await github.graphql(query, { owner, repo });
-    const actors = response.repository?.suggestedActors?.nodes || [];
-    const knownValues = Object.values(AGENT_LOGIN_NAMES);
-    const available = actors.filter(actor => actor?.login && knownValues.includes(actor.login)).map(actor => actor.login);
-    return available.sort();
-  } catch (e) {
-    const errorMessage = e instanceof Error ? e.message : String(e);
-    core.debug(`Failed to list available agent logins: ${errorMessage}`);
+    const assignees = [];
+    let page = 1;
+    let pageData = [];
+    const MAX_PAGES = 5; // Limit to 5 pages (500 assignees) to bound API calls on large repositories
+
+    do {
+      const response = await githubClient.rest.issues.listAssignees({
+        owner,
+        repo,
+        per_page: 100,
+        page,
+      });
+      pageData = Array.isArray(response.data) ? response.data : [];
+      assignees.push(...pageData);
+      page++;
+    } while (pageData.length === 100 && page <= MAX_PAGES);
+
+    return [
+      ...new Set(
+        assignees
+          .filter(isBotAssignee)
+          .map(assignee => assignee.login)
+          .filter(Boolean)
+      ),
+    ].sort();
+  } catch (error) {
+    core.debug(`Failed to list assignable bots for ${owner}/${repo}: ${getErrorMessage(error)}`);
     return [];
   }
 }
 
 /**
- * Find an agent in repository's suggested actors using GraphQL
+ * Find an agent that can be assigned in the repository using REST
  * @param {string} owner - Repository owner
  * @param {string} repo - Repository name
  * @param {string} agentName - Agent name (copilot)
- * @returns {Promise<string|null>} Agent ID or null if not found
+ * @param {number|string|null} [issueNumber] - Optional issue/PR number for issue-scoped assignability check
+ * @param {Object} [githubClient] - Authenticated GitHub client (defaults to global github)
+ * @returns {Promise<string|null>} Agent login or null if not found
  */
-async function findAgent(owner, repo, agentName) {
-  const query = `
-    query($owner: String!, $repo: String!) {
-      repository(owner: $owner, name: $repo) {
-        suggestedActors(first: 100, capabilities: CAN_BE_ASSIGNED) {
-          nodes {
-            ... on Bot {
-              id
-              login
-              __typename
-            }
-          }
-        }
-      }
-    }
-  `;
-
-  try {
-    const response = await github.graphql(query, { owner, repo });
-    const actors = response.repository.suggestedActors.nodes;
-
-    const loginName = AGENT_LOGIN_NAMES[agentName];
-    if (!loginName) {
-      core.error(`Unknown agent: ${agentName}. Supported agents: ${Object.keys(AGENT_LOGIN_NAMES).join(", ")}`);
-      return null;
-    }
-
-    const agent = actors.find(actor => actor.login === loginName);
-    if (agent) {
-      return agent.id;
-    }
-
-    const knownValues = Object.values(AGENT_LOGIN_NAMES);
-    const available = actors.filter(a => a?.login && knownValues.includes(a.login)).map(a => a.login);
-
-    core.warning(`${agentName} coding agent (${loginName}) is not available as an assignee for this repository`);
-    if (available.length > 0) {
-      core.info(`Available assignable coding agents: ${available.join(", ")}`);
-    } else {
-      core.info("No coding agents are currently assignable in this repository.");
-    }
-    if (agentName === "copilot") {
-      core.info("Please visit https://docs.github.com/en/copilot/using-github-copilot/using-copilot-coding-agent-to-work-on-tasks/about-assigning-tasks-to-copilot");
-    }
-    return null;
-  } catch (error) {
-    const errorMessage = getErrorMessage(error);
-    core.error(`Failed to find ${agentName} agent: ${errorMessage}`);
-
-    // Re-throw authentication/permission errors so they can be handled by the caller
-    // This allows ignore-if-missing logic to work properly
-    if (
-      errorMessage.includes("Bad credentials") ||
-      errorMessage.includes("Not Authenticated") ||
-      errorMessage.includes("Resource not accessible") ||
-      errorMessage.includes("Insufficient permissions") ||
-      errorMessage.includes("requires authentication")
-    ) {
-      throw error;
-    }
-
+async function findAgent(owner, repo, agentName, issueNumber = null, githubClient = github) {
+  const loginNames = getAgentLogins(agentName);
+  if (loginNames.length === 0) {
+    core.error(`Unknown agent: ${agentName}. Supported agents: ${Object.keys(AGENT_LOGIN_NAMES).join(", ")}`);
     return null;
   }
+
+  core.info(`Trying ${loginNames.length} ${agentName} assignee aliases: ${loginNames.join(", ")}`);
+
+  const aliasFailures = [];
+  for (const loginName of loginNames) {
+    try {
+      core.info(`Checking assignee alias: ${loginName}`);
+      await validateAssigneeAlias(owner, repo, loginName, issueNumber, githubClient);
+    } catch (checkError) {
+      const errorMessage = getErrorMessage(checkError);
+      const status = checkError?.status;
+      const statusLabel = status ? ` (${status})` : "";
+      aliasFailures.push(`${loginName}${statusLabel}: ${errorMessage}`);
+      if (
+        errorMessage.includes("Bad credentials") ||
+        errorMessage.includes("Not Authenticated") ||
+        errorMessage.includes("Resource not accessible") ||
+        errorMessage.includes("Insufficient permissions") ||
+        errorMessage.includes("requires authentication")
+      ) {
+        core.error(`Failed to check assignee alias ${loginName} for ${agentName}: ${errorMessage}`);
+        throw checkError;
+      }
+      core.info(`Assignee alias ${loginName} was not assignable: ${errorMessage}`);
+      continue;
+    }
+    core.info(`Resolved ${agentName} agent via assignee alias ${loginName}`);
+    return loginName;
+  }
+
+  const bots = await getAssignableBots(owner, repo, githubClient);
+  core.warning(`${agentName} coding agent aliases are not available as assignees for this repository`);
+  core.info(`Assignee aliases tried: ${loginNames.join(", ")}`);
+  if (aliasFailures.length > 0) {
+    core.info(`Alias lookup results: ${aliasFailures.join(" | ")}`);
+  }
+  if (bots.length > 0) {
+    core.info(`Assignable bots in this repository: ${bots.join(", ")}`);
+  } else {
+    core.info("No assignable bots found in this repository.");
+  }
+  if (agentName === "copilot") {
+    core.info("Please visit https://docs.github.com/en/copilot/how-tos/use-copilot-agents/cloud-agent/use-cloud-agent-via-the-api#using-the-issues-api");
+  }
+  return null;
 }
 
 /**
- * Get issue details (ID and current assignees) using GraphQL
+ * Get issue details (context and current assignees) using REST
  * @param {string} owner - Repository owner
  * @param {string} repo - Repository name
  * @param {number} issueNumber - Issue number
- * @returns {Promise<{issueId: string, currentAssignees: Array<{id: string, login: string}>}|null>}
+ * @param {Object} [githubClient] - Authenticated GitHub client (defaults to global github)
+ * @returns {Promise<{issueId: string, currentAssignees: Array<{id: string, login: string}>, htmlUrl: string, title: string, body: string, taskContext: {owner: string, repo: string, type: "issue", number: number}}|null>}
  */
-async function getIssueDetails(owner, repo, issueNumber) {
-  const query = `
-    query($owner: String!, $repo: String!, $issueNumber: Int!) {
-      repository(owner: $owner, name: $repo) {
-        issue(number: $issueNumber) {
-          id
-          assignees(first: 100) {
-            nodes {
-              id
-              login
-            }
-          }
-        }
-      }
-    }
-  `;
-
+async function getIssueDetails(owner, repo, issueNumber, githubClient = github) {
   try {
-    const response = await github.graphql(query, { owner, repo, issueNumber });
-    const issue = response.repository.issue;
-
-    if (!issue || !issue.id) {
+    const { data: issue } = await githubClient.rest.issues.get({ owner, repo, issue_number: issueNumber });
+    if (!issue || !issue.number) {
       core.error("Could not get issue data");
       return null;
     }
-
-    const currentAssignees = issue.assignees.nodes.map(assignee => ({
-      id: assignee.id,
+    // GitHub's issues API returns pull requests too; reject them here so callers
+    // never accidentally treat a PR as an assignable issue.
+    if (issue.pull_request) {
+      throw Object.assign(new Error(`#${issueNumber} is a pull request, not an issue — use pull_number instead of issue_number to assign to a pull request`), { isPullRequest: true });
+    }
+    const currentAssignees = (issue.assignees || []).map(assignee => ({
+      id: String(assignee.id),
       login: assignee.login,
     }));
 
     return {
-      issueId: issue.id,
+      issueId: String(issue.id),
       currentAssignees,
+      htmlUrl: issue.html_url || "",
+      title: issue.title || "",
+      body: issue.body || "",
+      taskContext: { owner, repo, type: "issue", number: issue.number },
     };
   } catch (error) {
     const errorMessage = getErrorMessage(error);
-    core.error(`Failed to get issue details: ${errorMessage}`);
-    // Re-throw the error to preserve the original error message for permission error detection
+    if (!(/** @type {any} */ error.isPullRequest)) {
+      core.error(`Failed to get issue details: ${errorMessage}`);
+    }
     throw error;
   }
 }
 
 /**
- * Get pull request details (ID and current assignees) using GraphQL
+ * Get pull request details (context and current assignees) using REST
  * @param {string} owner - Repository owner
  * @param {string} repo - Repository name
  * @param {number} pullNumber - Pull request number
- * @returns {Promise<{pullRequestId: string, currentAssignees: Array<{id: string, login: string}>}|null>}
+ * @param {Object} [githubClient] - Authenticated GitHub client (defaults to global github)
+ * @returns {Promise<{pullRequestId: string, currentAssignees: Array<{id: string, login: string}>, htmlUrl: string, title: string, body: string, taskContext: {owner: string, repo: string, type: "pull", number: number}}|null>}
  */
-async function getPullRequestDetails(owner, repo, pullNumber) {
-  const query = `
-    query($owner: String!, $repo: String!, $pullNumber: Int!) {
-      repository(owner: $owner, name: $repo) {
-        pullRequest(number: $pullNumber) {
-          id
-          assignees(first: 100) {
-            nodes {
-              id
-              login
-            }
-          }
-        }
-      }
-    }
-  `;
-
+async function getPullRequestDetails(owner, repo, pullNumber, githubClient = github) {
   try {
-    const response = await github.graphql(query, { owner, repo, pullNumber });
-    const pullRequest = response.repository.pullRequest;
-
-    if (!pullRequest || !pullRequest.id) {
+    const { data: pullRequest } = await githubClient.rest.pulls.get({ owner, repo, pull_number: pullNumber });
+    if (!pullRequest || !pullRequest.number) {
       core.error("Could not get pull request data");
       return null;
     }
-
-    const currentAssignees = pullRequest.assignees.nodes.map(assignee => ({
-      id: assignee.id,
+    const currentAssignees = (pullRequest.assignees || []).map(assignee => ({
+      id: String(assignee.id),
       login: assignee.login,
     }));
 
     return {
-      pullRequestId: pullRequest.id,
+      pullRequestId: String(pullRequest.id),
       currentAssignees,
+      htmlUrl: pullRequest.html_url || "",
+      title: pullRequest.title || "",
+      body: pullRequest.body || "",
+      taskContext: { owner, repo, type: "pull", number: pullRequest.number },
     };
   } catch (error) {
     const errorMessage = getErrorMessage(error);
     core.error(`Failed to get pull request details: ${errorMessage}`);
-    // Re-throw the error to preserve the original error message for permission error detection
     throw error;
   }
 }
 
 /**
- * Assign agent to issue or pull request using GraphQL replaceActorsForAssignable mutation
- * @param {string} assignableId - GitHub issue or pull request ID
- * @param {string} agentId - Agent ID
+ * Start an agent task for issue or pull request context using REST
+ * @param {string} assignableId - Synthetic target ID in format owner/repo#issue:N or owner/repo#pull:N
+ * @param {string} agentLogin - Agent login name
  * @param {Array<{id: string, login: string}>} currentAssignees - List of current assignees with id and login
  * @param {string} agentName - Agent name for error messages
  * @param {string[]|null} allowedAgents - Optional list of allowed agent names. If provided, filters out non-allowed agents from current assignees.
- * @param {string|null} pullRequestRepoId - Optional pull request repository ID for specifying where the PR should be created (GitHub agentAssignment.targetRepositoryId)
  * @param {string|null} model - Optional AI model to use (e.g., "claude-opus-4.6", "auto")
  * @param {string|null} customAgent - Optional custom agent ID for custom agents
  * @param {string|null} customInstructions - Optional custom instructions for the agent
- * @param {string|null} baseBranch - Optional base branch for the PR (uses GraphQL baseRef field)
+ * @param {string|null} baseBranch - Optional base branch for the PR (REST base_ref field)
+ * @param {Object} [githubClient] - Authenticated GitHub client (defaults to global github)
+ * @param {{owner: string, repo: string, type: "issue"|"pull", number: number}|null} [taskContext] - Source issue/PR context for REST path
+ * @param {string|null} [pullRequestRepoSlug] - Optional pull request repository slug (owner/repo) for REST path
+ * @param {{rationale?: string, confidence?: "LOW"|"MEDIUM"|"HIGH", suggest?: boolean}} [intentMetadata] - Optional issue-intent metadata
+ * @param {boolean} [useIssueIntent] - Whether to include issue-intent metadata/headers
  * @returns {Promise<boolean>} True if successful
  */
-async function assignAgentToIssue(assignableId, agentId, currentAssignees, agentName, allowedAgents = null, pullRequestRepoId = null, model = null, customAgent = null, customInstructions = null, baseBranch = null) {
-  // SECURITY: pullRequestRepoId specifies a cross-repo target (targetRepositoryId).
+async function assignAgentToIssue(
+  assignableId,
+  agentLogin,
+  currentAssignees,
+  agentName,
+  allowedAgents = null,
+  model = null,
+  customAgent = null,
+  customInstructions = null,
+  baseBranch = null,
+  githubClient = github,
+  taskContext = null,
+  pullRequestRepoSlug = null,
+  intentMetadata = {},
+  useIssueIntent = true
+) {
+  // SECURITY: pullRequestRepoSlug specifies a cross-repo target repository slug.
   // Callers MUST validate the corresponding repository slug against allowedRepos using
   // validateTargetRepo (from repo_helpers.cjs) before invoking this function.
   // Filter current assignees based on allowed list (if configured)
@@ -276,220 +375,53 @@ async function assignAgentToIssue(assignableId, agentId, currentAssignees, agent
     });
   }
 
-  // Build actor IDs array - include new agent and preserve filtered assignees
-  const actorIds = [agentId, ...filteredAssignees.map(a => a.id).filter(id => id !== agentId)];
+  if (!githubClient?.request) {
+    core.error(`GitHub client does not support REST requests; cannot create agent task`);
+    return false;
+  }
 
-  // Build the agentAssignment object if any agent-specific parameters are provided
-  const hasAgentAssignment = pullRequestRepoId || model || customAgent || customInstructions || baseBranch;
-
-  // Build the mutation - conditionally include agentAssignment if any parameters are provided
-  let mutation;
-  let variables;
-
-  if (hasAgentAssignment) {
-    // Build agentAssignment object with only the fields that are provided
-    const agentAssignmentFields = [];
-    const agentAssignmentParams = [];
-
-    if (pullRequestRepoId) {
-      agentAssignmentFields.push("targetRepositoryId: $targetRepoId");
-      agentAssignmentParams.push("$targetRepoId: ID!");
-    }
-    if (model) {
-      agentAssignmentFields.push("model: $model");
-      agentAssignmentParams.push("$model: String!");
-    }
-    if (customAgent) {
-      agentAssignmentFields.push("customAgent: $customAgent");
-      agentAssignmentParams.push("$customAgent: String!");
-    }
-    if (customInstructions) {
-      agentAssignmentFields.push("customInstructions: $customInstructions");
-      agentAssignmentParams.push("$customInstructions: String!");
-    }
-    if (baseBranch) {
-      agentAssignmentFields.push("baseRef: $baseRef");
-      agentAssignmentParams.push("$baseRef: String!");
-    }
-
-    // Build the mutation with agentAssignment
-    const allParams = ["$assignableId: ID!", "$actorIds: [ID!]!", ...agentAssignmentParams].join(", ");
-    const assignmentFields = agentAssignmentFields.join("\n            ");
-
-    mutation = `
-      mutation(${allParams}) {
-        replaceActorsForAssignable(input: {
-          assignableId: $assignableId,
-          actorIds: $actorIds,
-          agentAssignment: {
-            ${assignmentFields}
-          }
-        }) {
-          __typename
-        }
-      }
-    `;
-
-    variables = {
-      assignableId,
-      actorIds,
-      ...(pullRequestRepoId && { targetRepoId: pullRequestRepoId }),
-      ...(model && { model }),
-      ...(customAgent && { customAgent }),
-      ...(customInstructions && { customInstructions }),
-      ...(baseBranch && { baseRef: baseBranch }),
-    };
-  } else {
-    // Standard mutation without agentAssignment
-    mutation = `
-      mutation($assignableId: ID!, $actorIds: [ID!]!) {
-        replaceActorsForAssignable(input: {
-          assignableId: $assignableId,
-          actorIds: $actorIds
-        }) {
-          __typename
-        }
-      }
-    `;
-    variables = {
-      assignableId,
-      actorIds,
-    };
+  if (!taskContext) {
+    core.error(`Invalid assignment context: ${assignableId}`);
+    return false;
+  }
+  const targetOwner = taskContext.owner;
+  const targetRepo = taskContext.repo;
+  let issueNumber;
+  try {
+    issueNumber = parseIssueNumber(taskContext.number, "assignment");
+  } catch (e) {
+    core.error(getErrorMessage(e));
+    return false;
   }
 
   try {
-    core.info("Using built-in github object for mutation");
-
-    // Build debug log message with all parameters
-    const debugParts = [
-      `assignableId=${assignableId}`,
-      `actorIds=${JSON.stringify(actorIds)}`,
-      ...(pullRequestRepoId ? [`targetRepoId=${pullRequestRepoId}`] : []),
-      ...(model ? [`model=${model}`] : []),
-      ...(customAgent ? [`customAgent=${customAgent}`] : []),
-      ...(customInstructions ? [`customInstructions=${customInstructions.substring(0, 50)}...`] : []),
-      ...(baseBranch ? [`baseRef=${baseBranch}`] : []),
-    ];
-    core.debug(`GraphQL mutation with variables: ${debugParts.join(", ")}`);
-
-    // Build GraphQL-Features header - include coding_agent_model_selection when model is provided
-    const graphqlFeatures = model ? "issues_copilot_assignment_api_support,coding_agent_model_selection" : "issues_copilot_assignment_api_support";
-
-    const response = await github.graphql(mutation, {
-      ...variables,
-      headers: {
-        "GraphQL-Features": graphqlFeatures,
-      },
-    });
-
-    if (response?.replaceActorsForAssignable?.__typename) {
-      return true;
-    }
-    core.error("Unexpected response from GitHub API");
-    return false;
+    core.info(`Assigning via issues assignees REST API with login: ${agentLogin}`);
+    const assignee = useIssueIntent && intentMetadata && Object.keys(intentMetadata).length > 0 ? { login: agentLogin, ...intentMetadata } : agentLogin;
+    const assignParams = {
+      owner: targetOwner,
+      repo: targetRepo,
+      issue_number: issueNumber,
+      assignees: [assignee],
+    };
+    const agentAssignment = {};
+    if (pullRequestRepoSlug != null) agentAssignment.target_repo = pullRequestRepoSlug;
+    if (baseBranch != null) agentAssignment.base_branch = baseBranch;
+    if (customInstructions != null) agentAssignment.custom_instructions = customInstructions;
+    if (customAgent != null) agentAssignment.custom_agent = customAgent;
+    if (model != null) agentAssignment.model = model;
+    if (Object.keys(agentAssignment).length > 0) assignParams.agent_assignment = agentAssignment;
+    await githubClient.request("POST /repos/{owner}/{repo}/issues/{issue_number}/assignees", assignParams);
+    return true;
   } catch (error) {
     const errorMessage = getErrorMessage(error);
 
-    // Check for 502 Bad Gateway errors - these often occur but the assignment still succeeds
-    // prettier-ignore
-    const err = /** @type {any} */ (error);
-    const is502Error = err?.response?.status === 502 || errorMessage.includes("502 Bad Gateway");
-
-    if (is502Error) {
-      core.warning(`Received 502 error from cloud gateway during agent assignment, but assignment may have succeeded`);
-      core.info(`502 error details logged for troubleshooting`);
-
-      // Log the 502 error details without failing
-      try {
-        if (error && typeof error === "object") {
-          const details = {
-            ...(err.errors && { errors: err.errors }),
-            ...(err.response && { response: err.response }),
-            ...(err.data && { data: err.data }),
-          };
-          const serialized = JSON.stringify(details, null, 2);
-          if (serialized !== "{}") {
-            core.info("502 error details (for troubleshooting):");
-            serialized
-              .split("\n")
-              .filter(line => line.trim())
-              .forEach(line => core.info(line));
-          }
-        }
-      } catch (loggingErr) {
-        const loggingErrMsg = loggingErr instanceof Error ? loggingErr.message : String(loggingErr);
-        core.debug(`Failed to serialize 502 error details: ${loggingErrMsg}`);
-      }
-
-      // Treat 502 as success since assignment typically succeeds despite the error
-      core.info(`Treating 502 error as success - agent assignment likely completed`);
-      return true;
-    }
-
-    // Debug: surface the raw GraphQL error structure for troubleshooting fine-grained permission issues
-    try {
-      core.debug(`Raw GraphQL error message: ${errorMessage}`);
-      if (error && typeof error === "object") {
-        // Common GraphQL error shapes: error.errors (array), error.data, error.response
-        const details = {
-          ...(err.errors && { errors: err.errors }),
-          ...(err.response && { response: err.response }),
-          ...(err.data && { data: err.data }),
-        };
-        // If GitHub returns an array of errors with 'type'/'message'
-        if (Array.isArray(err.errors)) {
-          details.compactMessages = err.errors.map(e => e.message).filter(Boolean);
-        }
-        const serialized = JSON.stringify(details, null, 2);
-        if (serialized !== "{}") {
-          core.debug(`Raw GraphQL error details: ${serialized}`);
-          // Also emit non-debug version so users without ACTIONS_STEP_DEBUG can see it
-          core.error("Raw GraphQL error details (for troubleshooting):");
-          serialized
-            .split("\n")
-            .filter(line => line.trim())
-            .forEach(line => core.error(line));
-        }
-      }
-    } catch (loggingErr) {
-      // Never fail assignment because of debug logging
-      const loggingErrMsg = loggingErr instanceof Error ? loggingErr.message : String(loggingErr);
-      core.debug(`Failed to serialize GraphQL error details: ${loggingErrMsg}`);
-    }
-
-    // Check for permission-related errors
-    if (errorMessage.includes("Resource not accessible by personal access token") || errorMessage.includes("Resource not accessible by integration") || errorMessage.includes("Insufficient permissions to assign")) {
-      // Attempt fallback mutation addAssigneesToAssignable when replaceActorsForAssignable is forbidden
-      core.info("Primary mutation replaceActorsForAssignable forbidden. Attempting fallback addAssigneesToAssignable...");
-      try {
-        const fallbackMutation = `
-          mutation($assignableId: ID!, $assigneeIds: [ID!]!) {
-            addAssigneesToAssignable(input: {
-              assignableId: $assignableId,
-              assigneeIds: $assigneeIds
-            }) {
-              clientMutationId
-            }
-          }
-        `;
-        core.info("Using built-in github object for fallback mutation");
-        core.debug(`Fallback GraphQL mutation with variables: assignableId=${assignableId}, assigneeIds=[${agentId}]`);
-        const fallbackResp = await github.graphql(fallbackMutation, {
-          assignableId,
-          assigneeIds: [agentId],
-          headers: {
-            "GraphQL-Features": "issues_copilot_assignment_api_support",
-          },
-        });
-        if (fallbackResp?.addAssigneesToAssignable) {
-          core.info(`Fallback succeeded: agent '${agentName}' added via addAssigneesToAssignable.`);
-          return true;
-        }
-        core.warning("Fallback mutation returned unexpected response; proceeding with permission guidance.");
-      } catch (fallbackError) {
-        const fallbackErrMsg = fallbackError instanceof Error ? fallbackError.message : String(fallbackError);
-        core.error(`Fallback addAssigneesToAssignable failed: ${fallbackErrMsg}`);
-      }
+    if (
+      errorMessage.includes("Bad credentials") ||
+      errorMessage.includes("Not Authenticated") ||
+      errorMessage.includes("Resource not accessible") ||
+      errorMessage.includes("Insufficient permissions") ||
+      errorMessage.includes("requires authentication")
+    ) {
       logPermissionError(agentName);
     } else {
       core.error(`Failed to assign ${agentName}: ${errorMessage}`);
@@ -503,28 +435,17 @@ async function assignAgentToIssue(assignableId, agentId, currentAssignees, agent
  * @param {string} agentName - Agent name for error messages
  */
 function logPermissionError(agentName) {
-  core.error(`Failed to assign ${agentName}: Insufficient permissions`);
-  core.error("");
-  core.error("Assigning Copilot coding agent requires:");
-  core.error("  1. All four workflow permissions:");
-  core.error("     - actions: write");
-  core.error("     - contents: write");
-  core.error("     - issues: write");
-  core.error("     - pull-requests: write");
-  core.error("");
-  core.error("  2. A classic PAT with 'repo' scope OR fine-grained PAT with explicit Write permissions above:");
-  core.error("     (Fine-grained PATs must grant repository access + write for Issues, Pull requests, Contents, Actions)");
-  core.error("");
-  core.error("  3. Repository settings:");
-  core.error("     - Actions must have write permissions");
-  core.error("     - Go to: Settings > Actions > General > Workflow permissions");
-  core.error("     - Select: 'Read and write permissions'");
-  core.error("");
-  core.error("  4. Organization/Enterprise settings:");
-  core.error("     - Check if your org restricts bot assignments");
-  core.error("     - Verify Copilot is enabled for your repository");
-  core.error("");
-  core.info("For more information, see: https://docs.github.com/en/copilot/how-tos/use-copilot-agents/coding-agent/create-a-pr");
+  const errorTemplatePath = getPromptPath("copilot_assignment_permission_error.md");
+  const referencesTemplatePath = getPromptPath("copilot_assignment_permission_references.md");
+  const renderedError = renderTemplateFromFile(errorTemplatePath, { agent_name: agentName }).trimEnd();
+  const renderedReferences = renderTemplateFromFile(referencesTemplatePath, {}).trimEnd();
+
+  for (const line of renderedError.split("\n")) {
+    core.error(line);
+  }
+  for (const line of renderedReferences.split("\n")) {
+    core.info(line);
+  }
 }
 
 /**
@@ -532,37 +453,12 @@ function logPermissionError(agentName) {
  * @returns {string} Markdown content for permission error guidance
  */
 function generatePermissionErrorSummary() {
-  return `
-### ⚠️ Permission Requirements
-
-Assigning Copilot coding agent requires **ALL** of these permissions:
-
-\`\`\`yaml
-permissions:
-  actions: write
-  contents: write
-  issues: write
-  pull-requests: write
-\`\`\`
-
-**Token capability note:**
-- Current token (PAT or GITHUB_TOKEN) lacks assignee mutation capability for this repository.
-- Both \`replaceActorsForAssignable\` and fallback \`addAssigneesToAssignable\` returned FORBIDDEN/Resource not accessible.
-- This typically means bot/user assignment requires an elevated OAuth or GitHub App installation token.
-
-**Recommended remediation paths:**
-1. Create & install a GitHub App with: Issues/Pull requests/Contents/Actions (write) → use installation token in job.
-2. Manual assignment: add the agent through the UI until broader token support is available.
-3. Open a support ticket referencing failing mutation \`replaceActorsForAssignable\` and repository slug.
-
-**Why this failed:** Fine-grained and classic PATs can update issue title (verified) but not modify assignees in this environment.
-
-📖 Reference: https://docs.github.com/en/copilot/how-tos/use-copilot-agents/coding-agent/create-a-pr (general agent docs)
-`;
+  const templatePath = getPromptPath("copilot_assignment_permission_requirements.md");
+  return renderTemplateFromFile(templatePath, {});
 }
 
 /**
- * Assign an agent to an issue using GraphQL
+ * Assign an agent to an issue by starting an agent task using REST
  * This is the main entry point for assigning agents from other scripts
  * @param {string} owner - Repository owner
  * @param {string} repo - Repository name
@@ -581,37 +477,34 @@ async function assignAgentToIssueByName(owner, repo, issueNumber, agentName) {
   try {
     // Find agent using the github object authenticated via step-level github-token
     core.info(`Looking for ${agentName} coding agent...`);
-    const agentId = await findAgent(owner, repo, agentName);
+    const agentId = await findAgent(owner, repo, agentName, issueNumber);
     if (!agentId) {
-      const error = `${agentName} coding agent is not available for this repository`;
-      // Enrich with available agent logins
-      const available = await getAvailableAgentLogins(owner, repo);
-      const enrichedError = available.length > 0 ? `${error} (available agents: ${available.join(", ")})` : error;
-      return { success: false, error: enrichedError };
+      return { success: false, error: `${agentName} coding agent is not available for this repository` };
     }
-    core.info(`Found ${agentName} coding agent (ID: ${agentId})`);
+    core.info(`Found ${agentName} coding agent (login: ${agentId})`);
 
-    // Get issue details (ID and current assignees) via GraphQL
+    // Get issue details and current assignees via REST
     core.info("Getting issue details...");
     const issueDetails = await getIssueDetails(owner, repo, issueNumber);
     if (!issueDetails) {
       return { success: false, error: "Failed to get issue details" };
     }
 
-    core.info(`Issue ID: ${issueDetails.issueId}`);
+    core.info(`Issue context: ${issueDetails.issueId}`);
 
     // Check if agent is already assigned
-    if (issueDetails.currentAssignees.some(a => a.id === agentId)) {
+    const knownLogins = getAgentLogins(agentName);
+    if (issueDetails.currentAssignees.some(a => a.login === agentId || knownLogins.includes(a.login))) {
       core.info(`${agentName} is already assigned to issue #${issueNumber}`);
       return { success: true };
     }
 
-    // Assign agent using GraphQL mutation (no allowed list filtering in this helper)
+    // Assign agent by starting a REST task (no allowed list filtering in this helper)
     core.info(`Assigning ${agentName} coding agent to issue #${issueNumber}...`);
-    const success = await assignAgentToIssue(issueDetails.issueId, agentId, issueDetails.currentAssignees, agentName, null);
+    const success = await assignAgentToIssue(issueDetails.issueId, agentId, issueDetails.currentAssignees, agentName, null, null, null, null, null, github, issueDetails.taskContext);
 
     if (!success) {
-      return { success: false, error: `Failed to assign ${agentName} via GraphQL` };
+      return { success: false, error: `Failed to assign ${agentName} via REST` };
     }
 
     core.info(`Successfully assigned ${agentName} coding agent to issue #${issueNumber}`);
@@ -625,7 +518,9 @@ async function assignAgentToIssueByName(owner, repo, issueNumber, agentName) {
 module.exports = {
   AGENT_LOGIN_NAMES,
   getAgentName,
+  getAgentLogins,
   getAvailableAgentLogins,
+  getAssignableBots,
   findAgent,
   getIssueDetails,
   getPullRequestDetails,

@@ -3,6 +3,7 @@
 package parser
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path"
@@ -10,15 +11,24 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/github/gh-aw/pkg/errorutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
+func mustParseRemoteOrigin(t *testing.T, spec string) *remoteImportOrigin {
+	t.Helper()
+	origin, err := parseRemoteOrigin(spec)
+	require.NoError(t, err)
+	return origin
+}
+
 func TestParseRemoteOrigin(t *testing.T) {
 	tests := []struct {
-		name     string
-		spec     string
-		expected *remoteImportOrigin
+		name        string
+		spec        string
+		expected    *remoteImportOrigin
+		errContains string
 	}{
 		{
 			name: "basic workflowspec with ref",
@@ -120,11 +130,23 @@ func TestParseRemoteOrigin(t *testing.T) {
 			spec:     "file.md",
 			expected: nil,
 		},
+		{
+			name:        "invalid ref returns error",
+			spec:        "owner/repo/file.md@--upload-pack=malicious",
+			errContains: "must not start with '-'",
+		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			result := parseRemoteOrigin(tt.spec)
+			result, err := parseRemoteOrigin(tt.spec)
+			if tt.errContains != "" {
+				require.Error(t, err)
+				require.ErrorContains(t, err, tt.errContains)
+				assert.Nil(t, result)
+				return
+			}
+			require.NoError(t, err)
 			if tt.expected == nil {
 				assert.Nilf(t, result, "Expected nil for spec: %s", tt.spec)
 			} else {
@@ -275,9 +297,9 @@ func TestRemoteOriginPropagation(t *testing.T) {
 
 	t.Run("workflowspec import gets remote origin", func(t *testing.T) {
 		spec := "elastic/ai-github-actions/gh-agent-workflows/mention-in-pr/rwxp.md@main"
-		assert.True(t, isWorkflowSpec(spec), "Should be recognized as workflowspec")
+		assert.True(t, IsWorkflowSpec(spec), "Should be recognized as workflowspec")
 
-		origin := parseRemoteOrigin(spec)
+		origin := mustParseRemoteOrigin(t, spec)
 		require.NotNil(t, origin, "Should parse remote origin")
 		assert.Equal(t, "elastic", origin.Owner, "Owner should be elastic")
 		assert.Equal(t, "ai-github-actions", origin.Repo, "Repo should be ai-github-actions")
@@ -287,9 +309,10 @@ func TestRemoteOriginPropagation(t *testing.T) {
 
 	t.Run("local import does not get remote origin", func(t *testing.T) {
 		localPath := "shared/tools.md"
-		assert.False(t, isWorkflowSpec(localPath), "Should not be recognized as workflowspec")
+		assert.False(t, IsWorkflowSpec(localPath), "Should not be recognized as workflowspec")
 
-		origin := parseRemoteOrigin(localPath)
+		origin, err := parseRemoteOrigin(localPath)
+		require.NoError(t, err)
 		assert.Nil(t, origin, "Local paths should not produce remote origin")
 	})
 
@@ -318,7 +341,7 @@ func TestRemoteOriginPropagation(t *testing.T) {
 		)
 
 		// The constructed spec should be recognized as a workflowspec
-		assert.True(t, isWorkflowSpec(expectedSpec), "Constructed path should be a valid workflowspec")
+		assert.True(t, IsWorkflowSpec(expectedSpec), "Constructed path should be a valid workflowspec")
 	})
 
 	t.Run("nested relative path from remote parent without BasePath uses .github/workflows", func(t *testing.T) {
@@ -345,7 +368,7 @@ func TestRemoteOriginPropagation(t *testing.T) {
 		)
 
 		// The constructed spec should be recognized as a workflowspec
-		assert.True(t, isWorkflowSpec(expectedSpec), "Constructed path should be a valid workflowspec")
+		assert.True(t, IsWorkflowSpec(expectedSpec), "Constructed path should be a valid workflowspec")
 	})
 
 	t.Run("nested relative path with ./ prefix is cleaned", func(t *testing.T) {
@@ -381,9 +404,9 @@ func TestRemoteOriginPropagation(t *testing.T) {
 		// If a remote file references another workflowspec, it should
 		// get its own origin, not inherit the parent's
 		nestedSpec := "other-org/other-repo/path/file.md@v2.0"
-		assert.True(t, isWorkflowSpec(nestedSpec), "Should be recognized as workflowspec")
+		assert.True(t, IsWorkflowSpec(nestedSpec), "Should be recognized as workflowspec")
 
-		origin := parseRemoteOrigin(nestedSpec)
+		origin := mustParseRemoteOrigin(t, nestedSpec)
 		require.NotNil(t, origin, "Should parse remote origin for nested workflowspec")
 		assert.Equal(t, "other-org", origin.Owner, "Should use nested spec's owner")
 		assert.Equal(t, "other-repo", origin.Repo, "Should use nested spec's repo")
@@ -437,7 +460,7 @@ func TestRemoteOriginPropagation(t *testing.T) {
 		// → file1.md imports: file2.md (should resolve to shared/file2.md)
 
 		// Step 1: Top-level workflow import produces this remoteOrigin
-		topLevelOrigin := parseRemoteOrigin("githubnext/agentics/workflows/workflow.md@main")
+		topLevelOrigin := mustParseRemoteOrigin(t, "githubnext/agentics/workflows/workflow.md@main")
 		require.NotNil(t, topLevelOrigin, "Should parse top-level workflow")
 		assert.Equal(t, "workflows", topLevelOrigin.BasePath, "Top-level BasePath should be 'workflows'")
 
@@ -458,7 +481,7 @@ func TestRemoteOriginPropagation(t *testing.T) {
 
 		// Step 3: Parse the remoteOrigin from file1's resolved spec
 		// This is the KEY fix - file1's origin should have BasePath="workflows/shared"
-		file1Origin := parseRemoteOrigin(file1ResolvedSpec)
+		file1Origin := mustParseRemoteOrigin(t, file1ResolvedSpec)
 		require.NotNil(t, file1Origin, "Should parse file1's remote origin from resolved spec")
 		assert.Equal(t, "githubnext", file1Origin.Owner, "File1 Owner")
 		assert.Equal(t, "agentics", file1Origin.Repo, "File1 Repo")
@@ -519,48 +542,48 @@ func TestImportQueueItemRemoteOriginField(t *testing.T) {
 	})
 }
 
-func TestIsNotFoundError(t *testing.T) {
+func TestIsNotFoundError_RemoteNested(t *testing.T) {
 	tests := []struct {
 		name     string
-		errMsg   string
+		err      error
 		expected bool
 	}{
 		{
 			name:     "HTTP 404 message",
-			errMsg:   "HTTP 404: Not Found",
+			err:      errors.New("HTTP 404: Not Found"),
 			expected: true,
 		},
 		{
 			name:     "lowercase not found",
-			errMsg:   "failed to fetch file: not found",
+			err:      errors.New("failed to fetch file: not found"),
 			expected: true,
 		},
 		{
 			name:     "404 status code in message",
-			errMsg:   "server returned 404 for request",
+			err:      errors.New("server returned 404 for request"),
 			expected: true,
 		},
 		{
 			name:     "authentication error",
-			errMsg:   "HTTP 401: Unauthorized",
+			err:      errors.New("HTTP 401: Unauthorized"),
 			expected: false,
 		},
 		{
 			name:     "server error",
-			errMsg:   "HTTP 500: Internal Server Error",
+			err:      errors.New("HTTP 500: Internal Server Error"),
 			expected: false,
 		},
 		{
-			name:     "empty string",
-			errMsg:   "",
+			name:     "nil error",
+			err:      nil,
 			expected: false,
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			result := isNotFoundError(tt.errMsg)
-			assert.Equal(t, tt.expected, result, "isNotFoundError(%q)", tt.errMsg)
+			result := errorutil.IsNotFoundError(tt.err)
+			assert.Equal(t, tt.expected, result, "errorutil.IsNotFoundError(%v)", tt.err)
 		})
 	}
 }
@@ -571,7 +594,7 @@ func TestResolveRemoteSymlinksPathConstruction(t *testing.T) {
 	// GitHub API access, which is tested in integration tests.
 
 	t.Run("single component path returns error", func(t *testing.T) {
-		_, err := resolveRemoteSymlinks(nil, "owner", "repo", "file.md", "main")
+		_, err := resolveRemoteSymlinks(t.Context(), nil, "owner", "repo", "file.md", "main")
 		assert.Error(t, err, "Single component path has no directories to resolve")
 	})
 
@@ -670,7 +693,7 @@ func TestParseRemoteOriginWithCleanedPaths(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			result := parseRemoteOrigin(tt.spec)
+			result := mustParseRemoteOrigin(t, tt.spec)
 			require.NotNil(t, result, "Should parse remote origin for spec: %s", tt.spec)
 			assert.Equal(t, tt.expected.Owner, result.Owner, "Owner mismatch")
 			assert.Equal(t, tt.expected.Repo, result.Repo, "Repo mismatch")
@@ -692,7 +715,7 @@ func TestParseRemoteOriginWithURLFormats(t *testing.T) {
 
 		for _, urlPath := range urlPaths {
 			// Currently, isWorkflowSpec accepts URLs (they have >3 slash-separated parts)
-			isSpec := isWorkflowSpec(urlPath)
+			isSpec := IsWorkflowSpec(urlPath)
 			assert.True(t, isSpec, "URL is currently accepted as workflowspec: %s", urlPath)
 
 			// parseRemoteOrigin will parse the URL parts literally
@@ -700,7 +723,8 @@ func TestParseRemoteOriginWithURLFormats(t *testing.T) {
 			// - Parts: ["https:", "", "github.com", "owner", "repo", "path", "file.md"]
 			// - Owner would be "https:" (first part after splitting by /)
 			// This test documents the current behavior for future reference
-			origin := parseRemoteOrigin(urlPath)
+			origin, err := parseRemoteOrigin(urlPath)
+			require.NoError(t, err)
 			if origin != nil {
 				t.Logf("URL %s parsed as: owner=%s, repo=%s, basePath=%s",
 					urlPath, origin.Owner, origin.Repo, origin.BasePath)
@@ -713,7 +737,7 @@ func TestParseRemoteOriginWithURLFormats(t *testing.T) {
 		// The domain is handled by GH_HOST environment variable, not in the workflowspec
 		spec := "enterprise-org/enterprise-repo/workflows/test.md@main"
 
-		result := parseRemoteOrigin(spec)
+		result := mustParseRemoteOrigin(t, spec)
 		require.NotNil(t, result, "Should parse enterprise workflowspec")
 		assert.Equal(t, "enterprise-org", result.Owner)
 		assert.Equal(t, "enterprise-repo", result.Repo)
@@ -870,6 +894,72 @@ func TestMultipleSiblingStylesFromSameDirectory(t *testing.T) {
 		"server-b from bare server-b.md should be merged")
 	assert.Contains(t, result.MergedMCPServers, "server-c",
 		"server-c from shared/server-c.md root-relative import should be merged")
+}
+
+// TestDotGithubAgentsImport verifies the documented import path format
+// ".github/agents/planner.md" resolves from the repository root
+// (not from .github/workflows/ as a base).
+//
+// This is the regression test for the bug where:
+//   - importing ".github/agents/planner.md" failed with "import file not found"
+//   - because the resolver was treating the path as relative to .github/workflows/
+//
+// The correct behaviour is described in the imports documentation:
+// paths starting with ".github/" are repo-root-relative.
+func TestDotGithubAgentsImport(t *testing.T) {
+	tmpDir := t.TempDir()
+	workflowsDir := filepath.Join(tmpDir, ".github", "workflows")
+	agentsDir := filepath.Join(tmpDir, ".github", "agents")
+	require.NoError(t, os.MkdirAll(workflowsDir, 0o755), "create .github/workflows dir")
+	require.NoError(t, os.MkdirAll(agentsDir, 0o755), "create .github/agents dir")
+
+	// Agent file at .github/agents/planner.md (repo-root-relative path as documented)
+	agentContent := "---\ndescription: Planner agent\n---\n\n# Planner\n\nHelp with planning."
+	require.NoError(t, os.WriteFile(filepath.Join(agentsDir, "planner.md"), []byte(agentContent), 0o644),
+		"write .github/agents/planner.md")
+
+	t.Run("root-relative .github/agents/ path resolves as agent file", func(t *testing.T) {
+		frontmatter := map[string]any{
+			"imports": []any{".github/agents/planner.md"},
+		}
+		yamlContent := "imports:\n  - .github/agents/planner.md\n"
+		cache := NewImportCache(tmpDir)
+		result, err := ProcessImportsFromFrontmatterWithSource(
+			frontmatter, workflowsDir, cache,
+			filepath.Join(workflowsDir, "planner-test.md"), yamlContent,
+		)
+
+		require.NoError(t, err, "'.github/agents/planner.md' import should resolve successfully")
+		require.NotNil(t, result, "result should not be nil")
+
+		// The agent file should be detected and its path stored
+		assert.Equal(t, ".github/agents/planner.md", result.AgentFile,
+			"AgentFile should be set to the repo-root-relative path")
+
+		// The import path should be added for runtime-import macro generation
+		assert.Contains(t, result.ImportPaths, ".github/agents/planner.md",
+			"ImportPaths should contain the agent import path")
+	})
+
+	t.Run("slash-prefixed /.github/agents/ path also resolves as agent file", func(t *testing.T) {
+		frontmatter := map[string]any{
+			"imports": []any{"/.github/agents/planner.md"},
+		}
+		yamlContent := "imports:\n  - /.github/agents/planner.md\n"
+		cache := NewImportCache(tmpDir)
+		result, err := ProcessImportsFromFrontmatterWithSource(
+			frontmatter, workflowsDir, cache,
+			filepath.Join(workflowsDir, "planner-test.md"), yamlContent,
+		)
+
+		require.NoError(t, err, "'/.github/agents/planner.md' import should resolve successfully")
+		require.NotNil(t, result, "result should not be nil")
+
+		// The agent file should be detected
+		assert.NotEmpty(t, result.AgentFile, "AgentFile should be set")
+		assert.Contains(t, result.ImportPaths, result.AgentFile,
+			"ImportPaths should contain the agent import path")
+	})
 }
 
 // writeFile is a test helper that writes content to a file in the given directory.

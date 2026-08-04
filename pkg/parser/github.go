@@ -29,7 +29,7 @@ func GetGitHubHost() string {
 	envVars := []string{"GITHUB_SERVER_URL", "GITHUB_ENTERPRISE_HOST", "GITHUB_HOST", "GH_HOST"}
 
 	for _, envVar := range envVars {
-		if value := os.Getenv(envVar); value != "" {
+		if value := os.Getenv(envVar); value != "" { //nolint:osgetenvlibrary
 			githubLog.Printf("Resolved GitHub host from %s: %s", envVar, value)
 			return stringutil.NormalizeGitHubHostURL(value)
 		}
@@ -40,14 +40,29 @@ func GetGitHubHost() string {
 	return defaultHost
 }
 
+// IsAnyGitHubHostEnvVarSet returns true when at least one of the environment
+// variables consulted by GetGitHubHost is explicitly set to a non-empty value.
+// This indicates the caller has made an explicit host choice and automatic
+// fallback heuristics (such as git-remote detection) should not be consulted.
+func IsAnyGitHubHostEnvVarSet() bool {
+	for _, envVar := range []string{"GITHUB_SERVER_URL", "GITHUB_ENTERPRISE_HOST", "GITHUB_HOST", "GH_HOST"} {
+		if os.Getenv(envVar) != "" { //nolint:osgetenvlibrary
+			return true
+		}
+	}
+	return false
+}
+
 // GetGitHubHostForRepo returns the GitHub host URL for a specific repository.
-// The gh-aw repository (github/gh-aw) always uses public GitHub (https://github.com)
-// regardless of enterprise GitHub host settings, since gh-aw itself is only available
-// on public GitHub. For all other repositories, it uses GetGitHubHost().
+// Repositories under the github, githubnext, and microsoft organizations are
+// fetched from public GitHub (https://github.com) in cross-host contexts.
+// microsoft/* is included because canonical shared workflows (for example
+// microsoft/apm/.github/workflows/shared/apm.md) are maintained on github.com.
+// For all other repositories, it uses GetGitHubHost().
 func GetGitHubHostForRepo(owner, repo string) string {
-	// The gh-aw repository is always on public GitHub
-	if owner == "github" && repo == "gh-aw" {
-		githubLog.Print("Using public GitHub host for github/gh-aw repository")
+	switch owner {
+	case "github", "githubnext", "microsoft":
+		githubLog.Printf("Using public GitHub host for %s/%s repository in %s organization", owner, repo, owner)
 		return string(constants.PublicGitHubHost)
 	}
 
@@ -60,12 +75,7 @@ func GetGitHubToken() (string, error) {
 	githubLog.Print("Getting GitHub token")
 
 	// First try environment variable
-	if token := os.Getenv("GITHUB_TOKEN"); token != "" {
-		githubLog.Print("Found GITHUB_TOKEN environment variable")
-		return token, nil
-	}
-	if token := os.Getenv("GH_TOKEN"); token != "" {
-		githubLog.Print("Found GH_TOKEN environment variable")
+	if token := githubTokenFromEnv(githubLog); token != "" {
 		return token, nil
 	}
 

@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -18,10 +19,10 @@ var listWorkflowsLog = logger.New("cli:list_workflows")
 
 // WorkflowListItem represents a single workflow for list output
 type WorkflowListItem struct {
-	Workflow string   `json:"workflow" console:"header:Workflow"`
-	EngineID string   `json:"engine_id" console:"header:Engine"`
-	Compiled string   `json:"compiled" console:"header:Compiled"`
-	Labels   []string `json:"labels,omitempty" console:"header:Labels,omitempty"`
+	Workflow string   `json:"workflow" console:"header:workflow"`
+	EngineID string   `json:"engine_id" console:"header:engine"`
+	Compiled string   `json:"compiled" console:"header:compiled"`
+	Labels   []string `json:"labels,omitempty" console:"-"`
 	On       any      `json:"on,omitempty" console:"-"`
 }
 
@@ -36,9 +37,8 @@ Displays a simplified table with workflow name, AI engine, and compilation statu
 Unlike 'status', this command does not check GitHub workflow state or time remaining.
 
 The optional pattern argument filters workflows by name (case-insensitive substring match).
-
-Examples:
-  ` + string(constants.CLIExtensionPrefix) + ` list                              # List all workflows in current repo
+It accepts workflow IDs (basename without .md) or full filenames.`,
+		Example: `  ` + string(constants.CLIExtensionPrefix) + ` list                              # List all workflows in current repo
   ` + string(constants.CLIExtensionPrefix) + ` list --repo github/gh-aw          # List workflows from github/gh-aw repo
   ` + string(constants.CLIExtensionPrefix) + ` list --repo org/repo --path workflows  # List from custom path
   ` + string(constants.CLIExtensionPrefix) + ` list --dir custom/workflows        # List from custom local directory
@@ -64,15 +64,15 @@ Examples:
 			if dir != "" && repo == "" {
 				path = dir
 			}
-			return RunListWorkflows(repo, path, pattern, verbose, jsonFlag, labelFilter)
+			return RunListWorkflows(cmd.Context(), repo, path, pattern, verbose, jsonFlag, labelFilter)
 		},
 	}
 
 	addRepoFlag(cmd)
 	addJSONFlag(cmd)
 	cmd.Flags().String("label", "", "Filter workflows by label")
-	cmd.Flags().String("path", ".github/workflows", "Path to workflows directory in the remote repository (used with --repo)")
-	cmd.Flags().StringP("dir", "d", "", "Local workflow directory (overrides default .github/workflows; ignored when --repo is set)")
+	cmd.Flags().String("path", constants.GetWorkflowDir(), "Path to workflows directory in the remote repository (used with --repo)")
+	cmd.Flags().StringP("dir", "d", "", "Workflow directory (default: $GH_AW_WORKFLOWS_DIR or .github/workflows; ignored when --repo is set)")
 
 	// Register completions for list command
 	cmd.ValidArgsFunction = CompleteWorkflowNames
@@ -82,7 +82,7 @@ Examples:
 }
 
 // RunListWorkflows lists workflows without checking GitHub status
-func RunListWorkflows(repo, path, pattern string, verbose bool, jsonOutput bool, labelFilter string) error {
+func RunListWorkflows(ctx context.Context, repo, path, pattern string, verbose bool, jsonOutput bool, labelFilter string) error {
 	listWorkflowsLog.Printf("Listing workflows: repo=%s, path=%s, pattern=%s, jsonOutput=%v, labelFilter=%s", repo, path, pattern, jsonOutput, labelFilter)
 
 	var mdFiles []string
@@ -95,7 +95,7 @@ func RunListWorkflows(repo, path, pattern string, verbose bool, jsonOutput bool,
 		if verbose && !jsonOutput {
 			fmt.Fprintf(os.Stderr, "Listing workflow files from %s\n", repo)
 		}
-		mdFiles, err = getRemoteWorkflowFiles(repo, path, verbose, jsonOutput)
+		mdFiles, err = getRemoteWorkflowFiles(ctx, repo, path, verbose, jsonOutput)
 	} else {
 		// List workflows from local repository
 		if verbose && !jsonOutput {
@@ -119,7 +119,7 @@ func RunListWorkflows(repo, path, pattern string, verbose bool, jsonOutput bool,
 			// Output empty array for JSON
 			output := []WorkflowListItem{}
 			jsonBytes, _ := json.MarshalIndent(output, "", "  ")
-			fmt.Println(string(jsonBytes))
+			fmt.Fprintln(os.Stdout, string(jsonBytes))
 			return nil
 		}
 		fmt.Fprintln(os.Stderr, console.FormatInfoMessage("No workflow files found."))
@@ -132,6 +132,9 @@ func RunListWorkflows(repo, path, pattern string, verbose bool, jsonOutput bool,
 
 	// Build workflow list
 	var workflows []WorkflowListItem
+
+	// Shared import cache across all iterations to avoid re-creating it for every workflow
+	importCache := parser.NewImportCache("")
 
 	for _, file := range mdFiles {
 		name := extractWorkflowNameFromPath(file)
@@ -161,14 +164,7 @@ func RunListWorkflows(repo, path, pattern string, verbose bool, jsonOutput bool,
 			compiled := "N/A"
 
 			if _, err := os.Stat(lockFile); err == nil {
-				// Check if up to date
-				mdStat, _ := os.Stat(file)
-				lockStat, _ := os.Stat(lockFile)
-				if mdStat.ModTime().After(lockStat.ModTime()) {
-					compiled = "No"
-				} else {
-					compiled = "Yes"
-				}
+				compiled = isCompiledUpToDateWithCache(file, lockFile, importCache)
 			}
 
 			// Extract "on" field and labels from frontmatter
@@ -223,7 +219,7 @@ func RunListWorkflows(repo, path, pattern string, verbose bool, jsonOutput bool,
 		if err != nil {
 			return fmt.Errorf("failed to marshal JSON: %w", err)
 		}
-		fmt.Println(string(jsonBytes))
+		fmt.Fprintln(os.Stdout, string(jsonBytes))
 		return nil
 	}
 
@@ -242,7 +238,7 @@ func RunListWorkflows(repo, path, pattern string, verbose bool, jsonOutput bool,
 }
 
 // getRemoteWorkflowFiles fetches the list of workflow files from a remote repository
-func getRemoteWorkflowFiles(repoSpec, workflowPath string, verbose bool, jsonOutput bool) ([]string, error) {
+func getRemoteWorkflowFiles(ctx context.Context, repoSpec, workflowPath string, verbose bool, jsonOutput bool) ([]string, error) {
 	listWorkflowsLog.Printf("Fetching remote workflow files: repoSpec=%s, path=%s", repoSpec, workflowPath)
 	// Parse repo spec: owner/repo[@ref]
 	var owner, repo, ref string
@@ -268,7 +264,7 @@ func getRemoteWorkflowFiles(repoSpec, workflowPath string, verbose bool, jsonOut
 
 	// Use the parser package to list workflow files
 	listWorkflowsLog.Printf("Listing remote workflow files: owner=%s, repo=%s, ref=%s, path=%s", owner, repo, ref, workflowPath)
-	files, err := parser.ListWorkflowFiles(owner, repo, ref, workflowPath)
+	files, err := parser.ListWorkflowFiles(ctx, owner, repo, ref, workflowPath)
 	if err != nil {
 		listWorkflowsLog.Printf("Failed to list remote workflow files: %v", err)
 		return nil, fmt.Errorf("failed to list workflow files from %s/%s: %w", owner, repo, err)

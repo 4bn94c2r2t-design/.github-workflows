@@ -8,6 +8,9 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/github/gh-aw/pkg/constants"
+	"github.com/github/gh-aw/pkg/fileutil"
+
 	"github.com/github/gh-aw/pkg/console"
 	"github.com/github/gh-aw/pkg/parser"
 )
@@ -64,7 +67,7 @@ func extractResources(content string) ([]string, error) {
 // from the same source are silently skipped.
 // For non-Markdown resource files: if the target already exists and force is false, an error
 // is returned regardless of origin (non-markdown files have no source tracking).
-func fetchAndSaveRemoteResources(content string, spec *WorkflowSpec, targetDir string, verbose bool, force bool, tracker *FileTracker) error {
+func fetchAndSaveRemoteResources(ctx context.Context, content string, spec *WorkflowSpec, targetDir string, verbose bool, force bool, tracker *FileTracker) error {
 	if spec.RepoSlug == "" {
 		return nil
 	}
@@ -76,7 +79,7 @@ func fetchAndSaveRemoteResources(content string, spec *WorkflowSpec, targetDir s
 	owner, repo := parts[0], parts[1]
 	ref := spec.Version
 	if ref == "" {
-		defaultBranch, err := getRepoDefaultBranch(context.Background(), spec.RepoSlug)
+		defaultBranch, err := getRepoDefaultBranch(ctx, spec.RepoSlug)
 		if err != nil {
 			remoteWorkflowLog.Printf("Failed to resolve default branch for %s, falling back to 'main': %v", spec.RepoSlug, err)
 			ref = "main"
@@ -152,7 +155,7 @@ func fetchAndSaveRemoteResources(content string, spec *WorkflowSpec, targetDir s
 
 		// Check whether the target file already exists.
 		fileExists := false
-		if _, statErr := os.Stat(targetPath); statErr == nil {
+		if fileutil.FileExists(targetPath) {
 			fileExists = true
 			if !force {
 				isMarkdown := strings.HasSuffix(strings.ToLower(targetPath), ".md")
@@ -179,7 +182,7 @@ func fetchAndSaveRemoteResources(content string, spec *WorkflowSpec, targetDir s
 		}
 
 		// Download from source repository
-		fileContent, err := parser.DownloadFileFromGitHub(owner, repo, remoteFilePath, ref)
+		fileContent, err := parser.DownloadFileFromGitHub(ctx, owner, repo, remoteFilePath, ref)
 		if err != nil {
 			if verbose {
 				fmt.Fprintln(os.Stderr, console.FormatWarningMessage(fmt.Sprintf("Failed to fetch resource %s: %v", remoteFilePath, err)))
@@ -196,7 +199,7 @@ func fetchAndSaveRemoteResources(content string, spec *WorkflowSpec, targetDir s
 		}
 
 		// Create parent directory if needed
-		if err := os.MkdirAll(filepath.Dir(targetPath), 0755); err != nil {
+		if err := os.MkdirAll(filepath.Dir(targetPath), constants.DirPermPublic); err != nil {
 			if verbose {
 				fmt.Fprintln(os.Stderr, console.FormatWarningMessage(fmt.Sprintf("Failed to create directory for resource %s: %v", remoteFilePath, err)))
 			}
@@ -204,7 +207,7 @@ func fetchAndSaveRemoteResources(content string, spec *WorkflowSpec, targetDir s
 		}
 
 		// Write the file
-		if err := os.WriteFile(targetPath, fileContent, 0600); err != nil {
+		if err := os.WriteFile(targetPath, fileContent, constants.FilePermSensitive); err != nil {
 			if verbose {
 				fmt.Fprintln(os.Stderr, console.FormatWarningMessage(fmt.Sprintf("Failed to write resource %s: %v", remoteFilePath, err)))
 			}

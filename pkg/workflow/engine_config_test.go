@@ -10,6 +10,7 @@ import (
 
 	"github.com/github/gh-aw/pkg/constants"
 	"github.com/github/gh-aw/pkg/testutil"
+	"github.com/stretchr/testify/assert"
 )
 
 func TestExtractEngineConfig(t *testing.T) {
@@ -20,12 +21,99 @@ func TestExtractEngineConfig(t *testing.T) {
 		frontmatter           map[string]any
 		expectedEngineSetting string
 		expectedConfig        *EngineConfig
+		expectedModel         string
 	}{
 		{
 			name:                  "no engine specified",
 			frontmatter:           map[string]any{},
 			expectedEngineSetting: "",
 			expectedConfig:        nil,
+		},
+		{
+			name: "top-level max-runs without engine",
+			frontmatter: map[string]any{
+				"max-runs": 25,
+			},
+			expectedEngineSetting: "",
+			expectedConfig:        &EngineConfig{MaxRuns: 25},
+		},
+		{
+			name: "top-level max-turns takes precedence over deprecated max-runs",
+			frontmatter: map[string]any{
+				"max-runs":  25,
+				"max-turns": 30,
+			},
+			expectedEngineSetting: "",
+			expectedConfig:        &EngineConfig{MaxTurns: "30", MaxRuns: 30},
+		},
+		{
+			name: "top-level max-turns without engine",
+			frontmatter: map[string]any{
+				"max-turns": 25,
+			},
+			expectedEngineSetting: "",
+			expectedConfig:        &EngineConfig{MaxTurns: "25", MaxRuns: 25},
+		},
+		{
+			name: "top-level max-turns expression without engine",
+			frontmatter: map[string]any{
+				"max-turns": "${{ inputs.max-turns }}",
+			},
+			expectedEngineSetting: "",
+			expectedConfig:        &EngineConfig{MaxTurns: "${{ inputs.max-turns }}"},
+		},
+		{
+			name: "top-level max-tool-denials without engine",
+			frontmatter: map[string]any{
+				"max-tool-denials": 5,
+			},
+			expectedEngineSetting: "",
+			expectedConfig:        &EngineConfig{MaxToolDenials: "5"},
+		},
+		{
+			name: "top-level max-tool-denials expression without engine",
+			frontmatter: map[string]any{
+				"max-tool-denials": "${{ inputs.max-tool-denials }}",
+			},
+			expectedEngineSetting: "",
+			expectedConfig:        &EngineConfig{MaxToolDenials: "${{ inputs.max-tool-denials }}"},
+		},
+		{
+			name: "top-level max-turn-cache-misses without engine",
+			frontmatter: map[string]any{
+				"max-turn-cache-misses": 6,
+			},
+			expectedEngineSetting: "",
+			expectedConfig:        &EngineConfig{MaxTurnCacheMisses: 6},
+		},
+		{
+			name: "top-level max-turns zero is ignored",
+			frontmatter: map[string]any{
+				"max-turns": 0,
+			},
+			expectedEngineSetting: "",
+			expectedConfig:        nil,
+		},
+		{
+			name: "top-level max-turns negative is ignored",
+			frontmatter: map[string]any{
+				"max-turns": -1,
+			},
+			expectedEngineSetting: "",
+			expectedConfig:        nil,
+		},
+		{
+			// ExtractEngineConfig returns &EngineConfig{} (empty struct, not nil) when
+			// only a top-level model: is present and no engine: key is specified.
+			// Callers must nil-check config before reading fields in the engine-present path,
+			// but for the model-only path they receive a non-nil empty config.
+			name: "top-level model without engine",
+			frontmatter: map[string]any{
+				"model": "gpt-4",
+			},
+			expectedEngineSetting: "",
+			expectedConfig:        &EngineConfig{},
+			expectedModel:         "gpt-4",
 		},
 		{
 			name:                  "string format - claude",
@@ -38,6 +126,16 @@ func TestExtractEngineConfig(t *testing.T) {
 			frontmatter:           map[string]any{"engine": "codex"},
 			expectedEngineSetting: "codex",
 			expectedConfig:        &EngineConfig{ID: "codex"},
+		},
+		{
+			name: "string format - top-level model returned",
+			frontmatter: map[string]any{
+				"engine": "copilot",
+				"model":  "claude-sonnet-4.5",
+			},
+			expectedEngineSetting: "copilot",
+			expectedConfig:        &EngineConfig{ID: "copilot"},
+			expectedModel:         "claude-sonnet-4.5",
 		},
 		{
 			name: "object format - minimal (id only)",
@@ -102,7 +200,94 @@ func TestExtractEngineConfig(t *testing.T) {
 				},
 			},
 			expectedEngineSetting: "codex",
-			expectedConfig:        &EngineConfig{ID: "codex", Model: "gpt-4o"},
+			expectedConfig:        &EngineConfig{ID: "codex"},
+			expectedModel:         "gpt-4o",
+		},
+		{
+			name: "object format - top-level model overrides engine.model",
+			frontmatter: map[string]any{
+				"engine": map[string]any{
+					"id":    "codex",
+					"model": "gpt-4o",
+				},
+				"model": "gpt-5",
+			},
+			expectedEngineSetting: "codex",
+			expectedConfig:        &EngineConfig{ID: "codex"},
+			expectedModel:         "gpt-5",
+		},
+		{
+			// Empty top-level model: "" must NOT override engine.model.
+			// The implementation guards with topLevelModel != "", so an empty
+			// string leaves the engine.model value intact.
+			name: "object format - empty top-level model does not override engine.model",
+			frontmatter: map[string]any{
+				"engine": map[string]any{
+					"id":    "codex",
+					"model": "gpt-4o",
+				},
+				"model": "",
+			},
+			expectedEngineSetting: "codex",
+			expectedConfig:        &EngineConfig{ID: "codex"},
+			expectedModel:         "gpt-4o",
+		},
+		{
+			name: "object format - top-level model alone (no engine.model)",
+			frontmatter: map[string]any{
+				"engine": map[string]any{
+					"id": "claude",
+				},
+				"model": "claude-sonnet-4.5",
+			},
+			expectedEngineSetting: "claude",
+			expectedConfig:        &EngineConfig{ID: "claude"},
+			expectedModel:         "claude-sonnet-4.5",
+		},
+		{
+			name: "object format - with model-provider override",
+			frontmatter: map[string]any{
+				"engine": map[string]any{
+					"id":             "claude",
+					"model-provider": "github",
+				},
+			},
+			expectedEngineSetting: "claude",
+			expectedConfig:        &EngineConfig{ID: "claude", LLMProvider: LLMProviderGitHub},
+		},
+		{
+			name: "object format - with provider override",
+			frontmatter: map[string]any{
+				"engine": map[string]any{
+					"id":       "claude",
+					"provider": "openai",
+				},
+			},
+			expectedEngineSetting: "claude",
+			expectedConfig:        &EngineConfig{ID: "claude", LLMProvider: LLMProviderOpenAI},
+		},
+		{
+			name: "object format - provider override wins over model-provider",
+			frontmatter: map[string]any{
+				"engine": map[string]any{
+					"id":             "claude",
+					"model-provider": "github",
+					"provider":       "openai",
+				},
+			},
+			expectedEngineSetting: "claude",
+			expectedConfig:        &EngineConfig{ID: "claude", LLMProvider: LLMProviderOpenAI},
+		},
+		{
+			name: "object format - deprecated llm-provider ignored",
+			frontmatter: map[string]any{
+				"engine": map[string]any{
+					"id":           "claude",
+					"llm-provider": "github",
+				},
+			},
+			expectedEngineSetting: "claude",
+			expectedConfig:        &EngineConfig{ID: "claude"},
 		},
 		{
 			name: "object format - complete",
@@ -114,7 +299,8 @@ func TestExtractEngineConfig(t *testing.T) {
 				},
 			},
 			expectedEngineSetting: "claude",
-			expectedConfig:        &EngineConfig{ID: "claude", Version: "beta", Model: "claude-3-5-sonnet-20241022"},
+			expectedConfig:        &EngineConfig{ID: "claude", Version: "beta"},
+			expectedModel:         "claude-3-5-sonnet-20241022",
 		},
 		{
 			name: "object format - with max-turns",
@@ -128,6 +314,62 @@ func TestExtractEngineConfig(t *testing.T) {
 			expectedConfig:        &EngineConfig{ID: "claude", MaxTurns: "5"},
 		},
 		{
+			name: "object format - with top-level max-runs",
+			frontmatter: map[string]any{
+				"engine": map[string]any{
+					"id": "claude",
+				},
+				"max-runs": 12,
+			},
+			expectedEngineSetting: "claude",
+			expectedConfig:        &EngineConfig{ID: "claude", MaxRuns: 12},
+		},
+		{
+			name: "object format - with top-level max-turns",
+			frontmatter: map[string]any{
+				"engine": map[string]any{
+					"id": "codex",
+				},
+				"max-turns": 12,
+			},
+			expectedEngineSetting: "codex",
+			expectedConfig:        &EngineConfig{ID: "codex", MaxTurns: "12", MaxRuns: 12},
+		},
+		{
+			name: "object format - with top-level max-tool-denials",
+			frontmatter: map[string]any{
+				"engine": map[string]any{
+					"id": "copilot",
+				},
+				"max-tool-denials": 8,
+			},
+			expectedEngineSetting: "copilot",
+			expectedConfig:        &EngineConfig{ID: "copilot", MaxToolDenials: "8"},
+		},
+		{
+			name: "object format - top-level max-turns overrides engine max-turns",
+			frontmatter: map[string]any{
+				"engine": map[string]any{
+					"id":        "codex",
+					"max-turns": 3,
+				},
+				"max-turns": "${{ inputs.max-turns }}",
+			},
+			expectedEngineSetting: "codex",
+			expectedConfig:        &EngineConfig{ID: "codex", MaxTurns: "${{ inputs.max-turns }}"},
+		},
+		{
+			name: "object format - with top-level max-runs as string",
+			frontmatter: map[string]any{
+				"engine": map[string]any{
+					"id": "claude",
+				},
+				"max-runs": "12",
+			},
+			expectedEngineSetting: "claude",
+			expectedConfig:        &EngineConfig{ID: "claude", MaxRuns: 12},
+		},
+		{
 			name: "object format - complete with max-turns",
 			frontmatter: map[string]any{
 				"engine": map[string]any{
@@ -138,7 +380,21 @@ func TestExtractEngineConfig(t *testing.T) {
 				},
 			},
 			expectedEngineSetting: "claude",
-			expectedConfig:        &EngineConfig{ID: "claude", Version: "beta", Model: "claude-3-5-sonnet-20241022", MaxTurns: "10"},
+			expectedConfig:        &EngineConfig{ID: "claude", Version: "beta", MaxTurns: "10"},
+			expectedModel:         "claude-3-5-sonnet-20241022",
+		},
+		{
+			// float64 is what json.Unmarshal produces for numbers when deserializing engine
+			// config JSON from shared imports (JSON roundtrip: YAML int -> JSON -> Go float64)
+			name: "object format - with max-turns as float64 (JSON roundtrip from shared import)",
+			frontmatter: map[string]any{
+				"engine": map[string]any{
+					"id":        "claude",
+					"max-turns": float64(100),
+				},
+			},
+			expectedEngineSetting: "claude",
+			expectedConfig:        &EngineConfig{ID: "claude", MaxTurns: "100"},
 		},
 		{
 			name: "object format - with env vars",
@@ -155,6 +411,23 @@ func TestExtractEngineConfig(t *testing.T) {
 			expectedConfig:        &EngineConfig{ID: "claude", Env: map[string]string{"CUSTOM_VAR": "value1", "ANOTHER_VAR": "${{ secrets.SECRET_VAR }}"}},
 		},
 		{
+			name: "object format - with non-string scalar env vars",
+			frontmatter: map[string]any{
+				"engine": map[string]any{
+					"id": "claude",
+					"env": map[string]any{
+						"STRING_VAR":      "value1",
+						"INT_VAR":         1,
+						"FLOAT_VAR":       float64(1000),
+						"LARGE_FLOAT_VAR": float64(1000000),
+						"BOOL_VAR":        true,
+					},
+				},
+			},
+			expectedEngineSetting: "claude",
+			expectedConfig:        &EngineConfig{ID: "claude", Env: map[string]string{"STRING_VAR": "value1", "INT_VAR": "1", "FLOAT_VAR": "1000", "LARGE_FLOAT_VAR": "1000000", "BOOL_VAR": "true"}},
+		},
+		{
 			name: "object format - complete with env vars",
 			frontmatter: map[string]any{
 				"engine": map[string]any{
@@ -169,7 +442,8 @@ func TestExtractEngineConfig(t *testing.T) {
 				},
 			},
 			expectedEngineSetting: "claude",
-			expectedConfig:        &EngineConfig{ID: "claude", Version: "beta", Model: "claude-3-5-sonnet-20241022", MaxTurns: "5", Env: map[string]string{"AWS_REGION": "us-west-2", "API_ENDPOINT": "https://api.example.com"}},
+			expectedConfig:        &EngineConfig{ID: "claude", Version: "beta", MaxTurns: "5", Env: map[string]string{"AWS_REGION": "us-west-2", "API_ENDPOINT": "https://api.example.com"}},
+			expectedModel:         "claude-3-5-sonnet-20241022",
 		},
 		{
 			name: "object format - missing id",
@@ -180,7 +454,8 @@ func TestExtractEngineConfig(t *testing.T) {
 				},
 			},
 			expectedEngineSetting: "",
-			expectedConfig:        &EngineConfig{Version: "beta", Model: "gpt-4o"},
+			expectedConfig:        &EngineConfig{Version: "beta"},
+			expectedModel:         "gpt-4o",
 		},
 		{
 			name: "object format - with user-agent (hyphen)",
@@ -192,6 +467,52 @@ func TestExtractEngineConfig(t *testing.T) {
 			},
 			expectedEngineSetting: "codex",
 			expectedConfig:        &EngineConfig{ID: "codex", UserAgent: "my-custom-agent-hyphen"},
+		},
+		{
+			name: "object format - harness string short form (legacy)",
+			frontmatter: map[string]any{
+				"engine": map[string]any{
+					"id":      "copilot",
+					"harness": "custom_copilot_harness.cjs",
+				},
+			},
+			expectedEngineSetting: "copilot",
+			expectedConfig:        &EngineConfig{ID: "copilot", HarnessScript: "custom_copilot_harness.cjs"},
+		},
+		{
+			name: "object format - harness sub-object use-only (long form)",
+			frontmatter: map[string]any{
+				"engine": map[string]any{
+					"id": "copilot",
+					"harness": map[string]any{
+						"use": "custom_copilot_harness.cjs",
+					},
+				},
+			},
+			expectedEngineSetting: "copilot",
+			expectedConfig:        &EngineConfig{ID: "copilot", HarnessScript: "custom_copilot_harness.cjs"},
+		},
+		{
+			name: "object format - cwd literal path",
+			frontmatter: map[string]any{
+				"engine": map[string]any{
+					"id":  "copilot",
+					"cwd": "/custom/workspace",
+				},
+			},
+			expectedEngineSetting: "copilot",
+			expectedConfig:        &EngineConfig{ID: "copilot", Cwd: "/custom/workspace"},
+		},
+		{
+			name: "object format - cwd github actions expression",
+			frontmatter: map[string]any{
+				"engine": map[string]any{
+					"id":  "claude",
+					"cwd": "${{ github.workspace }}/subdir",
+				},
+			},
+			expectedEngineSetting: "claude",
+			expectedConfig:        &EngineConfig{ID: "claude", Cwd: "${{ github.workspace }}/subdir"},
 		},
 		{
 			name: "object format - complete with user-agent",
@@ -208,13 +529,72 @@ func TestExtractEngineConfig(t *testing.T) {
 				},
 			},
 			expectedEngineSetting: "codex",
-			expectedConfig:        &EngineConfig{ID: "codex", Version: "beta", Model: "gpt-4o", MaxTurns: "3", UserAgent: "complete-custom-agent", Env: map[string]string{"CUSTOM_VAR": "value1"}},
+			expectedConfig:        &EngineConfig{ID: "codex", Version: "beta", MaxTurns: "3", UserAgent: "complete-custom-agent", Env: map[string]string{"CUSTOM_VAR": "value1"}},
+			expectedModel:         "gpt-4o",
+		},
+		{
+			name: "object format - harness sub-object retry policy fields (integer literals)",
+			frontmatter: map[string]any{
+				"engine": map[string]any{
+					"id": "copilot",
+					"harness": map[string]any{
+						"max-retries":        6,
+						"initial-delay-ms":   10000,
+						"backoff-multiplier": 2,
+						"max-delay-ms":       180000,
+					},
+				},
+			},
+			expectedEngineSetting: "copilot",
+			expectedConfig: &EngineConfig{
+				ID:                       "copilot",
+				HarnessMaxRetries:        "6",
+				HarnessInitialDelayMs:    "10000",
+				HarnessBackoffMultiplier: "2",
+				HarnessMaxDelayMs:        "180000",
+			},
+		},
+		{
+			name: "object format - harness sub-object retry policy fields (GitHub Actions expressions)",
+			frontmatter: map[string]any{
+				"engine": map[string]any{
+					"id": "claude",
+					"harness": map[string]any{
+						"max-retries":        "${{ vars.RETRY_COUNT }}",
+						"initial-delay-ms":   "${{ vars.RETRY_DELAY }}",
+						"backoff-multiplier": "${{ vars.BACKOFF }}",
+						"max-delay-ms":       "${{ vars.MAX_DELAY }}",
+					},
+				},
+			},
+			expectedEngineSetting: "claude",
+			expectedConfig: &EngineConfig{
+				ID:                       "claude",
+				HarnessMaxRetries:        "${{ vars.RETRY_COUNT }}",
+				HarnessInitialDelayMs:    "${{ vars.RETRY_DELAY }}",
+				HarnessBackoffMultiplier: "${{ vars.BACKOFF }}",
+				HarnessMaxDelayMs:        "${{ vars.MAX_DELAY }}",
+			},
+		},
+		{
+			name: "object format - harness sub-object use and max-retries allows zero",
+			frontmatter: map[string]any{
+				"engine": map[string]any{
+					"id": "codex",
+					"harness": map[string]any{
+						"use":         "custom_harness.cjs",
+						"max-retries": 0,
+					},
+				},
+			},
+			expectedEngineSetting: "codex",
+			expectedConfig:        &EngineConfig{ID: "codex", HarnessScript: "custom_harness.cjs", HarnessMaxRetries: "0"},
 		},
 	}
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			engineSetting, config := compiler.ExtractEngineConfig(test.frontmatter)
+			engineSetting, config, model := compiler.ExtractEngineConfig(test.frontmatter)
 
 			if engineSetting != test.expectedEngineSetting {
 				t.Errorf("Expected engineSetting '%s', got '%s'", test.expectedEngineSetting, engineSetting)
@@ -238,16 +618,52 @@ func TestExtractEngineConfig(t *testing.T) {
 					t.Errorf("Expected config.Version '%s', got '%s'", test.expectedConfig.Version, config.Version)
 				}
 
-				if config.Model != test.expectedConfig.Model {
-					t.Errorf("Expected config.Model '%s', got '%s'", test.expectedConfig.Model, config.Model)
+				if model != test.expectedModel {
+					t.Errorf("Expected model '%s', got '%s'", test.expectedModel, model)
 				}
 
 				if config.MaxTurns != test.expectedConfig.MaxTurns {
 					t.Errorf("Expected config.MaxTurns '%s', got '%s'", test.expectedConfig.MaxTurns, config.MaxTurns)
 				}
+				if config.MaxToolDenials != test.expectedConfig.MaxToolDenials {
+					t.Errorf("Expected config.MaxToolDenials '%s', got '%s'", test.expectedConfig.MaxToolDenials, config.MaxToolDenials)
+				}
+
+				if config.MaxRuns != test.expectedConfig.MaxRuns {
+					t.Errorf("Expected config.MaxRuns '%d', got '%d'", test.expectedConfig.MaxRuns, config.MaxRuns)
+				}
 
 				if config.UserAgent != test.expectedConfig.UserAgent {
 					t.Errorf("Expected config.UserAgent '%s', got '%s'", test.expectedConfig.UserAgent, config.UserAgent)
+				}
+
+				if config.HarnessScript != test.expectedConfig.HarnessScript {
+					t.Errorf("Expected config.HarnessScript '%s', got '%s'", test.expectedConfig.HarnessScript, config.HarnessScript)
+				}
+
+				if config.Driver != test.expectedConfig.Driver {
+					t.Errorf("Expected config.Driver '%s', got '%s'", test.expectedConfig.Driver, config.Driver)
+				}
+
+				if config.CopilotSDK != test.expectedConfig.CopilotSDK {
+					t.Errorf("Expected config.CopilotSDK '%v', got '%v'", test.expectedConfig.CopilotSDK, config.CopilotSDK)
+				}
+
+				if config.Cwd != test.expectedConfig.Cwd {
+					t.Errorf("Expected config.Cwd '%s', got '%s'", test.expectedConfig.Cwd, config.Cwd)
+				}
+
+				if config.HarnessMaxRetries != test.expectedConfig.HarnessMaxRetries {
+					t.Errorf("Expected config.HarnessMaxRetries '%s', got '%s'", test.expectedConfig.HarnessMaxRetries, config.HarnessMaxRetries)
+				}
+				if config.HarnessInitialDelayMs != test.expectedConfig.HarnessInitialDelayMs {
+					t.Errorf("Expected config.HarnessInitialDelayMs '%s', got '%s'", test.expectedConfig.HarnessInitialDelayMs, config.HarnessInitialDelayMs)
+				}
+				if config.HarnessBackoffMultiplier != test.expectedConfig.HarnessBackoffMultiplier {
+					t.Errorf("Expected config.HarnessBackoffMultiplier '%s', got '%s'", test.expectedConfig.HarnessBackoffMultiplier, config.HarnessBackoffMultiplier)
+				}
+				if config.HarnessMaxDelayMs != test.expectedConfig.HarnessMaxDelayMs {
+					t.Errorf("Expected config.HarnessMaxDelayMs '%s', got '%s'", test.expectedConfig.HarnessMaxDelayMs, config.HarnessMaxDelayMs)
 				}
 
 				if len(config.Env) != len(test.expectedConfig.Env) {
@@ -267,6 +683,95 @@ func TestExtractEngineConfig(t *testing.T) {
 	}
 }
 
+func TestExtractEngineConfig_EngineAuthMapsToAWFEnv(t *testing.T) {
+	compiler := NewCompiler()
+	_, config, _ := compiler.ExtractEngineConfig(map[string]any{
+		"engine": map[string]any{
+			"id": "copilot",
+			"auth": map[string]any{
+				"type":            "github-oidc",
+				"audience":        "https://cognitiveservices.azure.com",
+				"azure-tenant-id": "tenant-id",
+				"azure-client-id": "client-id",
+				"azure-scope":     "https://cognitiveservices.azure.com/.default",
+				"azure-cloud":     "public",
+			},
+		},
+	})
+
+	assert.NotNil(t, config)
+	if assert.NotNil(t, config.Auth) {
+		assert.Equal(t, "github-oidc", config.Auth.Type)
+		assert.Equal(t, "https://cognitiveservices.azure.com", config.Auth.Audience)
+		assert.Equal(t, "tenant-id", config.Auth.AzureTenantID)
+		assert.Equal(t, "client-id", config.Auth.AzureClientID)
+		assert.Equal(t, "https://cognitiveservices.azure.com/.default", config.Auth.AzureScope)
+		assert.Equal(t, "public", config.Auth.AzureCloud)
+	}
+
+	assert.Equal(t, "github-oidc", config.Env["AWF_AUTH_TYPE"])
+	assert.Equal(t, "https://cognitiveservices.azure.com", config.Env["AWF_AUTH_OIDC_AUDIENCE"])
+	assert.Equal(t, "tenant-id", config.Env["AWF_AUTH_AZURE_TENANT_ID"])
+	assert.Equal(t, "client-id", config.Env["AWF_AUTH_AZURE_CLIENT_ID"])
+	assert.Equal(t, "https://cognitiveservices.azure.com/.default", config.Env["AWF_AUTH_AZURE_SCOPE"])
+	assert.Equal(t, "public", config.Env["AWF_AUTH_AZURE_CLOUD"])
+}
+
+func TestExtractEngineConfig_EngineEnvTakesPrecedenceOverEngineAuth(t *testing.T) {
+	compiler := NewCompiler()
+	_, config, _ := compiler.ExtractEngineConfig(map[string]any{
+		"engine": map[string]any{
+			"id": "copilot",
+			"env": map[string]any{
+				"AWF_AUTH_TYPE":          "static",
+				"AWF_AUTH_OIDC_AUDIENCE": "from-engine-env",
+			},
+			"auth": map[string]any{
+				"type":     "github-oidc",
+				"audience": "from-engine-auth",
+			},
+		},
+	})
+
+	assert.NotNil(t, config)
+	assert.Equal(t, "static", config.Env["AWF_AUTH_TYPE"])
+	assert.Equal(t, "from-engine-env", config.Env["AWF_AUTH_OIDC_AUDIENCE"])
+}
+
+func TestExtractEngineConfig_AnthropicWIFMapsToAWFEnv(t *testing.T) {
+	compiler := NewCompiler()
+	_, config, _ := compiler.ExtractEngineConfig(map[string]any{
+		"engine": map[string]any{
+			"id": "claude",
+			"auth": map[string]any{
+				"type":               "github-oidc",
+				"provider":           "anthropic",
+				"federation-rule-id": "fr_01ABC",
+				"organization-id":    "org_01XYZ",
+				"service-account-id": "sa_01DEF",
+				"workspace-id":       "ws_01GHI",
+			},
+		},
+	})
+
+	assert.NotNil(t, config)
+	if assert.NotNil(t, config.Auth) {
+		assert.Equal(t, "github-oidc", config.Auth.Type)
+		assert.Equal(t, "anthropic", config.Auth.Provider)
+		assert.Equal(t, "fr_01ABC", config.Auth.AnthropicFederationRuleID)
+		assert.Equal(t, "org_01XYZ", config.Auth.AnthropicOrganizationID)
+		assert.Equal(t, "sa_01DEF", config.Auth.AnthropicServiceAccountID)
+		assert.Equal(t, "ws_01GHI", config.Auth.AnthropicWorkspaceID)
+	}
+
+	assert.Equal(t, "github-oidc", config.Env["AWF_AUTH_TYPE"])
+	assert.Equal(t, "anthropic", config.Env["AWF_AUTH_PROVIDER"])
+	assert.Equal(t, "fr_01ABC", config.Env["AWF_AUTH_ANTHROPIC_FEDERATION_RULE_ID"])
+	assert.Equal(t, "org_01XYZ", config.Env["AWF_AUTH_ANTHROPIC_ORGANIZATION_ID"])
+	assert.Equal(t, "sa_01DEF", config.Env["AWF_AUTH_ANTHROPIC_SERVICE_ACCOUNT_ID"])
+	assert.Equal(t, "ws_01GHI", config.Env["AWF_AUTH_ANTHROPIC_WORKSPACE_ID"])
+}
+
 func TestCompileWorkflowWithExtendedEngine(t *testing.T) {
 	// Create temporary directory for test files
 	tmpDir := testutil.TempDir(t, "extended-engine-test")
@@ -276,6 +781,7 @@ func TestCompileWorkflowWithExtendedEngine(t *testing.T) {
 		content        string
 		expectedAI     string
 		expectedConfig *EngineConfig
+		expectedModel  string
 	}{
 		{
 			name: "string engine format",
@@ -314,7 +820,8 @@ engine:
 
 This is a test workflow.`,
 			expectedAI:     "claude",
-			expectedConfig: &EngineConfig{ID: "claude", Version: "beta", Model: "claude-3-5-sonnet-20241022"},
+			expectedConfig: &EngineConfig{ID: "claude", Version: "beta"},
+			expectedModel:  "claude-3-5-sonnet-20241022",
 		},
 		{
 			name: "object engine format - codex with model",
@@ -334,7 +841,8 @@ engine:
 
 This is a test workflow.`,
 			expectedAI:     "codex",
-			expectedConfig: &EngineConfig{ID: "codex", Model: "gpt-4o"},
+			expectedConfig: &EngineConfig{ID: "codex"},
+			expectedModel:  "gpt-4o",
 		},
 	}
 
@@ -375,8 +883,8 @@ This is a test workflow.`,
 					t.Errorf("Expected EngineConfig.Version '%s', got '%s'", test.expectedConfig.Version, workflowData.EngineConfig.Version)
 				}
 
-				if workflowData.EngineConfig.Model != test.expectedConfig.Model {
-					t.Errorf("Expected EngineConfig.Model '%s', got '%s'", test.expectedConfig.Model, workflowData.EngineConfig.Model)
+				if workflowData.Model != test.expectedModel {
+					t.Errorf("Expected WorkflowData.Model '%s', got '%s'", test.expectedModel, workflowData.Model)
 				}
 			}
 		})
@@ -395,8 +903,7 @@ func TestEngineConfigurationWithModel(t *testing.T) {
 			name:   "Claude with model",
 			engine: NewClaudeEngine(),
 			engineConfig: &EngineConfig{
-				ID:    "claude",
-				Model: "claude-3-5-sonnet-20241022",
+				ID: "claude",
 			},
 			expectedModel:  "claude-3-5-sonnet-20241022",
 			expectedAPIKey: "",
@@ -405,8 +912,7 @@ func TestEngineConfigurationWithModel(t *testing.T) {
 			name:   "Codex with model",
 			engine: NewCodexEngine(),
 			engineConfig: &EngineConfig{
-				ID:    "codex",
-				Model: "gpt-4o",
+				ID: "codex",
 			},
 			expectedModel:  "gpt-4o",
 			expectedAPIKey: "",
@@ -417,6 +923,7 @@ func TestEngineConfigurationWithModel(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			workflowData := &WorkflowData{
 				Name:         "test-workflow",
+				Model:        tt.expectedModel,
 				EngineConfig: tt.engineConfig,
 			}
 			steps := tt.engine.GetExecutionSteps(workflowData, "test-log")
@@ -577,6 +1084,394 @@ func TestNilEngineConfig(t *testing.T) {
 			// Check that the first step has some content
 			if len(steps) > 0 && len(steps[0]) == 0 {
 				t.Errorf("Expected non-empty step content for engine %s", engine.GetID())
+			}
+		})
+	}
+}
+
+func TestEngineBareFieldExtraction(t *testing.T) {
+	compiler := NewCompiler()
+
+	tests := []struct {
+		name         string
+		frontmatter  map[string]any
+		expectedBare bool
+	}{
+		{
+			name: "bare true",
+			frontmatter: map[string]any{
+				"engine": map[string]any{
+					"id":   "copilot",
+					"bare": true,
+				},
+			},
+			expectedBare: true,
+		},
+		{
+			name: "bare false",
+			frontmatter: map[string]any{
+				"engine": map[string]any{
+					"id":   "copilot",
+					"bare": false,
+				},
+			},
+			expectedBare: false,
+		},
+		{
+			name: "bare not set (default false)",
+			frontmatter: map[string]any{
+				"engine": map[string]any{
+					"id": "copilot",
+				},
+			},
+			expectedBare: false,
+		},
+		{
+			name: "bare true for claude",
+			frontmatter: map[string]any{
+				"engine": map[string]any{
+					"id":   "claude",
+					"bare": true,
+				},
+			},
+			expectedBare: true,
+		},
+		{
+			name: "bare true for codex",
+			frontmatter: map[string]any{
+				"engine": map[string]any{
+					"id":   "codex",
+					"bare": true,
+				},
+			},
+			expectedBare: true,
+		},
+		{
+			name: "bare true for gemini",
+			frontmatter: map[string]any{
+				"engine": map[string]any{
+					"id":   "gemini",
+					"bare": true,
+				},
+			},
+			expectedBare: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, config, _ := compiler.ExtractEngineConfig(tt.frontmatter)
+			if config == nil {
+				t.Fatal("Expected config to be non-nil")
+			}
+			if config.Bare != tt.expectedBare {
+				t.Errorf("Expected Bare=%v, got Bare=%v", tt.expectedBare, config.Bare)
+			}
+		})
+	}
+}
+
+func TestEngineBareModeCopilotArgs(t *testing.T) {
+	workflowData := &WorkflowData{
+		Name: "test-workflow",
+		EngineConfig: &EngineConfig{
+			ID:   "copilot",
+			Bare: true,
+		},
+	}
+
+	engine := NewCopilotEngine()
+	steps := engine.GetExecutionSteps(workflowData, "/tmp/test.log")
+
+	var foundFlag bool
+	for _, step := range steps {
+		for _, line := range step {
+			if strings.Contains(line, "--no-custom-instructions") {
+				foundFlag = true
+				break
+			}
+		}
+	}
+	if !foundFlag {
+		t.Error("Expected --no-custom-instructions in copilot execution steps when bare=true")
+	}
+}
+
+func TestEngineBareModeCopilotArgsNotPresent(t *testing.T) {
+	workflowData := &WorkflowData{
+		Name: "test-workflow",
+		EngineConfig: &EngineConfig{
+			ID:   "copilot",
+			Bare: false,
+		},
+	}
+
+	engine := NewCopilotEngine()
+	steps := engine.GetExecutionSteps(workflowData, "/tmp/test.log")
+
+	for _, step := range steps {
+		for _, line := range step {
+			if strings.Contains(line, "--no-custom-instructions") {
+				t.Error("Expected --no-custom-instructions to be absent when bare=false")
+				return
+			}
+		}
+	}
+}
+
+func TestEngineBareModeClaude(t *testing.T) {
+	workflowData := &WorkflowData{
+		Name: "test-workflow",
+		EngineConfig: &EngineConfig{
+			ID:   "claude",
+			Bare: true,
+		},
+	}
+
+	engine := NewClaudeEngine()
+	steps := engine.GetExecutionSteps(workflowData, "/tmp/test.log")
+
+	var foundFlag bool
+	for _, step := range steps {
+		for _, line := range step {
+			if strings.Contains(line, "--bare") {
+				foundFlag = true
+				break
+			}
+		}
+	}
+	if !foundFlag {
+		t.Error("Expected --bare in claude execution steps when bare=true")
+	}
+}
+
+func TestEngineBareModeClaude_NotPresent(t *testing.T) {
+	workflowData := &WorkflowData{
+		Name: "test-workflow",
+		EngineConfig: &EngineConfig{
+			ID:   "claude",
+			Bare: false,
+		},
+	}
+
+	engine := NewClaudeEngine()
+	steps := engine.GetExecutionSteps(workflowData, "/tmp/test.log")
+
+	for _, step := range steps {
+		for _, line := range step {
+			if strings.Contains(line, "--bare") {
+				t.Error("Expected --bare to be absent in claude execution steps when bare=false")
+				return
+			}
+		}
+	}
+}
+
+func TestSupportsBareMode(t *testing.T) {
+	tests := []struct {
+		name     string
+		engine   CodingAgentEngine
+		expected bool
+	}{
+		{
+			name:     "copilot supports bare mode",
+			engine:   NewCopilotEngine(),
+			expected: true,
+		},
+		{
+			name:     "claude supports bare mode",
+			engine:   NewClaudeEngine(),
+			expected: true,
+		},
+		{
+			name:     "pi supports bare mode",
+			engine:   NewPiEngine(),
+			expected: true,
+		},
+		{
+			name:     "codex does not support bare mode",
+			engine:   NewCodexEngine(),
+			expected: false,
+		},
+		{
+			name:     "gemini does not support bare mode",
+			engine:   NewGeminiEngine(),
+			expected: false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.expected, tt.engine.GetCapabilities().BareMode,
+				"BareMode capability should be %v for %s", tt.expected, tt.engine.GetID())
+		})
+	}
+}
+
+// TestBareMode_UnsupportedEngineNoFlag verifies that engines not supporting bare mode
+// do not inject any bare-mode flags in their execution steps.
+func TestBareMode_UnsupportedEngineNoFlag(t *testing.T) {
+	t.Run("codex does not inject --no-system-prompt", func(t *testing.T) {
+		workflowData := &WorkflowData{
+			Name: "test-workflow",
+			EngineConfig: &EngineConfig{
+				ID:   "codex",
+				Bare: true,
+			},
+		}
+
+		engine := NewCodexEngine()
+		steps := engine.GetExecutionSteps(workflowData, "/tmp/test.log")
+
+		for _, step := range steps {
+			for _, line := range step {
+				assert.NotContains(t, line, "--no-system-prompt",
+					"Codex should not inject --no-system-prompt (bare mode unsupported)")
+			}
+		}
+	})
+
+	t.Run("gemini does not inject GEMINI_SYSTEM_MD=/dev/null", func(t *testing.T) {
+		workflowData := &WorkflowData{
+			Name: "test-workflow",
+			EngineConfig: &EngineConfig{
+				ID:   "gemini",
+				Bare: true,
+			},
+		}
+
+		engine := NewGeminiEngine()
+		steps := engine.GetExecutionSteps(workflowData, "/tmp/test.log")
+
+		for _, step := range steps {
+			for _, line := range step {
+				if strings.Contains(line, "GEMINI_SYSTEM_MD") && strings.Contains(line, "/dev/null") {
+					t.Error("Gemini should not inject GEMINI_SYSTEM_MD=/dev/null (bare mode unsupported)")
+					return
+				}
+			}
+		}
+	})
+}
+
+// TestEngineMCPSessionTimeoutExtraction tests extraction of engine.mcp.session-timeout.
+func TestEngineMCPSessionTimeoutExtraction(t *testing.T) {
+	compiler := NewCompiler()
+
+	tests := []struct {
+		name            string
+		frontmatter     map[string]any
+		expectedTimeout string
+	}{
+		{
+			name: "extracts session-timeout from engine.mcp",
+			frontmatter: map[string]any{
+				"engine": map[string]any{
+					"id": "copilot",
+					"mcp": map[string]any{
+						"session-timeout": "4h",
+					},
+				},
+			},
+			expectedTimeout: "4h",
+		},
+		{
+			name: "no mcp section - empty session timeout",
+			frontmatter: map[string]any{
+				"engine": map[string]any{
+					"id": "copilot",
+				},
+			},
+			expectedTimeout: "",
+		},
+		{
+			name: "mcp section without session-timeout - empty",
+			frontmatter: map[string]any{
+				"engine": map[string]any{
+					"id":  "copilot",
+					"mcp": map[string]any{},
+				},
+			},
+			expectedTimeout: "",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, config, _ := compiler.ExtractEngineConfig(tt.frontmatter)
+			if config == nil {
+				t.Fatal("Expected non-nil config")
+			}
+			if config.MCPSessionTimeout != tt.expectedTimeout {
+				t.Errorf("MCPSessionTimeout = %q, want %q", config.MCPSessionTimeout, tt.expectedTimeout)
+			}
+		})
+	}
+}
+
+// TestEngineMCPToolTimeoutExtraction tests extraction of engine.mcp.tool-timeout.
+func TestEngineMCPToolTimeoutExtraction(t *testing.T) {
+	compiler := NewCompiler()
+
+	tests := []struct {
+		name            string
+		frontmatter     map[string]any
+		expectedTimeout string
+	}{
+		{
+			name: "extracts tool-timeout from engine.mcp",
+			frontmatter: map[string]any{
+				"engine": map[string]any{
+					"id": "copilot",
+					"mcp": map[string]any{
+						"tool-timeout": "2m",
+					},
+				},
+			},
+			expectedTimeout: "2m",
+		},
+		{
+			name: "no mcp section - empty tool timeout",
+			frontmatter: map[string]any{
+				"engine": map[string]any{
+					"id": "copilot",
+				},
+			},
+			expectedTimeout: "",
+		},
+		{
+			name: "mcp section without tool-timeout - empty",
+			frontmatter: map[string]any{
+				"engine": map[string]any{
+					"id":  "copilot",
+					"mcp": map[string]any{},
+				},
+			},
+			expectedTimeout: "",
+		},
+		{
+			name: "mcp section with both session-timeout and tool-timeout",
+			frontmatter: map[string]any{
+				"engine": map[string]any{
+					"id": "copilot",
+					"mcp": map[string]any{
+						"session-timeout": "4h",
+						"tool-timeout":    "5m",
+					},
+				},
+			},
+			expectedTimeout: "5m",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, config, _ := compiler.ExtractEngineConfig(tt.frontmatter)
+			if config == nil {
+				t.Fatal("Expected non-nil config")
+			}
+			if config.MCPToolTimeout != tt.expectedTimeout {
+				t.Errorf("MCPToolTimeout = %q, want %q", config.MCPToolTimeout, tt.expectedTimeout)
 			}
 		})
 	}

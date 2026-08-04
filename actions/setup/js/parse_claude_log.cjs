@@ -1,7 +1,16 @@
 // @ts-check
 /// <reference types="@actions/github-script" />
 
-const { createEngineLogParser, generateConversationMarkdown, generateInformationSection, formatInitializationSummary, formatToolUse, parseLogEntries } = require("./log_parser_shared.cjs");
+const {
+  createEngineLogParser,
+  generateConversationMarkdown,
+  generateInformationSection,
+  buildStepSummaryDetailsSection,
+  formatInitializationSummary,
+  formatToolUse,
+  parseLogEntries,
+  convertLegacyLogEntriesToCopilotEvents,
+} = require("./log_parser_shared.cjs");
 
 const main = createEngineLogParser({
   parserName: "Claude",
@@ -20,7 +29,7 @@ function parseClaudeLog(logContent) {
 
   if (!logEntries) {
     return {
-      markdown: "## Agent Log Summary\n\nLog format not recognized as Claude JSON array or JSONL.\n",
+      markdown: buildStepSummaryDetailsSection("Agent Log Summary", "Log format not recognized as Claude JSON array or JSONL."),
       mcpFailures: [],
       maxTurnsHit: false,
       logEntries: [],
@@ -30,7 +39,8 @@ function parseClaudeLog(logContent) {
   const mcpFailures = [];
 
   // Generate conversation markdown using shared function
-  const conversationResult = generateConversationMarkdown(logEntries, {
+  const canonicalLogEntries = convertLegacyLogEntriesToCopilotEvents(logEntries, { sourceEngine: "claude" });
+  const conversationResult = generateConversationMarkdown(canonicalLogEntries, {
     formatToolCallback: (toolUse, toolResult) => formatToolUse(toolUse, toolResult, { includeDetailedParameters: false }),
     formatInitCallback: initEntry => {
       const result = formatInitializationSummary(initEntry, {
@@ -93,12 +103,12 @@ function parseClaudeLog(logContent) {
   const maxTurns = process.env.GH_AW_MAX_TURNS;
   if (maxTurns && lastEntry && lastEntry.num_turns) {
     const configuredMaxTurns = parseInt(maxTurns, 10);
-    if (!isNaN(configuredMaxTurns) && lastEntry.num_turns >= configuredMaxTurns) {
+    if (!Number.isNaN(configuredMaxTurns) && lastEntry.num_turns >= configuredMaxTurns) {
       maxTurnsHit = true;
     }
   }
 
-  return { markdown, mcpFailures, maxTurnsHit, logEntries };
+  return { markdown, mcpFailures, maxTurnsHit, logEntries: canonicalLogEntries };
 }
 
 // Export for testing

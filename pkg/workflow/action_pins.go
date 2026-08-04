@@ -1,426 +1,384 @@
 package workflow
 
 import (
-	_ "embed"
-	"encoding/json"
 	"fmt"
 	"os"
-	"sort"
 	"strings"
-	"sync"
 
+	actionpins "github.com/github/gh-aw/pkg/actionpins"
 	"github.com/github/gh-aw/pkg/console"
+	"github.com/github/gh-aw/pkg/gitutil"
 	"github.com/github/gh-aw/pkg/logger"
+	"github.com/github/gh-aw/pkg/semverutil"
 )
 
 var actionPinsLog = logger.New("workflow:action_pins")
 
-//go:embed data/action_pins.json
-var actionPinsJSON []byte
+// Type aliases — callers within pkg/workflow use these names directly.
+
+// ActionYAMLInput is defined in pkg/actionpins; aliased here so all files in
+// pkg/workflow (action_cache.go, safe_outputs_actions.go, …) can reference
+// the type without an explicit import.
+type ActionYAMLInput = actionpins.ActionYAMLInput
+
+// ActionPin is the pinned GitHub Action type from pkg/actionpins.
+type ActionPin = actionpins.ActionPin
+
+// ActionPinsData is the embedded JSON structure from pkg/actionpins.
+type ActionPinsData = actionpins.ActionPinsData
+
+// ContainerPin is the pinned container image type from pkg/actionpins.
+type ContainerPin = actionpins.ContainerPin
+
+// SHAResolver is the interface for resolving a GitHub Action's commit SHA for a given version tag.
+// It aliases actionpins.SHAResolver so pkg/workflow files can reference it without a separate import.
+type SHAResolver = actionpins.SHAResolver
+
+// --------------------------------------------------------------------------
+// Package-private helpers used throughout pkg/workflow
+// --------------------------------------------------------------------------
 
 // formatActionReference formats an action reference with repo, SHA, and version.
-// Example: "actions/checkout@abc123 # v4.1.0"
 func formatActionReference(repo, sha, version string) string {
-	return fmt.Sprintf("%s@%s # %s", repo, sha, version)
+	return actionpins.FormatPinnedActionReference(repo, sha, version)
 }
 
 // formatActionCacheKey generates a cache key for action resolution.
-// Example: "actions/checkout@v4"
 func formatActionCacheKey(repo, version string) string {
-	return fmt.Sprintf("%s@%s", repo, version)
+	return actionpins.FormatCacheKey(repo, version)
 }
 
-// ActionPin represents a pinned GitHub Action with its commit SHA
-type ActionPin struct {
-	Repo    string                      `json:"repo"`             // e.g., "actions/checkout"
-	Version string                      `json:"version"`          // e.g., "v5" - the golden/default version
-	SHA     string                      `json:"sha"`              // Full commit SHA for the pinned version
-	Inputs  map[string]*ActionYAMLInput `json:"inputs,omitempty"` // optional cached inputs (not used for SHA pinning)
+// extractActionRepo extracts the action repository from a uses string.
+func extractActionRepo(uses string) string {
+	return actionpins.ExtractRepo(uses)
 }
 
-// ActionPinsData represents the structure of the embedded JSON file
-// This matches the schema used by ActionCache for consistency
-type ActionPinsData struct {
-	Entries map[string]ActionPin `json:"entries"` // key: "repo@version"
+// extractActionVersion extracts the version from a uses string.
+func extractActionVersion(uses string) string {
+	return actionpins.ExtractVersion(uses)
 }
 
-var (
-	// cachedActionPins holds the parsed and sorted action pins
-	cachedActionPins []ActionPin
-	// cachedActionPinsByRepo maps repo name to its sorted (version-descending) pins.
-	// Built alongside cachedActionPins to enable O(1) repo lookups without linear scans.
-	cachedActionPinsByRepo map[string][]ActionPin
-	// actionPinsOnce ensures the action pins are loaded only once
-	actionPinsOnce sync.Once
-)
-
-// getActionPins returns the action pins from the embedded JSON
-// Returns a sorted slice of action pins (by version descending, then by repo name)
-// The data is parsed once on first call and cached for subsequent calls
-func getActionPins() []ActionPin {
-	actionPinsOnce.Do(func() {
-		actionPinsLog.Print("Unmarshaling action pins from embedded JSON (first call, will be cached)")
-
-		var data ActionPinsData
-		if err := json.Unmarshal(actionPinsJSON, &data); err != nil {
-			actionPinsLog.Printf("Failed to unmarshal action pins JSON: %v", err)
-			panic(fmt.Sprintf("failed to load action pins: %v", err))
-		}
-
-		// Detect and log key/version mismatches
-		mismatchCount := 0
-		for key, pin := range data.Entries {
-			// Extract version from key (format: "repo@version")
-			if idx := strings.LastIndex(key, "@"); idx != -1 {
-				keyVersion := key[idx+1:]
-				if keyVersion != pin.Version {
-					mismatchCount++
-					// Safely truncate SHA for logging
-					shortSHA := pin.SHA
-					if len(pin.SHA) > 8 {
-						shortSHA = pin.SHA[:8]
-					}
-					actionPinsLog.Printf("WARNING: Key/version mismatch in action_pins.json: key=%s has version=%s but pin.Version=%s (sha=%s)",
-						key, keyVersion, pin.Version, shortSHA)
-				}
-			}
-		}
-		if mismatchCount > 0 {
-			actionPinsLog.Printf("Found %d key/version mismatches in action_pins.json", mismatchCount)
-		}
-
-		// Convert map values to slice - immutable initialization
-		pins := make([]ActionPin, 0, len(data.Entries))
-		for _, pin := range data.Entries {
-			pins = append(pins, pin)
-		}
-
-		// Sort by version (descending) then by repo name (ascending)
-		// Use standard library sort for better performance O(n log n) vs O(n²)
-		sort.Slice(pins, func(i, j int) bool {
-			// Compare versions first (descending order - higher version first)
-			if pins[i].Version != pins[j].Version {
-				return pins[i].Version > pins[j].Version
-			}
-			// Same version, sort by repo name (ascending order)
-			return pins[i].Repo < pins[j].Repo
-		})
-
-		actionPinsLog.Printf("Successfully unmarshaled and sorted %d action pins from JSON", len(pins))
-		cachedActionPins = pins
-
-		// Build per-repo index for O(1) lookups.
-		// Each repo's slice is sorted by semantic version (descending) so callers can
-		// pick the highest compatible version without an additional sort pass.
-		byRepo := make(map[string][]ActionPin, len(pins))
-		for _, pin := range pins {
-			byRepo[pin.Repo] = append(byRepo[pin.Repo], pin)
-		}
-		// The global sort above orders all pins together, so grouping them by repo
-		// does not guarantee per-repo ordering.  Re-sort each repo's slice using the
-		// semantic comparator (compareVersions) so that the index matches what
-		// sortPinsByVersion would return for any subset of pins.
-		for repo, repoPins := range byRepo {
-			sort.Slice(repoPins, func(i, j int) bool {
-				v1 := strings.TrimPrefix(repoPins[i].Version, "v")
-				v2 := strings.TrimPrefix(repoPins[j].Version, "v")
-				return compareVersions(v1, v2) > 0
-			})
-			byRepo[repo] = repoPins
-		}
-		cachedActionPinsByRepo = byRepo
-		actionPinsLog.Printf("Built per-repo action pin index for %d repos", len(byRepo))
-	})
-
-	return cachedActionPins
-}
-
-// getActionPinsByRepo returns the sorted (version-descending) list of action pins
-// for the given repository, initialising the cache on first call.
-// Returns nil if the repo has no pins.
-func getActionPinsByRepo(repo string) []ActionPin {
-	// Ensure the cache is initialised (both slices are populated in one sync.Once call).
-	getActionPins()
-	return cachedActionPinsByRepo[repo]
-}
-
-// GetActionPin returns the pinned action reference for a given action repository
-// When multiple versions exist for the same repo, it returns the latest version by semver
-// If no pin is found, it returns an empty string
-// The returned reference includes a comment with the version tag (e.g., "repo@sha # v1")
-func GetActionPin(actionRepo string) string {
-	// Use the pre-built per-repo index for O(1) lookup (avoids scanning all pins).
-	matchingPins := getActionPinsByRepo(actionRepo)
-
-	if len(matchingPins) == 0 {
-		// If no pin exists, return empty string to signal that this action is not pinned
+// getActionPin returns the pinned reference for the latest version of the repo
+// using only the embedded pins (no WorkflowData required).
+func getActionPin(repo string) string {
+	pins := actionpins.GetActionPinsByRepo(repo)
+	if len(pins) == 0 {
+		actionPinsLog.Printf("No embedded pins found for repo: %s", repo)
 		return ""
 	}
-
-	// The per-repo slice is already sorted by version descending; pick the first entry.
-	latestPin := matchingPins[0]
-	return formatActionReference(actionRepo, latestPin.SHA, latestPin.Version)
+	return actionpins.FormatPinnedActionReference(repo, pins[0].SHA, pins[0].Version)
 }
 
-// GetActionPinWithData returns the pinned action reference for a given action@version
-// It tries dynamic resolution first, then falls back to hardcoded pins
-// If resolution fails, emits a warning and returns empty string (in both strict and non-strict modes)
-// The returned reference includes a comment with the version tag (e.g., "repo@sha # v1")
-func GetActionPinWithData(actionRepo, version string, data *WorkflowData) (string, error) {
-	actionPinsLog.Printf("Resolving action pin: repo=%s, version=%s, strict_mode=%t", actionRepo, version, data.StrictMode)
-
-	// Check if version is already a full 40-character SHA
-	isAlreadySHA := isValidFullSHA(version)
-
-	// First try dynamic resolution if resolver is available (but not for SHAs, as they can't be resolved)
-	if data.ActionResolver != nil && !isAlreadySHA {
-		actionPinsLog.Printf("Attempting dynamic resolution for %s@%s", actionRepo, version)
-		sha, err := data.ActionResolver.ResolveSHA(actionRepo, version)
-		if err == nil && sha != "" {
-			actionPinsLog.Printf("Dynamic resolution succeeded: %s@%s → %s", actionRepo, version, sha)
-
-			// Successfully resolved - cache will be saved at end of compilation
-			actionPinsLog.Printf("Successfully resolved action pin (cache marked dirty, will save at end)")
-			result := formatActionReference(actionRepo, sha, version)
-			actionPinsLog.Printf("Returning pinned reference: %s", result)
-			return result, nil
-		}
-		actionPinsLog.Printf("Dynamic resolution failed for %s@%s: %v", actionRepo, version, err)
-	} else {
-		if isAlreadySHA {
-			actionPinsLog.Printf("Version is already a SHA, skipping dynamic resolution")
-		} else {
-			actionPinsLog.Printf("No action resolver available, skipping dynamic resolution")
+// getActionPin returns the pinned reference for the given repo.
+//
+// This is the preferred call site for code running inside a Compiler method because it
+// reuses the compiler's shared cache/resolver and marks cached pins as used for pruning.
+//
+// If the compiler has an action cache and resolver, this method will check the cache for
+// any existing entry and mark it as "used" for orphan pruning. This ensures compiler-generated
+// action references (e.g., actions/cache/save in notify steps) are tracked.
+func (c *Compiler) getActionPin(repo string) string {
+	// Check the cache for any existing entry for this repo (regardless of version).
+	// Compiler-generated actions don't specify versions, so prefer a cached entry only
+	// when it is at least as new as the latest embedded pin.
+	cache := c.GetSharedActionCache()
+	resolver := c.GetSharedActionResolver()
+	latestEmbedded, hasEmbedded := getLatestActionPinByRepo(repo)
+	if cache != nil {
+		if cacheKey, entry, found := cache.FindAnyEntryForRepo(repo); found {
+			if hasEmbedded {
+				cachedVersion := semverutil.ParseVersion(entry.Version)
+				embeddedVersion := semverutil.ParseVersion(latestEmbedded.Version)
+				if cachedVersion == nil {
+					actionPinsLog.Printf("Ignoring cache entry with unparseable cached version for compiler-generated action %s: cache=%s embedded=%s",
+						repo, entry.Version, latestEmbedded.Version)
+					return actionpins.FormatPinnedActionReference(repo, latestEmbedded.SHA, latestEmbedded.Version)
+				}
+				if embeddedVersion == nil {
+					actionPinsLog.Printf("Using cached version for compiler-generated action %s because embedded version is unparseable: cache=%s embedded=%s",
+						repo, entry.Version, latestEmbedded.Version)
+					if resolver != nil {
+						resolver.MarkCacheKeyAsUsed(cacheKey)
+					}
+					return actionpins.FormatPinnedActionReference(repo, entry.SHA, entry.Version)
+				}
+				if embeddedVersion.IsNewer(cachedVersion) {
+					actionPinsLog.Printf("Ignoring stale cache entry for compiler-generated action %s: cache=%s embedded=%s",
+						repo, entry.Version, latestEmbedded.Version)
+					return actionpins.FormatPinnedActionReference(repo, latestEmbedded.SHA, latestEmbedded.Version)
+				}
+				// Equal or newer cached versions intentionally fall through to the cache entry below.
+			}
+			// Mark this cache key as used so it won't be pruned as orphaned
+			if resolver != nil {
+				resolver.MarkCacheKeyAsUsed(cacheKey)
+			}
+			return actionpins.FormatPinnedActionReference(repo, entry.SHA, entry.Version)
 		}
 	}
 
-	// Dynamic resolution failed, try hardcoded pins.
-	// Use the pre-built per-repo index for O(1) lookup (avoids scanning all pins).
-	actionPinsLog.Printf("Falling back to hardcoded pins for %s@%s", actionRepo, version)
-	matchingPins := getActionPinsByRepo(actionRepo)
+	// Fall back to embedded pins if no suitable cache entry exists
+	return getActionPin(repo)
+}
 
-	if len(matchingPins) == 0 {
-		// No pins found for this repo, will handle below
-		actionPinsLog.Printf("No hardcoded pins found for %s", actionRepo)
-	} else {
-		actionPinsLog.Printf("Found %d hardcoded pin(s) for %s", len(matchingPins), actionRepo)
+// getCachedActionPinFromResolver returns the pinned action reference for repo,
+// preferring dynamic resolution via resolver over the embedded pins.
+// For use within pkg/workflow when only a resolver is available (no WorkflowData).
+func getCachedActionPinFromResolver(repo string, resolver SHAResolver) string {
+	ctx := &actionpins.PinContext{}
+	if resolver != nil {
+		ctx.Resolver = resolver
+	}
+	return actionpins.ResolveLatestActionPin(repo, ctx)
+}
 
-		// The per-repo slice is already sorted by version descending; no extra sort needed.
+// --------------------------------------------------------------------------
+// Package-private API — delegates to pkg/actionpins with a PinContext from WorkflowData
+// --------------------------------------------------------------------------
 
-		// First, try to find an exact version match (for version tags)
-		for _, pin := range matchingPins {
-			if pin.Version == version {
-				actionPinsLog.Printf("Exact version match: requested=%s, found=%s", version, pin.Version)
-				return formatActionReference(actionRepo, pin.SHA, pin.Version), nil
-			}
-		}
+// getLatestActionPinByRepo returns the latest ActionPin for a given repository, if any.
+func getLatestActionPinByRepo(repo string) (ActionPin, bool) {
+	return actionpins.GetLatestActionPinByRepo(repo)
+}
 
-		// If version is a SHA, check if it matches any hardcoded pin's SHA
-		if isAlreadySHA {
-			for _, pin := range matchingPins {
-				if pin.SHA == version {
-					actionPinsLog.Printf("Exact SHA match: requested=%s, found version=%s", version, pin.Version)
-					return formatActionReference(actionRepo, pin.SHA, pin.Version), nil
-				}
-			}
-			// SHA provided but doesn't match any hardcoded pin - return it as-is without warnings
-			actionPinsLog.Printf("SHA %s not found in hardcoded pins, returning as-is", version)
-			return formatActionReference(actionRepo, version, version), nil
-		}
+// getEmbeddedContainerPin returns the pinned container image for a given image reference.
+func getEmbeddedContainerPin(image string) (actionpins.ContainerPin, bool) {
+	return actionpins.GetContainerPin(image)
+}
 
-		// No exact match found
-		// In non-strict mode, find the highest semver-compatible version
-		// Semver compatibility means respecting major version boundaries
-		// (e.g., v5 -> highest v5.x.x, not v6.x.x)
-		if !data.StrictMode && len(matchingPins) > 0 {
-			// Find the first semver-compatible pin (already sorted descending, so first match is highest)
-			var selectedPin ActionPin
-			foundCompatible := false
-			for _, pin := range matchingPins {
-				if isSemverCompatible(pin.Version, version) {
-					selectedPin = pin
-					foundCompatible = true
-					break
-				}
-			}
-
-			if foundCompatible {
-				actionPinsLog.Printf("No exact match for version %s, using highest semver-compatible version: %s", version, selectedPin.Version)
-			} else {
-				// Fall back to the highest overall pin
-				selectedPin = matchingPins[0]
-				actionPinsLog.Printf("No exact match for version %s, no semver-compatible versions found, using highest available: %s", version, selectedPin.Version)
-			}
-
-			// Only emit warning if the version is not a SHA (SHAs shouldn't generate warnings)
-			if !isAlreadySHA {
-				// Initialize the warning cache if needed
-				if data.ActionPinWarnings == nil {
-					data.ActionPinWarnings = make(map[string]bool)
-				}
-
-				// Create a cache key for this action@version combination
-				cacheKey := formatActionCacheKey(actionRepo, version)
-
-				// Only emit warning if we haven't already warned about this action
-				if !data.ActionPinWarnings[cacheKey] {
-					warningMsg := fmt.Sprintf("Unable to resolve %s@%s dynamically, using hardcoded pin for %s@%s",
-						actionRepo, version, actionRepo, selectedPin.Version)
-					fmt.Fprintln(os.Stderr, console.FormatWarningMessage(warningMsg))
-					data.ActionPinWarnings[cacheKey] = true
-				}
-			}
-			actionPinsLog.Printf("Using version in non-strict mode: %s@%s (requested) → %s@%s (used)",
-				actionRepo, version, actionRepo, selectedPin.Version)
-			// Use the requested version in the comment, not the pin's version
-			// This preserves the user's intent (e.g., v8 instead of v8.0.0)
-			return formatActionReference(actionRepo, selectedPin.SHA, version), nil
+// lookupContainerPin returns the ContainerPin for the given image, checking cache first
+// then falling back to embedded pins. Returns false if the image is not pinned.
+func lookupContainerPin(image string, cache *ActionCache) (ContainerPin, bool) {
+	if cache != nil {
+		if pin, ok := cache.GetContainerPin(image); ok {
+			return pin, true
 		}
 	}
+	if pin, ok := getEmbeddedContainerPin(image); ok {
+		return pin, true
+	}
+	return ContainerPin{}, false
+}
 
-	// No pin available - emit warning in both strict and non-strict modes
-	// Note: This used to fail in strict mode, but it's not always possible to resolve pins
-	// so we now emit a warning and continue compilation in both modes
+// resolveContainerImage returns the digest-pinned image reference when a cache or
+// embedded container pin exists for image; otherwise it returns the original image.
+// When data has ContainerPinMappings set (from aw.json container_pins), the source
+// image is first redirected to the mapped replacement before pin resolution.
+func resolveContainerImage(image string, data *WorkflowData) string {
+	// Apply container-pin mapping from aw.json before digest resolution.
+	// data.PinContext() creates a new PinContext struct each call, but always sets
+	// Warnings to data.ActionPinWarnings — the same underlying map — so deduplication
+	// of console messages works correctly across multiple calls on the same WorkflowData.
+	if data != nil && len(data.ContainerPinMappings) > 0 {
+		pinCtx := data.PinContext()
+		image = actionpins.ApplyContainerPinMapping(image, pinCtx)
+	}
+	var cache *ActionCache
+	if data != nil {
+		cache = data.ActionCache
+	}
+	if pin, ok := lookupContainerPin(image, cache); ok && pin.PinnedImage != "" {
+		return pin.PinnedImage
+	}
+	return image
+}
 
-	// In both strict and non-strict mode, emit warning and return empty string (unless it's already a SHA)
-	if isAlreadySHA {
-		// If version is already a SHA and we couldn't find it in pins, return it as-is without warnings
-		actionPinsLog.Printf("SHA %s not found in hardcoded pins, returning as-is", version)
-		return formatActionReference(actionRepo, version, version), nil
+// resolveMCPGatewayContainerImage returns an MCP Gateway-compatible container
+// reference. MCP Gateway container fields accept image[:tag] but not digest
+// references, so digest-pinned images are normalized back to their base image.
+func resolveMCPGatewayContainerImage(image string, data *WorkflowData) string {
+	resolved := resolveContainerImage(image, data)
+	base, _, hasDigest := strings.Cut(resolved, "@")
+	if hasDigest {
+		return base
+	}
+	return resolved
+}
+
+// resolveGatewayContainerFromMappings applies the container_pins redirect from
+// the provided mappings map and strips any digest component, returning an
+// MCP Gateway-compatible image reference (image[:tag] only).
+// When mappings is nil or the image is not present in the map, the original
+// image is returned unchanged.
+func resolveGatewayContainerFromMappings(image string, mappings map[string]string) string {
+	if len(mappings) == 0 {
+		return image
+	}
+	// Build a minimal PinContext with no warning tracking (deduplication occurs
+	// during pre-download collection; here we only need the redirect).
+	ctx := &actionpins.PinContext{ContainerMappings: mappings}
+	mapped := actionpins.ApplyContainerPinMapping(image, ctx)
+	base, _, hasDigest := strings.Cut(mapped, "@")
+	if hasDigest {
+		return base
+	}
+	return mapped
+}
+
+// applyContainerPinMappingFromData applies the container_pins redirect from aw.json
+// if data has ContainerPinMappings set; otherwise returns image unchanged.
+// Unlike resolveContainerImage this does not perform a digest lookup, making it
+// suitable for runtime command generation where only the registry redirect is needed.
+func applyContainerPinMappingFromData(image string, data *WorkflowData) string {
+	if data == nil || len(data.ContainerPinMappings) == 0 {
+		return image
+	}
+	return actionpins.ApplyContainerPinMapping(image, data.PinContext())
+}
+
+// getActionPinWithData returns the pinned action reference for a given action@version,
+// delegating to pkg/actionpins with a PinContext built from WorkflowData.
+func getActionPinWithData(actionRepo, version string, data *WorkflowData) (string, error) {
+	return actionpins.ResolveActionPin(actionRepo, version, data.PinContext())
+}
+
+// getCachedActionPin returns the pinned action reference for a given repository,
+// preferring the dynamic resolver from WorkflowData over the embedded pins.
+func getCachedActionPin(repo string, data *WorkflowData) string {
+	return actionpins.ResolveLatestActionPin(repo, data.PinContext())
+}
+
+// --------------------------------------------------------------------------
+// Step-level helpers that depend on WorkflowStep (stay in pkg/workflow)
+// --------------------------------------------------------------------------
+
+// warnIfOutdatedActionVersion emits a warning to stderr when rawVersion is a semver
+// action-version tag (e.g. "v3", "v4.0.0") and a strictly newer version exists in the
+// embedded action pins. The check is skipped when rawVersion is already a full SHA or a
+// non-semver ref (branch name, etc.), and when the latest available version is not newer.
+//
+// Warnings are deduplicated per repo@version pair via data.ActionPinWarnings so that the
+// same step appearing in multiple places (pre-steps, steps, post-steps) only produces one
+// diagnostic.
+//
+// Partial version tags (e.g. "v4" without minor/patch) are only flagged when the latest
+// available major version is higher than the requested one; within the same major the tag
+// is treated as a floating reference and no warning is emitted.
+func warnIfOutdatedActionVersion(actionRepo, rawVersion, latestVersion string, data *WorkflowData) {
+	if data == nil {
+		return
 	}
 
-	// Initialize the warning cache if needed
+	// SHAs are already pinned to a specific commit — no version to compare.
+	if gitutil.IsValidFullSHA(rawVersion) {
+		return
+	}
+	// Only check recognised action version tags (vN, vN.M, vN.M.P).
+	if !semverutil.IsActionVersionTag(rawVersion) {
+		return
+	}
+
+	latestSemver := semverutil.ParseVersion(latestVersion)
+	requestedSemver := semverutil.ParseVersion(rawVersion)
+	if latestSemver == nil || requestedSemver == nil {
+		return
+	}
+
+	// For tags without a patch component (e.g. "@v4", "@v4.1"), treat them as
+	// floating references that resolve to the latest compatible patch within that
+	// major version line (for major-only tags) or minor version line (for
+	// major.minor tags). Only warn when the latest available major version is
+	// higher — same-major newer minors/patches are not "outdated" for a floating tag.
+	isPartialTag := strings.Count(strings.TrimPrefix(rawVersion, "v"), ".") < 2
+	if isPartialTag {
+		if latestSemver.Major <= requestedSemver.Major {
+			return
+		}
+	} else if !latestSemver.IsNewer(requestedSemver) {
+		return
+	}
+
+	// Deduplicate: only emit the warning once per repo@version within this compilation.
+	cacheKey := "outdated:" + actionpins.FormatCacheKey(actionRepo, rawVersion)
 	if data.ActionPinWarnings == nil {
 		data.ActionPinWarnings = make(map[string]bool)
 	}
-
-	// Create a cache key for this action@version combination
-	cacheKey := formatActionCacheKey(actionRepo, version)
-
-	// Only emit warning if we haven't already warned about this action
-	if !data.ActionPinWarnings[cacheKey] {
-		warningMsg := fmt.Sprintf("Unable to pin action %s@%s", actionRepo, version)
-		if data.ActionResolver != nil {
-			warningMsg = fmt.Sprintf("Unable to pin action %s@%s: resolution failed", actionRepo, version)
-		}
-		fmt.Fprintln(os.Stderr, console.FormatWarningMessage(warningMsg))
-		data.ActionPinWarnings[cacheKey] = true
+	if data.ActionPinWarnings[cacheKey] {
+		return
 	}
-	return "", nil
+	data.ActionPinWarnings[cacheKey] = true
+
+	warningMsg := fmt.Sprintf("Action %s@%s is outdated; latest available version is %s.\n  Consider upgrading (update the version tag in your workflow file).",
+		actionRepo, rawVersion, latestVersion)
+	fmt.Fprintln(os.Stderr, console.FormatWarningMessage(warningMsg))
+	actionPinsLog.Printf("Outdated action version detected: %s@%s (latest: %s)", actionRepo, rawVersion, latestVersion)
 }
 
-// ApplyActionPinToTypedStep applies SHA pinning to a WorkflowStep if it uses an action.
+// applyActionPinToTypedStep applies SHA pinning to a WorkflowStep if it uses an action.
 // Returns a modified copy of the step with pinned references.
 // If the step doesn't use an action or the action is not pinned, returns the original step.
-func ApplyActionPinToTypedStep(step *WorkflowStep, data *WorkflowData) *WorkflowStep {
-	// Check if step uses an action
+// Returns an error if the step uses an unversioned action reference with no available pin,
+// because emitting such a reference would produce invalid GitHub Actions workflow syntax.
+// Local action refs (./...) and Docker image refs (docker://...) are always passed through as-is.
+func applyActionPinToTypedStep(step *WorkflowStep, data *WorkflowData) (*WorkflowStep, error) {
 	if step == nil || !step.IsUsesStep() {
-		return step
+		return step, nil
 	}
 
-	actionPinsLog.Printf("Applying action pin to step: uses=%s", step.Uses)
+	// Local action references (./...) and Docker image references (docker://...)
+	// are valid GitHub Actions syntax that cannot and should not be pinned — emit as-is.
+	if strings.HasPrefix(step.Uses, "./") || strings.HasPrefix(step.Uses, "docker://") {
+		return step, nil
+	}
 
-	// Extract action repo and version from uses field
 	actionRepo := extractActionRepo(step.Uses)
 	if actionRepo == "" {
-		return step
+		return step, nil
 	}
 
 	version := extractActionVersion(step.Uses)
 	if version == "" {
-		// No version specified, can't pin
-		return step
+		pin := getCachedActionPin(actionRepo, data)
+		if pin == "" {
+			return nil, fmt.Errorf("unversioned action %q has no available pin; add a @ref (e.g. @v1) or include it in action-pins.json", actionRepo)
+		}
+
+		actionPinsLog.Printf("Pinned action: %s (no ref) -> %s", actionRepo, pin)
+		result := step.Clone()
+		result.Uses = pin
+		return result, nil
 	}
 
-	// Try to get pinned SHA
-	pinnedRef, err := GetActionPinWithData(actionRepo, version, data)
-	if err != nil {
-		// In strict mode, this would have already been handled by GetActionPinWithData
-		// In normal mode, we just return the original step
-		return step
+	// Strip the comment suffix before checking if it's already a SHA.
+	// Uses strings like "repo@sha # version" are treated as already-pinned.
+	rawVersion, _, _ := strings.Cut(version, " ")
+
+	// Warn if the requested version is older than the latest available in embedded pins.
+	if latestPin, hasLatest := getLatestActionPinByRepo(actionRepo); hasLatest {
+		warnIfOutdatedActionVersion(actionRepo, rawVersion, latestPin.Version, data)
 	}
 
-	if pinnedRef == "" {
-		// No pin available for this action, return original step
-		return step
+	pinnedRef, err := getActionPinWithData(actionRepo, rawVersion, data)
+	if err != nil || pinnedRef == "" {
+		actionPinsLog.Printf("Skipping pin for %s@%s: no pin available", actionRepo, rawVersion)
+		return step, nil
 	}
 
-	actionPinsLog.Printf("Pinning action: %s@%s -> %s", actionRepo, version, pinnedRef)
-
-	// Create a copy of the step with the pinned reference
+	actionPinsLog.Printf("Pinned action: %s@%s -> %s", actionRepo, rawVersion, pinnedRef)
 	result := step.Clone()
 	result.Uses = pinnedRef
-
-	return result
+	return result, nil
 }
 
-// extractActionRepo extracts the action repository from a uses string
-// For example:
-//   - "actions/checkout@v5" -> "actions/checkout"
-//   - "actions/setup-node@v6" -> "actions/setup-node"
-//   - "github/codeql-action/upload-sarif@v3" -> "github/codeql-action/upload-sarif"
-//   - "actions/checkout" -> "actions/checkout"
-func extractActionRepo(uses string) string {
-	// Split on @ to separate repo from version/ref
-	before, _, ok := strings.Cut(uses, "@")
-	if !ok {
-		// No @ found, return the whole string
-		return uses
-	}
-	// Return everything before the @
-	return before
-}
-
-// extractActionVersion extracts the version from a uses string
-// For example:
-//   - "actions/checkout@v5" -> "v4"
-//   - "actions/setup-node@v6" -> "v5"
-//   - "actions/checkout" -> ""
-func extractActionVersion(uses string) string {
-	// Split on @ to separate repo from version/ref
-	_, after, ok := strings.Cut(uses, "@")
-	if !ok {
-		// No @ found, no version
-		return ""
-	}
-	// Return everything after the @
-	return after
-}
-
-// ApplyActionPinsToTypedSteps applies SHA pinning to a slice of typed WorkflowStep pointers
-// Returns a new slice with pinned references - this is the type-safe version
-func ApplyActionPinsToTypedSteps(steps []*WorkflowStep, data *WorkflowData) []*WorkflowStep {
-	actionPinsLog.Printf("Applying action pins to %d typed steps", len(steps))
+// applyActionPinsToTypedSteps applies SHA pinning to a slice of typed WorkflowStep pointers.
+// Returns a new slice with pinned references, or an error if any step has an unversioned
+// action reference with no available pin.
+func applyActionPinsToTypedSteps(steps []*WorkflowStep, data *WorkflowData) ([]*WorkflowStep, error) {
 	if steps == nil {
-		return nil
+		return nil, nil
 	}
 
 	result := make([]*WorkflowStep, 0, len(steps))
-	for i, step := range steps {
+	for _, step := range steps {
 		if step == nil {
-			actionPinsLog.Printf("Skipping nil step at index %d", i)
 			result = append(result, nil)
 			continue
 		}
-
-		pinnedStep := ApplyActionPinToTypedStep(step, data)
-		result = append(result, pinnedStep)
+		pinned, err := applyActionPinToTypedStep(step, data)
+		if err != nil {
+			return nil, err
+		}
+		result = append(result, pinned)
 	}
-
-	actionPinsLog.Printf("Successfully applied pins to %d typed steps", len(result))
-	return result
-}
-
-// GetActionPinByRepo returns the ActionPin for a given repository, if it exists
-// When multiple versions exist for the same repo, it returns the latest version by semver
-func GetActionPinByRepo(repo string) (ActionPin, bool) {
-	// Use the pre-built per-repo index for O(1) lookup (avoids scanning all pins).
-	matchingPins := getActionPinsByRepo(repo)
-
-	if len(matchingPins) == 0 {
-		return ActionPin{}, false
-	}
-
-	// The per-repo slice is already sorted by version descending; pick the first entry.
-	return matchingPins[0], true
+	return result, nil
 }

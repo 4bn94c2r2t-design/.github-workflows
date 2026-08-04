@@ -10,7 +10,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// TestNewEngineCatalog_BuiltIns checks that all four built-in engines are registered
+// TestNewEngineCatalog_BuiltIns checks that all built-in engines are registered
 // and resolve to the expected runtime adapters.
 func TestNewEngineCatalog_BuiltIns(t *testing.T) {
 	registry := NewEngineRegistry()
@@ -25,6 +25,7 @@ func TestNewEngineCatalog_BuiltIns(t *testing.T) {
 		{"codex", "Codex", "openai"},
 		{"copilot", "GitHub Copilot CLI", "github"},
 		{"gemini", "Google Gemini CLI", "google"},
+		{"pi", "Pi", "github"},
 	}
 
 	for _, tt := range tests {
@@ -85,13 +86,13 @@ func TestEngineCatalog_Resolve_UnknownEngine(t *testing.T) {
 
 	_, err := catalog.Resolve("nonexistent-engine", &EngineConfig{ID: "nonexistent-engine"})
 	require.Error(t, err, "unknown engine should return an error")
-	assert.Contains(t, err.Error(), "invalid engine",
+	require.ErrorContains(t, err, "invalid engine",
 		"error should mention 'invalid engine', got: %s", err.Error())
-	assert.Contains(t, err.Error(), "nonexistent-engine",
+	require.ErrorContains(t, err, "nonexistent-engine",
 		"error should mention the unknown engine ID, got: %s", err.Error())
-	assert.Contains(t, err.Error(), string(constants.DocsEnginesURL),
+	require.ErrorContains(t, err, string(constants.DocsEnginesURL),
 		"error should include the engines documentation URL, got: %s", err.Error())
-	assert.Contains(t, err.Error(), "engine: copilot",
+	require.ErrorContains(t, err, "engine: copilot",
 		"error should include an example, got: %s", err.Error())
 }
 
@@ -101,7 +102,7 @@ func TestEngineCatalog_Resolve_ConfigPassthrough(t *testing.T) {
 	registry := NewEngineRegistry()
 	catalog := NewEngineCatalog(registry)
 
-	cfg := &EngineConfig{ID: "copilot", Model: "gpt-4o", MaxTurns: "10"}
+	cfg := &EngineConfig{ID: "copilot", MaxTurns: "10"}
 	resolved, err := catalog.Resolve("copilot", cfg)
 	require.NoError(t, err, "copilot with config should resolve without error")
 	assert.Equal(t, cfg, resolved.Config, "resolved Config should be the same pointer passed in")
@@ -112,7 +113,7 @@ func TestEngineCatalog_Resolve_ConfigPassthrough(t *testing.T) {
 func TestEngineCatalog_Register_Custom(t *testing.T) {
 	registry := NewEngineRegistry()
 	// Register a test engine in the registry so the catalog can look it up
-	registry.Register(NewCopilotEngine()) // reuse copilot as the backing runtime
+	require.NoError(t, registry.Register(NewCopilotEngine()), "copilot engine should register without error") // reuse copilot as the backing runtime
 
 	catalog := NewEngineCatalog(registry)
 	catalog.Register(&EngineDefinition{

@@ -1,33 +1,64 @@
 ---
+emoji: "🔧"
 name: Auto-Triage Issues
 description: Automatically labels new and existing unlabeled issues to improve discoverability and triage efficiency
 on:
   issues:
     types: [opened, edited]
-  schedule: every 6h
+  schedule:
+    - cron: "11 */6 * * *" # Explicit offset to avoid the shared 22:29 UTC batch
   workflow_dispatch:
-rate-limit:
-  max: 5
+max-daily-ai-credits: 10000
+user-rate-limit:
+  max-runs-per-window: 5
   window: 60
 permissions:
   contents: read
   issues: read
-engine: copilot
+  copilot-requests: write
+model: copilot/gpt-5.4
+engine:
+  id: pi
 strict: true
 network:
   allowed:
     - defaults
     - github
 imports:
+  - shared/mcp-pagination.md
   - shared/github-guard-policy.md
   - shared/reporting.md
+  - shared/otlp.md
 tools:
+  cli-proxy: true
   github:
+    mode: gh-proxy
     toolsets:
       - issues
     min-integrity: approved
   bash:
-    - "jq *"
+    - "*"
+steps:
+  - name: Fetch unlabeled issues
+    env:
+      GH_TOKEN: ${{ secrets.GH_AW_GITHUB_MCP_SERVER_TOKEN || secrets.GH_AW_GITHUB_TOKEN || secrets.GITHUB_TOKEN }}
+    run: |
+      mkdir -p /tmp/gh-aw/agent
+      # Fetch issues with no labels at all
+      gh api "repos/github/gh-aw/issues?state=open&labels=&per_page=30" \
+        --jq '[.[] | select(.labels | length == 0) | {number: .number, title: .title, body: .body}]' \
+        > /tmp/gh-aw/agent/unlabeled-issues.json
+      echo "Unlabeled issues: $(jq length /tmp/gh-aw/agent/unlabeled-issues.json)"
+      # Also fetch issues that have only type labels (bug/enhancement/documentation/question)
+      # but are missing component labels — these slipped through partial triage
+      gh api "repos/github/gh-aw/issues?state=open&per_page=50" \
+        --jq '[.[] | select(
+          (.labels | length > 0) and
+          (.labels | length <= 2) and
+          (.labels | map(.name) | all(. == "bug" or . == "enhancement" or . == "documentation" or . == "question" or . == "community"))
+        ) | {number: .number, title: .title, body: .body, labels: [.labels[].name]}]' \
+        > /tmp/gh-aw/agent/partial-labeled-issues.json
+      echo "Partial-labeled issues (type-only, missing component): $(jq length /tmp/gh-aw/agent/partial-labeled-issues.json)"
 safe-outputs:
   add-labels:
     max: 10
@@ -37,9 +68,18 @@ safe-outputs:
     category: "audits"
     close-older-discussions: true
     max: 1
+  noop:
 timeout-minutes: 15
 features:
-  copilot-requests: true
+  gh-aw-detection: true
+sandbox:
+  agent:
+    sudo: false
+evals:
+  - id: labels-applied
+    question: Did the agent apply at least one label to an unlabeled issue, or correctly call noop when no unlabeled issues were found?
+  - id: report-created
+    question: Was a summary discussion created listing the issues processed and the labels applied?
 ---
 
 # Auto-Triage Issues Agent 🏷️
@@ -59,28 +99,36 @@ When triggered by an issue event (opened/edited), scheduled run, or manual dispa
 When an issue is opened or edited:
 
 1. **Analyze the issue** that triggered this workflow (available in `github.event.issue`)
-2. **Check if the author is a community member** — if `author_association` is `NONE`, `FIRST_TIME_CONTRIBUTOR`, `FIRST_TIMER`, or `CONTRIBUTOR`, and the author is **not** a bot (`user.type != "Bot"` and login does not end with `[bot]`), include `community` in the labels to apply
-3. **Classify the issue** based on its title and body content
-4. **Apply all labels** (including `community` if applicable) in a single `add_labels` call
-5. If uncertain about classification, add the `needs-triage` label for human review
+2. **Check if the issue already has labels** — if it already has appropriate labels covering its type and component (both a type label and at least one component label where applicable), call `noop` with "Issue #[N] already has labels: [comma-separated label names, e.g. bug, safe-outputs]" and stop. **Do not stop early** if the issue has only a type label (e.g., `bug`) but no component label — proceed to add the missing component label.
+3. **Check if the author is a community member** — if `author_association` is `NONE`, `FIRST_TIME_CONTRIBUTOR`, `FIRST_TIMER`, or `CONTRIBUTOR`, and the author is **not** a bot (`user.type != "Bot"` and login does not end with `[bot]`), include `community` in the labels to apply
+4. **Classify the issue** based on its title and body content
+5. **Apply all labels** (including `community` if applicable) in a single `add_labels` call
+6. If uncertain about classification, add the `needs-triage` label for human review
 
 ### On Scheduled Runs (Every 6 Hours)
 
 When running on schedule:
 
-1. **Fetch unlabeled issues** using GitHub tools
-2. **Process up to 10 unlabeled issues** (respecting safe-output limits)
-3. **Apply labels** to each issue based on classification
-4. **Create a summary report** as a discussion with statistics on processed issues
+1. **Read pre-fetched unlabeled issues** from `/tmp/gh-aw/agent/unlabeled-issues.json` (populated by the pre-agent step). If the file is missing or contains an empty JSON array (`[]`), fall back to `search_issues` with query `repo:github/gh-aw is:issue is:open no:label` — **do NOT use `list_issues`** as it returns an oversized payload.
+2. **Also read partially-labeled issues** from `/tmp/gh-aw/agent/partial-labeled-issues.json` — these are issues that have only generic type labels (`bug`, `enhancement`, `documentation`, `question`) but no component labels. Process these in the same pass to add missing component labels (e.g., `safe-outputs`, `mcp`, `copilot`). Skip this file if it's missing or empty.
+3. **If there are no unlabeled or partial-labeled issues**, call `noop` with "No unlabeled issues found — no action needed" and stop. Do not create a discussion.
+4. **Process up to 10 issues total** (respecting safe-output limits), prioritizing fully-unlabeled issues first
+5. **Apply labels** to each issue based on classification; the pre-fetched data already includes `number`, `title`, `body`, and `labels` (for partial-labeled). Only call `issue_read` when you need additional metadata not present in those fields (e.g., comments, reactions, or author association details not available in the pre-fetch).
+6. **Create a summary report** as a discussion with statistics on processed issues
 
 ### On Manual/On-Demand Runs (workflow_dispatch)
 
 When triggered manually as a backfill pass:
 
 1. **Fetch ALL open issues without any labels** using GitHub tools — do not limit to a fixed count
-2. **Process up to 10 unlabeled issues** in this run (respecting safe-output limits); if more exist, note the remainder in the report
-3. **Apply labels** to each issue based on classification rules below, using title/body heuristics and existing triage rules
-4. **Create a summary report** as a discussion listing every issue processed, the labels applied, and how many unlabeled issues (if any) still remain for the next pass
+2. **Also fetch issues with only generic type labels** (`bug`, `enhancement`, `documentation`, `question`) but no component labels — run one `search_issues` query per type label, e.g. `repo:github/gh-aw is:issue is:open label:bug -label:safe-outputs -label:mcp -label:copilot -label:cli -label:compiler -label:workflows -label:security -label:performance -label:threat-detection` and similarly for `label:enhancement`, `label:documentation`, and `label:question`
+3. **If there are no unlabeled or partial-labeled issues**, call `noop` with "No unlabeled issues found during manual backfill — no action needed" and stop. Do not create a discussion.
+
+When unlabeled issues exist:
+
+4. **Process up to 10 issues** in this run (respecting safe-output limits); if more exist, note the remainder in the report
+5. **Apply labels** to each issue based on classification rules below, using title/body heuristics and existing triage rules
+6. **Create a summary report** as a discussion listing every issue processed, the labels applied, and how many unlabeled issues (if any) still remain for the next pass
 
 ## Classification Rules
 
@@ -119,14 +167,16 @@ Apply component labels based on mentioned areas:
 - `cli` - Mentions CLI commands, command-line interface, `gh aw` commands
 - `workflows` - Mentions workflow files, `.md` workflows, compilation, `.lock.yml`
 - `compiler` - Mentions `gh aw compile`, `.lock.yml` generation, frontmatter parsing, compilation pipeline
-- `mcp` - Mentions MCP servers, tools, integrations
+- `mcp` - Mentions MCP servers, tools, integrations, `tools/list`, MCP gateway, `awmg-mcpg`, CLI-mounted MCP servers
+- `safe-outputs` - Mentions safe-outputs, safeoutputs, `push_to_pull_request_branch`, `add_comment` via safeoutputs, `outputs.jsonl`, safe-output gateway, "unknown tool" on safeoutputs tools, `report_incomplete` (safeoutputs context)
+- `copilot` - Mentions Copilot engine, copilot CLI (`copilot` engine id), `--disable-builtin-mcps`, Copilot coding agent
 - `security` - Mentions security issues, vulnerabilities, CVE, authentication
 - `performance` - Mentions speed, performance, slow, optimization, memory usage
 - `threat-detection` - Mentions threat detection, detection job, `detection_agentic_execution`, safe outputs detection
 
 ### Priority Indicators
 
-- `priority-high` - Contains "critical", "urgent", "blocking", "important"
+- `high-priority` - Contains "critical", "urgent", "blocking", "important", "silent failure", "silent no-op", "silent green", "indistinguishable from", "laundered into", "masks real", "no channel to report", "every call fails"
 - `good first issue` - Explicitly labeled as beginner-friendly or mentions "first time", "newcomer"
 
 ### Community Label
@@ -142,6 +192,29 @@ This label identifies issues opened by external community members and read-only 
 - `automation` - Relates to automated workflows, bots, scheduled tasks
 - `dependencies` - Mentions dependency updates, version bumps, package management
 - `refactoring` - Discusses code restructuring without behavior changes
+
+### Machine-Generated Aggregate Reports (deterministic, apply immediately)
+
+These patterns identify machine-generated aggregate report issues. Apply only `report` and **do not** apply `needs-triage`:
+
+- Title indicates a generated aggregate report — for example starts with a workflow-prefix tag like `[daily-report]`, `[deep-report]`, `[agentic-token-audit]`, `[model-resolution]`, `[copilot-cli-research]`, or any other `[<workflow-id>]` prefix, OR contains `Daily Report`
+- Body contains a tracker marker `gh-aw-workflow-call-id: github/gh-aw/<workflow-id>` (the specific workflow name after the final `/` varies; any value identifies a known automated workflow)
+- Footer contains `> Generated by` or `> AI generated by`
+
+When an issue matches any of the patterns above, apply only `report` and skip all other classification rules for that issue.
+
+### Known Automation Title Patterns (high-confidence, apply immediately)
+
+These title patterns identify machine-generated operational issues. Apply `automation` without further analysis and **do not** apply `needs-triage`:
+
+| Title prefix / pattern | Label(s) to apply |
+|---|---|
+| `[pr-sous-chef]` | `automation` |
+| `[deep-report]` | `automation` |
+| `[auto-triage]` (case-insensitive) | `automation` |
+| `[Parent]` | `automation` |
+
+When an issue title matches one of these patterns, apply the specified label(s) and skip all other classification rules for that issue.
 
 ### Uncertainty Handling
 
@@ -178,7 +251,7 @@ For the triggering issue (on issue events), you can omit `item_number`:
 }
 ```
 
-## Scheduled Run Report
+### Scheduled Run Report
 
 When running on schedule, create a discussion report following these formatting guidelines:
 
@@ -261,11 +334,22 @@ When running on schedule, create a discussion report following these formatting 
 
 ## Important Notes
 
+- **Do NOT call `search_repositories`** — it is not available in this workflow. Use `search_issues` with `no:label` to find unlabeled issues, and `get_label` to verify a label exists.
 - **Be conservative** - Better to add `needs-triage` than apply incorrect labels
 - **Context matters** - Consider the full issue context, not just keywords
 - **Respect limits** - Maximum 10 label operations per run (safe-output limit)
 - **Learn from patterns** - Over time, notice which types of issues are frequently unlabeled
 - **Human override** - Maintainers can change labels; this is automation assistance, not replacement
+
+## Mandatory Completion Rule
+
+**Before finishing, check whether you called any safe-output tool in this run.** If you did NOT call `add_labels` or `create_discussion`, you MUST call `noop`. Every run MUST end with at least one safe-output call — failing to do so causes the workflow to fail with a safe-output compliance error.
+
+Situations that require a `noop` call:
+- No unlabeled issues were found (all trigger types)
+- The triggering issue already had appropriate labels
+- All issues analyzed were already labeled or had been processed
+- You were uncertain and chose not to label rather than guess incorrectly
 
 ## Success Metrics
 
@@ -273,9 +357,3 @@ When running on schedule, create a discussion report following these formatting 
 - Median time to first label: <5 minutes for new issues
 - Label accuracy: ≥90% (minimal maintainer corrections needed)
 - False positive rate: <10%
-
-**Important**: If no action is needed after completing your analysis, you **MUST** call the `noop` safe-output tool with a brief explanation. Failing to call any safe-output tool is the most common cause of safe-output workflow failures.
-
-```json
-{"noop": {"message": "No action needed: [brief explanation of what was analyzed and why]"}}
-```

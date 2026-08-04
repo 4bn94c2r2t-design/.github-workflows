@@ -47,7 +47,7 @@ No frontmatter here.
 
 	_, err := compiler.ParseWorkflowString(markdown, "workflow.md")
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "frontmatter")
+	require.ErrorContains(t, err, "frontmatter")
 }
 
 func TestParseWorkflowString_InvalidFrontmatterYAML(t *testing.T) {
@@ -92,6 +92,71 @@ tools:
 	assert.ErrorAs(t, err, &sharedErr, "expected SharedWorkflowError")
 }
 
+func TestParseWorkflowString_CommentOnlyFrontmatter_IsSharedWorkflow(t *testing.T) {
+	markdown := `---
+# Shared workflow guidance
+# comment-only frontmatter
+---
+
+# Shared tools component
+`
+
+	compiler := NewCompiler(
+		WithNoEmit(true),
+		WithSkipValidation(true),
+	)
+
+	_, err := compiler.ParseWorkflowString(markdown, "shared/comment-only.md")
+	require.Error(t, err)
+
+	var sharedErr *SharedWorkflowError
+	assert.ErrorAs(t, err, &sharedErr, "expected SharedWorkflowError")
+}
+
+func TestParseWorkflowString_WhitespaceOnlyFrontmatter_IsMissing(t *testing.T) {
+	markdown := `---
+   
+	
+---
+
+# Shared tools component
+`
+
+	compiler := NewCompiler(
+		WithNoEmit(true),
+		WithSkipValidation(true),
+	)
+
+	_, err := compiler.ParseWorkflowString(markdown, "shared/whitespace-only.md")
+	require.Error(t, err)
+	require.ErrorContains(t, err, "no frontmatter found")
+}
+
+func TestParseWorkflowString_RedirectOnlyDetection(t *testing.T) {
+	// Redirect-only workflows have a redirect field but no 'on' trigger field.
+	// ParseWorkflowString should return RedirectOnlyWorkflowError, not SharedWorkflowError.
+	markdown := `---
+redirect: "githubnext/agentics/workflows/repo-status.md@main"
+source: githubnext/agentics/workflows/daily-repo-status.md@c7d030cd6d4607b90d9ac3ffc8b24aff4f251632
+---
+`
+
+	compiler := NewCompiler(
+		WithNoEmit(true),
+		WithSkipValidation(true),
+	)
+
+	_, err := compiler.ParseWorkflowString(markdown, "daily-repo-status.md")
+	require.Error(t, err)
+
+	var redirectErr *RedirectOnlyWorkflowError
+	require.ErrorAs(t, err, &redirectErr, "expected RedirectOnlyWorkflowError, not SharedWorkflowError")
+	assert.Equal(t, "githubnext/agentics/workflows/repo-status.md@main", redirectErr.Target)
+
+	// The error message should NOT contain a duplicate info icon
+	assert.NotContains(t, err.Error(), "ℹ", "error string should not contain icon prefix (caller adds it)")
+}
+
 func TestParseWorkflowString_VirtualPathBehavior(t *testing.T) {
 	markdown := `---
 name: path-test
@@ -111,6 +176,86 @@ engine: copilot
 	wd, err := compiler.ParseWorkflowString(markdown, "some/nested/../workflow.md")
 	require.NoError(t, err)
 	assert.NotNil(t, wd)
+}
+
+func TestParseWorkflowString_InvalidEngineReportedBeforeSchemaErrors(t *testing.T) {
+	markdown := `---
+on: push
+engine: copiilot
+bogus-field: true
+---
+
+# Test
+`
+
+	compiler := NewCompiler(
+		WithNoEmit(true),
+		WithSkipValidation(true),
+	)
+
+	_, err := compiler.ParseWorkflowString(markdown, "virtual/workflow.md")
+	require.Error(t, err)
+
+	errorStr := err.Error()
+	assert.Contains(t, errorStr, "invalid engine: copiilot")
+	assert.Contains(t, errorStr, "Did you mean: copilot?")
+	assert.NotContains(t, errorStr, "Unknown property: bogus-field")
+	assert.Contains(t, errorStr, "virtual/workflow.md:3:1: error:")
+}
+
+func TestParseWorkflowString_WhitespaceOnlyEngineReportedBeforeSchemaErrors(t *testing.T) {
+	markdown := `---
+on: push
+engine: "   "
+bogus-field: true
+---
+
+# Test
+`
+
+	compiler := NewCompiler(
+		WithNoEmit(true),
+		WithSkipValidation(true),
+	)
+
+	_, err := compiler.ParseWorkflowString(markdown, "virtual/workflow.md")
+	require.Error(t, err)
+
+	errorStr := err.Error()
+	assert.Contains(t, errorStr, "invalid engine:")
+	assert.NotContains(t, errorStr, "Unknown property: bogus-field")
+	assert.Contains(t, errorStr, "virtual/workflow.md:3:1: error:")
+}
+
+func TestParseWorkflowString_JobsInputsValidationReportedBeforeSchemaErrors(t *testing.T) {
+	markdown := `---
+name: jobs-inputs-test
+on: push
+engine: copilot
+jobs:
+  my-job:
+    runs-on: ubuntu-latest
+    inputs:
+      greeting:
+        description: Greeting
+    steps:
+      - run: echo hi
+---
+
+# Test
+`
+
+	compiler := NewCompiler(
+		WithNoEmit(true),
+		WithSkipValidation(true),
+	)
+
+	_, err := compiler.ParseWorkflowString(markdown, "virtual/workflow.md")
+	require.Error(t, err)
+
+	errorStr := err.Error()
+	assert.Contains(t, errorStr, "jobs.my-job.inputs: inputs are not supported on jobs")
+	assert.NotContains(t, errorStr, "Unknown property: inputs")
 }
 
 func TestCompileToYAML_BasicCompilation(t *testing.T) {

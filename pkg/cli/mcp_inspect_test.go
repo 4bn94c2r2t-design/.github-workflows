@@ -3,6 +3,7 @@
 package cli
 
 import (
+	"encoding/base64"
 	"strings"
 	"testing"
 
@@ -13,22 +14,66 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
+func TestMCPInspectSubcommand_NoArgBehaviorDocumented(t *testing.T) {
+	cmd := NewMCPInspectSubcommand()
+	if cmd == nil {
+		t.Fatal("Expected mcp inspect subcommand to be created")
+	}
+
+	if !strings.Contains(cmd.Long, "When no workflow is provided, this command lists workflows that have MCP server configurations") {
+		t.Errorf("Expected mcp inspect long help to document no-argument behavior, got: %s", cmd.Long)
+	}
+	if !strings.Contains(cmd.Long, "(equivalent to 'gh aw mcp list')") {
+		t.Errorf("Expected mcp inspect long help to document no-argument behavior, got: %s", cmd.Long)
+	}
+}
+
+func TestMCPInspectClientImplementation_UsesCLIGetVersion(t *testing.T) {
+	implementation := mcpInspectClientImplementation()
+
+	if implementation.Name != "gh-aw-inspector" {
+		t.Fatalf("expected inspector client name %q, got %q", "gh-aw-inspector", implementation.Name)
+	}
+	if implementation.Version != GetVersion() {
+		t.Fatalf("expected inspector client version %q, got %q", GetVersion(), implementation.Version)
+	}
+}
+
+func TestMCPEmojiIconSource_ReturnsDataURI(t *testing.T) {
+	source := mcpEmojiIconSource("📊")
+	if !strings.HasPrefix(source, "data:image/svg+xml;base64,") {
+		t.Fatalf("expected base64 data URI source, got %q", source)
+	}
+
+	decoded, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(source, "data:image/svg+xml;base64,"))
+	if err != nil {
+		t.Fatalf("failed to base64-decode icon source: %v", err)
+	}
+
+	if !strings.Contains(string(decoded), "<svg") {
+		t.Fatalf("expected SVG payload, got %q", decoded)
+	}
+	if !strings.Contains(string(decoded), "📊") {
+		t.Fatalf("expected original emoji in SVG payload, got %q", decoded)
+	}
+}
+
 func TestValidateServerSecrets(t *testing.T) {
 	tests := []struct {
 		name        string
-		config      parser.MCPServerConfig
+		config      parser.RegistryMCPServerConfig
 		envVars     map[string]string
 		expectError bool
 		errorMsg    string
 	}{
 		{
 			name:        "no environment variables",
-			config:      parser.MCPServerConfig{BaseMCPServerConfig: types.BaseMCPServerConfig{Type: "stdio"}, Name: "simple-tool"},
+			config:      parser.RegistryMCPServerConfig{BaseMCPServerConfig: types.BaseMCPServerConfig{Type: "stdio"}, Name: "simple-tool"},
 			expectError: false,
 		},
 		{
 			name: "valid environment variable",
-			config: parser.MCPServerConfig{BaseMCPServerConfig: types.BaseMCPServerConfig{Type: "stdio",
+			config: parser.RegistryMCPServerConfig{BaseMCPServerConfig: types.BaseMCPServerConfig{Type: "stdio",
 				Env: map[string]string{
 					"TEST_VAR": "test_value",
 				}}, Name: "env-tool",
@@ -40,7 +85,7 @@ func TestValidateServerSecrets(t *testing.T) {
 		},
 		{
 			name: "missing environment variable",
-			config: parser.MCPServerConfig{BaseMCPServerConfig: types.BaseMCPServerConfig{Type: "stdio",
+			config: parser.RegistryMCPServerConfig{BaseMCPServerConfig: types.BaseMCPServerConfig{Type: "stdio",
 				Env: map[string]string{
 					"MISSING_VAR": "test_value",
 				}}, Name: "missing-env-tool",
@@ -50,7 +95,7 @@ func TestValidateServerSecrets(t *testing.T) {
 		},
 		{
 			name: "secrets reference (handled gracefully)",
-			config: parser.MCPServerConfig{BaseMCPServerConfig: types.BaseMCPServerConfig{Type: "stdio",
+			config: parser.RegistryMCPServerConfig{BaseMCPServerConfig: types.BaseMCPServerConfig{Type: "stdio",
 				Env: map[string]string{
 					"API_KEY": "${secrets.API_KEY}",
 				}}, Name: "secrets-tool",
@@ -59,7 +104,7 @@ func TestValidateServerSecrets(t *testing.T) {
 		},
 		{
 			name: "github remote mode requires GH_AW_GITHUB_TOKEN",
-			config: parser.MCPServerConfig{BaseMCPServerConfig: types.BaseMCPServerConfig{Type: "http",
+			config: parser.RegistryMCPServerConfig{BaseMCPServerConfig: types.BaseMCPServerConfig{Type: "http",
 				URL: "https://api.githubcopilot.com/mcp/",
 				Env: map[string]string{}}, Name: "github",
 			},
@@ -70,7 +115,7 @@ func TestValidateServerSecrets(t *testing.T) {
 		},
 		{
 			name: "github remote mode with custom token",
-			config: parser.MCPServerConfig{BaseMCPServerConfig: types.BaseMCPServerConfig{Type: "http",
+			config: parser.RegistryMCPServerConfig{BaseMCPServerConfig: types.BaseMCPServerConfig{Type: "http",
 				URL: "https://api.githubcopilot.com/mcp/",
 				Env: map[string]string{
 					"GITHUB_TOKEN": "${{ secrets.CUSTOM_PAT }}",
@@ -80,7 +125,7 @@ func TestValidateServerSecrets(t *testing.T) {
 		},
 		{
 			name: "github local mode does not require GH_AW_GITHUB_TOKEN",
-			config: parser.MCPServerConfig{BaseMCPServerConfig: types.BaseMCPServerConfig{Type: "docker",
+			config: parser.RegistryMCPServerConfig{BaseMCPServerConfig: types.BaseMCPServerConfig{Type: "docker",
 				Env: map[string]string{}}, Name: "github",
 			},
 			expectError: false,
@@ -125,7 +170,7 @@ func TestDisplayToolAllowanceHint(t *testing.T) {
 		{
 			name: "server with blocked tools",
 			serverInfo: &parser.MCPServerInfo{
-				Config: parser.MCPServerConfig{
+				Config: parser.RegistryMCPServerConfig{
 					Name:    "test-server",
 					Allowed: []string{"tool1", "tool2"},
 				},
@@ -150,7 +195,7 @@ func TestDisplayToolAllowanceHint(t *testing.T) {
 		{
 			name: "server with no allowed list (all tools allowed)",
 			serverInfo: &parser.MCPServerInfo{
-				Config: parser.MCPServerConfig{
+				Config: parser.RegistryMCPServerConfig{
 					Name:    "open-server",
 					Allowed: []string{}, // Empty means all allowed
 				},
@@ -171,7 +216,7 @@ func TestDisplayToolAllowanceHint(t *testing.T) {
 		{
 			name: "server with all tools explicitly allowed",
 			serverInfo: &parser.MCPServerInfo{
-				Config: parser.MCPServerConfig{
+				Config: parser.RegistryMCPServerConfig{
 					Name:    "explicit-server",
 					Allowed: []string{"tool1", "tool2"},
 				},
@@ -256,7 +301,7 @@ func TestMCPInspectFiltersSafeOutputs(t *testing.T) {
 			}
 
 			// Test the filtering logic that inspect command uses
-			var filteredConfigs []parser.MCPServerConfig
+			var filteredConfigs []parser.RegistryMCPServerConfig
 			for _, config := range configs {
 				if config.Name != constants.SafeOutputsMCPServerID.String() {
 					filteredConfigs = append(filteredConfigs, config)
@@ -278,40 +323,40 @@ func TestMCPInspectFiltersSafeOutputs(t *testing.T) {
 func TestFilterOutSafeOutputs(t *testing.T) {
 	tests := []struct {
 		name     string
-		input    []parser.MCPServerConfig
-		expected []parser.MCPServerConfig
+		input    []parser.RegistryMCPServerConfig
+		expected []parser.RegistryMCPServerConfig
 	}{
 		{
 			name:     "empty input",
-			input:    []parser.MCPServerConfig{},
-			expected: []parser.MCPServerConfig{},
+			input:    []parser.RegistryMCPServerConfig{},
+			expected: []parser.RegistryMCPServerConfig{},
 		},
 		{
 			name: "only safe-outputs",
-			input: []parser.MCPServerConfig{
+			input: []parser.RegistryMCPServerConfig{
 				{BaseMCPServerConfig: types.BaseMCPServerConfig{Type: "stdio"}, Name: constants.SafeOutputsMCPServerID.String()},
 			},
-			expected: []parser.MCPServerConfig{},
+			expected: []parser.RegistryMCPServerConfig{},
 		},
 		{
 			name: "mixed servers",
-			input: []parser.MCPServerConfig{
+			input: []parser.RegistryMCPServerConfig{
 				{BaseMCPServerConfig: types.BaseMCPServerConfig{Type: "stdio"}, Name: constants.SafeOutputsMCPServerID.String()},
 				{BaseMCPServerConfig: types.BaseMCPServerConfig{Type: "docker"}, Name: "github"},
 				{BaseMCPServerConfig: types.BaseMCPServerConfig{Type: "docker"}, Name: "playwright"},
 			},
-			expected: []parser.MCPServerConfig{
+			expected: []parser.RegistryMCPServerConfig{
 				{BaseMCPServerConfig: types.BaseMCPServerConfig{Type: "docker"}, Name: "github"},
 				{BaseMCPServerConfig: types.BaseMCPServerConfig{Type: "docker"}, Name: "playwright"},
 			},
 		},
 		{
 			name: "no safe-outputs",
-			input: []parser.MCPServerConfig{
+			input: []parser.RegistryMCPServerConfig{
 				{BaseMCPServerConfig: types.BaseMCPServerConfig{Type: "docker"}, Name: "github"},
 				{BaseMCPServerConfig: types.BaseMCPServerConfig{Type: "stdio"}, Name: "custom-server"},
 			},
-			expected: []parser.MCPServerConfig{
+			expected: []parser.RegistryMCPServerConfig{
 				{BaseMCPServerConfig: types.BaseMCPServerConfig{Type: "docker"}, Name: "github"},
 				{BaseMCPServerConfig: types.BaseMCPServerConfig{Type: "stdio"}, Name: "custom-server"},
 			},
@@ -334,5 +379,61 @@ func TestFilterOutSafeOutputs(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestDisplayServerCapabilities_WithPrompts(t *testing.T) {
+	info := &parser.MCPServerInfo{
+		Tools: []*mcp.Tool{
+			{Name: "example-tool", Description: "Example tool"},
+		},
+		Resources: []*mcp.Resource{
+			{URI: "file:///repo/workflow.md", Name: "workflow", Description: "Workflow resource"},
+		},
+		Prompts: []*mcp.Prompt{
+			{
+				Name:        "summarize",
+				Title:       "Quick Summary",
+				Description: "Summarize the current workflow",
+				Arguments: []*mcp.PromptArgument{
+					{Name: "topic", Required: true},
+				},
+			},
+		},
+		Roots: []*parser.MCPRootInfo{
+			{URI: "file://", Name: "file"},
+		},
+	}
+
+	stdout, _ := captureOutput(t, func() error {
+		displayServerCapabilities(info, "")
+		return nil
+	})
+
+	if !strings.Contains(stdout, "summarize") {
+		t.Fatalf("expected prompt name in stdout, got %q", stdout)
+	}
+	if !strings.Contains(stdout, "Quick Summary") {
+		t.Fatalf("expected prompt title in stdout, got %q", stdout)
+	}
+	if !strings.Contains(stdout, "Arguments") {
+		t.Fatalf("expected prompts table headers in stdout, got %q", stdout)
+	}
+}
+
+func TestDisplayServerCapabilities_WithoutPrompts(t *testing.T) {
+	info := &parser.MCPServerInfo{
+		Tools: []*mcp.Tool{
+			{Name: "example-tool", Description: "Example tool"},
+		},
+	}
+
+	stdout, _ := captureOutput(t, func() error {
+		displayServerCapabilities(info, "")
+		return nil
+	})
+
+	if strings.Contains(stdout, "Arguments") {
+		t.Fatalf("did not expect prompts table headers in stdout, got %q", stdout)
 	}
 }

@@ -15,30 +15,19 @@ import (
 // TestJSONOutputNotCorruptedByStderr is a unit test that verifies JSON output
 // is not corrupted when stderr messages are present. This simulates the CI test scenario.
 func TestJSONOutputNotCorruptedByStderr(t *testing.T) {
+	t.Parallel()
 	tmpDir := testutil.TempDir(t, "test-json-clean-*")
 
 	// Build logs data with empty runs (simulating no matching workflow runs)
 	logsData := buildLogsData([]ProcessedRun{}, tmpDir, nil)
 
-	// Capture stdout (JSON output)
-	oldStdout := os.Stdout
-	stdoutR, stdoutW, _ := os.Pipe()
-	os.Stdout = stdoutW
-
-	// Render JSON
-	err := renderLogsJSON(logsData)
+	// Render JSON to buffer
+	var jsonBuf bytes.Buffer
+	err := renderLogsJSONToWriter(&jsonBuf, logsData, true)
 	if err != nil {
 		t.Fatalf("Failed to render JSON: %v", err)
 	}
-
-	// Close stdout writer and restore
-	stdoutW.Close()
-	os.Stdout = oldStdout
-
-	// Read stdout
-	var stdoutBuf bytes.Buffer
-	stdoutBuf.ReadFrom(stdoutR)
-	jsonOutput := stdoutBuf.String()
+	jsonOutput := jsonBuf.String()
 
 	// Verify the output is valid JSON (no corruption)
 	if len(jsonOutput) == 0 {
@@ -62,9 +51,9 @@ func TestJSONOutputNotCorruptedByStderr(t *testing.T) {
 		t.Fatalf("Expected summary to be a map, got %T", jsonMap["summary"])
 	}
 
-	// This is what the CI test checks: jq -e '.summary.total_tokens'
-	if _, exists := summary["total_tokens"]; !exists {
-		t.Errorf("Expected total_tokens field in summary. Summary: %+v", summary)
+	// Verify the summary contains the stable total_runs field
+	if _, exists := summary["total_runs"]; !exists {
+		t.Errorf("Expected total_runs field in summary. Summary: %+v", summary)
 	}
 
 	// Verify the output doesn't contain any stderr-like messages
@@ -114,7 +103,7 @@ func TestStderrMessagesAfterJSON(t *testing.T) {
 	}()
 
 	// Step 3: Output JSON FIRST (as our fix does)
-	renderLogsJSON(logsData)
+	renderLogsJSON(logsData, true)
 
 	// Step 4: Then output stderr message (as our fix does)
 	// Using os.Stderr here, but it's redirected to the same pipe as stdout
@@ -202,7 +191,7 @@ func TestStderrMessagesAfterJSON(t *testing.T) {
 		t.Fatalf("Expected summary in JSON part, got %T", jsonMap["summary"])
 	}
 
-	if _, exists := summary["total_tokens"]; !exists {
-		t.Errorf("Expected total_tokens in JSON summary. Summary: %+v", summary)
+	if _, exists := summary["total_runs"]; !exists {
+		t.Errorf("Expected total_runs in JSON summary. Summary: %+v", summary)
 	}
 }

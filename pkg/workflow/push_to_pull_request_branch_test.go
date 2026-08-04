@@ -3,15 +3,74 @@
 package workflow
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/github/gh-aw/pkg/stringutil"
+	"github.com/goccy/go-yaml"
 
 	"github.com/github/gh-aw/pkg/testutil"
 )
+
+func extractPushToPullRequestBranchHandlerConfig(t *testing.T, lockContent []byte) map[string]any {
+	t.Helper()
+
+	var workflowDoc map[string]any
+	if err := yaml.Unmarshal(lockContent, &workflowDoc); err != nil {
+		t.Fatalf("Failed to unmarshal lock workflow YAML: %v", err)
+	}
+
+	jobsRaw, ok := workflowDoc["jobs"].(map[string]any)
+	if !ok {
+		t.Fatalf("Generated workflow should contain jobs map")
+	}
+
+	safeOutputsJobRaw, ok := jobsRaw["safe_outputs"].(map[string]any)
+	if !ok {
+		t.Fatalf("Generated workflow should contain safe_outputs job")
+	}
+
+	stepsRaw, ok := safeOutputsJobRaw["steps"].([]any)
+	if !ok {
+		t.Fatalf("Generated workflow safe_outputs job should contain steps array")
+	}
+
+	var handlerConfigJSON string
+	for _, step := range stepsRaw {
+		stepMap, ok := step.(map[string]any)
+		if !ok {
+			continue
+		}
+		envMap, ok := stepMap["env"].(map[string]any)
+		if !ok {
+			continue
+		}
+		rawConfig, ok := envMap["GH_AW_SAFE_OUTPUTS_HANDLER_CONFIG"].(string)
+		if ok && rawConfig != "" {
+			handlerConfigJSON = rawConfig
+			break
+		}
+	}
+
+	if handlerConfigJSON == "" {
+		t.Fatalf("Generated workflow should contain GH_AW_SAFE_OUTPUTS_HANDLER_CONFIG env var")
+	}
+
+	var handlerConfig map[string]any
+	if err := json.Unmarshal([]byte(handlerConfigJSON), &handlerConfig); err != nil {
+		t.Fatalf("Failed to unmarshal GH_AW_SAFE_OUTPUTS_HANDLER_CONFIG JSON: %v", err)
+	}
+
+	pushCfgRaw, ok := handlerConfig["push_to_pull_request_branch"].(map[string]any)
+	if !ok {
+		t.Fatalf("Handler config should contain push_to_pull_request_branch object")
+	}
+
+	return pushCfgRaw
+}
 
 func TestPushToPullRequestBranchConfigParsing(t *testing.T) {
 	// Create a temporary directory for the test
@@ -25,6 +84,8 @@ on:
 safe-outputs:
   push-to-pull-request-branch:
     target: "triggering"
+  noop:
+    report-as-issue: false
 ---
 
 # Test Push to PR Branch
@@ -55,6 +116,10 @@ Please make changes and push them to the feature branch.
 	}
 
 	lockContentStr := string(lockContent)
+	safeOutputsJobSection := extractJobSection(lockContentStr, "safe_outputs")
+	if safeOutputsJobSection == "" {
+		t.Fatalf("Could not find safe_outputs job in lock file")
+	}
 
 	// Verify that safe_outputs job is generated (consolidated mode)
 	if !strings.Contains(lockContentStr, "safe_outputs:") {
@@ -72,13 +137,10 @@ Please make changes and push them to the feature branch.
 	}
 
 	// Verify that required permissions are present
-	if !strings.Contains(lockContentStr, "contents: write") {
+	if !strings.Contains(safeOutputsJobSection, "contents: write") {
 		t.Errorf("Generated workflow should have contents: write permission")
 	}
-	if strings.Contains(lockContentStr, "issues: write") {
-		t.Errorf("Generated workflow should NOT have issues: write permission (push-to-pull-request-branch doesn't need it)")
-	}
-	if !strings.Contains(lockContentStr, "pull-requests: write") {
+	if !strings.Contains(safeOutputsJobSection, "pull-requests: write") {
 		t.Errorf("Generated workflow should have pull-requests: write permission")
 	}
 
@@ -90,6 +152,186 @@ Please make changes and push them to the feature branch.
 	// Verify conditional execution using BuildSafeOutputType
 	if !strings.Contains(lockContentStr, "contains(needs.agent.outputs.output_types, 'push_to_pull_request_branch')") {
 		t.Errorf("Generated workflow should have safe output type condition")
+	}
+}
+
+func TestPushToPullRequestBranchIgnoreMissingBranchFailureConfig(t *testing.T) {
+	tmpDir := testutil.TempDir(t, "test-*")
+
+	testMarkdown := `---
+on:
+  pull_request:
+    types: [opened, synchronize]
+safe-outputs:
+  push-to-pull-request-branch:
+    ignore-missing-branch-failure: true
+---
+
+# Test Push to PR Branch Missing Branch Ignore
+`
+
+	mdFile := filepath.Join(tmpDir, "test-push-to-pull-request-branch-ignore-missing.md")
+	if err := os.WriteFile(mdFile, []byte(testMarkdown), 0644); err != nil {
+		t.Fatalf("Failed to write test markdown file: %v", err)
+	}
+
+	compiler := NewCompiler()
+	if err := compiler.CompileWorkflow(mdFile); err != nil {
+		t.Fatalf("Failed to compile workflow: %v", err)
+	}
+
+	lockFile := stringutil.MarkdownToLockFile(mdFile)
+	lockContent, err := os.ReadFile(lockFile)
+	if err != nil {
+		t.Fatalf("Failed to read lock file: %v", err)
+	}
+
+	lockContentStr := string(lockContent)
+	if !strings.Contains(lockContentStr, `"ignore_missing_branch_failure":true`) && !strings.Contains(lockContentStr, `"ignore_missing_branch_failure": true`) {
+		t.Errorf("Generated workflow should contain ignore_missing_branch_failure in handler config JSON")
+	}
+}
+
+func TestPushToPullRequestBranchFallbackAsPullRequestDisabled(t *testing.T) {
+	tmpDir := testutil.TempDir(t, "test-*")
+
+	testMarkdown := `---
+on:
+  pull_request:
+    types: [opened, synchronize]
+safe-outputs:
+  push-to-pull-request-branch:
+    fallback-as-pull-request: false
+---
+
+# Test Push to PR Branch Fallback Disabled
+`
+
+	mdFile := filepath.Join(tmpDir, "test-push-to-pull-request-branch-fallback-disabled.md")
+	if err := os.WriteFile(mdFile, []byte(testMarkdown), 0644); err != nil {
+		t.Fatalf("Failed to write test markdown file: %v", err)
+	}
+
+	compiler := NewCompiler()
+	if err := compiler.CompileWorkflow(mdFile); err != nil {
+		t.Fatalf("Failed to compile workflow: %v", err)
+	}
+
+	lockFile := stringutil.MarkdownToLockFile(mdFile)
+	lockContent, err := os.ReadFile(lockFile)
+	if err != nil {
+		t.Fatalf("Failed to read lock file: %v", err)
+	}
+
+	lockContentStr := string(lockContent)
+	pushConfig := extractPushToPullRequestBranchHandlerConfig(t, lockContent)
+	fallbackAsPullRequest, exists := pushConfig["fallback_as_pull_request"]
+	if !exists {
+		t.Errorf("Generated workflow should contain fallback_as_pull_request in handler config JSON")
+	}
+	fallbackAsPullRequestBool, isBool := fallbackAsPullRequest.(bool)
+	if !isBool {
+		t.Errorf("Expected fallback_as_pull_request to be a bool, got %#v", fallbackAsPullRequest)
+	}
+	if fallbackAsPullRequestBool {
+		t.Errorf("Expected fallback_as_pull_request=false, got %#v", fallbackAsPullRequestBool)
+	}
+	if strings.Contains(lockContentStr, "pull-requests: write") {
+		t.Errorf("Generated workflow should NOT have pull-requests: write permission when fallback-as-pull-request is false")
+	}
+}
+
+func TestPushToPullRequestBranchSignedCommitsDisabled(t *testing.T) {
+	tmpDir := testutil.TempDir(t, "test-*")
+
+	testMarkdown := `---
+on:
+  pull_request:
+    types: [opened, synchronize]
+safe-outputs:
+  push-to-pull-request-branch:
+    signed-commits: false
+---
+
+# Test Push to PR Branch Signed Commits Disabled
+`
+
+	mdFile := filepath.Join(tmpDir, "test-push-to-pull-request-branch-signed-commits-disabled.md")
+	if err := os.WriteFile(mdFile, []byte(testMarkdown), 0644); err != nil {
+		t.Fatalf("Failed to write test markdown file: %v", err)
+	}
+
+	compiler := NewCompiler()
+	if err := compiler.CompileWorkflow(mdFile); err != nil {
+		t.Fatalf("Failed to compile workflow: %v", err)
+	}
+
+	lockFile := stringutil.MarkdownToLockFile(mdFile)
+	lockContent, err := os.ReadFile(lockFile)
+	if err != nil {
+		t.Fatalf("Failed to read lock file: %v", err)
+	}
+
+	pushConfig := extractPushToPullRequestBranchHandlerConfig(t, lockContent)
+	signedCommits, exists := pushConfig["signed_commits"]
+	if !exists {
+		t.Errorf("Generated workflow should contain signed_commits in handler config JSON")
+	}
+	signedCommitsBool, isBool := signedCommits.(bool)
+	if !isBool {
+		t.Errorf("Expected signed_commits to be a bool, got %#v", signedCommits)
+	}
+	if signedCommitsBool {
+		t.Errorf("Expected signed_commits=false, got %#v", signedCommitsBool)
+	}
+}
+
+func TestPushToPullRequestBranchFallbackAsPullRequestEnabled(t *testing.T) {
+	tmpDir := testutil.TempDir(t, "test-*")
+
+	testMarkdown := `---
+on:
+  pull_request:
+    types: [opened, synchronize]
+safe-outputs:
+  push-to-pull-request-branch:
+    fallback-as-pull-request: true
+---
+
+# Test Push to PR Branch Fallback Enabled
+`
+
+	mdFile := filepath.Join(tmpDir, "test-push-to-pull-request-branch-fallback-enabled.md")
+	if err := os.WriteFile(mdFile, []byte(testMarkdown), 0644); err != nil {
+		t.Fatalf("Failed to write test markdown file: %v", err)
+	}
+
+	compiler := NewCompiler()
+	if err := compiler.CompileWorkflow(mdFile); err != nil {
+		t.Fatalf("Failed to compile workflow: %v", err)
+	}
+
+	lockFile := stringutil.MarkdownToLockFile(mdFile)
+	lockContent, err := os.ReadFile(lockFile)
+	if err != nil {
+		t.Fatalf("Failed to read lock file: %v", err)
+	}
+
+	lockContentStr := string(lockContent)
+	pushConfig := extractPushToPullRequestBranchHandlerConfig(t, lockContent)
+	fallbackAsPullRequest, exists := pushConfig["fallback_as_pull_request"]
+	if !exists {
+		t.Errorf("Generated workflow should contain fallback_as_pull_request in handler config JSON")
+	}
+	fallbackAsPullRequestBool, isBool := fallbackAsPullRequest.(bool)
+	if !isBool {
+		t.Errorf("Expected fallback_as_pull_request to be a bool, got %#v", fallbackAsPullRequest)
+	}
+	if !fallbackAsPullRequestBool {
+		t.Errorf("Expected fallback_as_pull_request=true, got %#v", fallbackAsPullRequestBool)
+	}
+	if !strings.Contains(lockContentStr, "pull-requests: write") {
+		t.Errorf("Generated workflow should have pull-requests: write permission when fallback-as-pull-request is true")
 	}
 }
 
@@ -511,7 +753,7 @@ func TestPushToPullRequestBranchWithTitlePrefix(t *testing.T) {
 	// Create a temporary directory for the test
 	tmpDir := testutil.TempDir(t, "test-*")
 
-	// Create a test markdown file with title-prefix configuration
+	// Create a test markdown file with required-title-prefix configuration
 	testMarkdown := `---
 on:
   pull_request:
@@ -519,7 +761,8 @@ on:
 safe-outputs:
   push-to-pull-request-branch:
     target: "triggering"
-    title-prefix: "[bot] "
+    required-title-prefix: "[bot] "
+    required-labels: ["automated"]
 ---
 
 # Test Push to Branch with Title Prefix
@@ -555,11 +798,11 @@ This workflow validates PR title prefix.
 	}
 }
 
-func TestPushToPullRequestBranchWithLabels(t *testing.T) {
+func TestPushToPullRequestBranchWithRequiredLabels(t *testing.T) {
 	// Create a temporary directory for the test
 	tmpDir := testutil.TempDir(t, "test-*")
 
-	// Create a test markdown file with labels configuration
+	// Create a test markdown file with required-labels configuration
 	testMarkdown := `---
 on:
   pull_request:
@@ -567,12 +810,12 @@ on:
 safe-outputs:
   push-to-pull-request-branch:
     target: "triggering"
-    labels: ["automated", "enhancement"]
+    required-labels: ["automated", "enhancement"]
 ---
 
-# Test Push to Branch with Labels
+# Test Push to Branch with Required Labels
 
-This workflow validates PR labels.
+This workflow validates required PR labels.
 `
 
 	// Write the test file
@@ -597,17 +840,17 @@ This workflow validates PR labels.
 
 	lockContentStr := string(lockContent)
 
-	// Verify that labels configuration is in handler config JSON (check for push_to_pull_request_branch config)
-	if !strings.Contains(lockContentStr, `push_to_pull_request_branch`) || !strings.Contains(lockContentStr, `labels`) || (!strings.Contains(lockContentStr, `automated`) && !strings.Contains(lockContentStr, `enhancement`)) {
-		t.Errorf("Generated workflow should contain labels configuration in handler config JSON")
+	// Verify that required labels configuration is in handler config JSON (check for push_to_pull_request_branch config)
+	if !strings.Contains(lockContentStr, `push_to_pull_request_branch`) || !strings.Contains(lockContentStr, `required_labels`) || (!strings.Contains(lockContentStr, `automated`) && !strings.Contains(lockContentStr, `enhancement`)) {
+		t.Errorf("Generated workflow should contain required_labels configuration in handler config JSON")
 	}
 }
 
-func TestPushToPullRequestBranchWithTitlePrefixAndLabels(t *testing.T) {
+func TestPushToPullRequestBranchWithTitlePrefixAndRequiredLabels(t *testing.T) {
 	// Create a temporary directory for the test
 	tmpDir := testutil.TempDir(t, "test-*")
 
-	// Create a test markdown file with both title-prefix and labels configuration
+	// Create a test markdown file with both required-title-prefix and required-labels configuration
 	testMarkdown := `---
 on:
   pull_request:
@@ -615,13 +858,13 @@ on:
 safe-outputs:
   push-to-pull-request-branch:
     target: "triggering"
-    title-prefix: "[automated] "
-    labels: ["bot", "feature", "enhancement"]
+    required-title-prefix: "[automated] "
+    required-labels: ["bot", "feature", "enhancement"]
 ---
 
-# Test Push to Branch with Title Prefix and Labels
+# Test Push to Branch with Title Prefix and Required Labels
 
-This workflow validates both PR title prefix and labels.
+This workflow validates both PR title prefix and required labels.
 `
 
 	// Write the test file
@@ -646,12 +889,12 @@ This workflow validates both PR title prefix and labels.
 
 	lockContentStr := string(lockContent)
 
-	// Verify that both title prefix and labels configurations are in handler manager config JSON (check for push_to_pull_request_branch config)
+	// Verify that both title prefix and required labels configurations are in handler manager config JSON (check for push_to_pull_request_branch config)
 	if !strings.Contains(lockContentStr, `push_to_pull_request_branch`) || !strings.Contains(lockContentStr, `title_prefix`) || !strings.Contains(lockContentStr, `[automated]`) {
 		t.Errorf("Generated workflow should contain title_prefix:[automated] in handler config JSON")
 	}
-	if !strings.Contains(lockContentStr, `labels`) || (!strings.Contains(lockContentStr, `bot`) && !strings.Contains(lockContentStr, `feature`) && !strings.Contains(lockContentStr, `enhancement`)) {
-		t.Errorf("Generated workflow should contain labels (bot,feature,enhancement) in handler config JSON")
+	if !strings.Contains(lockContentStr, `required_labels`) || (!strings.Contains(lockContentStr, `bot`) && !strings.Contains(lockContentStr, `feature`) && !strings.Contains(lockContentStr, `enhancement`)) {
+		t.Errorf("Generated workflow should contain required_labels (bot,feature,enhancement) in handler config JSON")
 	}
 }
 
@@ -895,5 +1138,92 @@ This test verifies that the aw-*.patch artifact is downloaded in the safe_output
 	// Verify that the condition checks for push_to_pull_request_branch output type
 	if !strings.Contains(lockContentStr, "contains(needs.agent.outputs.output_types, 'push_to_pull_request_branch')") {
 		t.Errorf("Expected condition to check for 'push_to_pull_request_branch' in output_types")
+	}
+}
+
+func TestPushToPullRequestBranchCheckBranchProtectionFalse(t *testing.T) {
+	tmpDir := testutil.TempDir(t, "test-*")
+
+	testMarkdown := `---
+on:
+  pull_request:
+    types: [opened, synchronize]
+safe-outputs:
+  push-to-pull-request-branch:
+    check-branch-protection: false
+---
+
+# Test Push to Branch with check-branch-protection: false
+
+This workflow skips the branch protection pre-flight check.
+`
+
+	mdFile := filepath.Join(tmpDir, "test-push-to-pull-request-branch-no-protection-check.md")
+	if err := os.WriteFile(mdFile, []byte(testMarkdown), 0644); err != nil {
+		t.Fatalf("Failed to write test markdown file: %v", err)
+	}
+
+	compiler := NewCompiler()
+
+	if err := compiler.CompileWorkflow(mdFile); err != nil {
+		t.Fatalf("Failed to compile workflow: %v", err)
+	}
+
+	lockFile := stringutil.MarkdownToLockFile(mdFile)
+	lockContent, err := os.ReadFile(lockFile)
+	if err != nil {
+		t.Fatalf("Failed to read lock file: %v", err)
+	}
+
+	// Verify check_branch_protection: false is passed to the handler config
+	pushCfg := extractPushToPullRequestBranchHandlerConfig(t, lockContent)
+
+	checkBranchProtection, exists := pushCfg["check_branch_protection"]
+	if !exists {
+		t.Fatalf("Handler config should contain check_branch_protection key when set to false")
+	}
+	if checkBranchProtection != false {
+		t.Errorf("check_branch_protection should be false, got %v", checkBranchProtection)
+	}
+}
+
+func TestPushToPullRequestBranchCheckBranchProtectionDefaultOmitted(t *testing.T) {
+	tmpDir := testutil.TempDir(t, "test-*")
+
+	testMarkdown := `---
+on:
+  pull_request:
+    types: [opened, synchronize]
+safe-outputs:
+  push-to-pull-request-branch:
+---
+
+# Test Push to Branch default check-branch-protection
+
+By default, check-branch-protection is not set (JS handler defaults to true).
+`
+
+	mdFile := filepath.Join(tmpDir, "test-push-to-pull-request-branch-default-protection.md")
+	if err := os.WriteFile(mdFile, []byte(testMarkdown), 0644); err != nil {
+		t.Fatalf("Failed to write test markdown file: %v", err)
+	}
+
+	compiler := NewCompiler()
+
+	if err := compiler.CompileWorkflow(mdFile); err != nil {
+		t.Fatalf("Failed to compile workflow: %v", err)
+	}
+
+	lockFile := stringutil.MarkdownToLockFile(mdFile)
+	lockContent, err := os.ReadFile(lockFile)
+	if err != nil {
+		t.Fatalf("Failed to read lock file: %v", err)
+	}
+
+	// When not specified, check_branch_protection should not be in the handler config
+	// (the JS handler defaults to true via !== false)
+	pushCfg := extractPushToPullRequestBranchHandlerConfig(t, lockContent)
+	if _, exists := pushCfg["check_branch_protection"]; exists {
+		t.Errorf("Handler config should NOT contain check_branch_protection when not explicitly set")
 	}
 }

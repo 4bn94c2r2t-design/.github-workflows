@@ -51,14 +51,16 @@ func TestStatusWorkflows_JSONOutput(t *testing.T) {
 func TestWorkflowStatus_JSONMarshaling(t *testing.T) {
 	// Test that WorkflowStatus can be marshaled to JSON
 	status := WorkflowStatus{
-		Workflow:      "test-workflow",
-		EngineID:      "copilot",
-		Compiled:      "Yes",
+		WorkflowListItem: WorkflowListItem{
+			Workflow: "test-workflow",
+			EngineID: "copilot",
+			Compiled: "Yes",
+			On: map[string]any{
+				"workflow_dispatch": nil,
+			},
+		},
 		Status:        "active",
 		TimeRemaining: "N/A",
-		On: map[string]any{
-			"workflow_dispatch": nil,
-		},
 	}
 
 	jsonBytes, err := json.Marshal(status)
@@ -297,16 +299,20 @@ func TestWorkflowStatus_ConsoleRendering(t *testing.T) {
 	// Create test data
 	statuses := []WorkflowStatus{
 		{
-			Workflow:      "test-workflow-1",
-			EngineID:      "copilot",
-			Compiled:      "Yes",
+			WorkflowListItem: WorkflowListItem{
+				Workflow: "test-workflow-1",
+				EngineID: "copilot",
+				Compiled: "Yes",
+			},
 			Status:        "active",
 			TimeRemaining: "N/A",
 		},
 		{
-			Workflow:      "test-workflow-2",
-			EngineID:      "claude",
-			Compiled:      "No",
+			WorkflowListItem: WorkflowListItem{
+				Workflow: "test-workflow-2",
+				EngineID: "claude",
+				Compiled: "No",
+			},
 			Status:        "disabled",
 			TimeRemaining: "2h 30m",
 		},
@@ -316,10 +322,18 @@ func TestWorkflowStatus_ConsoleRendering(t *testing.T) {
 	output := console.RenderStruct(statuses)
 
 	// Verify the output contains table headers from console tags
-	expectedHeaders := []string{"Workflow", "Engine", "Compiled", "Status", "Time Remaining"}
+	expectedHeaders := []string{"workflow", "engine", "compiled"}
 	for _, header := range expectedHeaders {
 		if !strings.Contains(output, header) {
 			t.Errorf("Expected output to contain header '%s', got:\n%s", header, output)
+		}
+	}
+
+	// Verify hidden headers are absent
+	hiddenHeaders := []string{"Status", "Time Remaining"}
+	for _, header := range hiddenHeaders {
+		if strings.Contains(output, header) {
+			t.Errorf("Expected output NOT to contain header '%s', got:\n%s", header, output)
 		}
 	}
 
@@ -344,9 +358,11 @@ func TestWorkflowStatus_ConsoleRendering(t *testing.T) {
 func TestWorkflowStatus_JSONMarshalingWithRunStatus(t *testing.T) {
 	// Test that WorkflowStatus with run status can be marshaled to JSON
 	status := WorkflowStatus{
-		Workflow:      "test-workflow",
-		EngineID:      "copilot",
-		Compiled:      "Yes",
+		WorkflowListItem: WorkflowListItem{
+			Workflow: "test-workflow",
+			EngineID: "copilot",
+			Compiled: "Yes",
+		},
 		Status:        "active",
 		TimeRemaining: "N/A",
 		RunStatus:     "completed",
@@ -376,9 +392,11 @@ func TestWorkflowStatus_JSONMarshalingWithRunStatus(t *testing.T) {
 func TestWorkflowStatus_JSONMarshalingWithEmptyRunStatus(t *testing.T) {
 	// Test that WorkflowStatus without run status omits those fields
 	status := WorkflowStatus{
-		Workflow:      "test-workflow",
-		EngineID:      "copilot",
-		Compiled:      "Yes",
+		WorkflowListItem: WorkflowListItem{
+			Workflow: "test-workflow",
+			EngineID: "copilot",
+			Compiled: "Yes",
+		},
 		Status:        "active",
 		TimeRemaining: "N/A",
 		// RunStatus and RunConclusion are empty
@@ -407,12 +425,14 @@ func TestWorkflowStatus_JSONMarshalingWithEmptyRunStatus(t *testing.T) {
 func TestWorkflowStatus_JSONMarshalingWithLabels(t *testing.T) {
 	// Test that WorkflowStatus with labels can be marshaled to JSON
 	status := WorkflowStatus{
-		Workflow:      "test-workflow",
-		EngineID:      "copilot",
-		Compiled:      "Yes",
+		WorkflowListItem: WorkflowListItem{
+			Workflow: "test-workflow",
+			EngineID: "copilot",
+			Compiled: "Yes",
+			Labels:   []string{"automation", "testing"},
+		},
 		Status:        "active",
 		TimeRemaining: "N/A",
-		Labels:        []string{"automation", "testing"},
 	}
 
 	jsonBytes, err := json.Marshal(status)
@@ -447,12 +467,14 @@ func TestWorkflowStatus_JSONMarshalingWithLabels(t *testing.T) {
 func TestWorkflowStatus_JSONMarshalingWithEmptyLabels(t *testing.T) {
 	// Test that WorkflowStatus without labels omits the field
 	status := WorkflowStatus{
-		Workflow:      "test-workflow",
-		EngineID:      "copilot",
-		Compiled:      "Yes",
+		WorkflowListItem: WorkflowListItem{
+			Workflow: "test-workflow",
+			EngineID: "copilot",
+			Compiled: "Yes",
+			// Labels is empty/nil
+		},
 		Status:        "active",
 		TimeRemaining: "N/A",
-		// Labels is empty/nil
 	}
 
 	jsonBytes, err := json.Marshal(status)
@@ -476,18 +498,22 @@ func TestWorkflowStatus_ConsoleRenderingWithRunStatus(t *testing.T) {
 	// Create test data with run status
 	statuses := []WorkflowStatus{
 		{
-			Workflow:      "test-workflow-1",
-			EngineID:      "copilot",
-			Compiled:      "Yes",
+			WorkflowListItem: WorkflowListItem{
+				Workflow: "test-workflow-1",
+				EngineID: "copilot",
+				Compiled: "Yes",
+			},
 			Status:        "active",
 			TimeRemaining: "N/A",
 			RunStatus:     "completed",
 			RunConclusion: "success",
 		},
 		{
-			Workflow:      "test-workflow-2",
-			EngineID:      "claude",
-			Compiled:      "No",
+			WorkflowListItem: WorkflowListItem{
+				Workflow: "test-workflow-2",
+				EngineID: "claude",
+				Compiled: "No",
+			},
 			Status:        "disabled",
 			TimeRemaining: "2h 30m",
 			RunStatus:     "completed",
@@ -499,7 +525,7 @@ func TestWorkflowStatus_ConsoleRenderingWithRunStatus(t *testing.T) {
 	output := console.RenderStruct(statuses)
 
 	// Verify the output contains run status headers
-	expectedHeaders := []string{"Workflow", "Engine", "Compiled", "Status", "Time Remaining", "Run Status", "Run Conclusion"}
+	expectedHeaders := []string{"workflow", "engine", "compiled", "status", "conclusion"}
 	for _, header := range expectedHeaders {
 		if !strings.Contains(output, header) {
 			t.Errorf("Expected output to contain header '%s', got:\n%s", header, output)

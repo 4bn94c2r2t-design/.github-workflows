@@ -1,4 +1,5 @@
 ---
+emoji: "🔒"
 description: Tests network firewall functionality and validates security rules for workflow network access
 on:
   workflow_dispatch:
@@ -8,19 +9,28 @@ permissions:
   issues: read
   pull-requests: read
 
-engine: copilot
+engine:
+  id: copilot
+  copilot-sdk: true
 
+max-tool-denials: 3
 network:
   allowed:
     - defaults
     - node
   
 sandbox:
-  agent: awf  # Firewall enabled (migrated from network.firewall)
+  agent:
+    id: awf
+    sudo: false
+imports:
+  - shared/otlp.md
 tools:
+  cli-proxy: true
   web-fetch:
 
 timeout-minutes: 5
+
 ---
 
 # Firewall Test Agent

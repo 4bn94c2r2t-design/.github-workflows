@@ -7,6 +7,9 @@ const { generateWorkflowOverview } = require("./generate_workflow_overview.cjs")
 const { logStagedPreviewInfo } = require("./staged_preview.cjs");
 const { validateContextVariables } = require("./validate_context_variables.cjs");
 const validateLockdownRequirements = require("./validate_lockdown_requirements.cjs");
+const { writeMergedModelsJSON } = require("./merge_frontmatter_models.cjs");
+const { getErrorMessage } = require("./error_helpers.cjs");
+const { ERR_CONFIG } = require("./error_codes.cjs");
 
 /**
  * Generate aw_info.json with workflow run metadata.
@@ -20,7 +23,7 @@ const validateLockdownRequirements = require("./validate_lockdown_requirements.c
  * API calls in this handler; no validateTargetRepo allowlist check is required here.
  *
  * @param {typeof import('@actions/core')} core - GitHub Actions core library
- * @param {object} ctx - GitHub Actions context object
+ * @param {any} ctx - GitHub Actions context object
  * @returns {Promise<void>}
  */
 async function main(core, ctx) {
@@ -50,11 +53,23 @@ async function main(core, ctx) {
   }
 
   // Build awInfo from env vars (compile-time) + context (runtime)
+  const model = process.env.GH_AW_INFO_MODEL || "";
+
+  // Reject model names that contain an unresolved GitHub Actions expression.
+  // This can happen when a vars.* expression was used for the model in the
+  // workflow frontmatter but the variable is not defined in the repository,
+  // causing GitHub Actions to pass the literal expression string at runtime.
+  if (/\$\{\{/.test(model)) {
+    const message = `${ERR_CONFIG}: GH_AW_INFO_MODEL contains an unresolved GitHub Actions expression: ${JSON.stringify(model)}`;
+    core.setFailed(message);
+    throw new Error(message);
+  }
+
   /** @type {Record<string, unknown>} */
   const awInfo = {
     engine_id: process.env.GH_AW_INFO_ENGINE_ID || "",
     engine_name: process.env.GH_AW_INFO_ENGINE_NAME || "",
-    model: process.env.GH_AW_INFO_MODEL || "",
+    model,
     version: process.env.GH_AW_INFO_VERSION || "",
     agent_version: process.env.GH_AW_INFO_AGENT_VERSION || "",
     workflow_name: process.env.GH_AW_INFO_WORKFLOW_NAME || "",
@@ -80,37 +95,61 @@ async function main(core, ctx) {
     created_at: new Date().toISOString(),
   };
 
+  const frontmatterSource = process.env.GH_AW_INFO_FRONTMATTER_SOURCE || "";
+  if (frontmatterSource) {
+    awInfo.frontmatter_source = frontmatterSource;
+  }
+
+  const frontmatterEmoji = process.env.GH_AW_INFO_FRONTMATTER_EMOJI || "";
+  if (frontmatterEmoji) {
+    awInfo.frontmatter_emoji = frontmatterEmoji;
+  }
+
+  const bodyModified = process.env.GH_AW_INFO_BODY_MODIFIED;
+  if (bodyModified === "true" || bodyModified === "false") {
+    awInfo.body_modified = bodyModified === "true";
+  }
+
   // Include cli_version only when set (released builds only)
   const cliVersion = process.env.GH_AW_INFO_CLI_VERSION;
   if (cliVersion) {
     awInfo.cli_version = cliVersion;
   }
 
-  // Include custom token weights when set (engine.token-weights in workflow frontmatter).
-  // Deep structure validation is intentionally minimal here: the JSON schema and Go parser
-  // already validate the structure at compile time. We only verify the top-level type to
-  // guard against unexpected env-var values at runtime.
-  const tokenWeightsEnv = process.env.GH_AW_INFO_TOKEN_WEIGHTS;
-  if (tokenWeightsEnv) {
-    try {
-      const tokenWeights = JSON.parse(tokenWeightsEnv);
-      if (tokenWeights !== null && typeof tokenWeights === "object" && !Array.isArray(tokenWeights)) {
-        awInfo.token_weights = tokenWeights;
-      } else {
-        core.warning(`GH_AW_INFO_TOKEN_WEIGHTS must be a JSON object, ignoring`);
-      }
-    } catch {
-      core.warning(`Failed to parse GH_AW_INFO_TOKEN_WEIGHTS: ${tokenWeightsEnv}`);
-    }
+  // Include deployment_state when triggered by a deployment_status event.
+  // This makes the deployment state available to the agent without requiring it to
+  // read the raw event payload, and is propagated to child workflows via aw_context.
+  const deploymentState = ctx.payload?.deployment_status?.state;
+  if (deploymentState && typeof deploymentState === "string") {
+    awInfo.deployment_state = deploymentState;
   }
 
-  // Include aw_context when the workflow was triggered via workflow_dispatch with
-  // the aw_context input set by a calling agentic workflow's dispatch_workflow handler.
+  // Include workflow_run_conclusion when triggered by a workflow_run event.
+  // This makes the triggering run conclusion available to the agent without requiring it
+  // to read the raw event payload, and is propagated to child workflows via aw_context.
+  const workflowRunConclusion = ctx.payload?.workflow_run?.conclusion;
+  if (workflowRunConclusion && typeof workflowRunConclusion === "string") {
+    awInfo.workflow_run_conclusion = workflowRunConclusion;
+  }
+
+  const features = parseFeaturesFromEnv(core);
+  if (features) {
+    awInfo.features = features;
+  }
+
+  const skills = parseSkillsFromEnv(core);
+  if (skills) {
+    awInfo.skills = skills;
+    core.info(`Configured frontmatter skills (${skills.length}): ${skills.join(", ")}`);
+  }
+
+  // Include aw_context when the workflow was triggered by a caller that relayed
+  // orchestration context via workflow inputs or repository_dispatch client payload.
   // Validates JSON format and structure before populating the context key in aw_info.json.
-  const awContextRaw = ctx.payload?.inputs?.aw_context;
-  if (awContextRaw && typeof awContextRaw === "string" && awContextRaw.trim() !== "") {
+  const awContextRaw = ctx.payload?.inputs?.aw_context ?? ctx.payload?.client_payload?.aw_context;
+  if (awContextRaw != null) {
     try {
-      const parsed = JSON.parse(awContextRaw);
+      const parsed = typeof awContextRaw === "string" ? JSON.parse(awContextRaw) : awContextRaw;
 
       // Validate: must be a plain non-null object (not an array or primitive)
       if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
@@ -134,24 +173,89 @@ async function main(core, ctx) {
         }
       }
     } catch {
-      core.warning(`Failed to parse aw_context input as JSON: ${awContextRaw}`);
+      core.warning(`Failed to parse aw_context input as JSON: ${String(awContextRaw)}`);
     }
   }
 
   // Write to /tmp/gh-aw directory to avoid inclusion in PR
-  fs.mkdirSync(TMP_GH_AW_PATH, { recursive: true });
+  try {
+    fs.mkdirSync(TMP_GH_AW_PATH, { recursive: true });
+  } catch (err) {
+    throw new Error(`Failed to create directory ${TMP_GH_AW_PATH}: ${getErrorMessage(err)}`, { cause: err });
+  }
+  writeMergedModelsJSON(core);
   const tmpPath = TMP_GH_AW_PATH + "/aw_info.json";
-  fs.writeFileSync(tmpPath, JSON.stringify(awInfo, null, 2));
+  try {
+    fs.writeFileSync(tmpPath, JSON.stringify(awInfo, null, 2));
+  } catch (err) {
+    throw new Error(`Failed to write file ${tmpPath}: ${getErrorMessage(err)}`, { cause: err });
+  }
 
   if (awInfo.staged) {
     logStagedPreviewInfo("Generating workflow info in staged mode — no changes applied");
   }
 
+  /**
+   * Parse optional features map from GH_AW_INFO_FEATURES.
+   * @param {typeof import('@actions/core')} core
+   * @returns {Record<string, unknown> | null}
+   */
+  function parseFeaturesFromEnv(core) {
+    const featuresEnv = process.env.GH_AW_INFO_FEATURES;
+    if (!featuresEnv) {
+      return null;
+    }
+    try {
+      const parsed = JSON.parse(featuresEnv);
+      if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
+        return Object.keys(parsed).length > 0 ? parsed : null;
+      }
+      core.warning("GH_AW_INFO_FEATURES must be a JSON object, ignoring");
+      return null;
+    } catch {
+      core.warning(`Failed to parse GH_AW_INFO_FEATURES: ${featuresEnv}`);
+      return null;
+    }
+  }
+
+  /**
+   * Parse optional skills list from GH_AW_INFO_SKILLS.
+   * @param {typeof import('@actions/core')} core
+   * @returns {string[] | null}
+   */
+  function parseSkillsFromEnv(core) {
+    const skillsEnv = process.env.GH_AW_INFO_SKILLS;
+    if (!skillsEnv) {
+      return null;
+    }
+    try {
+      const parsed = JSON.parse(skillsEnv);
+      if (!Array.isArray(parsed)) {
+        core.warning("GH_AW_INFO_SKILLS must be a JSON array, ignoring");
+        return null;
+      }
+      const skills = [];
+      for (const [index, value] of parsed.entries()) {
+        if (typeof value === "string" && value.length > 0) {
+          skills.push(value);
+          continue;
+        }
+        core.warning(`Ignoring invalid GH_AW_INFO_SKILLS[${index}] value: ${JSON.stringify(value)}`);
+      }
+      return skills.length > 0 ? skills : null;
+    } catch (err) {
+      const message = getErrorMessage(err);
+      core.warning(`Failed to parse GH_AW_INFO_SKILLS: ${skillsEnv} (${message})`);
+      return null;
+    }
+  }
+
   core.info("Generated aw_info.json at: " + tmpPath);
   core.info(JSON.stringify(awInfo, null, 2));
 
-  // Set model as output for reuse in other steps/jobs
+  // Set model and engine_id as outputs for reuse in other steps/jobs
   core.setOutput("model", awInfo.model);
+  core.setOutput("engine_id", awInfo.engine_id);
 
   // Generate workflow overview and write to step summary
   await generateWorkflowOverview(core);

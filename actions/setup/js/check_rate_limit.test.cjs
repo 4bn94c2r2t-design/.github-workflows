@@ -196,21 +196,22 @@ describe("check_rate_limit", () => {
     const twoHoursAgo = new Date(Date.now() - 120 * 60 * 1000);
     const recentTime = new Date(Date.now() - 10 * 60 * 1000);
 
-    mockGithub.rest.actions.listWorkflowRuns.mockResolvedValue({
+    // API returns newest-first: recent run is listed before the old run
+    mockGithub.rest.actions.listWorkflowRuns.mockResolvedValueOnce({
       data: {
         workflow_runs: [
           {
-            id: 111111,
-            run_number: 1,
-            created_at: twoHoursAgo.toISOString(),
+            id: 222222,
+            run_number: 2,
+            created_at: recentTime.toISOString(),
             actor: { login: "test-user" },
             event: "workflow_dispatch",
             status: "completed",
           },
           {
-            id: 222222,
-            run_number: 2,
-            created_at: recentTime.toISOString(),
+            id: 111111,
+            run_number: 1,
+            created_at: twoHoursAgo.toISOString(),
             actor: { login: "test-user" },
             event: "workflow_dispatch",
             status: "completed",
@@ -223,6 +224,8 @@ describe("check_rate_limit", () => {
 
     expect(mockCore.setOutput).toHaveBeenCalledWith("rate_limit_ok", "true");
     expect(mockCore.info).toHaveBeenCalledWith(expect.stringContaining("Total recent runs in last 60 minutes: 1"));
+    // Once the old run is found, no further pages should be fetched
+    expect(mockGithub.rest.actions.listWorkflowRuns).toHaveBeenCalledTimes(1);
   });
 
   it("should exclude the current run from the count", async () => {
@@ -767,5 +770,69 @@ describe("check_rate_limit", () => {
     expect(mockCore.error).toHaveBeenCalledWith(expect.stringContaining("Rate limit check failed: API error with stack"));
     expect(mockCore.error).toHaveBeenCalledWith(expect.stringContaining("Stack trace:"));
     expect(mockCore.setOutput).toHaveBeenCalledWith("rate_limit_ok", "true");
+  });
+
+  it("should count runs without updated_at (no duration check applied)", async () => {
+    const recentTime = new Date(Date.now() - 10 * 60 * 1000);
+
+    mockGithub.rest.actions.listWorkflowRuns.mockResolvedValue({
+      data: {
+        workflow_runs: [
+          {
+            id: 111111,
+            run_number: 1,
+            created_at: recentTime.toISOString(),
+            // no updated_at — duration check skipped, run should be counted
+            actor: { login: "test-user" },
+            event: "workflow_dispatch",
+            status: "in_progress",
+          },
+        ],
+      },
+    });
+
+    await checkRateLimit.main();
+
+    expect(mockCore.setOutput).toHaveBeenCalledWith("rate_limit_ok", "true");
+    expect(mockCore.info).toHaveBeenCalledWith(expect.stringContaining("Total recent runs in last 60 minutes: 1"));
+  });
+
+  it("should fetch additional pages when first page is full", async () => {
+    process.env.GH_AW_RATE_LIMIT_MAX = "10";
+    const recentTime = new Date(Date.now() - 10 * 60 * 1000);
+
+    const makeRunOtherUser = id => ({
+      id,
+      run_number: id,
+      created_at: recentTime.toISOString(),
+      actor: { login: "other-user" }, // not counted for test-user
+      event: "workflow_dispatch",
+      status: "completed",
+    });
+
+    const makeRunTestUser = id => ({
+      id,
+      run_number: id,
+      created_at: recentTime.toISOString(),
+      actor: { login: "test-user" },
+      event: "workflow_dispatch",
+      status: "completed",
+    });
+
+    // First page is full (100 runs) but all by a different user → no match, fetches page 2
+    mockGithub.rest.actions.listWorkflowRuns
+      .mockResolvedValueOnce({
+        data: { workflow_runs: Array.from({ length: 100 }, (_, i) => makeRunOtherUser(i + 1)) },
+      })
+      .mockResolvedValueOnce({
+        data: { workflow_runs: [makeRunTestUser(101), makeRunTestUser(102)] },
+      });
+
+    await checkRateLimit.main();
+
+    expect(mockGithub.rest.actions.listWorkflowRuns).toHaveBeenCalledTimes(2);
+    expect(mockCore.setOutput).toHaveBeenCalledWith("rate_limit_ok", "true");
+    expect(mockCore.info).toHaveBeenCalledWith(expect.stringContaining("Fetching page 2"));
+    expect(mockCore.info).toHaveBeenCalledWith(expect.stringContaining("Total recent runs in last 60 minutes: 2"));
   });
 });

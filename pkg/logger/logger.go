@@ -3,13 +3,16 @@ package logger
 import (
 	"fmt"
 	"hash/fnv"
+	"image/color"
+	"io"
 	"os"
 	"strings"
 	"sync"
 	"time"
 
+	lipgloss "charm.land/lipgloss/v2"
+	"github.com/github/gh-aw/pkg/styles"
 	"github.com/github/gh-aw/pkg/timeutil"
-	"github.com/github/gh-aw/pkg/tty"
 )
 
 // Logger represents a debug logger for a specific namespace.
@@ -18,7 +21,7 @@ type Logger struct {
 	enabled   bool
 	lastLog   time.Time
 	mu        sync.Mutex
-	color     string
+	label     string
 }
 
 var (
@@ -27,39 +30,41 @@ var (
 	debugEnv = initDebugEnv()
 
 	// DEBUG_COLORS environment variable to control color output.
-	debugColors = os.Getenv("DEBUG_COLORS") != "0"
+	debugColors = os.Getenv("DEBUG_COLORS") != "0" //nolint:osgetenvlibrary
 
-	// Check if stderr is a terminal (for color support).
-	isTTY = tty.IsStderrTerminal()
-
-	// Color palette - chosen to be readable on both light and dark backgrounds.
-	// Using ANSI 256-color codes for better compatibility.
-	colorPalette = []string{
-		"\033[38;5;33m",  // Blue
-		"\033[38;5;35m",  // Green
-		"\033[38;5;166m", // Orange
-		"\033[38;5;125m", // Purple
-		"\033[38;5;37m",  // Cyan
-		"\033[38;5;161m", // Magenta
-		"\033[38;5;136m", // Yellow
-		"\033[38;5;124m", // Red
-		"\033[38;5;28m",  // Dark green
-		"\033[38;5;63m",  // Light blue
-		"\033[38;5;95m",  // Brown
-		"\033[38;5;21m",  // Dark blue
+	basePaletteColors = []color.Color{
+		styles.ColorInfo,
+		styles.ColorSuccess,
+		styles.ColorWarning,
+		styles.ColorPurple,
+		styles.ColorYellow,
+		styles.ColorError,
+		styles.ColorComment,
+		styles.ColorForeground,
+		styles.ColorBorder,
 	}
 
-	colorReset = "\033[0m"
+	// Color palette for namespace coloring, using adaptive styles.
+	colorPalette = buildColorPalette()
 )
+
+func buildColorPalette() []lipgloss.Style {
+	order := []int{0, 1, 2, 3, 4, 5, 6, 7, 8, 0, 1, 3}
+	palette := make([]lipgloss.Style, 0, len(order))
+	for _, idx := range order {
+		palette = append(palette, lipgloss.NewStyle().Foreground(basePaletteColors[idx]))
+	}
+	return palette
+}
 
 // initDebugEnv resolves the effective debug pattern.
 // If DEBUG is set, it takes precedence. Otherwise, if ACTIONS_RUNNER_DEBUG=true,
 // all loggers are enabled (equivalent to DEBUG=*).
 func initDebugEnv() string {
-	if d := os.Getenv("DEBUG"); d != "" {
+	if d := os.Getenv("DEBUG"); d != "" { //nolint:osgetenvlibrary
 		return d
 	}
-	if os.Getenv("ACTIONS_RUNNER_DEBUG") == "true" {
+	if os.Getenv("ACTIONS_RUNNER_DEBUG") == "true" { //nolint:osgetenvlibrary
 		return "*"
 	}
 	return ""
@@ -74,35 +79,35 @@ func initDebugEnv() string {
 //	DEBUG=ns1,ns2        - enables specific namespaces
 //	DEBUG=ns:*,-ns:skip  - enables namespace but excludes specific patterns
 //
-// Colors are automatically assigned to each namespace if DEBUG_COLORS != "0" and stderr is a TTY.
+// Colors are automatically assigned to each namespace if DEBUG_COLORS != "0".
 func New(namespace string) *Logger {
 	enabled := computeEnabled(namespace)
-	color := selectColor(namespace)
+	label := selectNamespaceLabel(namespace)
 	return &Logger{
 		namespace: namespace,
 		enabled:   enabled,
 		lastLog:   time.Now(),
-		color:     color,
+		label:     label,
 	}
 }
 
-// selectColor selects a color for the namespace based on its hash.
-func selectColor(namespace string) string {
-	if !debugColors || !isTTY {
-		return ""
+// selectNamespaceLabel renders the namespace label with a hash-selected style.
+func selectNamespaceLabel(namespace string) string {
+	if !debugColors {
+		return namespace
 	}
 
 	// Use FNV-1a hash for consistent color assignment
 	h := fnv.New32a()
 	// hash.Hash.Write never returns an error in practice, but check to satisfy gosec G104
-	if _, err := h.Write([]byte(namespace)); err != nil {
-		// Return empty string (no color) if write somehow fails
-		return ""
+	if _, err := io.WriteString(h, namespace); err != nil {
+		// Return plain namespace (no color) if write somehow fails
+		return namespace
 	}
 	hash := h.Sum32()
 
-	// Select color from palette based on hash
-	return colorPalette[hash%uint32(len(colorPalette))]
+	// Select color from palette based on hash and render namespace with it.
+	return colorPalette[hash%uint32(len(colorPalette))].Render(namespace)
 }
 
 // Enabled returns whether this logger is enabled
@@ -117,18 +122,10 @@ func (l *Logger) Printf(format string, args ...any) {
 	if !l.enabled {
 		return
 	}
-	l.mu.Lock()
-	now := time.Now()
-	diff := now.Sub(l.lastLog)
-	l.lastLog = now
-	l.mu.Unlock()
+	diff := l.tickTime()
 
 	message := fmt.Sprintf(format, args...)
-	if l.color != "" {
-		fmt.Fprintf(os.Stderr, "%s%s%s %s +%s\n", l.color, l.namespace, colorReset, message, timeutil.FormatDuration(diff))
-	} else {
-		fmt.Fprintf(os.Stderr, "%s %s +%s\n", l.namespace, message, timeutil.FormatDuration(diff))
-	}
+	lipgloss.Fprintf(stderrWriter(), "%s %s +%s\n", l.label, message, timeutil.FormatDuration(diff))
 }
 
 // Print prints a message if the logger is enabled.
@@ -138,18 +135,19 @@ func (l *Logger) Print(args ...any) {
 	if !l.enabled {
 		return
 	}
+	diff := l.tickTime()
+
+	message := fmt.Sprint(args...)
+	lipgloss.Fprintf(stderrWriter(), "%s %s +%s\n", l.label, message, timeutil.FormatDuration(diff))
+}
+
+func (l *Logger) tickTime() time.Duration {
 	l.mu.Lock()
+	defer l.mu.Unlock()
 	now := time.Now()
 	diff := now.Sub(l.lastLog)
 	l.lastLog = now
-	l.mu.Unlock()
-
-	message := fmt.Sprint(args...)
-	if l.color != "" {
-		fmt.Fprintf(os.Stderr, "%s%s%s %s +%s\n", l.color, l.namespace, colorReset, message, timeutil.FormatDuration(diff))
-	} else {
-		fmt.Fprintf(os.Stderr, "%s %s +%s\n", l.namespace, message, timeutil.FormatDuration(diff))
-	}
+	return diff
 }
 
 // computeEnabled computes whether a namespace matches the DEBUG patterns
@@ -202,9 +200,10 @@ func matchPattern(namespace, pattern string) bool {
 		// Middle wildcard: split and check both parts
 		parts := strings.SplitN(pattern, "*", 2)
 		if len(parts) == 2 {
-			prefix := parts[0]
-			suffix := parts[1]
-			return strings.HasPrefix(namespace, prefix) && strings.HasSuffix(namespace, suffix)
+			prefix, suffix := parts[0], parts[1]
+			return len(namespace) >= len(prefix)+len(suffix) &&
+				strings.HasPrefix(namespace, prefix) &&
+				strings.HasSuffix(namespace, suffix)
 		}
 	}
 

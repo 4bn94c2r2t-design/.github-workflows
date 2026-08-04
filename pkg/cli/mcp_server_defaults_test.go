@@ -19,6 +19,7 @@ func TestMCPToolElicitationDefaults(t *testing.T) {
 			Zizmor     bool     `json:"zizmor,omitempty" jsonschema:"Run zizmor security scanner on generated .lock.yml files"`
 			Poutine    bool     `json:"poutine,omitempty" jsonschema:"Run poutine security scanner on generated .lock.yml files"`
 			Actionlint bool     `json:"actionlint,omitempty" jsonschema:"Run actionlint linter on generated .lock.yml files"`
+			Grant      bool     `json:"grant,omitempty" jsonschema:"Run grant license scanner on container images referenced in compiled .lock.yml files"`
 			Fix        bool     `json:"fix,omitempty" jsonschema:"Apply automatic codemod fixes to workflows before compiling"`
 		}
 
@@ -52,12 +53,13 @@ func TestMCPToolElicitationDefaults(t *testing.T) {
 		}
 	})
 
-	t.Run("logs tool has count, timeout, and max_tokens defaults", func(t *testing.T) {
+	t.Run("logs tool has count, max_tokens and artifacts defaults (no timeout default)", func(t *testing.T) {
 		type logsArgs struct {
-			WorkflowName string `json:"workflow_name,omitempty" jsonschema:"Name of the workflow to download logs for (empty for all)"`
-			Count        int    `json:"count,omitempty" jsonschema:"Number of workflow runs to download"`
-			Timeout      int    `json:"timeout,omitempty" jsonschema:"Maximum time in seconds to spend downloading logs"`
-			MaxTokens    int    `json:"max_tokens,omitempty" jsonschema:"Maximum number of tokens in output before triggering guardrail"`
+			WorkflowName string   `json:"workflow_name,omitempty" jsonschema:"Name of the workflow to download logs for (empty for all)"`
+			Count        int      `json:"count,omitempty" jsonschema:"Number of workflow runs to download"`
+			Timeout      int      `json:"timeout,omitempty" jsonschema:"Maximum time in seconds to spend downloading logs"`
+			MaxTokens    int      `json:"max_tokens,omitempty" jsonschema:"Deprecated: accepted for backward compatibility but ignored"`
+			Artifacts    []string `json:"artifacts,omitempty" jsonschema:"Artifact sets to download"`
 		}
 
 		schema, err := GenerateSchema[logsArgs]()
@@ -65,15 +67,17 @@ func TestMCPToolElicitationDefaults(t *testing.T) {
 			t.Fatalf("Failed to generate schema: %v", err)
 		}
 
-		// Add defaults as done in createMCPServer
-		if err := AddSchemaDefault(schema, "count", 100); err != nil {
+		// Add defaults as done in registerLogsTool (no timeout default: it is
+		// computed at runtime from count and workflow_name so the go-sdk cannot
+		// fill it in statically without bypassing the per-request computation).
+		if err := AddSchemaDefault(schema, "count", defaultMCPLogsToolCount); err != nil {
 			t.Fatalf("Failed to add count default: %v", err)
-		}
-		if err := AddSchemaDefault(schema, "timeout", 50); err != nil {
-			t.Fatalf("Failed to add timeout default: %v", err)
 		}
 		if err := AddSchemaDefault(schema, "max_tokens", 12000); err != nil {
 			t.Fatalf("Failed to add max_tokens default: %v", err)
+		}
+		if err := AddSchemaDefault(schema, "artifacts", []string{"usage"}); err != nil {
+			t.Fatalf("Failed to add artifacts default: %v", err)
 		}
 
 		// Verify count default
@@ -88,27 +92,23 @@ func TestMCPToolElicitationDefaults(t *testing.T) {
 		if err := json.Unmarshal(countProp.Default, &countDefault); err != nil {
 			t.Fatalf("Failed to unmarshal count default: %v", err)
 		}
-		if countDefault != 100 {
-			t.Errorf("Expected count default to be 100, got %v", countDefault)
+		if countDefault != defaultMCPLogsToolCount {
+			t.Errorf("Expected count default to be %d, got %v", defaultMCPLogsToolCount, countDefault)
 		}
 
-		// Verify timeout default
+		// Verify timeout has NO schema default: registerLogsTool intentionally
+		// omits a static timeout default because the runtime computes it from
+		// both the effective count and workflow_name.  A static default would be
+		// applied by the go-sdk before the handler runs, bypassing that logic.
 		timeoutProp, ok := schema.Properties["timeout"]
 		if !ok {
 			t.Fatal("Expected 'timeout' property to exist")
 		}
-		if len(timeoutProp.Default) == 0 {
-			t.Error("Expected 'timeout' property to have a default value")
-		}
-		var timeoutDefault int
-		if err := json.Unmarshal(timeoutProp.Default, &timeoutDefault); err != nil {
-			t.Fatalf("Failed to unmarshal timeout default: %v", err)
-		}
-		if timeoutDefault != 50 {
-			t.Errorf("Expected timeout default to be 50, got %v", timeoutDefault)
+		if len(timeoutProp.Default) != 0 {
+			t.Errorf("Expected 'timeout' property to have no schema default (runtime-computed), got %s", timeoutProp.Default)
 		}
 
-		// Verify max_tokens default
+		// Verify max_tokens default (backward-compat field)
 		maxTokensProp, ok := schema.Properties["max_tokens"]
 		if !ok {
 			t.Fatal("Expected 'max_tokens' property to exist")
@@ -122,6 +122,22 @@ func TestMCPToolElicitationDefaults(t *testing.T) {
 		}
 		if maxTokensDefault != 12000 {
 			t.Errorf("Expected max_tokens default to be 12000, got %v", maxTokensDefault)
+		}
+
+		// Verify artifacts default
+		artifactsProp, ok := schema.Properties["artifacts"]
+		if !ok {
+			t.Fatal("Expected 'artifacts' property to exist")
+		}
+		if len(artifactsProp.Default) == 0 {
+			t.Error("Expected 'artifacts' property to have a default value")
+		}
+		var artifactsDefault []string
+		if err := json.Unmarshal(artifactsProp.Default, &artifactsDefault); err != nil {
+			t.Fatalf("Failed to unmarshal artifacts default: %v", err)
+		}
+		if len(artifactsDefault) != 1 || artifactsDefault[0] != "usage" {
+			t.Errorf("Expected artifacts default to be [usage], got %v", artifactsDefault)
 		}
 	})
 

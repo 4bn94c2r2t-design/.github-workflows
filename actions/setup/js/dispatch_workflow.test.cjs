@@ -118,7 +118,15 @@ describe("dispatch_workflow handler factory", () => {
     const awContext = JSON.parse(awContextRaw);
     expect(awContext).toHaveProperty("repo");
     expect(awContext).toHaveProperty("run_id");
+    expect(awContext).toHaveProperty("run_attempt");
     expect(awContext).toHaveProperty("workflow_id");
+    expect(awContext).toHaveProperty("episode_id");
+    expect(awContext).toHaveProperty("hop_id");
+    expect(awContext).toHaveProperty("parent_hop_id");
+    expect(awContext).toHaveProperty("origin_event");
+    expect(awContext).toHaveProperty("root_repo");
+    expect(awContext).toHaveProperty("root_workflow_id");
+    expect(awContext).toHaveProperty("root_run_id");
     expect(awContext).toHaveProperty("workflow_call_id");
     expect(awContext).toHaveProperty("time");
     expect(awContext).toHaveProperty("actor");
@@ -128,10 +136,18 @@ describe("dispatch_workflow handler factory", () => {
     expect(new Date(awContext.time).toISOString()).toBe(awContext.time);
     // repo should match mocked context
     expect(awContext.repo).toBe("test-owner/test-repo");
+    expect(awContext.run_attempt).toBe("2");
     // workflow_id uses GITHUB_WORKFLOW_REF (full workflow file path)
     expect(awContext.workflow_id).toBe("test-owner/test-repo/.github/workflows/dispatcher.yml@refs/heads/main");
-    // workflow_call_id combines run_id and run_attempt for uniqueness
-    expect(awContext.workflow_call_id).toBe("99999-2");
+    expect(awContext.episode_id).toBe("99999-2:test-owner/test-repo/.github/workflows/dispatcher.yml@refs/heads/main");
+    expect(awContext.hop_id).toBe("99999-2:test-owner/test-repo/.github/workflows/dispatcher.yml@refs/heads/main");
+    expect(awContext.parent_hop_id).toBe("");
+    expect(awContext.origin_event).toBe("issues");
+    expect(awContext.root_repo).toBe("test-owner/test-repo");
+    expect(awContext.root_workflow_id).toBe("test-owner/test-repo/.github/workflows/dispatcher.yml@refs/heads/main");
+    expect(awContext.root_run_id).toBe("99999");
+    // workflow_call_id includes the workflow ref so reusable workflows in the same run stay distinct
+    expect(awContext.workflow_call_id).toBe("99999-2:test-owner/test-repo/.github/workflows/dispatcher.yml@refs/heads/main");
   });
 
   it("should reject workflows not in allowed list", async () => {
@@ -201,6 +217,22 @@ describe("dispatch_workflow handler factory", () => {
     expect(github.rest.actions.createWorkflowDispatch).not.toHaveBeenCalled();
   });
 
+  it("should handle whitespace-only workflow name", async () => {
+    const handler = await main({});
+
+    const message = {
+      type: "dispatch_workflow",
+      workflow_name: "   ",
+      inputs: {},
+    };
+
+    const result = await handler(message, {});
+
+    expect(result.success).toBe(false);
+    expect(result.error).toContain("empty");
+    expect(github.rest.actions.createWorkflowDispatch).not.toHaveBeenCalled();
+  });
+
   it("should handle dispatch errors", async () => {
     const handler = await main({
       workflows: ["missing-workflow"],
@@ -217,6 +249,32 @@ describe("dispatch_workflow handler factory", () => {
 
     expect(result.success).toBe(false);
     expect(result.error).toContain("not found in configuration");
+  });
+
+  it("should default to .lock.yml when extension mapping is missing for cross-repo dispatch", async () => {
+    const handler = await main({
+      workflows: ["missing-workflow"],
+      workflow_files: {},
+      "target-repo": "other-org/target-repo",
+      allowed_repos: ["other-org/target-repo"],
+    });
+
+    const message = {
+      type: "dispatch_workflow",
+      workflow_name: "missing-workflow",
+      inputs: {},
+    };
+
+    const result = await handler(message, {});
+
+    expect(result.success).toBe(true);
+    expect(github.rest.actions.createWorkflowDispatch).toHaveBeenCalledWith(
+      expect.objectContaining({
+        owner: "other-org",
+        repo: "target-repo",
+        workflow_id: "missing-workflow.lock.yml",
+      })
+    );
   });
 
   it("should convert input values to strings", async () => {
@@ -394,6 +452,262 @@ describe("dispatch_workflow handler factory", () => {
       inputs: expect.objectContaining({ aw_context: expect.any(String) }),
       return_run_details: true,
     });
+  });
+
+  it("should prioritize message ref over configured and environment refs", async () => {
+    process.env.GITHUB_REF = "refs/heads/main";
+    process.env.GITHUB_HEAD_REF = "pr-branch";
+
+    const config = {
+      "target-ref": "refs/heads/config-branch",
+      allowed_refs: ["refs/heads/agent-*"],
+      workflows: ["test-workflow"],
+      workflow_files: {
+        "test-workflow": ".lock.yml",
+      },
+      aw_context_workflows: ["test-workflow"],
+    };
+    const handler = await main(config);
+
+    await handler(
+      {
+        type: "dispatch_workflow",
+        workflow_name: "test-workflow",
+        ref: "agent-branch",
+        inputs: {},
+      },
+      {}
+    );
+
+    expect(github.rest.actions.createWorkflowDispatch).toHaveBeenCalledWith({
+      owner: "test-owner",
+      repo: "test-repo",
+      workflow_id: "test-workflow.lock.yml",
+      ref: "refs/heads/agent-branch",
+      inputs: expect.objectContaining({ aw_context: expect.any(String) }),
+      return_run_details: true,
+    });
+  });
+
+  it("should use message ref as-is when it is already a full ref", async () => {
+    process.env.GITHUB_REF = "refs/heads/main";
+    delete process.env.GITHUB_HEAD_REF;
+
+    const config = {
+      allowed_refs: ["refs/tags/*"],
+      workflows: ["test-workflow"],
+      workflow_files: {
+        "test-workflow": ".lock.yml",
+      },
+      aw_context_workflows: ["test-workflow"],
+    };
+    const handler = await main(config);
+
+    await handler(
+      {
+        type: "dispatch_workflow",
+        workflow_name: "test-workflow",
+        ref: "refs/tags/v1.2.3",
+        inputs: {},
+      },
+      {}
+    );
+
+    expect(github.rest.actions.createWorkflowDispatch).toHaveBeenCalledWith({
+      owner: "test-owner",
+      repo: "test-repo",
+      workflow_id: "test-workflow.lock.yml",
+      ref: "refs/tags/v1.2.3",
+      inputs: expect.objectContaining({ aw_context: expect.any(String) }),
+      return_run_details: true,
+    });
+  });
+
+  it("should expand tags/ prefix in message ref to refs/tags/", async () => {
+    process.env.GITHUB_REF = "refs/heads/main";
+    delete process.env.GITHUB_HEAD_REF;
+
+    const config = {
+      allowed_refs: ["tags/v*"],
+      workflows: ["test-workflow"],
+      workflow_files: {
+        "test-workflow": ".lock.yml",
+      },
+      aw_context_workflows: ["test-workflow"],
+    };
+    const handler = await main(config);
+
+    await handler(
+      {
+        type: "dispatch_workflow",
+        workflow_name: "test-workflow",
+        ref: "tags/v1.2.3",
+        inputs: {},
+      },
+      {}
+    );
+
+    expect(github.rest.actions.createWorkflowDispatch).toHaveBeenCalledWith({
+      owner: "test-owner",
+      repo: "test-repo",
+      workflow_id: "test-workflow.lock.yml",
+      ref: "refs/tags/v1.2.3",
+      inputs: expect.objectContaining({ aw_context: expect.any(String) }),
+      return_run_details: true,
+    });
+  });
+
+  it("should reject message ref when allowed-refs is not configured", async () => {
+    process.env.GITHUB_REF = "refs/heads/main";
+    delete process.env.GITHUB_HEAD_REF;
+
+    const config = {
+      workflows: ["test-workflow"],
+      workflow_files: {
+        "test-workflow": ".lock.yml",
+      },
+      aw_context_workflows: ["test-workflow"],
+    };
+    const handler = await main(config);
+
+    const result = await handler(
+      {
+        type: "dispatch_workflow",
+        workflow_name: "test-workflow",
+        ref: "agent-branch",
+        inputs: {},
+      },
+      {}
+    );
+
+    expect(result).toEqual({
+      success: false,
+      error: "message.ref is not allowed unless 'allowed-refs' is configured in safe-outputs.dispatch-workflow",
+    });
+    expect(github.rest.actions.createWorkflowDispatch).not.toHaveBeenCalled();
+  });
+
+  it("should reject message ref when it does not match allowed-refs", async () => {
+    process.env.GITHUB_REF = "refs/heads/main";
+    delete process.env.GITHUB_HEAD_REF;
+
+    const config = {
+      allowed_refs: ["release/*"],
+      workflows: ["test-workflow"],
+      workflow_files: {
+        "test-workflow": ".lock.yml",
+      },
+      aw_context_workflows: ["test-workflow"],
+    };
+    const handler = await main(config);
+
+    const result = await handler(
+      {
+        type: "dispatch_workflow",
+        workflow_name: "test-workflow",
+        ref: "feature/new-ui",
+        inputs: {},
+      },
+      {}
+    );
+
+    expect(result).toEqual({
+      success: false,
+      error: "Ref 'refs/heads/feature/new-ui' is not in allowed-refs: refs/heads/release/*",
+    });
+    expect(github.rest.actions.createWorkflowDispatch).not.toHaveBeenCalled();
+  });
+
+  it("should reject message ref when allowed-refs is an empty array", async () => {
+    process.env.GITHUB_REF = "refs/heads/main";
+    delete process.env.GITHUB_HEAD_REF;
+
+    const config = {
+      allowed_refs: [],
+      workflows: ["test-workflow"],
+      workflow_files: {
+        "test-workflow": ".lock.yml",
+      },
+    };
+    const handler = await main(config);
+
+    const result = await handler(
+      {
+        type: "dispatch_workflow",
+        workflow_name: "test-workflow",
+        ref: "some-branch",
+        inputs: {},
+      },
+      {}
+    );
+
+    expect(result).toEqual({
+      success: false,
+      error: "message.ref is not allowed unless 'allowed-refs' is configured in safe-outputs.dispatch-workflow",
+    });
+    expect(github.rest.actions.createWorkflowDispatch).not.toHaveBeenCalled();
+  });
+
+  it("should warn and fall back to default ref when message.ref is a non-string", async () => {
+    process.env.GITHUB_REF = "refs/heads/main";
+    delete process.env.GITHUB_HEAD_REF;
+
+    const config = {
+      allowed_refs: ["refs/heads/*"],
+      workflows: ["test-workflow"],
+      workflow_files: {
+        "test-workflow": ".lock.yml",
+      },
+    };
+    const handler = await main(config);
+
+    const result = await handler(
+      {
+        type: "dispatch_workflow",
+        workflow_name: "test-workflow",
+        ref: 42,
+        inputs: {},
+      },
+      {}
+    );
+
+    expect(result.success).toBe(true);
+    expect(core.warning).toHaveBeenCalledWith(expect.stringContaining("non-string"));
+    expect(github.rest.actions.createWorkflowDispatch).toHaveBeenCalledWith(
+      expect.objectContaining({
+        ref: "refs/heads/main",
+      })
+    );
+  });
+
+  it("should reject bare branch name when allowed-refs only permits tags", async () => {
+    process.env.GITHUB_REF = "refs/heads/main";
+    delete process.env.GITHUB_HEAD_REF;
+
+    const config = {
+      allowed_refs: ["refs/tags/*"],
+      workflows: ["test-workflow"],
+      workflow_files: {
+        "test-workflow": ".lock.yml",
+      },
+    };
+    const handler = await main(config);
+
+    const result = await handler(
+      {
+        type: "dispatch_workflow",
+        workflow_name: "test-workflow",
+        ref: "main",
+        inputs: {},
+      },
+      {}
+    );
+
+    expect(result).toEqual({
+      success: false,
+      error: "Ref 'refs/heads/main' is not in allowed-refs: refs/tags/*",
+    });
+    expect(github.rest.actions.createWorkflowDispatch).not.toHaveBeenCalled();
   });
 
   it("should handle PR context with slashes in branch names", async () => {
@@ -859,5 +1173,208 @@ describe("dispatch_workflow handler factory", () => {
         repo: "test-repo",
       })
     );
+  });
+
+  describe("temporary ID resolution in inputs", () => {
+    const baseConfig = {
+      workflows: ["create-pr"],
+      workflow_files: { "create-pr": ".lock.yml" },
+    };
+
+    it("should resolve a pure temporary ID input value to the issue number", async () => {
+      const handler = await main(baseConfig);
+
+      const resolvedTemporaryIds = {
+        aw_slosync: { repo: "test-owner/test-repo", number: 6499 },
+      };
+
+      const message = {
+        type: "dispatch_workflow",
+        workflow_name: "create-pr",
+        inputs: {
+          issue_number: "#aw_slosync",
+        },
+      };
+
+      const result = await handler(message, resolvedTemporaryIds);
+
+      expect(result.success).toBe(true);
+      expect(github.rest.actions.createWorkflowDispatch).toHaveBeenCalledWith(
+        expect.objectContaining({
+          inputs: expect.objectContaining({
+            issue_number: "6499",
+          }),
+        })
+      );
+    });
+
+    it("should resolve temporary ID without hash prefix", async () => {
+      const handler = await main(baseConfig);
+
+      const resolvedTemporaryIds = {
+        aw_myissue: { repo: "test-owner/test-repo", number: 42 },
+      };
+
+      const message = {
+        type: "dispatch_workflow",
+        workflow_name: "create-pr",
+        inputs: {
+          item_number: "aw_myissue",
+        },
+      };
+
+      const result = await handler(message, resolvedTemporaryIds);
+
+      expect(result.success).toBe(true);
+      expect(github.rest.actions.createWorkflowDispatch).toHaveBeenCalledWith(
+        expect.objectContaining({
+          inputs: expect.objectContaining({
+            item_number: "42",
+          }),
+        })
+      );
+    });
+
+    it("should replace embedded temporary ID references in text input values", async () => {
+      const handler = await main(baseConfig);
+
+      const resolvedTemporaryIds = {
+        aw_track: { repo: "test-owner/test-repo", number: 100 },
+      };
+
+      const message = {
+        type: "dispatch_workflow",
+        workflow_name: "create-pr",
+        inputs: {
+          description: "Tracking issue is #aw_track",
+        },
+      };
+
+      const result = await handler(message, resolvedTemporaryIds);
+
+      expect(result.success).toBe(true);
+      const callArgs = github.rest.actions.createWorkflowDispatch.mock.calls[0][0];
+      // Embedded references are replaced with cross-reference format (e.g. #100 or owner/repo#100)
+      expect(callArgs.inputs.description).toContain("100");
+      expect(callArgs.inputs.description).not.toContain("#aw_track");
+    });
+
+    it("should warn and keep original value when temporary ID is unresolved", async () => {
+      const handler = await main(baseConfig);
+
+      const message = {
+        type: "dispatch_workflow",
+        workflow_name: "create-pr",
+        inputs: {
+          issue_number: "#aw_missing",
+        },
+      };
+
+      const result = await handler(message, {});
+
+      expect(result.success).toBe(true);
+      expect(core.warning).toHaveBeenCalledWith(expect.stringContaining("aw_missing"));
+      // Original value kept when unresolved
+      expect(github.rest.actions.createWorkflowDispatch).toHaveBeenCalledWith(
+        expect.objectContaining({
+          inputs: expect.objectContaining({
+            issue_number: "#aw_missing",
+          }),
+        })
+      );
+    });
+
+    it("should leave non-temporary-ID values unchanged", async () => {
+      const handler = await main(baseConfig);
+
+      const resolvedTemporaryIds = {
+        aw_slosync: { repo: "test-owner/test-repo", number: 6499 },
+      };
+
+      const message = {
+        type: "dispatch_workflow",
+        workflow_name: "create-pr",
+        inputs: {
+          issue_number: "123",
+          label: "bug",
+          count: 5,
+        },
+      };
+
+      const result = await handler(message, resolvedTemporaryIds);
+
+      expect(result.success).toBe(true);
+      expect(github.rest.actions.createWorkflowDispatch).toHaveBeenCalledWith(
+        expect.objectContaining({
+          inputs: expect.objectContaining({
+            issue_number: "123",
+            label: "bug",
+            count: "5",
+          }),
+        })
+      );
+    });
+
+    it("should handle multiple temporary ID inputs in a single dispatch", async () => {
+      const handler = await main(baseConfig);
+
+      const resolvedTemporaryIds = {
+        aw_issue1: { repo: "test-owner/test-repo", number: 10 },
+        aw_issue2: { repo: "test-owner/test-repo", number: 20 },
+      };
+
+      const message = {
+        type: "dispatch_workflow",
+        workflow_name: "create-pr",
+        inputs: {
+          parent_issue: "#aw_issue1",
+          child_issue: "#aw_issue2",
+        },
+      };
+
+      const result = await handler(message, resolvedTemporaryIds);
+
+      expect(result.success).toBe(true);
+      expect(github.rest.actions.createWorkflowDispatch).toHaveBeenCalledWith(
+        expect.objectContaining({
+          inputs: expect.objectContaining({
+            parent_issue: "10",
+            child_issue: "20",
+          }),
+        })
+      );
+    });
+
+    it("should use owner/repo#number format when pure temporary ID resolves to a different repo", async () => {
+      // The dispatch target is the context repo (test-owner/test-repo).
+      // The temp ID was created in a different repo. The resolved value should carry
+      // full cross-repo reference so the dispatched workflow knows which repo the
+      // issue belongs to, rather than silently passing a bare number that would be
+      // misinterpreted as an issue in the dispatch-target repo.
+      const handler = await main(baseConfig);
+
+      const resolvedTemporaryIds = {
+        aw_crossrepo: { repo: "other-org/other-repo", number: 999 },
+      };
+
+      const message = {
+        type: "dispatch_workflow",
+        workflow_name: "create-pr",
+        inputs: {
+          tracking_issue: "#aw_crossrepo",
+        },
+      };
+
+      const result = await handler(message, resolvedTemporaryIds);
+
+      expect(result.success).toBe(true);
+      expect(github.rest.actions.createWorkflowDispatch).toHaveBeenCalledWith(
+        expect.objectContaining({
+          inputs: expect.objectContaining({
+            tracking_issue: "other-org/other-repo#999",
+          }),
+        })
+      );
+    });
   });
 });

@@ -1,25 +1,24 @@
 ---
-# This shared component depends on jqschema.md being imported first.
+# This shared component depends on the jqschema skill being imported first.
 #
 # NOTE: Due to BFS import ordering, transitive imports are not guaranteed to have their
 # steps executed before the parent import's steps. To ensure correct execution order,
-# import jqschema.md directly in your workflow BEFORE importing this file:
+# import the jqschema skill directly in your workflow BEFORE importing this file:
 #
 #   imports:
-#     - shared/jqschema.md  # Must come first
+#     - ../skills/jqschema/SKILL.md  # Must come first
 #     - shared/copilot-session-data-fetch.md
 #
 imports:
-  - shared/jqschema.md
+  - ../skills/jqschema/SKILL.md
 
 tools:
   cache-memory:
     key: copilot-session-data
   bash:
     - "gh api *"
-    - "gh agent-task *"
     - "jq *"
-    - "/tmp/gh-aw/jqschema.sh"
+    - "./.github/skills/jqschema/jqschema.sh"
     - "mkdir *"
     - "date *"
     - "cp *"
@@ -27,11 +26,13 @@ tools:
     - "find *"
     - "rm *"
     - "cat *"
+    - "grep *"
+    - "wc *"
 
 steps:
   - name: Install gh CLI
     run: |
-      bash ${RUNNER_TEMP}/gh-aw/actions/install_gh_cli.sh
+      bash "${RUNNER_TEMP}/gh-aw/actions/install_gh_cli.sh"
 
   - name: Fetch Copilot session data
     env:
@@ -39,34 +40,65 @@ steps:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     run: |
       # Create output directories
-      mkdir -p /tmp/gh-aw/session-data
-      mkdir -p /tmp/gh-aw/session-data/logs
+      mkdir -p /tmp/gh-aw/agent/session-data
+      mkdir -p /tmp/gh-aw/agent/session-data/logs
       mkdir -p /tmp/gh-aw/cache-memory
       
       # Get today's date for cache identification
       TODAY=$(date '+%Y-%m-%d')
       CACHE_DIR="/tmp/gh-aw/cache-memory"
-      
+
+      count_agent_logs() {
+        sessions_file="$1"
+        logs_dir="$2"
+        count=0
+
+        if [ ! -f "$sessions_file" ] || [ ! -d "$logs_dir" ]; then
+          echo 0
+          return
+        fi
+
+        while read -r agent_run_id; do
+          if [ -s "$logs_dir/${agent_run_id}-events.jsonl" ] || [ -s "$logs_dir/${agent_run_id}-conversation.txt" ]; then
+            count=$((count + 1))
+          fi
+        done < <(jq -r '.[] | select(.status == "completed" and .conclusion != "action_required") | .id' "$sessions_file")
+
+        echo "$count"
+      }
+
+      USE_CACHE=false
+
       # Check if cached data exists from today
       if [ -f "$CACHE_DIR/copilot-sessions-${TODAY}.json" ] && [ -s "$CACHE_DIR/copilot-sessions-${TODAY}.json" ]; then
+        CACHED_AGENT_COUNT=$(jq '[.[] | select(.status == "completed" and .conclusion != "action_required")] | length' "$CACHE_DIR/copilot-sessions-${TODAY}.json")
+        CACHED_LOG_RUN_COUNT=$(count_agent_logs "$CACHE_DIR/copilot-sessions-${TODAY}.json" "$CACHE_DIR/session-logs-${TODAY}")
+        if [ "$CACHED_AGENT_COUNT" -eq 0 ] || [ "$CACHED_LOG_RUN_COUNT" -ge "$CACHED_AGENT_COUNT" ]; then
+          USE_CACHE=true
+        else
+          echo "::warning::Cached session metadata exists but only $CACHED_LOG_RUN_COUNT of $CACHED_AGENT_COUNT agent runs have logs; refreshing session data"
+        fi
+      fi
+
+      if [ "$USE_CACHE" = "true" ]; then
         echo "✓ Found cached session data from ${TODAY}"
-        cp "$CACHE_DIR/copilot-sessions-${TODAY}.json" /tmp/gh-aw/session-data/sessions-list.json
+        cp "$CACHE_DIR/copilot-sessions-${TODAY}.json" /tmp/gh-aw/agent/session-data/sessions-list.json
         
         # Regenerate schema if missing
         if [ ! -f "$CACHE_DIR/copilot-sessions-${TODAY}-schema.json" ]; then
-          /tmp/gh-aw/jqschema.sh < /tmp/gh-aw/session-data/sessions-list.json > "$CACHE_DIR/copilot-sessions-${TODAY}-schema.json"
+          ./.github/skills/jqschema/jqschema.sh < /tmp/gh-aw/agent/session-data/sessions-list.json > "$CACHE_DIR/copilot-sessions-${TODAY}-schema.json"
         fi
-        cp "$CACHE_DIR/copilot-sessions-${TODAY}-schema.json" /tmp/gh-aw/session-data/sessions-schema.json
+        cp "$CACHE_DIR/copilot-sessions-${TODAY}-schema.json" /tmp/gh-aw/agent/session-data/sessions-schema.json
         
         # Restore cached log files if they exist
         if [ -d "$CACHE_DIR/session-logs-${TODAY}" ]; then
           echo "✓ Found cached session logs from ${TODAY}"
-          cp -r "$CACHE_DIR/session-logs-${TODAY}"/* /tmp/gh-aw/session-data/logs/ 2>/dev/null || true
-          echo "Restored $(find /tmp/gh-aw/session-data/logs -type f | wc -l) session log files from cache"
+          cp -r "$CACHE_DIR/session-logs-${TODAY}"/* /tmp/gh-aw/agent/session-data/logs/ 2>/dev/null || true
+          echo "Restored $(find /tmp/gh-aw/agent/session-data/logs -type f | wc -l) session log files from cache"
         fi
         
         echo "Using cached data from ${TODAY}"
-        echo "Total sessions in cache: $(jq 'length' /tmp/gh-aw/session-data/sessions-list.json)"
+        echo "Total sessions in cache: $(jq 'length' /tmp/gh-aw/agent/session-data/sessions-list.json)"
       else
         echo "⬇ Downloading fresh session data..."
         
@@ -78,81 +110,128 @@ steps:
         echo "Fetching Copilot coding agent workflow runs from the last 30 days..."
         
         # Get workflow runs from copilot/* branches
-        gh api "repos/${{ github.repository }}/actions/runs" \
+        gh api "repos/$GITHUB_REPOSITORY/actions/runs" \
           --paginate \
           --jq ".workflow_runs[] | select(.head_branch | startswith(\"copilot/\")) | select(.created_at >= \"${DATE_30_DAYS_AGO}\") | {id, name, head_branch, created_at, updated_at, status, conclusion, html_url}" \
           | jq -s '.[0:50]' \
-          > /tmp/gh-aw/session-data/sessions-list.json
+          > /tmp/gh-aw/agent/session-data/sessions-list.json
 
         # Generate schema for reference
-        /tmp/gh-aw/jqschema.sh < /tmp/gh-aw/session-data/sessions-list.json > /tmp/gh-aw/session-data/sessions-schema.json
+        ./.github/skills/jqschema/jqschema.sh < /tmp/gh-aw/agent/session-data/sessions-list.json > /tmp/gh-aw/agent/session-data/sessions-schema.json
 
-        # Download conversation logs using gh agent-task command (limit to first 50)
-        SESSION_COUNT=$(jq 'length' /tmp/gh-aw/session-data/sessions-list.json)
-        echo "Downloading conversation logs for $SESSION_COUNT sessions..."
-        
-        # Use gh agent-task to fetch session logs with conversation transcripts
-        # Extract session numbers from head_branch (format: copilot/issue-123 or copilot/task-456)
-        # The number is the issue/task/PR number that the gh agent-task command uses
-        jq -r '.[].head_branch' /tmp/gh-aw/session-data/sessions-list.json | while read -r branch; do
-          if [ -n "$branch" ]; then
-            # Extract number from branch name (e.g., copilot/issue-123 -> 123)
-            # This is the session identifier used by gh agent-task
-            session_number=$(echo "$branch" | sed 's/copilot\///' | sed 's/[^0-9]//g')
-            
-            if [ -n "$session_number" ]; then
-              echo "Downloading conversation log for session #$session_number (branch: $branch)"
-              
-              # Use gh agent-task view --log to get conversation transcript
-              # This contains the agent's internal monologue, tool calls, and reasoning
-              gh agent-task view --repo "${{ github.repository }}" "$session_number" --log \
-                > "/tmp/gh-aw/session-data/logs/${session_number}-conversation.txt" 2>&1 || {
-                echo "Warning: Could not fetch conversation log for session #$session_number"
-                # If gh agent-task fails, fall back to downloading GitHub Actions logs
-                # This ensures we have some data even if agent-task command is unavailable
-                run_id=$(jq -r ".[] | select(.head_branch == \"$branch\") | .id" /tmp/gh-aw/session-data/sessions-list.json)
-                if [ -n "$run_id" ]; then
-                  echo "Falling back to GitHub Actions logs for run ID: $run_id"
-                  gh api "repos/${{ github.repository }}/actions/runs/${run_id}/logs" \
-                    > "/tmp/gh-aw/session-data/logs/${session_number}-actions.zip" 2>&1 || true
-                  
-                  if [ -f "/tmp/gh-aw/session-data/logs/${session_number}-actions.zip" ] && [ -s "/tmp/gh-aw/session-data/logs/${session_number}-actions.zip" ]; then
-                    unzip -q "/tmp/gh-aw/session-data/logs/${session_number}-actions.zip" -d "/tmp/gh-aw/session-data/logs/${session_number}/" 2>/dev/null || true
-                    rm "/tmp/gh-aw/session-data/logs/${session_number}-actions.zip"
-                  fi
+        # Download per-session logs for actual Copilot agent runs.
+        # CI gate runs (e.g. "Smoke CI", "CGO", "CWI" quality gates) always end with
+        # conclusion=action_required because a human must approve them to continue; they
+        # contain no Copilot agent activity and have no conversation transcript.
+        # Prefer structured events.jsonl artifacts; fall back to [cca-engine] turn= lines
+        # in raw Actions job logs when no events.jsonl artifact is available.
+        SESSION_COUNT=$(jq 'length' /tmp/gh-aw/agent/session-data/sessions-list.json)
+        AGENT_COUNT=$(jq '[.[] | select(.status == "completed" and .conclusion != "action_required")] | length' /tmp/gh-aw/agent/session-data/sessions-list.json)
+        echo "Downloading per-session logs for $AGENT_COUNT agent runs (skipping $((SESSION_COUNT - AGENT_COUNT)) CI gate runs)..."
+
+        RUNS_TO_FETCH="${RUNNER_TEMP:-/tmp}/copilot-session-runs-${TODAY}.txt"
+        jq -r '.[] | select(.status == "completed" and .conclusion != "action_required") | "\(.id) \(.head_branch)"' /tmp/gh-aw/agent/session-data/sessions-list.json > "$RUNS_TO_FETCH"
+
+        while read -r run_id branch; do
+          if [ -n "$run_id" ]; then
+            echo "Downloading session log for run $run_id (branch: $branch)"
+
+            # Prefer structured Copilot session events from run artifacts. The agent
+            # writes events.jsonl under the session-state logs artifact when available.
+            artifact_work_dir="${RUNNER_TEMP:-/tmp}/copilot-session-artifacts-${run_id}"
+            rm -rf "$artifact_work_dir"
+            mkdir -p "$artifact_work_dir"
+            events_tmp="/tmp/gh-aw/agent/session-data/logs/${run_id}-events.jsonl.tmp"
+            events_out="/tmp/gh-aw/agent/session-data/logs/${run_id}-events.jsonl"
+            rm -f "$events_tmp" "$events_out"
+
+            for artifact_id in $(gh api "repos/$GITHUB_REPOSITORY/actions/runs/${run_id}/artifacts" \
+              --jq '.artifacts[] | select(.expired == false) | .id' 2>/dev/null || true); do
+              artifact_zip="${artifact_work_dir}/${artifact_id}.zip"
+              artifact_dir="${artifact_work_dir}/${artifact_id}"
+              mkdir -p "$artifact_dir"
+
+              if gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/${artifact_id}/zip" \
+                > "$artifact_zip" 2>/dev/null && [ -s "$artifact_zip" ]; then
+                unzip -q -o "$artifact_zip" -d "$artifact_dir" 2>/dev/null || true
+              fi
+            done
+
+            for events_file in $(find "$artifact_work_dir" -type f -name events.jsonl 2>/dev/null || true); do
+              cat "$events_file" >> "$events_tmp"
+            done
+
+            if [ -s "$events_tmp" ]; then
+              cp "$events_tmp" "$events_out"
+              EVENT_COUNT=$(wc -l < "$events_out")
+              echo "  Saved events.jsonl: $EVENT_COUNT events for run $run_id"
+            fi
+            rm -f "$events_tmp"
+            rm -rf "$artifact_work_dir"
+
+            if [ ! -s "$events_out" ]; then
+              # Download raw job logs as a transcript fallback. gh api follows the
+              # 302 redirect automatically; inspect every job in case the agent job
+              # is not first in the run.
+              conversation_tmp="/tmp/gh-aw/agent/session-data/logs/${run_id}-conversation.txt.tmp"
+              conversation_out="/tmp/gh-aw/agent/session-data/logs/${run_id}-conversation.txt"
+              rm -f "$conversation_tmp" "$conversation_out"
+
+              for job_id in $(gh api "repos/$GITHUB_REPOSITORY/actions/runs/${run_id}/jobs" \
+                --jq '.jobs[].id' 2>/dev/null || true); do
+                raw_log="/tmp/gh-aw/agent/session-data/logs/${run_id}-${job_id}-raw.log"
+                gh api "repos/$GITHUB_REPOSITORY/actions/jobs/${job_id}/logs" \
+                  > "$raw_log" 2>/dev/null || true
+
+                if [ -f "$raw_log" ] && [ -s "$raw_log" ]; then
+                  grep "\[cca-engine\] turn=" "$raw_log" >> "$conversation_tmp" 2>/dev/null || true
                 fi
-              }
+                rm -f "$raw_log" 2>/dev/null || true
+              done
+
+              if [ -s "$conversation_tmp" ]; then
+                cp "$conversation_tmp" "$conversation_out"
+                LINE_COUNT=$(wc -l < "$conversation_out")
+                echo "  Saved transcript fallback: $LINE_COUNT lines for run $run_id"
+              fi
+              rm -f "$conversation_tmp"
+            fi
+
+            if [ ! -s "/tmp/gh-aw/agent/session-data/logs/${run_id}-events.jsonl" ] && [ ! -s "/tmp/gh-aw/agent/session-data/logs/${run_id}-conversation.txt" ]; then
+              echo "::error::No events.jsonl artifact or conversation transcript could be downloaded for agent run $run_id"
             fi
           fi
-        done
-        
-        LOG_COUNT=$(find /tmp/gh-aw/session-data/logs/ -type f -name "*-conversation.txt" | wc -l)
-        echo "Conversation logs downloaded: $LOG_COUNT session logs"
-        
-        FALLBACK_COUNT=$(find /tmp/gh-aw/session-data/logs/ -type d -mindepth 1 | wc -l)
-        if [ "$FALLBACK_COUNT" -gt 0 ]; then
-          echo "Fallback GitHub Actions logs: $FALLBACK_COUNT sessions"
+        done < "$RUNS_TO_FETCH"
+
+        LOG_RUN_COUNT=$(count_agent_logs /tmp/gh-aw/agent/session-data/sessions-list.json /tmp/gh-aw/agent/session-data/logs)
+        EVENTS_COUNT=$(find /tmp/gh-aw/agent/session-data/logs/ -type f -name "*-events.jsonl" | wc -l)
+        CONVERSATION_COUNT=$(find /tmp/gh-aw/agent/session-data/logs/ -type f -name "*-conversation.txt" | wc -l)
+        echo "Session logs downloaded: $LOG_RUN_COUNT of $AGENT_COUNT agent runs ($EVENTS_COUNT events.jsonl, $CONVERSATION_COUNT transcript fallbacks)"
+
+        if [ "$AGENT_COUNT" -gt 0 ] && [ "$LOG_RUN_COUNT" -lt "$AGENT_COUNT" ]; then
+          echo "::error::Missing per-session logs for $((AGENT_COUNT - LOG_RUN_COUNT)) of $AGENT_COUNT agent runs; failing to prevent incomplete optimization analysis"
+          exit 1
         fi
 
         # Store in cache with today's date
-        cp /tmp/gh-aw/session-data/sessions-list.json "$CACHE_DIR/copilot-sessions-${TODAY}.json"
-        cp /tmp/gh-aw/session-data/sessions-schema.json "$CACHE_DIR/copilot-sessions-${TODAY}-schema.json"
+        cp /tmp/gh-aw/agent/session-data/sessions-list.json "$CACHE_DIR/copilot-sessions-${TODAY}.json"
+        cp /tmp/gh-aw/agent/session-data/sessions-schema.json "$CACHE_DIR/copilot-sessions-${TODAY}-schema.json"
         
         # Cache the log files
         mkdir -p "$CACHE_DIR/session-logs-${TODAY}"
-        cp -r /tmp/gh-aw/session-data/logs/* "$CACHE_DIR/session-logs-${TODAY}/" 2>/dev/null || true
+        cp -r /tmp/gh-aw/agent/session-data/logs/* "$CACHE_DIR/session-logs-${TODAY}/" 2>/dev/null || true
 
         echo "✓ Session data saved to cache: copilot-sessions-${TODAY}.json"
-        echo "Total sessions found: $(jq 'length' /tmp/gh-aw/session-data/sessions-list.json)"
+        echo "Total sessions found: $(jq 'length' /tmp/gh-aw/agent/session-data/sessions-list.json)"
       fi
       
       # Always ensure data is available at expected locations for backward compatibility
-      echo "Session data available at: /tmp/gh-aw/session-data/sessions-list.json"
-      echo "Schema available at: /tmp/gh-aw/session-data/sessions-schema.json"
-      echo "Logs available at: /tmp/gh-aw/session-data/logs/"
+      echo "Session data available at: /tmp/gh-aw/agent/session-data/sessions-list.json"
+      echo "Schema available at: /tmp/gh-aw/agent/session-data/sessions-schema.json"
+      echo "Logs available at: /tmp/gh-aw/agent/session-data/logs/"
       
       # Set outputs for downstream use
-      echo "sessions_count=$(jq 'length' /tmp/gh-aw/session-data/sessions-list.json)" >> "$GITHUB_OUTPUT"
+      echo "sessions_count=$(jq 'length' /tmp/gh-aw/agent/session-data/sessions-list.json)" >> "$GITHUB_OUTPUT"
 ---
 
 <!--
@@ -162,7 +241,7 @@ This shared component fetches GitHub Copilot coding agent session data by analyz
 
 ### What It Does
 
-1. Creates output directories at `/tmp/gh-aw/session-data/` and `/tmp/gh-aw/cache-memory/`
+1. Creates output directories at `/tmp/gh-aw/agent/session-data/` and `/tmp/gh-aw/cache-memory/`
 2. Checks for cached session data from today's date in cache-memory
 3. If cache exists (from earlier workflow runs today):
    - Uses cached data instead of making API calls
@@ -171,19 +250,18 @@ This shared component fetches GitHub Copilot coding agent session data by analyz
 4. If cache doesn't exist:
    - Calculates the date 30 days ago (cross-platform compatible)
    - Fetches all workflow runs from branches starting with `copilot/` using GitHub API
-   - **Downloads conversation logs** using `gh agent-task view --log` for up to 50 most recent sessions
-   - Falls back to GitHub Actions logs if agent-task command fails
+   - **Downloads per-session logs** for actual agent runs (skips CI gate runs): structured `events.jsonl` from run artifacts first, then conversation transcripts from GitHub Actions job logs as a fallback
    - Saves data to cache with date-based filename (e.g., `copilot-sessions-2024-11-22.json`)
    - Copies data to working directory for use
 5. Generates a schema of the data structure
 
-### What's New: Conversation Transcript Access
+### Session Log Access
 
-**This module now fetches actual agent conversation logs** instead of just infrastructure logs:
-- Uses `gh agent-task view --log` to access agent session logs
-- Logs include agent's internal monologue, reasoning, and tool usage
-- Enables true behavioral pattern analysis and prompt quality assessment
-- Falls back to GitHub Actions logs if agent-task command is unavailable
+The fetcher first downloads non-expired GitHub Actions artifacts for each completed real agent run (status = `completed`, conclusion ≠ `action_required`) and extracts any `events.jsonl` files. When no structured events artifact is available, it falls back to raw GitHub Actions job logs and extracts `[cca-engine] turn=` lines as a transcript. CI gate runs (`action_required`) are skipped because they have no agent conversation.
+
+If any real agent run has neither an `events.jsonl` artifact nor a transcript fallback, the fetch step emits a GitHub Actions error and exits non-zero so audits do not silently proceed on metadata-only data.
+
+The `gh agent-task view --log` approach that was previously used **requires an OAuth token** that the default `GITHUB_TOKEN` does not provide, and relied on extracting a numeric session ID from the branch name — which stopped working when Copilot switched to descriptive branch slugs (e.g., `copilot/fix-mcp-gateway-docker-daemon-access`).
 
 ### Caching Strategy
 
@@ -194,15 +272,15 @@ This shared component fetches GitHub Copilot coding agent session data by analyz
   - Multiple workflows running on the same day share the same session data
   - Reduces GitHub API rate limit usage
   - Faster workflow execution after first fetch of the day
-  - Includes conversation transcript cache
+  - Includes structured event and transcript fallback cache
 
 ### Output Files
 
-- **`/tmp/gh-aw/session-data/sessions-list.json`**: Full session data including run ID, name, branch, timestamps, status, conclusion, and URL
-- **`/tmp/gh-aw/session-data/sessions-schema.json`**: JSON schema showing the structure of the session data
-- **`/tmp/gh-aw/session-data/logs/`**: Directory containing session conversation logs
-  - **`{session_number}-conversation.txt`**: Agent conversation transcript with internal monologue and tool usage (primary)
-  - **`{session_number}/`**: GitHub Actions infrastructure logs (fallback only)
+- **`/tmp/gh-aw/agent/session-data/sessions-list.json`**: Full session data including run ID, name, branch, timestamps, status, conclusion, and URL
+- **`/tmp/gh-aw/agent/session-data/sessions-schema.json`**: JSON schema showing the structure of the session data
+- **`/tmp/gh-aw/agent/session-data/logs/`**: Directory containing session logs
+  - **`{run_id}-events.jsonl`**: Structured Copilot session events extracted from run artifacts (preferred; only present for actual agent runs with events artifacts)
+  - **`{run_id}-conversation.txt`**: Agent conversation transcript fallback — `[cca-engine] turn=` lines from the job log containing turn-by-turn model/token/tool data (only present when `events.jsonl` is unavailable)
 - **`/tmp/gh-aw/cache-memory/copilot-sessions-YYYY-MM-DD.json`**: Cached session data with date
 - **`/tmp/gh-aw/cache-memory/copilot-sessions-YYYY-MM-DD-schema.json`**: Cached schema with date
 - **`/tmp/gh-aw/cache-memory/session-logs-YYYY-MM-DD/`**: Cached log files with date
@@ -216,59 +294,62 @@ imports:
   - shared/copilot-session-data-fetch.md
 ```
 
-**Note**: This component automatically imports `jqschema.md` as a dependency. The compiler handles the transitive closure of imports, ensuring all required utilities are set up in the correct order.
+**Note**: This component automatically imports the `jqschema` skill as a dependency. The compiler handles the transitive closure of imports, ensuring all required utilities are set up in the correct order.
 
 Then access the pre-fetched data in your workflow prompt:
 
 ```bash
 # Get sessions from the last 24 hours
 TODAY="$(date -d '24 hours ago' '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null || date -v-24H '+%Y-%m-%dT%H:%M:%SZ')"
-jq --arg today "$TODAY" '[.[] | select(.created_at >= $today)]' /tmp/gh-aw/session-data/sessions-list.json
+jq --arg today "$TODAY" '[.[] | select(.created_at >= $today)]' /tmp/gh-aw/agent/session-data/sessions-list.json
 
 # Count total sessions
-jq 'length' /tmp/gh-aw/session-data/sessions-list.json
+jq 'length' /tmp/gh-aw/agent/session-data/sessions-list.json
 
-# Get session numbers for conversation logs
-jq -r '.[].head_branch' /tmp/gh-aw/session-data/sessions-list.json | sed 's/copilot\///' | sed 's/[^0-9]//g'
+# Find actual agent runs (not CI gate runs)
+jq -r '.[] | select(.status == "completed" and .conclusion != "action_required") | "\(.id) \(.name)"' /tmp/gh-aw/agent/session-data/sessions-list.json
 
-# List conversation log files
-find /tmp/gh-aw/session-data/logs -type f -name "*-conversation.txt"
+# List session log files (one events or transcript fallback file per actual agent run)
+find /tmp/gh-aw/agent/session-data/logs -type f
 
-# Read a specific conversation log (session number 123)
-cat /tmp/gh-aw/session-data/logs/123-conversation.txt
+# Read a specific events.jsonl file (by run ID)
+cat /tmp/gh-aw/agent/session-data/logs/29001106791-events.jsonl
+
+# Read a specific transcript fallback (by run ID)
+cat /tmp/gh-aw/agent/session-data/logs/29001106791-conversation.txt
 ```
 
 ### Requirements
 
-- Automatically imports `jqschema.md` for schema generation (via transitive import closure)
+- Automatically imports the `jqschema` skill for schema generation (via transitive import closure)
 - Uses GitHub Actions API to fetch workflow runs from `copilot/*` branches
-- **Uses `gh agent-task view --log` to fetch conversation transcripts** (requires gh CLI v2.80.0+)
+- **Fetches structured `events.jsonl` from GitHub Actions artifacts**, then falls back to conversation transcripts from GitHub Actions job logs using `actions: read` permission (standard `GITHUB_TOKEN` is sufficient)
 - Cross-platform date calculation (works on both GNU and BSD date commands)
 - Cache-memory tool is automatically configured for data persistence
-- Falls back to GitHub Actions infrastructure logs if `gh agent-task` is unavailable
 
 ### Why Branch-Based Search?
 
 GitHub Copilot creates branches with the `copilot/` prefix, making branch-based workflow run search a reliable way to identify Copilot coding agent sessions.
 
-### Conversation Log Access
+### Session Log Format
 
-This module now provides access to **actual agent conversation transcripts** via the `gh agent-task view --log` command:
+Structured logs (`{run_id}-events.jsonl`) contain one JSON event per line from the Copilot session-state artifact. Transcript fallbacks (`{run_id}-conversation.txt`) contain one `[cca-engine] turn=` line per event, for example:
 
-**What's in the conversation logs:**
-- Agent's internal monologue and reasoning
-- Tool calls and their results
-- Step-by-step problem-solving approach
-- Code changes and validations
-- Error handling and recovery attempts
+```
+2026-07-09T07:24:53.0Z [cca-engine] turn=1 user.message: 4123 chars
+2026-07-09T07:25:10.0Z [cca-engine] turn=2 assistant.usage: model=claude-sonnet-4.5 input=12345 output=678
+2026-07-09T07:25:10.1Z [cca-engine] turn=2 assistant.message: 312 chars, 1 tool call(s)
+2026-07-09T07:25:10.2Z [cca-engine] turn=2 tool.execution_start: edit — /path/to/file.go
+2026-07-09T07:25:10.3Z [cca-engine] turn=2 tool.execution_complete: edit success=true
+```
+
+Each line carries: timestamp, turn number, event type, and event-specific payload (model, token counts, tool name, file path, success status).
 
 **Benefits for analysis:**
-- True behavioral pattern analysis (not just infrastructure metrics)
-- Prompt quality assessment based on actual responses
-- Success factor identification from agent reasoning
-- Failure signal detection from error patterns
+- True behavioral pattern analysis (turn counts, tool sequences, error recovery)
+- Token efficiency measurement per turn
 - Tool usage effectiveness analysis
-- **Broader Access**: Works in all GitHub environments, not just Enterprise with Copilot
+- Loop and context-confusion detection from turn patterns
 
 ### Cache Behavior
 

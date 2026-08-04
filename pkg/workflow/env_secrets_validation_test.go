@@ -3,9 +3,11 @@
 package workflow
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 
+	"github.com/github/gh-aw/pkg/constants"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -224,7 +226,7 @@ func TestValidateEnvSecrets(t *testing.T) {
 			if tt.expectError {
 				require.Error(t, err, "Expected an error but got none")
 				if tt.errorMsg != "" {
-					assert.Contains(t, err.Error(), tt.errorMsg, "Error message should contain expected text")
+					require.ErrorContains(t, err, tt.errorMsg, "Error message should contain expected text")
 				}
 			} else {
 				assert.NoError(t, err, "Expected no error but got: %v", err)
@@ -537,7 +539,7 @@ func TestValidateEngineEnvSecrets(t *testing.T) {
 			},
 			strictMode:  true,
 			expectError: true,
-			errorMsg:    "strict mode: secrets detected in 'engine.env' section will be leaked to the agent container. Found: ${{ secrets.API_KEY }}",
+			errorMsg:    fmt.Sprintf("are excluded from the agent sandbox via awf --exclude-env (requires AWF %s+) and are not accessible to the agent when that version is in use. Found: ${{ secrets.API_KEY }}", constants.AWFExcludeEnvMinVersion),
 		},
 		{
 			name: "engine.env with multiple secrets in strict mode fails",
@@ -553,7 +555,7 @@ func TestValidateEngineEnvSecrets(t *testing.T) {
 			},
 			strictMode:  true,
 			expectError: true,
-			errorMsg:    "strict mode: secrets detected in 'engine.env' section will be leaked to the agent container",
+			errorMsg:    fmt.Sprintf("are excluded from the agent sandbox via awf --exclude-env (requires AWF %s+)", constants.AWFExcludeEnvMinVersion),
 		},
 		{
 			name: "engine.env with secret embedded in string in strict mode fails",
@@ -568,7 +570,7 @@ func TestValidateEngineEnvSecrets(t *testing.T) {
 			},
 			strictMode:  true,
 			expectError: true,
-			errorMsg:    "strict mode: secrets detected in 'engine.env' section will be leaked to the agent container. Found: ${{ secrets.TOKEN }}",
+			errorMsg:    fmt.Sprintf("are excluded from the agent sandbox via awf --exclude-env (requires AWF %s+) and are not accessible to the agent when that version is in use. Found: ${{ secrets.TOKEN }}", constants.AWFExcludeEnvMinVersion),
 		},
 		{
 			name: "engine.env with secret in non-strict mode emits warning (no error)",
@@ -602,6 +604,97 @@ func TestValidateEngineEnvSecrets(t *testing.T) {
 			expectError: true,
 			errorMsg:    "strict mode: secrets detected in 'env' section will be leaked to the agent container",
 		},
+		// BYOK (Bring Your Own Key) provider variable tests
+		{
+			name: "engine.env with COPILOT_PROVIDER_BASE_URL secret is allowed in strict mode (BYOK)",
+			frontmatter: map[string]any{
+				"on": "push",
+				"engine": map[string]any{
+					"id": "copilot",
+					"env": map[string]any{
+						"COPILOT_PROVIDER_BASE_URL": "${{ secrets.PROVIDER_BASE_URL }}",
+					},
+				},
+			},
+			strictMode:  true,
+			expectError: false,
+		},
+		{
+			name: "engine.env with COPILOT_PROVIDER_API_KEY secret is allowed in strict mode (BYOK)",
+			frontmatter: map[string]any{
+				"on": "push",
+				"engine": map[string]any{
+					"id": "copilot",
+					"env": map[string]any{
+						"COPILOT_PROVIDER_API_KEY": "${{ secrets.PROVIDER_API_KEY }}",
+					},
+				},
+			},
+			strictMode:  true,
+			expectError: false,
+		},
+		{
+			name: "engine.env with COPILOT_PROVIDER_BEARER_TOKEN secret is allowed in strict mode (BYOK)",
+			frontmatter: map[string]any{
+				"on": "push",
+				"engine": map[string]any{
+					"id": "copilot",
+					"env": map[string]any{
+						"COPILOT_PROVIDER_BEARER_TOKEN": "${{ secrets.PROVIDER_BEARER_TOKEN }}",
+					},
+				},
+			},
+			strictMode:  true,
+			expectError: false,
+		},
+		{
+			name: "engine.env with full BYOK config (URL + API key + model) is allowed in strict mode",
+			frontmatter: map[string]any{
+				"on": "push",
+				"engine": map[string]any{
+					"id": "copilot",
+					"env": map[string]any{
+						"COPILOT_PROVIDER_BASE_URL": "${{ secrets.PROVIDER_BASE_URL }}",
+						"COPILOT_PROVIDER_API_KEY":  "${{ secrets.PROVIDER_API_KEY }}",
+						"COPILOT_MODEL":             "claude-sonnet-4",
+						"COPILOT_PROVIDER_TYPE":     "anthropic",
+					},
+				},
+			},
+			strictMode:  true,
+			expectError: false,
+		},
+		{
+			name: "engine.env with COPILOT_PROVIDER_WIRE_API secret is allowed in strict mode (BYOK)",
+			frontmatter: map[string]any{
+				"on": "push",
+				"engine": map[string]any{
+					"id": "copilot",
+					"env": map[string]any{
+						"COPILOT_PROVIDER_WIRE_API": "${{ secrets.PROVIDER_WIRE_API }}",
+					},
+				},
+			},
+			strictMode:  true,
+			expectError: false,
+		},
+		{
+			name: "engine.env with BYOK vars and an unrelated secret still fails in strict mode",
+			frontmatter: map[string]any{
+				"on": "push",
+				"engine": map[string]any{
+					"id": "copilot",
+					"env": map[string]any{
+						"COPILOT_PROVIDER_BASE_URL": "${{ secrets.PROVIDER_BASE_URL }}",
+						"COPILOT_PROVIDER_API_KEY":  "${{ secrets.PROVIDER_API_KEY }}",
+						"UNRELATED_SECRET":          "${{ secrets.UNRELATED }}",
+					},
+				},
+			},
+			strictMode:  true,
+			expectError: true,
+			errorMsg:    "strict mode: secrets detected in 'engine.env' section",
+		},
 	}
 
 	for _, tt := range tests {
@@ -614,7 +707,7 @@ func TestValidateEngineEnvSecrets(t *testing.T) {
 			if tt.expectError {
 				require.Error(t, err, "Expected an error but got none")
 				if tt.errorMsg != "" {
-					assert.Contains(t, err.Error(), tt.errorMsg, "Error message should contain expected text")
+					require.ErrorContains(t, err, tt.errorMsg, "Error message should contain expected text")
 				}
 			} else {
 				assert.NoError(t, err, "Expected no error but got: %v", err)

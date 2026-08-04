@@ -229,7 +229,7 @@ function resolveDiscussionNumber(item, updateTarget, context, resolvedTemporaryI
   } else if (updateTarget !== "triggering") {
     // Explicit number target
     const discussionNumber = parseInt(updateTarget, 10);
-    if (isNaN(discussionNumber) || discussionNumber <= 0) {
+    if (Number.isNaN(discussionNumber) || discussionNumber <= 0) {
       return {
         success: false,
         error: `Invalid discussion number in target: ${updateTarget}`,
@@ -292,7 +292,7 @@ function buildDiscussionUpdateData(item, config) {
     }
 
     const allowedLabels = config.allowed_labels || [];
-    const labelsResult = validateLabels(item.labels, allowedLabels.length > 0 ? allowedLabels : undefined);
+    const labelsResult = validateLabels(item.labels, allowedLabels.length > 0 ? allowedLabels : undefined, MAX_LABELS);
     if (!labelsResult.valid) {
       return { success: false, error: labelsResult.error ?? "Invalid labels" };
     }

@@ -196,7 +196,7 @@ func (c *Compiler) parseWorkflowMarkdownContentWithToolsString(content string) (
 	safeOutputs := c.extractSafeOutputsConfig(result.Frontmatter)
 
 	// Extract and process tools
-	topTools := extractToolsFromFrontmatter(result.Frontmatter)
+	topTools := extractToolsMapFromFrontmatter(result.Frontmatter)
 	topTools = c.applyDefaultTools(topTools, safeOutputs, nil, nil)
 
 	// Extract cache-memory config
@@ -209,7 +209,7 @@ func (c *Compiler) parseWorkflowMarkdownContentWithToolsString(content string) (
 		SafeOutputs: safeOutputs,
 		AI:          "claude",
 	}
-	allowedToolsStr := engine.computeAllowedClaudeToolsString(topTools, safeOutputs, cacheMemoryConfig)
+	allowedToolsStr := engine.computeAllowedClaudeToolsString(topTools, safeOutputs, cacheMemoryConfig, nil, nil)
 
 	return workflowData, allowedToolsStr, nil
 }

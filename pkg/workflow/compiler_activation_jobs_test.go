@@ -282,6 +282,171 @@ func TestBuildActivationJob_ReactionAfterSetupScripts(t *testing.T) {
 	assert.Less(t, awInfoIdx, reactIdx, "Reaction step should appear after generate_aw_info")
 }
 
+// TestBuildActivationJob_SkipsSecretValidationWithEnvironment verifies that top-level
+// environment configuration disables activation token validation.
+func TestBuildActivationJob_SkipsSecretValidationWithEnvironment(t *testing.T) {
+	compiler := NewCompiler()
+
+	workflowData := &WorkflowData{
+		Name:        "Test Workflow",
+		Environment: "environment: production",
+	}
+
+	job, err := compiler.buildActivationJob(workflowData, false, "", "test.lock.yml")
+	require.NoError(t, err, "buildActivationJob should succeed")
+	require.NotNil(t, job)
+
+	stepsStr := strings.Join(job.Steps, "")
+	assert.NotContains(t, stepsStr, "id: validate-secret", "Activation job should skip validate-secret when top-level environment is configured")
+	assert.NotContains(t, job.Outputs, "secret_verification_result", "Activation job should not expose secret_verification_result output when validate-secret is skipped")
+}
+
+// TestBuildActivationJob_OAuthTokenCheckStep verifies that the activation job
+// includes a step to check for OAuth tokens in COPILOT_GITHUB_TOKEN, GH_AW_GITHUB_TOKEN,
+// and GH_AW_GITHUB_MCP_SERVER_TOKEN.
+func TestBuildActivationJob_OAuthTokenCheckStep(t *testing.T) {
+	compiler := NewCompiler()
+
+	workflowData := &WorkflowData{
+		Name:            "Test Workflow",
+		MarkdownContent: "# Test\n\nContent",
+	}
+
+	job, err := compiler.buildActivationJob(workflowData, false, "", "test.lock.yml")
+	require.NoError(t, err, "buildActivationJob should succeed")
+	require.NotNil(t, job)
+
+	stepsStr := strings.Join(job.Steps, "")
+
+	assert.Contains(t, stepsStr, "id: check-oauth-tokens", "Activation job should contain OAuth token check step")
+	assert.Contains(t, stepsStr, "check_oauth_tokens.sh", "OAuth token check step should call the check_oauth_tokens.sh script")
+	assert.Contains(t, stepsStr, constants.CopilotGitHubToken+":", "OAuth token check step should pass COPILOT_GITHUB_TOKEN env var")
+	assert.Contains(t, stepsStr, constants.EnvVarGitHubToken+":", "OAuth token check step should pass GH_AW_GITHUB_TOKEN env var")
+	assert.Contains(t, stepsStr, constants.EnvVarGitHubMCPServerToken+":", "OAuth token check step should pass GH_AW_GITHUB_MCP_SERVER_TOKEN env var")
+}
+
+// TestBuildActivationJob_OAuthTokenCheckStep_DefaultTokenExprs verifies that default
+// secret expressions are used when no engine env overrides are set.
+func TestBuildActivationJob_OAuthTokenCheckStep_DefaultTokenExprs(t *testing.T) {
+	compiler := NewCompiler()
+
+	workflowData := &WorkflowData{
+		Name:            "Test Workflow",
+		MarkdownContent: "# Test\n\nContent",
+	}
+
+	job, err := compiler.buildActivationJob(workflowData, false, "", "test.lock.yml")
+	require.NoError(t, err)
+	require.NotNil(t, job)
+
+	stepsStr := strings.Join(job.Steps, "")
+
+	assert.Contains(t, stepsStr, "COPILOT_GITHUB_TOKEN: ${{ secrets.COPILOT_GITHUB_TOKEN }}", "Default COPILOT_GITHUB_TOKEN expression should reference secrets.COPILOT_GITHUB_TOKEN")
+	assert.Contains(t, stepsStr, "GH_AW_GITHUB_TOKEN: ${{ secrets.GH_AW_GITHUB_TOKEN }}", "Default GH_AW_GITHUB_TOKEN expression should reference secrets.GH_AW_GITHUB_TOKEN")
+	assert.Contains(t, stepsStr, "GH_AW_GITHUB_MCP_SERVER_TOKEN: ${{ secrets.GH_AW_GITHUB_MCP_SERVER_TOKEN }}", "Default GH_AW_GITHUB_MCP_SERVER_TOKEN expression should reference secrets.GH_AW_GITHUB_MCP_SERVER_TOKEN")
+}
+
+// TestBuildActivationJob_OAuthTokenCheckStep_EngineEnvOverride verifies that when
+// engine.env overrides COPILOT_GITHUB_TOKEN, the OAuth check uses the overridden expression.
+func TestBuildActivationJob_OAuthTokenCheckStep_EngineEnvOverride(t *testing.T) {
+	compiler := NewCompiler()
+
+	workflowData := &WorkflowData{
+		Name:            "Test Workflow",
+		MarkdownContent: "# Test\n\nContent",
+		EngineConfig: &EngineConfig{
+			ID: "copilot",
+			Env: map[string]string{
+				constants.CopilotGitHubToken: "${{ secrets.MY_ORG_COPILOT_TOKEN }}",
+			},
+		},
+	}
+
+	job, err := compiler.buildActivationJob(workflowData, false, "", "test.lock.yml")
+	require.NoError(t, err)
+	require.NotNil(t, job)
+
+	stepsStr := strings.Join(job.Steps, "")
+
+	assert.Contains(t, stepsStr, "COPILOT_GITHUB_TOKEN: ${{ secrets.MY_ORG_COPILOT_TOKEN }}", "Overridden COPILOT_GITHUB_TOKEN expression should be used in OAuth check step")
+	assert.NotContains(t, stepsStr, "COPILOT_GITHUB_TOKEN: ${{ secrets.COPILOT_GITHUB_TOKEN }}", "Default COPILOT_GITHUB_TOKEN expression should not appear when overridden")
+}
+
+// TestBuildActivationJob_OAuthTokenCheckStep_EngineEnvOverrideMultiline verifies that
+// multiline engine.env overrides are emitted as a YAML literal block scalar in the OAuth check step.
+func TestBuildActivationJob_OAuthTokenCheckStep_EngineEnvOverrideMultiline(t *testing.T) {
+	compiler := NewCompiler()
+
+	workflowData := &WorkflowData{
+		Name:            "Test Workflow",
+		MarkdownContent: "# Test\n\nContent",
+		EngineConfig: &EngineConfig{
+			ID: "copilot",
+			Env: map[string]string{
+				constants.CopilotGitHubToken: "${{ secrets.EXAMPLE_TOKEN_A != '' && secrets.EXAMPLE_TOKEN_A ||\n    secrets.EXAMPLE_TOKEN_B != '' && secrets.EXAMPLE_TOKEN_B ||\n    secrets.EXAMPLE_TOKEN_C }}",
+			},
+		},
+	}
+
+	job, err := compiler.buildActivationJob(workflowData, false, "", "test.lock.yml")
+	require.NoError(t, err)
+	require.NotNil(t, job)
+
+	stepsStr := strings.Join(job.Steps, "")
+
+	assert.Contains(t, stepsStr, "id: check-oauth-tokens", "Activation job should contain OAuth token check step")
+	assert.Contains(t, stepsStr, "          COPILOT_GITHUB_TOKEN: |\n", "Multiline override should be emitted as a literal block scalar")
+	assert.Contains(t, stepsStr, "            ${{ secrets.EXAMPLE_TOKEN_A != '' && secrets.EXAMPLE_TOKEN_A ||\n", "First line should be indented under the block scalar")
+	assert.Contains(t, stepsStr, "                secrets.EXAMPLE_TOKEN_B != '' && secrets.EXAMPLE_TOKEN_B ||\n", "Continuation indentation should be preserved")
+	assert.Contains(t, stepsStr, "                secrets.EXAMPLE_TOKEN_C }}\n", "Final continuation line should be preserved")
+	assert.NotContains(t, stepsStr, "COPILOT_GITHUB_TOKEN: ${{ secrets.EXAMPLE_TOKEN_A != '' && secrets.EXAMPLE_TOKEN_A ||", "Multiline override should not be emitted inline")
+}
+
+// TestBuildActivationJob_OAuthCheckAfterSecretValidation verifies the step order:
+// the OAuth token check appears after the secret validation step.
+func TestBuildActivationJob_OAuthCheckAfterSecretValidation(t *testing.T) {
+	compiler := NewCompiler()
+
+	workflowData := &WorkflowData{
+		Name:            "Test Workflow",
+		MarkdownContent: "# Test\n\nContent",
+	}
+
+	job, err := compiler.buildActivationJob(workflowData, false, "", "test.lock.yml")
+	require.NoError(t, err)
+	require.NotNil(t, job)
+
+	stepsStr := strings.Join(job.Steps, "")
+
+	validateIdx := strings.Index(stepsStr, "id: validate-secret")
+	oauthIdx := strings.Index(stepsStr, "id: check-oauth-tokens")
+
+	require.Greater(t, oauthIdx, -1, "check-oauth-tokens step should be present")
+
+	if validateIdx > -1 {
+		assert.Greater(t, oauthIdx, validateIdx, "OAuth token check step should appear after validate-secret step")
+	}
+}
+
+// TestBuildActivationJob_OAuthTokenCheckFailedOutput verifies that the activation job
+// exposes oauth_token_check_failed as an output derived from the check-oauth-tokens step.
+func TestBuildActivationJob_OAuthTokenCheckFailedOutput(t *testing.T) {
+	compiler := NewCompiler()
+
+	workflowData := &WorkflowData{
+		Name:            "Test Workflow",
+		MarkdownContent: "# Test\n\nContent",
+	}
+
+	job, err := compiler.buildActivationJob(workflowData, false, "", "test.lock.yml")
+	require.NoError(t, err)
+	require.NotNil(t, job)
+
+	outputVal, ok := job.Outputs["oauth_token_check_failed"]
+	require.True(t, ok, "activation job should expose oauth_token_check_failed output")
+	assert.Contains(t, outputVal, "steps.check-oauth-tokens.outputs.oauth_token_check_failed", "output should reference the check-oauth-tokens step")
+}
+
 // TestBuildMainJob_Basic tests building a basic main job
 func TestBuildMainJob_Basic(t *testing.T) {
 	compiler := NewCompiler()
@@ -404,7 +569,7 @@ func TestExtractPreActivationCustomFields_InvalidSteps(t *testing.T) {
 
 	steps, outputs, err := compiler.extractPreActivationCustomFields(jobs)
 	require.Error(t, err, "Should return error for invalid steps format")
-	assert.Contains(t, err.Error(), "must be an array", "Error should mention array requirement")
+	require.ErrorContains(t, err, "must be an array", "Error should mention array requirement")
 	assert.Empty(t, steps, "Should have no steps with invalid format")
 	assert.Empty(t, outputs, "Should have no outputs with invalid format")
 }

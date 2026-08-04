@@ -9,11 +9,13 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 
 	"github.com/github/gh-aw/pkg/console"
 	"github.com/github/gh-aw/pkg/gitutil"
 	"github.com/github/gh-aw/pkg/logger"
+	"github.com/github/gh-aw/pkg/setutil"
 )
 
 var zizmorLog = logger.New("cli:zizmor")
@@ -76,13 +78,14 @@ func runZizmorOnFiles(lockFiles []string, verbose bool, strict bool) error {
 	}
 
 	// Build the Docker command with JSON output for easier parsing
-	// docker run --rm -v "$(pwd)":/workdir -w /workdir ghcr.io/zizmorcore/zizmor:latest --format json <file1> <file2> ...
+	// docker run --rm -v "$(pwd)":/workdir -w /workdir ghcr.io/zizmorcore/zizmor:latest --persona auditor --format json <file1> <file2> ...
 	dockerArgs := []string{
 		"run",
 		"--rm",
 		"-v", gitRoot + ":/workdir",
 		"-w", "/workdir",
 		"ghcr.io/zizmorcore/zizmor:latest",
+		"--persona", "auditor",
 		"--format", "json",
 	}
 	dockerArgs = append(dockerArgs, relPaths...)
@@ -101,7 +104,7 @@ func runZizmorOnFiles(lockFiles []string, verbose bool, strict bool) error {
 
 	// In verbose mode, also show the command that users can run directly
 	if verbose {
-		dockerCmd := fmt.Sprintf("docker run --rm -v \"%s:/workdir\" -w /workdir ghcr.io/zizmorcore/zizmor:latest --format json %s",
+		dockerCmd := fmt.Sprintf("docker run --rm -v \"%s:/workdir\" -w /workdir ghcr.io/zizmorcore/zizmor:latest --persona auditor --format json %s",
 			gitRoot, strings.Join(relPaths, " "))
 		fmt.Fprintf(os.Stderr, "%s\n", console.FormatInfoMessage("Run zizmor directly: "+dockerCmd))
 	}
@@ -208,11 +211,13 @@ func parseAndDisplayZizmorOutput(stdout, stderr string, verbose bool) (int, erro
 		// Organize findings by file
 		for _, finding := range findings {
 			// Track which files this finding affects (avoid duplicates)
-			affectedFiles := make(map[string]bool)
+			affectedFiles := make(map[string]struct {
+			})
 			for _, location := range finding.Locations {
 				filePath := location.Symbolic.Key.Local.GivenPath
-				if filePath != "" && !affectedFiles[filePath] {
-					affectedFiles[filePath] = true
+				if filePath != "" && !setutil.Contains(affectedFiles, filePath) {
+					affectedFiles[filePath] = struct {
+					}{}
 					fileFindings[filePath] = append(fileFindings[filePath], finding)
 					totalWarnings++
 				}
@@ -220,8 +225,30 @@ func parseAndDisplayZizmorOutput(stdout, stderr string, verbose bool) (int, erro
 		}
 	}
 
-	// Display reformatted output for each completed file
-	for _, filePath := range completedFiles {
+	// Build the ordered list of files to display findings for.
+	// Preserve the stderr "completed" ordering first, then append (in sorted order)
+	// any finding paths absent from that list.  This handles two failure modes:
+	//  (a) the zizmor Docker image changes its log format and no "completed"
+	//      lines are emitted at all — completedFiles stays empty and we fall
+	//      back entirely to sorted fileFindings keys.
+	//  (b) the log format is partially intact — some "completed" lines arrive
+	//      but not all — so findings for the unlisted files would otherwise be
+	//      silently dropped.
+	listedSet := make(map[string]struct{}, len(completedFiles))
+	for _, fp := range completedFiles {
+		listedSet[fp] = struct{}{}
+	}
+	var extraFiles []string
+	for fp := range fileFindings {
+		if _, seen := listedSet[fp]; !seen {
+			extraFiles = append(extraFiles, fp)
+		}
+	}
+	sort.Strings(extraFiles)
+	displayFiles := append(completedFiles, extraFiles...)
+
+	// Display reformatted output for each file with findings
+	for _, filePath := range displayFiles {
 		findings := fileFindings[filePath]
 		count := len(findings)
 

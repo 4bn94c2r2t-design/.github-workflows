@@ -2,11 +2,11 @@ package workflow
 
 import (
 	"fmt"
-	"sort"
 	"strings"
 
 	"github.com/github/gh-aw/pkg/constants"
 	"github.com/github/gh-aw/pkg/logger"
+	"github.com/github/gh-aw/pkg/sliceutil"
 	"github.com/github/gh-aw/pkg/stringutil"
 )
 
@@ -23,51 +23,6 @@ type PromptSection struct {
 	ShellCondition string
 	// EnvVars contains environment variables needed for expressions in this section
 	EnvVars map[string]string
-}
-
-// normalizeLeadingWhitespace removes consistent leading whitespace from all lines
-// This handles content that was generated with indentation for heredocs
-func normalizeLeadingWhitespace(content string) string {
-	lines := strings.Split(content, "\n")
-	if len(lines) == 0 {
-		return content
-	}
-
-	// Find minimum leading whitespace (excluding empty lines)
-	minLeadingSpaces := -1
-	for _, line := range lines {
-		if strings.TrimSpace(line) == "" {
-			continue // Skip empty lines
-		}
-		leadingSpaces := len(line) - len(strings.TrimLeft(line, " "))
-		if minLeadingSpaces == -1 || leadingSpaces < minLeadingSpaces {
-			minLeadingSpaces = leadingSpaces
-		}
-	}
-
-	// If no content or no leading spaces, return as-is
-	if minLeadingSpaces <= 0 {
-		return content
-	}
-
-	// Remove the minimum leading whitespace from all lines
-	var result strings.Builder
-	for i, line := range lines {
-		if i > 0 {
-			result.WriteString("\n")
-		}
-		if strings.TrimSpace(line) == "" {
-			// Keep empty lines as empty
-			result.WriteString("")
-		} else if len(line) >= minLeadingSpaces {
-			// Remove leading whitespace
-			result.WriteString(line[minLeadingSpaces:])
-		} else {
-			result.WriteString(line)
-		}
-	}
-
-	return result.String()
 }
 
 // removeConsecutiveEmptyLines removes consecutive empty lines, keeping only one
@@ -137,25 +92,7 @@ func (c *Compiler) collectPromptSections(data *WorkflowData) []PromptSection {
 		})
 	}
 
-	// 3a. qmd instructions (if qmd tool is enabled)
-	if hasQmdTool(data.ParsedTools) {
-		unifiedPromptLog.Print("Adding qmd section")
-		sections = append(sections, PromptSection{
-			Content: qmdPromptFile,
-			IsFile:  true,
-		})
-	}
-
-	// 4. Agentic Workflows MCP guide (if agentic-workflows tool is enabled)
-	if hasAgenticWorkflowsTool(data.ParsedTools) {
-		unifiedPromptLog.Print("Adding agentic-workflows guide section")
-		sections = append(sections, PromptSection{
-			Content: agenticWorkflowsGuideFile,
-			IsFile:  true,
-		})
-	}
-
-	// 5. Trial mode note (if in trial mode)
+	// 4. Trial mode note (if in trial mode)
 	if c.trialMode {
 		unifiedPromptLog.Print("Adding trial mode section")
 		trialContent := fmt.Sprintf("## Note\nThis workflow is running in directory $GITHUB_WORKSPACE, but that directory actually contains the contents of the repository '%s'.", c.trialLogicalRepoSlug)
@@ -194,6 +131,13 @@ func (c *Compiler) collectPromptSections(data *WorkflowData) []PromptSection {
 		// Per-tool sections: opening tag + tools list (inline), tool instruction files, closing tag
 		sections = append(sections, buildSafeOutputsSections(data.SafeOutputs)...)
 	}
+
+	// 8a. MCP CLI tools instructions (if any MCP servers are mounted as CLIs)
+	if section := buildMCPCLIPromptSection(data); section != nil {
+		unifiedPromptLog.Printf("Adding MCP CLI tools section: servers=%v", getMCPCLIServerNames(data))
+		sections = append(sections, *section)
+	}
+
 	// 9. GitHub context (if GitHub tool is enabled)
 	if hasGitHubTool(data.ParsedTools) {
 		unifiedPromptLog.Print("Adding GitHub context section")
@@ -231,7 +175,24 @@ func (c *Compiler) collectPromptSections(data *WorkflowData) []PromptSection {
 				EnvVars: envVars,
 			})
 		}
+	}
 
+	// 10. GitHub tool-use guidance: directs the model to the correct mechanism for
+	// GitHub reads (and writes when safe-outputs is also enabled).
+	// When GitHub mode is gh-proxy, the agent uses the pre-authenticated gh CLI for reads
+	// instead of a GitHub MCP server (which is not registered). Otherwise, the GitHub
+	// MCP server is used for reads.
+	if isGitHubCLIModeEnabled(data) {
+		unifiedPromptLog.Print("Adding cli-proxy tool-use guidance (gh CLI for reads, no GitHub MCP server)")
+		cliProxyFile := cliProxyPromptFile
+		if HasSafeOutputsEnabled(data.SafeOutputs) {
+			cliProxyFile = cliProxyWithSafeOutputsPromptFile
+		}
+		sections = append(sections, PromptSection{
+			Content: cliProxyFile,
+			IsFile:  true,
+		})
+	} else if hasGitHubTool(data.ParsedTools) {
 		// GitHub MCP tool-use guidance: clarifies that the MCP server is read-only and
 		// directs the model to use it for GitHub reads. When safe-outputs is also enabled,
 		// the guidance explicitly separates reads (GitHub MCP) from writes (safeoutputs) so
@@ -247,11 +208,15 @@ func (c *Compiler) collectPromptSections(data *WorkflowData) []PromptSection {
 		})
 	}
 
-	// 10. PR context (if comment-related triggers and checkout is needed)
+	// 11. PR context (if comment-related triggers and checkout is needed)
 	hasCommentTriggers := c.hasCommentRelatedTriggers(data)
 	needsCheckout := c.shouldAddCheckoutStep(data)
-	permParser := NewPermissionsParser(data.Permissions)
-	hasContentsRead := permParser.HasContentsReadAccess()
+	var hasContentsRead bool
+	if data.CachedPermissions != nil {
+		hasContentsRead = data.CachedPermissions.HasContentsReadAccess()
+	} else {
+		hasContentsRead = NewPermissionsParser(data.Permissions).HasContentsReadAccess()
+	}
 
 	if hasCommentTriggers && needsCheckout && hasContentsRead {
 		unifiedPromptLog.Print("Adding PR context section with condition")
@@ -302,8 +267,16 @@ func (c *Compiler) generateUnifiedPromptCreationStep(yaml *strings.Builder, buil
 	unifiedPromptLog.Print("Generating unified prompt creation step")
 	unifiedPromptLog.Printf("Built-in sections: %d, User prompt chunks: %d", len(builtinSections), len(userPromptChunks))
 
-	// Get the heredoc delimiter for consistent usage
-	delimiter := GenerateHeredocDelimiterFromSeed("PROMPT", data.FrontmatterHash)
+	// Derive the heredoc delimiter from the combined prompt content so it is identical
+	// across builds for the same workflow and changes only when the prompt text changes.
+	var promptContentForHash strings.Builder
+	for _, section := range builtinSections {
+		promptContentForHash.WriteString(section.Content)
+	}
+	for _, chunk := range userPromptChunks {
+		promptContentForHash.WriteString(chunk)
+	}
+	delimiter := GenerateHeredocDelimiterFromContent("PROMPT", promptContentForHash.String())
 
 	// Collect all environment variables from built-in sections and user prompt expressions
 	allEnvVars := make(map[string]string)
@@ -350,11 +323,7 @@ func (c *Compiler) generateUnifiedPromptCreationStep(yaml *strings.Builder, buil
 	allExpressionMappings := make([]*ExpressionMapping, 0, len(expressionMappingsMap))
 
 	// Sort the keys to ensure stable output
-	sortedKeys := make([]string, 0, len(expressionMappingsMap))
-	for key := range expressionMappingsMap {
-		sortedKeys = append(sortedKeys, key)
-	}
-	sort.Strings(sortedKeys)
+	sortedKeys := sliceutil.SortedKeys(expressionMappingsMap)
 
 	// Add mappings in sorted order
 	for _, key := range sortedKeys {
@@ -371,18 +340,14 @@ func (c *Compiler) generateUnifiedPromptCreationStep(yaml *strings.Builder, buil
 	}
 
 	// Add all environment variables in sorted order for consistency
-	var envKeys []string
-	for key := range allEnvVars {
-		envKeys = append(envKeys, key)
-	}
-	sort.Strings(envKeys)
+	envKeys := sliceutil.SortedKeys(allEnvVars)
 	for _, key := range envKeys {
 		fmt.Fprintf(yaml, "          %s: %s\n", key, allEnvVars[key])
 	}
 
 	yaml.WriteString("        # poutine:ignore untrusted_checkout_exec\n")
 	yaml.WriteString("        run: |\n")
-	yaml.WriteString("          bash ${RUNNER_TEMP}/gh-aw/actions/create_prompt_first.sh\n")
+	yaml.WriteString("          bash \"${RUNNER_TEMP}/gh-aw/actions/create_prompt_first.sh\"\n")
 	yaml.WriteString("          {\n")
 
 	// Track if we're inside a heredoc
@@ -421,7 +386,7 @@ func (c *Compiler) generateUnifiedPromptCreationStep(yaml *strings.Builder, buil
 			} else {
 				// Inline content inside conditional - open heredoc, write content, close
 				yaml.WriteString("            cat << '" + delimiter + "'\n")
-				normalizedContent := normalizeLeadingWhitespace(section.Content)
+				normalizedContent := stringutil.NormalizeLeadingWhitespace(section.Content)
 				cleanedContent := removeConsecutiveEmptyLines(normalizedContent)
 				contentLines := strings.SplitSeq(cleanedContent, "\n")
 				for line := range contentLines {
@@ -461,7 +426,7 @@ func (c *Compiler) generateUnifiedPromptCreationStep(yaml *strings.Builder, buil
 					}
 				}
 				// Write content directly to open heredoc
-				normalizedContent := normalizeLeadingWhitespace(section.Content)
+				normalizedContent := stringutil.NormalizeLeadingWhitespace(section.Content)
 				cleanedContent := removeConsecutiveEmptyLines(normalizedContent)
 				contentLines := strings.SplitSeq(cleanedContent, "\n")
 				for line := range contentLines {
@@ -492,6 +457,16 @@ func (c *Compiler) generateUnifiedPromptCreationStep(yaml *strings.Builder, buil
 	// 2. Write user prompt chunks (appended after built-in sections).
 	// All chunks are written into the same heredoc block (opened above or here)
 	// to minimise the number of delimiter lines in the compiled lock file.
+	//
+	// The heredoc payload is a YAML block scalar, so normalizeBlankLines preserves
+	// it verbatim (it must, since arbitrary block scalars can carry semantically
+	// significant trailing whitespace and blank runs). Prompt content is markdown
+	// text the compiler owns, where trailing whitespace is never meaningful and
+	// long blank runs are noise, so it is cleaned here instead: trailing whitespace
+	// is trimmed from every line and consecutive blank lines are capped at
+	// maxConsecutiveBlankLines. userBlankRun is tracked across chunks so a run that
+	// straddles a chunk boundary is still collapsed.
+	userBlankRun := 0
 	for chunkIdx, chunk := range userPromptChunks {
 		unifiedPromptLog.Printf("Writing user prompt chunk %d/%d", chunkIdx+1, len(userPromptChunks))
 
@@ -507,6 +482,7 @@ func (c *Compiler) generateUnifiedPromptCreationStep(yaml *strings.Builder, buil
 				inHeredoc = true
 			}
 			yaml.WriteString("          " + chunk + "\n")
+			userBlankRun = 0
 			continue
 		}
 
@@ -518,8 +494,20 @@ func (c *Compiler) generateUnifiedPromptCreationStep(yaml *strings.Builder, buil
 
 		lines := strings.SplitSeq(chunk, "\n")
 		for line := range lines {
+			trimmed := strings.TrimRight(line, " \t")
+			if trimmed == "" {
+				// Collapse over-long blank runs; emit truly empty lines (no
+				// indentation) so they carry no trailing whitespace.
+				if userBlankRun >= maxConsecutiveBlankLines {
+					continue
+				}
+				userBlankRun++
+				yaml.WriteByte('\n')
+				continue
+			}
+			userBlankRun = 0
 			yaml.WriteString("          ")
-			yaml.WriteString(line)
+			yaml.WriteString(trimmed)
 			yaml.WriteByte('\n')
 		}
 	}
@@ -609,6 +597,9 @@ func buildSafeOutputsSections(safeOutputs *SafeOutputsConfig) []PromptSection {
 	if safeOutputs.MarkPullRequestAsReadyForReview != nil {
 		tools = append(tools, toolWithMaxBudget("mark_pull_request_as_ready_for_review", safeOutputs.MarkPullRequestAsReadyForReview.Max))
 	}
+	if safeOutputs.DismissPullRequestReview != nil {
+		tools = append(tools, toolWithMaxBudget("dismiss_pull_request_review", safeOutputs.DismissPullRequestReview.Max))
+	}
 	if safeOutputs.CreatePullRequestReviewComments != nil {
 		tools = append(tools, toolWithMaxBudget("create_pull_request_review_comment", safeOutputs.CreatePullRequestReviewComments.Max))
 	}
@@ -626,6 +617,9 @@ func buildSafeOutputsSections(safeOutputs *SafeOutputsConfig) []PromptSection {
 	}
 	if safeOutputs.RemoveLabels != nil {
 		tools = append(tools, toolWithMaxBudget("remove_labels", safeOutputs.RemoveLabels.Max))
+	}
+	if safeOutputs.ReplaceLabel != nil {
+		tools = append(tools, toolWithMaxBudget("replace_label", safeOutputs.ReplaceLabel.Max))
 	}
 	if safeOutputs.AddReviewer != nil {
 		tools = append(tools, toolWithMaxBudget("add_reviewer", safeOutputs.AddReviewer.Max))
@@ -651,6 +645,9 @@ func buildSafeOutputsSections(safeOutputs *SafeOutputsConfig) []PromptSection {
 	if safeOutputs.AutofixCodeScanningAlert != nil {
 		tools = append(tools, toolWithMaxBudget("autofix_code_scanning_alert", safeOutputs.AutofixCodeScanningAlert.Max))
 	}
+	if safeOutputs.CreateCheckRun != nil {
+		tools = append(tools, toolWithMaxBudget("create_check_run", safeOutputs.CreateCheckRun.Max))
+	}
 	if safeOutputs.UploadAssets != nil {
 		tools = append(tools, toolWithMaxBudget("upload_asset", safeOutputs.UploadAssets.Max))
 	}
@@ -674,6 +671,9 @@ func buildSafeOutputsSections(safeOutputs *SafeOutputsConfig) []PromptSection {
 	}
 	if safeOutputs.SetIssueType != nil {
 		tools = append(tools, toolWithMaxBudget("set_issue_type", safeOutputs.SetIssueType.Max))
+	}
+	if safeOutputs.SetIssueField != nil {
+		tools = append(tools, toolWithMaxBudget("set_issue_field", safeOutputs.SetIssueField.Max))
 	}
 	if safeOutputs.DispatchWorkflow != nil {
 		tools = append(tools, toolWithMaxBudget("dispatch_workflow", safeOutputs.DispatchWorkflow.Max))
@@ -699,11 +699,7 @@ func buildSafeOutputsSections(safeOutputs *SafeOutputsConfig) []PromptSection {
 
 	// Add custom job tools from SafeOutputs.Jobs (sorted for deterministic output).
 	if len(safeOutputs.Jobs) > 0 {
-		jobNames := make([]string, 0, len(safeOutputs.Jobs))
-		for jobName := range safeOutputs.Jobs {
-			jobNames = append(jobNames, jobName)
-		}
-		sort.Strings(jobNames)
+		jobNames := sliceutil.SortedKeys(safeOutputs.Jobs)
 		for _, jobName := range jobNames {
 			tools = append(tools, stringutil.NormalizeSafeOutputIdentifier(jobName))
 		}
@@ -711,11 +707,7 @@ func buildSafeOutputsSections(safeOutputs *SafeOutputsConfig) []PromptSection {
 
 	// Add custom script tools from SafeOutputs.Scripts (sorted for deterministic output).
 	if len(safeOutputs.Scripts) > 0 {
-		scriptNames := make([]string, 0, len(safeOutputs.Scripts))
-		for scriptName := range safeOutputs.Scripts {
-			scriptNames = append(scriptNames, scriptName)
-		}
-		sort.Strings(scriptNames)
+		scriptNames := sliceutil.SortedKeys(safeOutputs.Scripts)
 		for _, scriptName := range scriptNames {
 			tools = append(tools, stringutil.NormalizeSafeOutputIdentifier(scriptName))
 		}
@@ -723,11 +715,7 @@ func buildSafeOutputsSections(safeOutputs *SafeOutputsConfig) []PromptSection {
 
 	// Add custom action tools from SafeOutputs.Actions (sorted for deterministic output).
 	if len(safeOutputs.Actions) > 0 {
-		actionNames := make([]string, 0, len(safeOutputs.Actions))
-		for actionName := range safeOutputs.Actions {
-			actionNames = append(actionNames, actionName)
-		}
-		sort.Strings(actionNames)
+		actionNames := sliceutil.SortedKeys(safeOutputs.Actions)
 		for _, actionName := range actionNames {
 			tools = append(tools, stringutil.NormalizeSafeOutputIdentifier(actionName))
 		}
@@ -769,6 +757,9 @@ func buildSafeOutputsSections(safeOutputs *SafeOutputsConfig) []PromptSection {
 	}
 	if safeOutputs.PushToPullRequestBranch != nil {
 		sections = append(sections, PromptSection{Content: safeOutputsPushToBranchFile, IsFile: true})
+	}
+	if safeOutputs.CommentMemory != nil {
+		sections = append(sections, PromptSection{Content: safeOutputsCommentMemoryFile, IsFile: true})
 	}
 	if safeOutputs.UploadAssets != nil {
 		sections = append(sections, PromptSection{

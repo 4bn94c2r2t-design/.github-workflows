@@ -18,6 +18,7 @@ async function main() {
 
     // Load validation config from file and set it in environment for the validator to read
     const validationConfigPath = process.env.GH_AW_VALIDATION_CONFIG_PATH || `${process.env.RUNNER_TEMP}/gh-aw/safeoutputs/validation.json`;
+    /** @type {any} */
     let validationConfig = null;
     try {
       if (fs.existsSync(validationConfigPath)) {
@@ -147,8 +148,8 @@ async function main() {
           return sanitizePrototypePollution(parsed);
         } catch (repairError) {
           core.info(`invalid input json: ${jsonStr}`);
-          const originalMsg = originalError instanceof Error ? originalError.message : String(originalError);
-          const repairMsg = repairError instanceof Error ? repairError.message : String(repairError);
+          const originalMsg = getErrorMessage(originalError);
+          const repairMsg = getErrorMessage(repairError);
           throw new Error(`${ERR_PARSE}: JSON parsing failed. Original: ${originalMsg}. After attempted repair: ${repairMsg}`);
         }
       }
@@ -180,8 +181,39 @@ async function main() {
       return;
     }
     if (!fs.existsSync(outputFile)) {
-      core.info(`Output file does not exist: ${outputFile}`);
-      core.setOutput("output", "");
+      // Before treating a missing outputs file as a graceful no-op, check whether
+      // the safeoutputs MCP gateway reported 0 registered tools during setup.
+      // When that flag exists the agent could not emit any safe outputs because
+      // every safeoutputs call failed with "unknown tool" — this is a gateway
+      // infrastructure failure, not an intentional no-op, and must surface as an
+      // error rather than a silent green run.
+      const runnerTemp = process.env.RUNNER_TEMP || "/home/runner/work/_temp";
+      const gatewayEmptyFlagPath = `${runnerTemp}/gh-aw/safeoutputs/gateway_empty.flag`;
+      if (fs.existsSync(gatewayEmptyFlagPath)) {
+        core.setFailed(
+          `safeoutputs MCP gateway registered 0 tools during setup; the agent could not emit any safe outputs. ` +
+            `This is a gateway infrastructure failure, not a normal no-op. ` +
+            `Check the MCP gateway startup logs for ECONNRESET errors or delayed backend registration and re-run the workflow.`
+        );
+        return;
+      }
+      core.info(`Output file does not exist: ${outputFile} — no safe-output items were emitted; treating as empty collection (graceful no-op)`);
+      const emptyOutput = { items: [], errors: [] };
+      const emptyOutputJson = JSON.stringify(emptyOutput);
+      // Write agent_output.json for consistent downstream handling so the safe_outputs job
+      // always finds a valid (empty) collection file even when the agent emitted nothing.
+      try {
+        fs.mkdirSync(TMP_GH_AW_PATH, { recursive: true });
+        const agentOutputFile = require("path").join(TMP_GH_AW_PATH, AGENT_OUTPUT_FILENAME);
+        fs.writeFileSync(agentOutputFile, emptyOutputJson, "utf8");
+        core.info(`Stored empty collection to: ${agentOutputFile}`);
+        core.exportVariable("GH_AW_AGENT_OUTPUT", agentOutputFile);
+      } catch (writeError) {
+        core.error(`Failed to write empty agent output file: ${getErrorMessage(writeError)}`);
+      }
+      // Always set the step output even if the artifact write failed;
+      // downstream steps reading GH_AW_AGENT_OUTPUT must handle the var being absent.
+      core.setOutput("output", emptyOutputJson);
       core.setOutput("output_types", "");
       core.setOutput("has_patch", "false");
       return;
@@ -192,6 +224,7 @@ async function main() {
     }
     core.info(`Raw output content length: ${outputContent.length}`);
     core.info(`[INGESTION] First 500 chars of output: ${outputContent.substring(0, 500)}`);
+    /** @type {any} */
     let expectedOutputTypes = {};
     if (safeOutputsConfig) {
       try {
@@ -307,17 +340,38 @@ async function main() {
         }
         core.info(`Line ${i + 1}: type '${itemType}'`);
 
+        const typeConfig = expectedOutputTypes[itemType];
+        const normalizeIssueClosingKeywords = typeConfig !== null && typeof typeConfig === "object" && typeConfig.normalize_closing_keywords === true;
+        if (itemType === "dispatch_workflow") {
+          const hasWorkflowName = typeof item.workflow_name === "string" && item.workflow_name.trim().length > 0;
+          if (!hasWorkflowName && typeConfig !== null && typeof typeConfig === "object" && Array.isArray(typeConfig.workflows)) {
+            const { workflows: configuredWorkflows } = typeConfig;
+            if (configuredWorkflows.length === 1 && typeof configuredWorkflows[0] === "string" && configuredWorkflows[0].trim().length > 0) {
+              item.workflow_name = configuredWorkflows[0].trim();
+              core.info(`[INGESTION] Line ${i + 1}: Inferred dispatch_workflow workflow_name='${item.workflow_name}' from safe-outputs config`);
+            }
+          }
+        }
+
         // Use the validation engine to validate the item
         if (hasValidationConfig(itemType)) {
-          const validationResult = validateItem(item, itemType, i + 1, { allowedAliases: allowedMentions, maxBotMentions });
+          const validationResult = validateItem(item, itemType, i + 1, {
+            allowedAliases: allowedMentions,
+            maxBotMentions,
+            normalizeIssueClosingKeywords,
+            dataEnabled: typeConfig !== null && typeof typeConfig === "object" && typeConfig.data_enabled === true,
+            dataSchema: typeConfig !== null && typeof typeConfig === "object" ? typeConfig.data_schema : undefined,
+          });
           if (!validationResult.isValid) {
             if (validationResult.error) {
               errors.push(validationResult.error);
             }
             continue;
           }
-          // Update item with normalized values
-          Object.assign(item, validationResult.normalizedItem);
+          // Use the normalized item (with sanitized/validated fields) rather
+          // than the raw input, so downstream consumers see the canonical form.
+          core.info(`Line ${i + 1}: Valid ${itemType} item`);
+          parsedItems.push(validationResult.normalizedItem);
         } else {
           // Fall back to validateItemWithSafeJobConfig for unknown types
           const jobOutputType = expectedOutputTypes[itemType];
@@ -334,10 +388,9 @@ async function main() {
             }
             Object.assign(item, validation.normalizedItem);
           }
+          core.info(`Line ${i + 1}: Valid ${itemType} item`);
+          parsedItems.push(item);
         }
-
-        core.info(`Line ${i + 1}: Valid ${itemType} item`);
-        parsedItems.push(item);
       } catch (error) {
         const errorMsg = getErrorMessage(error);
         errors.push(`Line ${i + 1}: Invalid JSON - ${errorMsg}`);

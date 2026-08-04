@@ -129,8 +129,8 @@ func TestFormatCompilerError_ErrorVsWarning(t *testing.T) {
 	require.Error(t, errorErr)
 	require.Error(t, warningErr)
 
-	assert.Contains(t, errorErr.Error(), "error", "Error type should be present")
-	assert.Contains(t, warningErr.Error(), "warning", "Warning type should be present")
+	require.ErrorContains(t, errorErr, "error", "Error type should be present")
+	require.ErrorContains(t, warningErr, "warning", "Warning type should be present")
 
 	// Ensure they produce different outputs
 	assert.NotEqual(t, errorErr.Error(), warningErr.Error(), "Error and warning should have different outputs")
@@ -194,8 +194,8 @@ func TestFormatCompilerError_ErrorWrapping(t *testing.T) {
 	require.ErrorIs(t, wrappedErr, underlyingErr, "Should preserve error chain with %w")
 
 	// Verify formatted message is in the error string
-	assert.Contains(t, wrappedErr.Error(), "test.md")
-	assert.Contains(t, wrappedErr.Error(), "validation failed")
+	require.ErrorContains(t, wrappedErr, "test.md")
+	require.ErrorContains(t, wrappedErr, "validation failed")
 	// Verify the formatted string does NOT include the cause text (no duplication)
 	assert.NotContains(t, wrappedErr.Error(), "underlying validation error", "Error() should not duplicate cause text")
 }
@@ -228,11 +228,59 @@ func TestFormatCompilerError_NilCause(t *testing.T) {
 	require.Error(t, err)
 
 	// Verify error message contains expected content
-	assert.Contains(t, err.Error(), "test.md")
-	assert.Contains(t, err.Error(), "validation error")
+	require.ErrorContains(t, err, "test.md")
+	require.ErrorContains(t, err, "validation error")
 
 	// Verify it's a new error (not wrapping anything)
 	// This is a validation error, so it should not wrap
 	dummyErr := errors.New("some other error")
 	assert.NotErrorIs(t, err, dummyErr, "Should not wrap any error when cause is nil")
+}
+
+// TestFormatCompilerError_UsesLocationFromValidationError verifies that formatCompilerError
+// promotes line/column from a WorkflowValidationError with location instead of defaulting
+// to 1:1.
+func TestFormatCompilerError_UsesLocationFromValidationError(t *testing.T) {
+	t.Run("uses line and column from validation error", func(t *testing.T) {
+		vErr := &WorkflowValidationError{Field: "engine", Value: "copiliot", Reason: "not a valid engine", Suggestion: "Did you mean 'copilot'?", File: "workflow.md", Line: 15, Column: 3}
+
+		wrapped := formatCompilerError("workflow.md", "error", vErr.Error(), vErr)
+		require.Error(t, wrapped)
+
+		errStr := wrapped.Error()
+		assert.Contains(t, errStr, "workflow.md", "Should contain file path")
+		assert.Contains(t, errStr, "15", "Should use the line number from WorkflowValidationError")
+		assert.Contains(t, errStr, "3", "Should use the column number from WorkflowValidationError")
+		// Should NOT default to 1:1 when location is known
+		assert.NotContains(t, errStr, "1:1", "Should not fall back to 1:1 when location is set")
+	})
+
+	t.Run("uses file from validation error when different from filePath", func(t *testing.T) {
+		vErr := &WorkflowValidationError{Field: "concurrency", Value: "invalid", Reason: "reason", File: "actual-source.md", Line: 7, Column: 1}
+
+		wrapped := formatCompilerError("other.md", "error", vErr.Error(), vErr)
+		require.Error(t, wrapped)
+
+		errStr := wrapped.Error()
+		assert.Contains(t, errStr, "actual-source.md", "Should prefer file from WorkflowValidationError")
+	})
+
+	t.Run("falls back to 1:1 when validation error has no location", func(t *testing.T) {
+		vErr := NewValidationError("engine", "copiliot", "not a valid engine", "")
+
+		wrapped := formatCompilerError("workflow.md", "error", vErr.Error(), vErr)
+		require.Error(t, wrapped)
+
+		errStr := wrapped.Error()
+		assert.Contains(t, errStr, "1:1", "Should default to 1:1 when no location is set")
+	})
+
+	t.Run("non-validation-error cause still defaults to 1:1", func(t *testing.T) {
+		cause := errors.New("some other error")
+		wrapped := formatCompilerError("workflow.md", "error", "message", cause)
+		require.Error(t, wrapped)
+
+		errStr := wrapped.Error()
+		assert.Contains(t, errStr, "1:1", "Should default to 1:1 for non-validation errors")
+	})
 }

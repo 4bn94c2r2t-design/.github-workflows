@@ -3,17 +3,22 @@
 
 /**
  * @typedef {import('./types/handler-factory').HandlerFactoryFunction} HandlerFactoryFunction
+ * @typedef {{ status?: number, response?: { status?: number, data?: { errors?: Array<{ message?: string }>, message?: string } } }} IssueTypeAPIError
  */
 
 const { getErrorMessage } = require("./error_helpers.cjs");
 const { resolveTargetRepoConfig, resolveAndValidateRepo } = require("./repo_helpers.cjs");
 const { logStagedPreviewInfo } = require("./staged_preview.cjs");
-const { isStagedMode } = require("./safe_output_helpers.cjs");
+const { isStagedMode, checkRequiredFilter } = require("./safe_output_helpers.cjs");
 const { createAuthenticatedGitHubClient } = require("./handler_auth.cjs");
-const { loadTemporaryIdMapFromResolved, resolveRepoIssueTarget } = require("./temporary_id.cjs");
+const { resolveSafeOutputIssueTarget } = require("./temporary_id.cjs");
+const { normalizeIssueIntentMetadata } = require("./issue_intents.cjs");
 
 /** @type {string} Safe output type handled by this module */
 const HANDLER_TYPE = "set_issue_type";
+const AVAILABLE_TYPES_PATTERNS = [/one of:\s*(.+)$/i, /available(?: types?)?:\s*(.+)$/i];
+const NO_ISSUE_TYPES_PATTERNS = [/no issue types? (?:are )?available/i, /issue types? (?:is|are) not (?:enabled|configured)/i];
+const NO_ISSUE_TYPES_AVAILABLE_ERROR = "No issue types are available for this repository. Issue types must be configured in the repository or organization settings.";
 
 /**
  * Fetches the node ID of an issue for use in GraphQL mutations.
@@ -24,67 +29,138 @@ const HANDLER_TYPE = "set_issue_type";
  * @returns {Promise<string>} Issue node ID
  */
 async function getIssueNodeId(githubClient, owner, repo, issueNumber) {
-  const { data } = await githubClient.rest.issues.get({
-    owner,
-    repo,
-    issue_number: issueNumber,
-  });
+  const { data } = await githubClient.rest.issues.get({ owner, repo, issue_number: issueNumber });
   return data.node_id;
 }
 
 /**
- * Fetches the available issue types for the given repository via GraphQL.
- * Returns an array of { id, name } objects, or an empty array if not supported.
+ * Fetches the available issue types for a repository.
  * @param {Object} githubClient - Authenticated GitHub client
  * @param {string} owner - Repository owner
  * @param {string} repo - Repository name
- * @returns {Promise<Array<{id: string, name: string}>>} Available issue types
+ * @returns {Promise<Array<{id: string, name: string}>>} Issue type nodes
  */
-async function fetchIssueTypes(githubClient, owner, repo) {
-  try {
-    const result = await githubClient.graphql(
-      `query($owner: String!, $repo: String!) {
-        repository(owner: $owner, name: $repo) {
-          issueTypes(first: 100) {
-            nodes {
-              id
-              name
-            }
+async function fetchIssueTypesForRepo(githubClient, owner, repo) {
+  const result = await githubClient.graphql(
+    `query($owner: String!, $repo: String!) {
+      repository(owner: $owner, name: $repo) {
+        issueTypes(first: 100) {
+          nodes {
+            id
+            name
           }
         }
-      }`,
-      { owner, repo }
-    );
-    return result?.repository?.issueTypes?.nodes ?? [];
-  } catch (error) {
-    // Issue types may not be enabled for this repository/organization
-    // Log at debug level to aid debugging without being noisy
-    if (typeof core !== "undefined") {
-      core.debug(`Could not fetch issue types (may not be enabled): ${error instanceof Error ? error.message : String(error)}`);
-    }
-    return [];
-  }
+      }
+    }`,
+    { owner, repo }
+  );
+  return result?.repository?.issueTypes?.nodes ?? [];
 }
 
 /**
- * Sets the issue type via GraphQL mutation.
- * Passing null for typeId clears the type.
+ * Sets the issue type via GraphQL mutation using `IssueTypeUpdateInput`.
  * @param {Object} githubClient - Authenticated GitHub client
  * @param {string} issueNodeId - GraphQL node ID of the issue
- * @param {string|null} typeId - GraphQL node ID of the issue type, or null to clear
+ * @param {string} issueTypeId - GraphQL node ID of the issue type
+ * @param {{ rationale?: string, confidence?: "LOW"|"MEDIUM"|"HIGH", suggest?: boolean }} intentMetadata - Intent metadata in GraphQL format
  * @returns {Promise<void>}
  */
-async function setIssueTypeById(githubClient, issueNodeId, typeId) {
+async function setIssueTypeById(githubClient, issueNodeId, issueTypeId, intentMetadata) {
+  const issueType = { issueTypeId, ...intentMetadata };
   await githubClient.graphql(
-    `mutation($issueId: ID!, $typeId: ID) {
-      updateIssue(input: { id: $issueId, issueTypeId: $typeId }) {
+    `mutation($issueId: ID!, $issueType: IssueTypeUpdateInput!) {
+      updateIssue(input: { id: $issueId, issueType: $issueType }) {
         issue {
           id
         }
       }
     }`,
-    { issueId: issueNodeId, typeId }
+    {
+      issueId: issueNodeId,
+      issueType,
+    }
   );
+}
+
+/**
+ * @param {unknown} error
+ * @returns {unknown}
+ */
+function getErrorStatus(error) {
+  if (typeof error !== "object" || error === null) {
+    return undefined;
+  }
+  const status = "status" in error && typeof error.status === "number" ? error.status : undefined;
+  if (status !== undefined) return status;
+  if (!("response" in error) || typeof error.response !== "object" || error.response === null) {
+    return undefined;
+  }
+  return "status" in error.response && typeof error.response.status === "number" ? error.response.status : undefined;
+}
+
+/**
+ * @param {unknown} error
+ * @returns {boolean}
+ */
+function isIssueTypeValidationError(error) {
+  return getErrorStatus(error) === 422;
+}
+
+/**
+ * @param {unknown} error
+ * @returns {unknown}
+ */
+function getErrorResponseData(error) {
+  if (typeof error !== "object" || error === null) {
+    return undefined;
+  }
+  if (!("response" in error) || typeof error.response !== "object" || error.response === null) {
+    return undefined;
+  }
+  if (!("data" in error.response)) {
+    return undefined;
+  }
+  return error.response.data;
+}
+
+/**
+ * @param {unknown} error
+ * @param {string} issueTypeName
+ * @returns {string}
+ */
+function mapInvalidIssueTypeError(error, issueTypeName) {
+  const baseMessage = `Issue type ${JSON.stringify(issueTypeName)} not found.`;
+  const responseData = getErrorResponseData(error);
+  let errorDetails;
+  if (typeof responseData === "object" && responseData !== null) {
+    if ("message" in responseData && typeof responseData.message === "string") {
+      errorDetails = responseData.message;
+    }
+    // Keep previous precedence: if detailed validation errors exist, prefer the first
+    // entry over the top-level message.
+    if ("errors" in responseData && Array.isArray(responseData.errors) && responseData.errors.length > 0) {
+      const firstError = responseData.errors[0];
+      if (typeof firstError === "object" && firstError !== null && "message" in firstError && typeof firstError.message === "string") {
+        errorDetails = firstError.message;
+      }
+    }
+  }
+  if (!errorDetails) {
+    return baseMessage;
+  }
+  // REST validation errors vary across endpoints and deployments; extract the list from
+  // either "... one of: A, B" or "... available types: A, B" when present.
+  const matchedPattern = AVAILABLE_TYPES_PATTERNS.find(pattern => pattern.test(errorDetails));
+  const availableTypes = matchedPattern?.exec(errorDetails)?.[1]?.trim();
+  if (availableTypes) {
+    return `${baseMessage} Available types: ${availableTypes}`;
+  }
+
+  if (NO_ISSUE_TYPES_PATTERNS.some(pattern => pattern.test(errorDetails))) {
+    return NO_ISSUE_TYPES_AVAILABLE_ERROR;
+  }
+
+  return baseMessage;
 }
 
 /**
@@ -103,6 +179,11 @@ async function main(config = {}) {
   const isStaged = isStagedMode(config);
 
   core.info(`Set issue type configuration: max=${maxCount}`);
+  const requiredLabels = Array.isArray(config.required_labels) ? config.required_labels : [];
+  const requiredTitlePrefix = config.required_title_prefix || "";
+  const issueIntentEnabled = config.issue_intent !== false;
+  if (requiredLabels.length > 0) core.info(`Required labels (all): ${requiredLabels.join(", ")}`);
+  if (requiredTitlePrefix) core.info(`Required title prefix: ${requiredTitlePrefix}`);
   if (allowedTypes.length > 0) {
     core.info(`Allowed issue types: ${allowedTypes.join(", ")}`);
   }
@@ -134,9 +215,6 @@ async function main(config = {}) {
 
     const item = message;
 
-    // Build temporary ID map from resolved IDs
-    const temporaryIdMap = loadTemporaryIdMapFromResolved(resolvedTemporaryIds);
-
     // Resolve and validate target repository
     const repoResult = resolveAndValidateRepo(item, defaultTargetRepo, allowedRepos, "issue");
     if (!repoResult.success) {
@@ -150,28 +228,11 @@ async function main(config = {}) {
     core.info(`Target repository: ${itemRepo}`);
 
     // Determine target issue number, with temporary ID support
+    const targetResult = resolveSafeOutputIssueTarget({ message: item, resolvedTemporaryIds, repoParts, handlerType: HANDLER_TYPE, aliases: ["issue_number"] });
+    if (!targetResult.success) return targetResult;
     let issueNumber;
-    if (item.issue_number !== undefined && item.issue_number !== null) {
-      const resolvedTarget = resolveRepoIssueTarget(item.issue_number, temporaryIdMap, repoParts.owner, repoParts.repo);
-
-      if (resolvedTarget.wasTemporaryId && !resolvedTarget.resolved) {
-        core.info(`Deferring set_issue_type: unresolved temporary ID (${item.issue_number})`);
-        return {
-          success: false,
-          deferred: true,
-          error: resolvedTarget.errorMessage || `Unresolved temporary ID: ${item.issue_number}`,
-        };
-      }
-
-      if (resolvedTarget.errorMessage || !resolvedTarget.resolved) {
-        core.warning(`Invalid issue_number: ${item.issue_number}`);
-        return {
-          success: false,
-          error: `Invalid issue_number: ${item.issue_number}`,
-        };
-      }
-
-      issueNumber = resolvedTarget.resolved.number;
+    if (targetResult.number !== null) {
+      issueNumber = targetResult.number;
       core.info(`Resolved issue number: #${issueNumber}`);
     } else {
       const contextIssueNumber = context.payload?.issue?.number;
@@ -185,31 +246,36 @@ async function main(config = {}) {
       issueNumber = contextIssueNumber;
     }
 
+    const filterResult = await checkRequiredFilter(githubClient, repoParts, issueNumber, requiredLabels, requiredTitlePrefix, HANDLER_TYPE);
+    if (filterResult) return filterResult;
+
     const issueTypeName = item.issue_type ?? "";
     const isClear = issueTypeName === "";
+    let resolvedIssueTypeName = issueTypeName;
 
     core.info(`Setting issue type on issue #${issueNumber}: ${isClear ? "(clear)" : JSON.stringify(issueTypeName)}`);
 
     // Validate against allowed list if configured (empty string always allowed to clear)
     if (allowedTypes.length > 0 && !isClear) {
-      const normalizedAllowed = allowedTypes.map(t => t.toLowerCase());
-      if (!normalizedAllowed.includes(issueTypeName.toLowerCase())) {
+      const matchedAllowedType = allowedTypes.find(allowedType => allowedType.toLowerCase() === issueTypeName.toLowerCase());
+      if (!matchedAllowedType) {
         const error = `Issue type ${JSON.stringify(issueTypeName)} is not in the allowed list: ${JSON.stringify(allowedTypes)}`;
         core.warning(error);
         return { success: false, error };
       }
+      resolvedIssueTypeName = matchedAllowedType;
     }
 
     // If in staged mode, preview without executing
     if (isStaged) {
-      const description = isClear ? `Would clear issue type on issue #${issueNumber} in ${itemRepo}` : `Would set issue type to ${JSON.stringify(issueTypeName)} on issue #${issueNumber} in ${itemRepo}`;
+      const description = isClear ? `Would clear issue type on issue #${issueNumber} in ${itemRepo}` : `Would set issue type to ${JSON.stringify(resolvedIssueTypeName)} on issue #${issueNumber} in ${itemRepo}`;
       logStagedPreviewInfo(description);
       return {
         success: true,
         staged: true,
         previewInfo: {
           issue_number: issueNumber,
-          issue_type: issueTypeName,
+          issue_type: resolvedIssueTypeName,
           repo: itemRepo,
         },
       };
@@ -217,45 +283,60 @@ async function main(config = {}) {
 
     try {
       const { owner, repo } = repoParts;
+      const intentMetadata = issueIntentEnabled ? normalizeIssueIntentMetadata(item) : {};
 
-      // Get the issue's node ID for GraphQL
-      const issueNodeId = await getIssueNodeId(githubClient, owner, repo, issueNumber);
-
-      let typeId = null;
       if (!isClear) {
-        // Fetch available issue types and find the matching one
-        const issueTypes = await fetchIssueTypes(githubClient, owner, repo);
-
-        if (issueTypes.length === 0) {
-          const error = "No issue types are available for this repository. Issue types must be configured in the repository or organization settings.";
-          core.error(error);
-          return { success: false, error };
+        if (issueIntentEnabled) {
+          // GraphQL intent path: resolve the type's node ID from org issue types, then
+          // call setIssueTypeById with IssueTypeUpdateInput.
+          core.info("Using GraphQL intent path with IssueTypeUpdateInput");
+          core.info(`Fetching issue node ID for issue #${issueNumber}`);
+          const issueNodeId = await getIssueNodeId(githubClient, owner, repo, issueNumber);
+          core.info(`Fetching issue types for repo ${owner}/${repo}`);
+          const issueTypes = await fetchIssueTypesForRepo(githubClient, owner, repo);
+          core.info(`Found ${issueTypes.length} issue type(s) for repo ${owner}/${repo}`);
+          const typeNode = issueTypes.find(t => t.name.toLowerCase() === resolvedIssueTypeName.toLowerCase());
+          if (!typeNode) {
+            const availableNames = issueTypes.map(t => t.name).join(", ");
+            const error = availableNames ? `Issue type ${JSON.stringify(resolvedIssueTypeName)} not found. Available types: ${availableNames}` : NO_ISSUE_TYPES_AVAILABLE_ERROR;
+            core.error(`Failed to set issue type on issue #${issueNumber}: ${error}`);
+            return { success: false, error };
+          }
+          core.info(`Resolved issue type ${JSON.stringify(resolvedIssueTypeName)} to node ID ${typeNode.id}`);
+          await setIssueTypeById(githubClient, issueNodeId, typeNode.id, intentMetadata);
+        } else {
+          await githubClient.rest.issues.update({
+            owner,
+            repo,
+            issue_number: issueNumber,
+            type: resolvedIssueTypeName,
+          });
         }
-
-        const matchedType = issueTypes.find(t => t.name.toLowerCase() === issueTypeName.toLowerCase());
-        if (!matchedType) {
-          const availableNames = issueTypes.map(t => t.name).join(", ");
-          const error = `Issue type ${JSON.stringify(issueTypeName)} not found. Available types: ${availableNames}`;
-          core.error(error);
-          return { success: false, error };
-        }
-
-        typeId = matchedType.id;
-        core.info(`Resolved issue type ${JSON.stringify(issueTypeName)} to node ID: ${typeId}`);
+      } else {
+        // REST path: preserve the existing clear behavior.
+        await githubClient.rest.issues.update({
+          owner,
+          repo,
+          issue_number: issueNumber,
+          type: "",
+        });
       }
 
-      await setIssueTypeById(githubClient, issueNodeId, typeId);
-
-      const successMsg = isClear ? `Successfully cleared issue type on issue #${issueNumber}` : `Successfully set issue type to ${JSON.stringify(issueTypeName)} on issue #${issueNumber}`;
+      const successMsg = isClear ? `Successfully cleared issue type on issue #${issueNumber}` : `Successfully set issue type to ${JSON.stringify(resolvedIssueTypeName)} on issue #${issueNumber}`;
       core.info(successMsg);
 
       return {
         success: true,
         issue_number: issueNumber,
-        issue_type: issueTypeName,
+        issue_type: resolvedIssueTypeName,
         repo: itemRepo,
       };
     } catch (error) {
+      if (!isClear && isIssueTypeValidationError(error)) {
+        const mappedError = mapInvalidIssueTypeError(error, resolvedIssueTypeName);
+        core.error(`Failed to set issue type on issue #${issueNumber}: ${mappedError}`);
+        return { success: false, error: mappedError };
+      }
       const errorMessage = getErrorMessage(error);
       core.error(`Failed to set issue type on issue #${issueNumber}: ${errorMessage}`);
       return { success: false, error: errorMessage };

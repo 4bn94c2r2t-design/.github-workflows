@@ -2,40 +2,48 @@
   "name": "docs",
   "type": "module",
   "version": "0.0.1",
+  "engines": {
+    "node": ">=22.13.0"
+  },
   "scripts": {
     "dev": "astro dev",
+    "predev": "npm run build:slides",
     "start": "astro dev",
-    "prebuild": "npm run generate-agent-factory && npm run build:slides",
-    "build": "astro build",
-    "build:slides": "mkdir -p public/js && cp node_modules/mermaid/dist/mermaid.min.js public/js/ && npx @marp-team/marp-cli slides/index.md --html --allow-local-files --theme slides/gh-aw-theme.css -o public/slides/index.html && mkdir -p public/slides && cp slides/github-agentic-workflows.pdf public/slides/",
+    "prebuild": "npm run generate-agent-factory && npm run generate-model-tables && npm run build:slides",
+    "build": "rm -rf dist && astro build",
+    "build:slides": "node ../scripts/ensure-docs-slide-pdf.js",
     "preview": "astro preview",
     "astro": "astro",
     "validate-links": "astro build",
     "generate-agent-factory": "cd .. && node scripts/generate-agent-factory.js",
+    "generate-model-tables": "cd .. && node scripts/generate-model-tables.js",
     "test": "playwright test",
     "test:ui": "playwright test --ui",
     "test:debug": "playwright test --debug"
   },
   "dependencies": {
-    "@astrojs/rss": "^4.0.18",
-    "@astrojs/sitemap": "^3.7.2",
-    "@astrojs/starlight": "^0.38.2",
-    "@primer/octicons": "^19.23.1",
-    "astro": "^6.1.2",
-    "astro-mermaid": "^2.0.1",
-    "mermaid": "^11.13.0",
-    "sharp": "^0.34.5",
-    "starlight-blog": "^0.26.1",
-    "starlight-changelogs": "^0.5.0",
-    "starlight-links-validator": "^0.21.0",
-    "starlight-llms-txt": "^0.8.0",
-    "yaml": "^2.8.3"
+    "@astrojs/markdown-remark": "7.2.2",
+    "@astrojs/rss": "^4.0.19",
+    "@astrojs/sitemap": "^3.7.3",
+    "@astrojs/starlight": "^0.41.6",
+    "@primer/octicons": "^19.32.0",
+    "astro": "^7.1.6",
+    "astro-mermaid": "^2.1.0",
+    "mermaid": "^11.16.0",
+    "pdfjs-dist": "^6.2.108",
+    "sharp": "^0.35.3",
+    "starlight-blog": "^0.28.0",
+    "starlight-changelogs": "^0.5.1",
+    "starlight-links-validator": "^0.25.2",
+    "yaml": "^2.9.0"
   },
   "devDependencies": {
-    "@marp-team/marp-cli": "^4.3.1",
-    "@playwright/test": "^1.58.2",
+    "@playwright/test": "^1.62.1",
     "@types/primer__octicons": "^19.21.0",
     "http-server": "^14.1.1",
-    "starlight-github-alerts": "^0.2.0"
+    "starlight-github-alerts": "^0.4.0"
+  },
+  "overrides": {
+    "@astrojs/markdown-remark": "7.2.2"
   }
 }

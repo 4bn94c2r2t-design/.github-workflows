@@ -4,7 +4,7 @@ description: Network access configuration reference for gh-aw workflows — vali
 
 # Network Access Configuration
 
-Use the `network` frontmatter field to control which domains an AI engine can reach during a workflow run. All traffic is enforced by the Agent Workflow Firewall (AWF).
+The `network` frontmatter controls which domains an AI engine can reach. Enforced by the Agent Workflow Firewall (AWF).
 
 ## Quick Reference
 
@@ -32,19 +32,17 @@ network:
 
 ## Valid Values for `network.allowed`
 
-Each entry in `network.allowed` must be one of:
-
 | Type | Examples | Notes |
 |---|---|---|
-| **Ecosystem identifier** | `defaults`, `node`, `python` | Expands to a curated list of domains for that runtime/tool |
-| **Exact domain** | `api.example.com`, `registry.npmjs.org` | Must be a fully-qualified domain name (FQDN) |
+| **Ecosystem identifier** | `defaults`, `node`, `python` | Expands to a curated list of domains |
+| **Exact domain** | `api.example.com`, `registry.npmjs.org` | Must be a fully-qualified domain (FQDN) |
 | **Wildcard subdomain** | `*.example.com` | Matches `sub.example.com`, `deep.nested.example.com`, and `example.com` itself |
 
-> ⚠️ **Bare shorthands like `npm`, `pypi`, or `localhost` are NOT valid** unless they are listed in the ecosystem identifiers table below. Use ecosystem identifiers (`node`, `python`) or explicit FQDNs (`registry.npmjs.org`, `pypi.org`) instead.
+> ⚠️ **Bare shorthands like `npm`, `pypi`, `localhost` are NOT valid** unless listed below. Unrecognised single-word entries cause a **compile-time error**. Use ecosystem identifiers (`node`, `python`) or explicit FQDNs (`registry.npmjs.org`, `pypi.org`) instead.
 
 ## Ecosystem Identifiers
 
-These keywords expand to curated lists of domains maintained by gh-aw:
+Keywords expanding to curated domain lists:
 
 | Identifier | Runtime / Tool | Key Domains Enabled |
 |---|---|---|
@@ -84,10 +82,13 @@ These keywords expand to curated lists of domains maintained by gh-aw:
 | `zig` | Zig packages | `ziglang.org` |
 | `dev-tools` | CI/CD tools | Renovate, Codecov, shields.io, and other dev tooling |
 | `chrome` | Chrome / Chromium | `*.googleapis.com`, `*.gvt1.com` |
+| `latex` | LaTeX / TeX | `ctan.org`, `mirror.ctan.org`, `miktex.org`, `tug.org` |
+| `lean` | Lean theorem prover | `lean-lang.org`, `elan.lean-lang.org`, `reservoir.lean-lang.org` |
+| `python-native` | Python native build deps | Native toolchain mirrors for building Python packages from source |
 
 ## Invalid Shorthands
 
-These values look like they might work but are **not valid** ecosystem identifiers and will be passed through as literal domain names (and will almost certainly not match any real host):
+These look like ecosystem identifiers but are **not recognised** — using them causes a **compile-time error**:
 
 | Invalid value | What you probably meant | Correct value |
 |---|---|---|
@@ -105,13 +106,13 @@ These values look like they might work but are **not valid** ecosystem identifie
 
 ## Domain Pattern Rules
 
-- **Wildcard `*` requires a dot prefix**: `*.example.com` is valid; bare `*` is blocked (and rejected outright in strict mode).
-- **Protocol prefix is not supported**: `https://api.example.com` is not a valid entry — omit the scheme and write `api.example.com`.
-- **Subdomains must be explicit**: `github.com` does not cover `api.github.com`; use `*.github.com` or add both entries.
+- **Wildcard `*` requires a dot prefix**: `*.example.com` valid; bare `*` blocked (rejected outright in strict mode).
+- **No protocol prefix**: `https://api.example.com` is invalid — write `api.example.com`.
+- **Subdomains must be explicit**: `github.com` does not cover `api.github.com`; use `*.github.com` or both.
 
-## Inferring the Right Ecosystem From Repository Files
+## Inferring Ecosystem From Repository Files
 
-When a workflow builds, tests, or installs packages, always add the matching ecosystem alongside `defaults`:
+For workflows that build, test, or install packages, add the matching ecosystem alongside `defaults`:
 
 | File indicators | Ecosystem to add | Enables |
 |---|---|---|
@@ -126,7 +127,7 @@ When a workflow builds, tests, or installs packages, always add the matching eco
 | `composer.json` | `php` | `packagist.org` |
 | `pubspec.yaml` | `dart` | `pub.dev` |
 
-> ⚠️ **`network: defaults` alone is never sufficient for code workflows** — `defaults` covers basic infrastructure (certificate authorities, Ubuntu verification) but cannot reach package registries. Always add the language ecosystem identifier.
+> ⚠️ **`network: defaults` alone is never sufficient for code workflows** — `defaults` covers basic infrastructure (CAs, Ubuntu verification) but not package registries. Always add the language ecosystem.
 
 ## Common Patterns
 

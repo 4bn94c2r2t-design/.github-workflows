@@ -5,6 +5,8 @@ package workflow
 import (
 	"strings"
 	"testing"
+
+	"github.com/github/gh-aw/pkg/constants"
 )
 
 func TestHasNetworkRestrictions(t *testing.T) {
@@ -183,41 +185,6 @@ func TestCheckNetworkSupport_StrictMode(t *testing.T) {
 	})
 }
 
-func TestGenerateFirewallAuditLogsUploadStep(t *testing.T) {
-	t.Run("includes both logs and audit directories in upload path", func(t *testing.T) {
-		compiler := NewCompiler()
-		var yaml strings.Builder
-
-		compiler.generateFirewallAuditLogsUploadStep(&yaml, "")
-
-		output := yaml.String()
-		if !strings.Contains(output, "/tmp/gh-aw/sandbox/firewall/logs/") {
-			t.Error("Expected upload step to include firewall logs directory")
-		}
-		if !strings.Contains(output, "/tmp/gh-aw/sandbox/firewall/audit/") {
-			t.Error("Expected upload step to include firewall audit directory")
-		}
-		if !strings.Contains(output, "path: |") {
-			t.Error("Expected upload step to use multi-line YAML path")
-		}
-		if !strings.Contains(output, "firewall-audit-logs") {
-			t.Error("Expected upload step to use firewall-audit-logs artifact name")
-		}
-	})
-
-	t.Run("includes prefix in artifact name for workflow_call context", func(t *testing.T) {
-		compiler := NewCompiler()
-		var yaml strings.Builder
-
-		compiler.generateFirewallAuditLogsUploadStep(&yaml, "my-prefix-")
-
-		output := yaml.String()
-		if !strings.Contains(output, "my-prefix-firewall-audit-logs") {
-			t.Error("Expected upload step to include prefix in artifact name")
-		}
-	})
-}
-
 func TestCheckFirewallDisable(t *testing.T) {
 	t.Run("firewall enabled - no validation", func(t *testing.T) {
 		compiler := NewCompiler()
@@ -301,4 +268,92 @@ func TestCheckFirewallDisable(t *testing.T) {
 			t.Errorf("Expected no error when firewall config is nil, got: %v", err)
 		}
 	})
+}
+
+func TestGenerateFirewallLogParsingStepFixesFirewallPermissions(t *testing.T) {
+	step := generateFirewallLogParsingStep("test-workflow", nil)
+	stepContent := strings.Join(step, "\n")
+	expectedLogsDir := constants.AWFProxyLogsDir
+
+	if !strings.Contains(stepContent, "AWF_LOGS_DIR: "+expectedLogsDir) {
+		t.Error("Expected firewall log parsing step to keep AWF_LOGS_DIR set to logs directory")
+	}
+
+	// Step should invoke the extracted script (not --rootless for non-network-isolation)
+	if !strings.Contains(stepContent, `bash "${RUNNER_TEMP}/gh-aw/actions/print_firewall_logs.sh"`) {
+		t.Error("Expected firewall log parsing step to invoke print_firewall_logs.sh")
+	}
+
+	// Default (non-network-isolation) mode must NOT pass --rootless
+	if strings.Contains(stepContent, "--rootless") {
+		t.Error("Expected firewall log parsing step to not pass --rootless when network isolation is disabled")
+	}
+}
+
+func TestGenerateFirewallLogParsingStepNetworkIsolationOmitsSudo(t *testing.T) {
+	workflowData := &WorkflowData{
+		Name: "test-workflow",
+		SandboxConfig: &SandboxConfig{
+			Agent: &AgentSandboxConfig{
+				ID:               "awf",
+				NetworkIsolation: true,
+			},
+		},
+	}
+	step := generateFirewallLogParsingStep("test-workflow", workflowData)
+	stepContent := strings.Join(step, "\n")
+
+	// Step should invoke the extracted script with --rootless for network-isolation mode
+	if !strings.Contains(stepContent, `bash "${RUNNER_TEMP}/gh-aw/actions/print_firewall_logs.sh" --rootless`) {
+		t.Error("Expected firewall log parsing step to invoke print_firewall_logs.sh --rootless in network-isolation mode")
+	}
+}
+
+func TestGenerateFirewallLogParsingStepWithNetworkIsolationFalse(t *testing.T) {
+	workflowData := &WorkflowData{
+		Name: "test-workflow",
+		SandboxConfig: &SandboxConfig{
+			Agent: &AgentSandboxConfig{
+				ID:               "awf",
+				NetworkIsolation: false,
+			},
+		},
+	}
+	step := generateFirewallLogParsingStep("test-workflow", workflowData)
+	stepContent := strings.Join(step, "\n")
+
+	// With NetworkIsolation explicitly false, should invoke script without --rootless
+	if !strings.Contains(stepContent, `bash "${RUNNER_TEMP}/gh-aw/actions/print_firewall_logs.sh"`) {
+		t.Error("Expected firewall log parsing step to invoke print_firewall_logs.sh when NetworkIsolation is explicitly false")
+	}
+	if strings.Contains(stepContent, "--rootless") {
+		t.Error("Expected no --rootless flag when NetworkIsolation is explicitly false")
+	}
+}
+
+func TestGenerateFirewallLogParsingStepLegacySecurityOmitsRootless(t *testing.T) {
+	// When legacy-security: enable is set, AWF ran with full sudo access, so the
+	// log parsing script must use plain sudo (no --rootless), even though
+	// NetworkIsolation defaults to true.
+	workflowData := &WorkflowData{
+		Name: "test-workflow",
+		SandboxConfig: &SandboxConfig{
+			Agent: &AgentSandboxConfig{
+				ID:               "awf",
+				NetworkIsolation: true,
+				LegacySecurity:   true,
+			},
+		},
+	}
+	step := generateFirewallLogParsingStep("test-workflow", workflowData)
+	stepContent := strings.Join(step, "\n")
+
+	// Legacy-security mode must NOT pass --rootless to the log parsing script.
+	if strings.Contains(stepContent, "--rootless") {
+		t.Error("Expected no --rootless flag when legacy-security: enable is set (AWF has full sudo access)")
+	}
+
+	if !strings.Contains(stepContent, `bash "${RUNNER_TEMP}/gh-aw/actions/print_firewall_logs.sh"`) {
+		t.Error("Expected firewall log parsing step to invoke print_firewall_logs.sh")
+	}
 }

@@ -1,35 +1,75 @@
 ---
+private: true
+emoji: "📅"
 description: Daily report analyzing repository issues with clustering, metrics, and trend charts
 on: daily
+max-daily-ai-credits: 10000
 permissions:
   contents: read
   actions: read
   issues: read
   pull-requests: read
   discussions: read
-engine: codex
+engine:
+  id: copilot
+  copilot-sdk: true
+  driver: .github/drivers/copilot_sdk_driver_sample_node.cjs
+max-tool-denials: 3
 runs-on: aw-gpu-runner-T4
 strict: true
 tracker-id: daily-issues-report
+sandbox:
+  agent:
+    sudo: false
 tools:
+  cli-proxy: true
   github:
+    mode: gh-proxy
     min-integrity: approved
     toolsets: [default, discussions]
 timeout-minutes: 30
+runtimes:
+  node:
+    version: "22"
+experiments:
+  output_format:
+    variants: [collapsible, inline]
+    description: "Test whether hiding report details behind a <details> block vs. presenting them inline affects discussion engagement"
+    hypothesis: "H0: no change in discussion engagement score. H1: inline format produces ≥20% higher reactions+replies by making charts and recommendations immediately visible"
+    metric: discussion_engagement_score
+    secondary_metrics: [output_length_chars, run_duration_ms]
+    guardrail_metrics:
+      - name: empty_output_rate
+        threshold: "==0"
+    min_samples: 30
+    weight: [50, 50]
+    start_date: "2026-05-07"
+    issue: 30573
+    analysis_type: mann_whitney
+    tags: [output, readability, engagement]
 imports:
   - shared/github-guard-policy.md
-  - uses: shared/daily-audit-discussion.md
+  - uses: shared/daily-audit-base.md
     with:
       title-prefix: "[daily issues] "
-  - shared/jqschema.md
+  - ../skills/jqschema/SKILL.md
   - shared/issues-data-fetch.md
-  - shared/python-dataviz.md
-  - shared/python-nlp.md
   - shared/trends.md
-  - shared/reporting.md
-  - shared/observability-otlp.md
+  - shared/python-nlp.md
+
+  - shared/otlp.md
+features:
+  gh-aw-detection: true
+evals:
+  - id: report-generated
+    question: Did the workflow analyze the prefetched issues data and generate a clustered daily issues report with metrics and trends?
+  - id: discussion-created
+    question: Was a daily issues discussion created successfully with the report findings and recommendations?
 ---
+
 {{#runtime-import? .github/shared-instructions.md}}
+
+{{#runtime-import .github/shared/editorial.md}}
 
 # Daily Issues Report Generator
 
@@ -52,11 +92,11 @@ Generate a daily report analyzing up to 1000 issues from the repository (see `is
 
 ## Phase 1: Load and Prepare Data
 
-The issues data has been pre-fetched and is available at `/tmp/gh-aw/issues-data/issues.json`.
+The issues data has been pre-fetched and is available at `/tmp/gh-aw/agent/issues-data/issues.json`.
 
 1. **Load the issues data**:
    ```bash
-   jq 'length' /tmp/gh-aw/issues-data/issues.json
+   jq 'length' /tmp/gh-aw/agent/issues-data/issues.json
    ```
 
 2. **Prepare data for Python analysis**:
@@ -239,6 +279,12 @@ Create a new discussion with the comprehensive report.
 
 **Formatting Guideline**: Use h3 (###) or lower for all headers in your report to maintain proper document hierarchy. The discussion title serves as h1, so all content headers should start at h3.
 
+**Report Structure Guidelines**
+
+- Use `###` (or lower) headers only.
+- Keep summary and critical actions visible; move long detail into `<details>` blocks.
+- Structure reports as: overview → key metrics/issues → collapsible detail → next actions.
+
 ### Discussion Format
 
 **Title**: `[daily issues] Daily Issues Report - YYYY-MM-DD`
@@ -246,10 +292,14 @@ Create a new discussion with the comprehensive report.
 **Body**:
 
 ```markdown
+### Summary
+
+**X items found** — [brief description]
+
 Brief 2-3 paragraph summary of key findings: total issues analyzed, main clusters identified, notable trends, and any concerns that need attention.
 
-<details>
-<summary>📊 Full Report Details</summary>
+{{#if experiments.output_format == 'collapsible'}}<details>
+<summary><b>View Full Details</b></summary>{{/if}}
 
 ### 📈 Issue Activity Trends
 
@@ -318,7 +368,7 @@ Brief 2-3 paragraph summary of key findings: total issues analyzed, main cluster
 2. [Another recommendation]
 3. [...]
 
-</details>
+{{#if experiments.output_format == 'collapsible'}}</details>{{/if}}
 
 ---
 *Report generated automatically by the Daily Issues Report workflow*
@@ -359,9 +409,3 @@ A successful run will:
 - ✅ Include all required metrics and visualizations
 
 Begin your analysis now. Load the data, run the Python analysis, generate charts, and create the discussion report.
-
-**Important**: If no action is needed after completing your analysis, you **MUST** call the `noop` safe-output tool with a brief explanation. Failing to call any safe-output tool is the most common cause of safe-output workflow failures.
-
-```json
-{"noop": {"message": "No action needed: [brief explanation of what was analyzed and why]"}}
-```

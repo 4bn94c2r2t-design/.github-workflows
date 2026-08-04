@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+
+	"github.com/github/gh-aw/pkg/styles"
 )
 
 func TestFormatCommandMessage(t *testing.T) {
@@ -46,9 +48,9 @@ func TestFormatCommandMessage(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			result := FormatCommandMessage(tt.command)
 
-			// Should contain the thunderbolt emoji prefix
-			if !strings.Contains(result, "⚡") {
-				t.Errorf("FormatCommandMessage() should contain ⚡ prefix")
+			// Should contain the dollar-sign prefix
+			if !strings.Contains(result, "$") {
+				t.Errorf("FormatCommandMessage() should contain $ prefix")
 			}
 
 			// Should contain the command text
@@ -96,9 +98,9 @@ func TestFormatProgressMessage(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			result := FormatProgressMessage(tt.message)
 
-			// Should contain the hammer emoji prefix
-			if !strings.Contains(result, "🔨") {
-				t.Errorf("FormatProgressMessage() should contain 🔨 prefix")
+			// Should contain the triangle prefix
+			if !strings.Contains(result, "▸") {
+				t.Errorf("FormatProgressMessage() should contain ▸ prefix")
 			}
 
 			// Should contain the message text
@@ -136,9 +138,9 @@ func TestFormatPromptMessage(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			result := FormatPromptMessage(tt.message)
 
-			// Should contain the question mark emoji prefix
-			if !strings.Contains(result, "❓") {
-				t.Errorf("FormatPromptMessage() should contain ❓ prefix")
+			// Should contain the question mark prefix
+			if !strings.Contains(result, "?") {
+				t.Errorf("FormatPromptMessage() should contain ? prefix")
 			}
 
 			// Should contain the message text
@@ -176,9 +178,9 @@ func TestFormatVerboseMessage(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			result := FormatVerboseMessage(tt.message)
 
-			// Should contain the magnifying glass emoji prefix
-			if !strings.Contains(result, "🔍") {
-				t.Errorf("FormatVerboseMessage() should contain 🔍 prefix")
+			// Should contain the double-angle prefix
+			if !strings.Contains(result, "»") {
+				t.Errorf("FormatVerboseMessage() should contain » prefix")
 			}
 
 			// Should contain the message text
@@ -281,6 +283,53 @@ func TestFormatErrorMessage(t *testing.T) {
 				t.Errorf("FormatErrorMessage() = %v, should contain %v", result, tt.expected)
 			}
 		})
+	}
+}
+
+func TestApplyStderrStyleWithTTY(t *testing.T) {
+	t.Run("plain text when stderr is not tty", func(t *testing.T) {
+		result := applyStderrStyleWithTTY(styles.Warning, "warning", func() bool { return false }, []string{"TERM=xterm-256color"})
+		if result != "warning" {
+			t.Fatalf("applyStderrStyleWithTTY() = %q, want plain text", result)
+		}
+	})
+
+	t.Run("styled text when stderr is tty", func(t *testing.T) {
+		result := applyStderrStyleWithTTY(styles.Warning, "warning", func() bool { return true }, []string{"TERM=xterm-256color"})
+		if !strings.Contains(result, "\x1b[") {
+			t.Fatalf("applyStderrStyleWithTTY() = %q, want ANSI styling", result)
+		}
+	})
+
+	t.Run("no color disables styling", func(t *testing.T) {
+		result := applyStderrStyleWithTTY(styles.Warning, "warning", func() bool { return true }, []string{"TERM=xterm-256color", "NO_COLOR=1"})
+		if strings.Contains(result, "\x1b[") {
+			t.Fatalf("applyStderrStyleWithTTY() = %q, want ANSI-free text", result)
+		}
+	})
+}
+
+func TestFormatErrorStderrWithTTY(t *testing.T) {
+	err := CompilerError{
+		Position: ErrorPosition{File: "workflow.md", Line: 2, Column: 3},
+		Type:     "warning",
+		Message:  "deprecated field",
+		Hint:     "use the replacement",
+	}
+
+	styled := formatErrorStderrWithTTY(err, func() bool { return true }, []string{"TERM=xterm-256color"})
+	if !strings.Contains(styled, "\x1b[") {
+		t.Fatalf("formatErrorStderrWithTTY() = %q, want ANSI styling", styled)
+	}
+	for _, text := range []string{"workflow.md:2:3:", "warning:", "hint:"} {
+		if !strings.Contains(styled, text) {
+			t.Fatalf("formatErrorStderrWithTTY() missing %q in %q", text, styled)
+		}
+	}
+
+	plain := formatErrorStderrWithTTY(err, func() bool { return false }, []string{"TERM=xterm-256color"})
+	if strings.Contains(plain, "\x1b[") {
+		t.Fatalf("formatErrorStderrWithTTY() = %q, want ANSI-free text", plain)
 	}
 }
 

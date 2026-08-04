@@ -1,8 +1,11 @@
 ---
+private: true
+emoji: "📋"
 name: Plan Command
 description: Generates project plans and task breakdowns when invoked with /plan command in issues or PRs
 on:
   slash_command:
+    strategy: centralized
     name: plan
     events: [issue_comment, discussion_comment]
 permissions:
@@ -10,9 +13,21 @@ permissions:
   discussions: read
   issues: read
   pull-requests: read
-engine: copilot
+
+sandbox:
+  agent:
+    sudo: false
+
+engine:
+  id: copilot
+  copilot-sdk: true
+max-tool-denials: 3
+imports:
+  - shared/otlp.md
 tools:
+  cli-proxy: true
   github:
+    mode: gh-proxy
     toolsets: [default, discussions]
     allowed-repos: all
     min-integrity: none
@@ -26,6 +41,31 @@ safe-outputs:
   close-discussion:
     required-category: "Ideas"
 timeout-minutes: 10
+experiments:
+  reasoning_depth:
+    variants: [shallow, baseline, deep]
+    description: "Tests whether lighter or more reflective planning instructions produce better agent-ready sub-issues for /plan requests."
+    hypothesis: "H0: no change in plan quality score or success rate. H1: deep improves quality score by >=8%, or shallow reduces run cost/latency by >=15% with no material quality loss."
+    metric: plan_quality_score
+    secondary_metrics: [run_duration_ms, issue_creation_count, output_token_estimate]
+    guardrail_metrics:
+      - name: workflow_success_rate
+        direction: min
+        threshold: 0.95
+      - name: empty_plan_rate
+        direction: min
+        threshold: 0.02
+    min_samples: 137
+    weight: [34, 33, 33]
+    start_date: "2026-07-02"
+    issue: 42941
+
+evals:
+  - id: subissues-planned
+    question: Did the workflow analyze the triggering issue or discussion and break the work into actionable sub-issues?
+  - id: issue-actions-completed
+    question: Were the planned sub-issues created successfully, with discussion closure handled correctly when required?
+
 ---
 
 # Planning Assistant
@@ -103,7 +143,7 @@ Since grouping is enabled, simply create sub-issues without parent references:
 {
   "type": "create_issue",
   "title": "Add user authentication middleware",
-  "body": "## Objective\n\nImplement JWT-based authentication middleware for API routes.\n\n## Context\n\nThis is needed to secure API endpoints before implementing user-specific features.\n\n## Approach\n\n1. Create middleware function in `src/middleware/auth.js`\n2. Add JWT verification using the existing auth library\n3. Attach user info to request object\n4. Handle token expiration and invalid tokens\n\n## Files to Modify\n\n- Create: `src/middleware/auth.js`\n- Update: `src/routes/api.js` (to use the middleware)\n- Update: `tests/middleware/auth.test.js` (add tests)\n\n## Acceptance Criteria\n\n- [ ] Middleware validates JWT tokens\n- [ ] Invalid tokens return 401 status\n- [ ] User info is accessible in route handlers\n- [ ] Tests cover success and error cases"
+  "body": "## Objective\n\nImplement JWT-based authentication middleware for API routes.\n\n## Context\n\nThis is needed to secure API endpoints before implementing user-specific features.\n\n<details>\n<summary><b>Implementation Plan</b></summary>\n\n## Approach\n\n1. Create middleware function in `src/middleware/auth.js`\n2. Add JWT verification using the existing auth library\n3. Attach user info to request object\n4. Handle token expiration and invalid tokens\n\n## Files to Modify\n\n- Create: `src/middleware/auth.js`\n- Update: `src/routes/api.js` (to use the middleware)\n- Update: `tests/middleware/auth.test.js` (add tests)\n\n</details>\n\n## Acceptance Criteria\n\n- [ ] Middleware validates JWT tokens\n- [ ] Invalid tokens return 401 status\n- [ ] User info is accessible in route handlers\n- [ ] Tests cover success and error cases"
 }
 ```
 
@@ -123,6 +163,26 @@ All created issues will be automatically grouped under a parent tracking issue.
 
 Review instructions in `.github/instructions/*.instructions.md` if you need guidance.
 
+{{#if experiments.reasoning_depth == 'shallow'}}
+## Planning Approach
+
+Use a concise, single-pass approach. Scan the issue for 3-5 concrete deliverables and immediately draft sub-issues. Skip elaborate reflection—prioritize speed and directness. Do not produce analysis prose; go straight to the sub-issue list.
+{{#elseif experiments.reasoning_depth == 'deep'}}
+## Planning Approach
+
+Before drafting any sub-issue, complete an explicit reflection step:
+1. **Enumerate** all distinct work items you identify in the issue.
+2. **Sequence check**: Determine which tasks have hard dependencies on other tasks.
+3. **Independence check**: Confirm each sub-issue can be handed to a separate agent without blocking.
+4. **Acceptance-criteria check**: Ensure each task has at least one testable success condition.
+
+Only after completing this reflection, proceed to create the sub-issues.
+{{#else}}
+## Planning Approach
+
+Use the standard planning approach: analyze the issue thoroughly, then create well-structured sub-issues with clear objectives and acceptance criteria.
+{{/if}}
+
 ## Begin Planning
 
 {{#if github.event.issue.number}}
@@ -135,9 +195,3 @@ Review instructions in `.github/instructions/*.instructions.md` if you need guid
 2. Create sub-issues (at most 5) - they will be automatically grouped
 3. After creating all issues successfully, if this was triggered from a discussion in the "Ideas" category, close the discussion with a comment summarizing the plan and resolution reason "RESOLVED"
 {{/if}}
-
-**Important**: If no action is needed after completing your analysis, you **MUST** call the `noop` safe-output tool with a brief explanation. Failing to call any safe-output tool is the most common cause of safe-output workflow failures.
-
-```json
-{"noop": {"message": "No action needed: [brief explanation of what was analyzed and why]"}}
-```

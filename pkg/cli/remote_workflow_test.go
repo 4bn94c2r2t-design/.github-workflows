@@ -9,10 +9,17 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+var testSHAResolutionRetryDelays = []time.Duration{
+	time.Millisecond,
+	2 * time.Millisecond,
+	3 * time.Millisecond,
+}
 
 func TestFetchLocalWorkflow(t *testing.T) {
 	tests := []struct {
@@ -83,7 +90,7 @@ func TestFetchLocalWorkflow_NonExistentFile(t *testing.T) {
 
 	require.Error(t, err, "should error for non-existent file")
 	assert.Nil(t, result, "result should be nil on error")
-	assert.Contains(t, err.Error(), "not found", "error should mention file not found")
+	require.ErrorContains(t, err, "not found", "error should mention file not found")
 }
 
 func TestFetchLocalWorkflow_DirectoryInsteadOfFile(t *testing.T) {
@@ -100,42 +107,130 @@ func TestFetchLocalWorkflow_DirectoryInsteadOfFile(t *testing.T) {
 	assert.Nil(t, result, "result should be nil on error")
 }
 
-func TestFetchWorkflowFromSource_LocalRouting(t *testing.T) {
-	// Create a temporary local workflow file
-	tempDir := t.TempDir()
-	tempFile := filepath.Join(tempDir, "local-workflow.md")
-	content := "# Local Workflow\n\nTest content."
-	err := os.WriteFile(tempFile, []byte(content), 0644)
-	require.NoError(t, err, "should create temp file")
+func TestResolveCommitSHAWithRetries_TransientFailureThenSuccess(t *testing.T) {
+	originalResolve := resolveRefToSHAForHost
+	originalWait := waitBeforeSHAResolutionRetry
+	originalDelays := shaResolutionRetryDelays
+	defer func() {
+		resolveRefToSHAForHost = originalResolve
+		waitBeforeSHAResolutionRetry = originalWait
+		shaResolutionRetryDelays = originalDelays
+	}()
 
-	spec := &WorkflowSpec{
-		WorkflowPath: tempFile,
-		WorkflowName: "local-workflow",
+	shaResolutionRetryDelays = testSHAResolutionRetryDelays
+	resolveAttempts := 0
+	resolveRefToSHAForHost = func(_ context.Context, owner, repo, ref, host string) (string, error) {
+		resolveAttempts++
+		if resolveAttempts == 1 {
+			return "", errors.New("HTTP 429: rate limit exceeded")
+		}
+		return "0123456789abcdef0123456789abcdef01234567", nil
 	}
 
-	result, err := FetchWorkflowFromSource(spec, false)
+	sleeps := make([]time.Duration, 0)
+	waitBeforeSHAResolutionRetry = func(ctx context.Context, delay time.Duration) error {
+		sleeps = append(sleeps, delay)
+		return nil
+	}
 
-	require.NoError(t, err, "should not error for local workflow")
-	assert.True(t, result.IsLocal, "should route to local fetch")
-	assert.Equal(t, []byte(content), result.Content, "content should match")
+	sha, err := resolveCommitSHAWithRetries(context.Background(), "owner", "repo", "main", ".github/workflows/test.md", "", false)
+	require.NoError(t, err, "Transient failure should be retried and eventually succeed")
+	assert.Equal(t, "0123456789abcdef0123456789abcdef01234567", sha, "Resolved SHA should be returned")
+	assert.Equal(t, 2, resolveAttempts, "Resolution should retry once after initial transient failure")
+	assert.Equal(t, []time.Duration{time.Millisecond}, sleeps, "Backoff should use first retry delay")
 }
 
-func TestFetchWorkflowFromSource_RemoteRoutingWithInvalidSlug(t *testing.T) {
-	// Test with a remote workflow spec that has an invalid slug
-	spec := &WorkflowSpec{
-		RepoSpec: RepoSpec{
-			RepoSlug: "invalid-slug-no-slash",
-			Version:  "main",
-		},
-		WorkflowPath: "workflow.md",
-		WorkflowName: "workflow",
+func TestResolveCommitSHAWithRetries_PermanentFailureDoesNotRetry(t *testing.T) {
+	originalResolve := resolveRefToSHAForHost
+	originalWait := waitBeforeSHAResolutionRetry
+	originalDelays := shaResolutionRetryDelays
+	defer func() {
+		resolveRefToSHAForHost = originalResolve
+		waitBeforeSHAResolutionRetry = originalWait
+		shaResolutionRetryDelays = originalDelays
+	}()
+
+	shaResolutionRetryDelays = testSHAResolutionRetryDelays
+	resolveAttempts := 0
+	resolveRefToSHAForHost = func(_ context.Context, owner, repo, ref, host string) (string, error) {
+		resolveAttempts++
+		return "", errors.New("HTTP 404: Not Found")
 	}
 
-	result, err := FetchWorkflowFromSource(spec, false)
+	sleepCalls := 0
+	waitBeforeSHAResolutionRetry = func(ctx context.Context, delay time.Duration) error {
+		sleepCalls++
+		return nil
+	}
 
-	require.Error(t, err, "should error for invalid repo slug")
-	assert.Nil(t, result, "result should be nil on error")
-	assert.Contains(t, err.Error(), "invalid repository slug", "error should mention invalid slug")
+	sha, err := resolveCommitSHAWithRetries(context.Background(), "owner", "repo", "main", ".github/workflows/test.md", "", false)
+	require.Error(t, err, "Permanent failures should stop immediately")
+	assert.Empty(t, sha, "No SHA should be returned when resolution fails")
+	assert.Equal(t, 1, resolveAttempts, "Permanent failures should not retry")
+	assert.Equal(t, 0, sleepCalls, "No backoff sleep should happen for permanent failures")
+	require.ErrorContains(t, err, "Expected the GitHub API to return a commit SHA for the ref",
+		"Error should explain expected behavior")
+	require.ErrorContains(t, err, "@<40-char-sha>", "Error should include retry command with full SHA placeholder")
+}
+
+func TestResolveCommitSHAWithRetries_TransientFailureExhaustsRetries(t *testing.T) {
+	originalResolve := resolveRefToSHAForHost
+	originalWait := waitBeforeSHAResolutionRetry
+	originalDelays := shaResolutionRetryDelays
+	defer func() {
+		resolveRefToSHAForHost = originalResolve
+		waitBeforeSHAResolutionRetry = originalWait
+		shaResolutionRetryDelays = originalDelays
+	}()
+
+	shaResolutionRetryDelays = testSHAResolutionRetryDelays
+	resolveAttempts := 0
+	resolveRefToSHAForHost = func(_ context.Context, owner, repo, ref, host string) (string, error) {
+		resolveAttempts++
+		return "", errors.New("timeout waiting for GitHub API")
+	}
+
+	sleepCalls := 0
+	waitBeforeSHAResolutionRetry = func(ctx context.Context, delay time.Duration) error {
+		sleepCalls++
+		return nil
+	}
+
+	sha, err := resolveCommitSHAWithRetries(context.Background(), "owner", "repo", "main", ".github/workflows/test.md", "", false)
+	require.Error(t, err, "Retries should fail after repeated transient failures")
+	assert.Empty(t, sha, "No SHA should be returned when retries are exhausted")
+	assert.Equal(t, 4, resolveAttempts, "Should attempt initial call plus three retries")
+	assert.Equal(t, 3, sleepCalls, "Should sleep between each retry")
+	require.ErrorContains(t, err, "after 3 retries", "Error should report retry exhaustion")
+}
+
+func TestResolveCommitSHAWithRetries_ContextCanceledDuringBackoff(t *testing.T) {
+	originalResolve := resolveRefToSHAForHost
+	originalWait := waitBeforeSHAResolutionRetry
+	originalDelays := shaResolutionRetryDelays
+	defer func() {
+		resolveRefToSHAForHost = originalResolve
+		waitBeforeSHAResolutionRetry = originalWait
+		shaResolutionRetryDelays = originalDelays
+	}()
+
+	shaResolutionRetryDelays = testSHAResolutionRetryDelays
+	resolveRefToSHAForHost = func(_ context.Context, owner, repo, ref, host string) (string, error) {
+		return "", errors.New("HTTP 429: rate limit exceeded")
+	}
+
+	waitBeforeSHAResolutionRetry = func(ctx context.Context, delay time.Duration) error {
+		return ctx.Err()
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	sha, err := resolveCommitSHAWithRetries(ctx, "owner", "repo", "main", ".github/workflows/test.md", "", false)
+	require.Error(t, err, "Cancellation during retry backoff should fail fast")
+	assert.Empty(t, sha, "No SHA should be returned when retry wait is canceled")
+	require.ErrorContains(t, err, "retry wait was cancelled", "Error should explain cancellation reason")
+	require.ErrorContains(t, err, "@<40-char-sha>", "Error should include exact SHA retry guidance")
 }
 
 func TestFetchIncludeFromSource_WorkflowSpecParsing(t *testing.T) {
@@ -156,20 +251,20 @@ func TestFetchIncludeFromSource_WorkflowSpecParsing(t *testing.T) {
 			errorContains: "cannot resolve include path", // Not a workflowspec format (only 2 parts)
 		},
 		{
-			name:          "section extraction from workflowspec",
-			includePath:   "owner/repo/path/file.md#section-name",
+			name:          "malformed workflowspec with empty repo rejects path with section",
+			includePath:   "owner//path/file.md#section-name",
 			baseSpec:      nil,
 			expectSection: "#section-name",
-			expectError:   true, // Will fail to download, but section should be extracted
-			errorContains: "",   // Don't check error message, just that section is extracted
+			expectError:   true,
+			errorContains: "cannot resolve include path",
 		},
 		{
-			name:          "no section in workflowspec",
-			includePath:   "owner/repo/path/file.md",
+			name:          "malformed workflowspec with empty repo rejects path without section",
+			includePath:   "owner//path/file.md",
 			baseSpec:      nil,
 			expectSection: "",
-			expectError:   true, // Will fail to download
-			errorContains: "",
+			expectError:   true,
+			errorContains: "cannot resolve include path",
 		},
 		{
 			name:          "relative path without base spec",
@@ -191,12 +286,12 @@ func TestFetchIncludeFromSource_WorkflowSpecParsing(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			_, section, err := FetchIncludeFromSource(tt.includePath, tt.baseSpec, false)
+			_, section, err := FetchIncludeFromSource(t.Context(), tt.includePath, tt.baseSpec, false)
 
 			if tt.expectError {
 				require.Error(t, err, "expected error")
 				if tt.errorContains != "" {
-					assert.Contains(t, err.Error(), tt.errorContains, "error should contain expected text")
+					require.ErrorContains(t, err, tt.errorContains, "error should contain expected text")
 				}
 			} else {
 				require.NoError(t, err, "should not error")
@@ -217,35 +312,35 @@ func TestFetchIncludeFromSource_SectionExtraction(t *testing.T) {
 	}{
 		{
 			name:          "hash section",
-			includePath:   "owner/repo/file.md#section",
+			includePath:   "shared/file.md#section",
 			expectSection: "#section",
 		},
 		{
 			name:          "complex section with hyphens",
-			includePath:   "owner/repo/file.md#my-complex-section-name",
+			includePath:   "shared/file.md#my-complex-section-name",
 			expectSection: "#my-complex-section-name",
 		},
 		{
 			name:          "no section",
-			includePath:   "owner/repo/file.md",
+			includePath:   "shared/file.md",
 			expectSection: "",
 		},
 		{
 			name:          "section at end of path with ref",
-			includePath:   "owner/repo/file.md@v1.0.0#section",
+			includePath:   "shared/file.md@v1.0.0#section",
 			expectSection: "#section", // Section is extracted from the end regardless of @ref position
 		},
 		{
 			name:          "section after everything",
-			includePath:   "owner/repo/file.md#section-name",
+			includePath:   "shared/file.md#section-name",
 			expectSection: "#section-name",
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			// We expect errors since these are remote paths, but section should still be extracted
-			_, section, _ := FetchIncludeFromSource(tt.includePath, nil, false)
+			// We expect resolution errors in these unit tests, but section should still be extracted
+			_, section, _ := FetchIncludeFromSource(t.Context(), tt.includePath, nil, false)
 			assert.Equal(t, tt.expectSection, section, "section should be correctly extracted")
 		})
 	}
@@ -310,7 +405,7 @@ engine: copilot
 	}
 
 	tmpDir := t.TempDir()
-	err := fetchAndSaveRemoteFrontmatterImports(content, spec, tmpDir, false, false, nil)
+	err := fetchAndSaveRemoteFrontmatterImports(t.Context(), content, spec, tmpDir, false, false, nil)
 	require.NoError(t, err, "should not error when no imports are present")
 
 	// No files should have been created
@@ -338,7 +433,7 @@ imports:
 	}
 
 	tmpDir := t.TempDir()
-	err := fetchAndSaveRemoteFrontmatterImports(content, spec, tmpDir, false, false, nil)
+	err := fetchAndSaveRemoteFrontmatterImports(t.Context(), content, spec, tmpDir, false, false, nil)
 	require.NoError(t, err, "should not error for local workflow with empty RepoSlug")
 
 	entries, readErr := os.ReadDir(tmpDir)
@@ -367,7 +462,7 @@ imports:
 
 	tmpDir := t.TempDir()
 	// This should not attempt any network calls; already-pinned imports are skipped.
-	err := fetchAndSaveRemoteFrontmatterImports(content, spec, tmpDir, false, false, nil)
+	err := fetchAndSaveRemoteFrontmatterImports(t.Context(), content, spec, tmpDir, false, false, nil)
 	require.NoError(t, err, "should not error for workflowspec imports")
 
 	entries, readErr := os.ReadDir(tmpDir)
@@ -402,7 +497,7 @@ imports:
 	tmpDir := t.TempDir()
 	// The uses: import path is in workflowspec format so it should be skipped,
 	// just like a string-form workflowspec import would be.
-	err := fetchAndSaveRemoteFrontmatterImports(content, spec, tmpDir, false, false, nil)
+	err := fetchAndSaveRemoteFrontmatterImports(t.Context(), content, spec, tmpDir, false, false, nil)
 	require.NoError(t, err, "should not error for uses: form workflowspec imports")
 
 	entries, readErr := os.ReadDir(tmpDir)
@@ -432,7 +527,7 @@ engine: copilot
 		WorkflowPath: ".github/workflows/test.md",
 	}
 
-	err := fetchAndSaveRemoteFrontmatterImports(content, spec, tracker.gitRoot, false, false, tracker)
+	err := fetchAndSaveRemoteFrontmatterImports(t.Context(), content, spec, tracker.gitRoot, false, false, tracker)
 	require.NoError(t, err)
 	assert.Empty(t, tracker.CreatedFiles, "no files should be created when there are no imports")
 	assert.Empty(t, tracker.ModifiedFiles, "no files should be modified when there are no imports")
@@ -466,7 +561,7 @@ imports:
 	tmpDir := t.TempDir()
 	// No network in unit tests: the download attempt for the first import will fail silently
 	// (verbose=false).  The second import must be deduplicated without a second download.
-	err := fetchAndSaveRemoteFrontmatterImports(content, spec, tmpDir, false, false, nil)
+	err := fetchAndSaveRemoteFrontmatterImports(t.Context(), content, spec, tmpDir, false, false, nil)
 	require.NoError(t, err, "section-fragment deduplication should not error")
 
 	entries, readErr := os.ReadDir(tmpDir)
@@ -508,7 +603,7 @@ imports:
 		WorkflowPath: ".github/workflows/ci-coach.md",
 	}
 
-	err := fetchAndSaveRemoteFrontmatterImports(content, spec, tmpDir, false, false, tracker)
+	err := fetchAndSaveRemoteFrontmatterImports(t.Context(), content, spec, tmpDir, false, false, tracker)
 	require.NoError(t, err)
 
 	// The existing file must be untouched and not added to the tracker.
@@ -554,7 +649,7 @@ imports:
 			}
 
 			tmpDir := t.TempDir()
-			err := fetchAndSaveRemoteFrontmatterImports(content, spec, tmpDir, false, false, nil)
+			err := fetchAndSaveRemoteFrontmatterImports(t.Context(), content, spec, tmpDir, false, false, nil)
 			require.NoError(t, err, "path traversal should be silently rejected, not return an error")
 
 			// No file must have been written anywhere
@@ -563,6 +658,58 @@ imports:
 			assert.Empty(t, entries, "traversal import %q must not write any file", tc.importPath)
 		})
 	}
+}
+
+func TestFetchAndSaveRemoteIncludes_PathTraversalRejected(t *testing.T) {
+	mockFetch := func(_ context.Context, _ string, _ *WorkflowSpec, _ bool) ([]byte, string, error) {
+		return []byte("# include body\n"), "", nil
+	}
+
+	tmpDir := t.TempDir()
+	targetDir := filepath.Join(tmpDir, ".github", "workflows")
+	require.NoError(t, os.MkdirAll(targetDir, 0o755))
+
+	spec := &WorkflowSpec{
+		RepoSpec: RepoSpec{RepoSlug: "github/gh-aw", Version: "main"},
+	}
+	err := fetchAndSaveRemoteIncludes(t.Context(), "@include ../secrets/evil.md\n", spec, targetDir, false, false, nil, mockFetch)
+	require.Error(t, err)
+	require.NoFileExists(t, filepath.Join(tmpDir, ".github", "secrets", "evil.md"))
+}
+
+func TestFetchAndSaveRemoteIncludes_NestedTraversalRejected(t *testing.T) {
+	mockFetch := func(_ context.Context, _ string, _ *WorkflowSpec, _ bool) ([]byte, string, error) {
+		return []byte("# include body\n"), "", nil
+	}
+
+	tmpDir := t.TempDir()
+	targetDir := filepath.Join(tmpDir, ".github", "workflows")
+	require.NoError(t, os.MkdirAll(targetDir, 0o755))
+
+	spec := &WorkflowSpec{
+		RepoSpec: RepoSpec{RepoSlug: "github/gh-aw", Version: "main"},
+	}
+	// A path that doesn't start with "../" but still escapes via a sub-directory component.
+	err := fetchAndSaveRemoteIncludes(t.Context(), "@include subdir/../../secrets/evil.md\n", spec, targetDir, false, false, nil, mockFetch)
+	require.Error(t, err)
+	require.NoFileExists(t, filepath.Join(tmpDir, ".github", "secrets", "evil.md"))
+}
+
+func TestFetchAndSaveRemoteIncludes_SharedIncludeStaysUnderSharedDir(t *testing.T) {
+	mockFetch := func(_ context.Context, _ string, _ *WorkflowSpec, _ bool) ([]byte, string, error) {
+		return []byte("# include body\n"), "", nil
+	}
+
+	tmpDir := t.TempDir()
+	targetDir := filepath.Join(tmpDir, ".github", "workflows")
+	require.NoError(t, os.MkdirAll(targetDir, 0o755))
+
+	spec := &WorkflowSpec{
+		RepoSpec: RepoSpec{RepoSlug: "github/gh-aw", Version: "main"},
+	}
+	err := fetchAndSaveRemoteIncludes(t.Context(), "@include shared/helper.md\n", spec, targetDir, false, false, nil, mockFetch)
+	require.NoError(t, err)
+	assert.FileExists(t, filepath.Join(tmpDir, ".github", "shared", "helper.md"))
 }
 
 // TestFetchAndSaveRemoteFrontmatterImports_InvalidRepoSlug verifies that an invalid
@@ -583,12 +730,250 @@ imports:
 	}
 
 	tmpDir := t.TempDir()
-	err := fetchAndSaveRemoteFrontmatterImports(content, spec, tmpDir, false, false, nil)
+	err := fetchAndSaveRemoteFrontmatterImports(t.Context(), content, spec, tmpDir, false, false, nil)
 	require.NoError(t, err, "invalid RepoSlug should return nil without error")
 
 	entries, readErr := os.ReadDir(tmpDir)
 	require.NoError(t, readErr)
 	assert.Empty(t, entries, "no files should be created for an invalid RepoSlug")
+}
+
+// TestFetchFrontmatterImportsRecursive_SiblingPathResolution verifies that when a
+// shared file imports a sibling using a bare filename (no "/" character), the path
+// is resolved relative to the importing file's directory rather than the original
+// workflow base directory. This mirrors the compiler's determineNestedBaseDir logic.
+func TestFetchFrontmatterImportsRecursive_SiblingPathResolution(t *testing.T) {
+	tmpDir := t.TempDir()
+
+	// Track which remote paths the downloader is asked for, and return minimal content.
+	var downloadedPaths []string
+	mockDownload := func(_ context.Context, _, _, remoteFilePath, _ string) ([]byte, error) {
+		downloadedPaths = append(downloadedPaths, remoteFilePath)
+		return []byte("# stub\n"), nil
+	}
+
+	// shared/control.md imports a sibling via a bare filename (no "/").
+	controlContent := `---
+imports:
+  - control-aux.md
+---
+# Control
+`
+
+	seen := make(map[string]struct{})
+	opts := frontmatterImportsOpts{
+		owner:           "github",
+		repo:            "gh-aw",
+		ref:             "main",
+		originalBaseDir: ".github/workflows",
+		targetDir:       tmpDir,
+		verbose:         false,
+		force:           true, // force=true so the download step is always reached
+		tracker:         &FileTracker{OriginalContent: make(map[string][]byte)},
+		seen:            seen,
+		downloadFn:      mockDownload,
+	}
+
+	// Process shared/control.md; currentBaseDir mirrors its location in the source repo.
+	fetchFrontmatterImportsRecursive(t.Context(), controlContent, ".github/workflows/shared", opts)
+
+	// "control-aux.md" (bare filename, no "/") must resolve relative to the importing
+	// file's directory → ".github/workflows/shared/control-aux.md".
+	require.Len(t, downloadedPaths, 1, "downloader must be called exactly once")
+	assert.Equal(t, ".github/workflows/shared/control-aux.md", downloadedPaths[0],
+		"sibling import must resolve to the shared/ subdir, not the workflow root")
+
+	// The file must be saved at the correct local path inside targetDir.
+	assert.FileExists(t, filepath.Join(tmpDir, "shared", "control-aux.md"),
+		"file must be written to shared/control-aux.md")
+	assert.NoFileExists(t, filepath.Join(tmpDir, "control-aux.md"),
+		"file must not be written at the root level (wrong path resolution)")
+}
+
+// TestFetchFrontmatterImportsRecursive_RecurseIntoExistingFile verifies that when a
+// top-level import already exists on disk (force=false), the function still recurses
+// into that file's imports so that transitive dependencies are fetched. This test
+// also covers sibling-path resolution: the transitive dep uses a bare filename, so it
+// should resolve to the shared file's directory, not the workflow root.
+func TestFetchFrontmatterImportsRecursive_RecurseIntoExistingFile(t *testing.T) {
+	tmpDir := t.TempDir()
+	sharedDir := filepath.Join(tmpDir, "shared")
+	require.NoError(t, os.MkdirAll(sharedDir, 0755))
+
+	// shared/control.md already exists locally; it imports control-aux.md (a sibling).
+	controlContent := `---
+imports:
+  - control-aux.md
+---
+# Control
+`
+	require.NoError(t, os.WriteFile(filepath.Join(sharedDir, "control.md"), []byte(controlContent), 0600))
+
+	// Track which remote paths are downloaded.
+	var downloadedPaths []string
+	mockDownload := func(_ context.Context, _, _, remoteFilePath, _ string) ([]byte, error) {
+		downloadedPaths = append(downloadedPaths, remoteFilePath)
+		return []byte("# stub\n"), nil
+	}
+
+	// Top-level content imports shared/control.md (which already exists on disk).
+	topContent := `---
+engine: copilot
+imports:
+  - shared/control.md
+---
+# Orchestrator
+`
+
+	seen := make(map[string]struct{})
+	opts := frontmatterImportsOpts{
+		owner:           "github",
+		repo:            "gh-aw",
+		ref:             "v1.0.0",
+		originalBaseDir: ".github/workflows",
+		targetDir:       tmpDir,
+		verbose:         false,
+		force:           false, // force=false so pre-existing files trigger the "skip + recurse" path
+		tracker:         &FileTracker{OriginalContent: make(map[string][]byte)},
+		seen:            seen,
+		downloadFn:      mockDownload,
+	}
+
+	fetchFrontmatterImportsRecursive(t.Context(), topContent, ".github/workflows", opts)
+
+	// shared/control.md existed on disk → must NOT be downloaded.
+	assert.NotContains(t, downloadedPaths, ".github/workflows/shared/control.md",
+		"pre-existing shared/control.md must not be re-downloaded")
+
+	// The function must recurse into the existing file and discover its sibling dep.
+	// control-aux.md (bare filename, no "/") must resolve to shared/control-aux.md.
+	require.Len(t, downloadedPaths, 1, "transitive dep control-aux.md must be fetched exactly once")
+	assert.Equal(t, ".github/workflows/shared/control-aux.md", downloadedPaths[0],
+		"transitive dep must be fetched from the shared/ subdir")
+
+	// The transitive dep must be saved at the correct local path.
+	assert.FileExists(t, filepath.Join(tmpDir, "shared", "control-aux.md"),
+		"transitive dep must be written to shared/control-aux.md")
+	assert.NoFileExists(t, filepath.Join(tmpDir, "control-aux.md"),
+		"transitive dep must not be written at the root level")
+}
+
+func TestFetchAndSaveRemoteRuntimeImports_EmptyRepoSlug(t *testing.T) {
+	tmpDir := t.TempDir()
+	workflowsDir := filepath.Join(tmpDir, ".github", "workflows")
+	require.NoError(t, os.MkdirAll(workflowsDir, 0o755))
+
+	err := fetchAndSaveRemoteRuntimeImports(
+		t.Context(),
+		"{{#runtime-import .github/skills/example/SKILL.md}}\n",
+		&WorkflowSpec{},
+		workflowsDir,
+		false,
+		false,
+		nil,
+	)
+	require.NoError(t, err)
+	assert.NoFileExists(t, filepath.Join(tmpDir, ".github", "skills", "example", "SKILL.md"))
+}
+
+func TestFetchAndSaveRemoteRuntimeImports_FetchesPinnedRecursiveClosure(t *testing.T) {
+	original := downloadRemoteRuntimeImportFile
+	defer func() { downloadRemoteRuntimeImportFile = original }()
+
+	tmpDir := t.TempDir()
+	workflowsDir := filepath.Join(tmpDir, ".github", "workflows")
+	require.NoError(t, os.MkdirAll(workflowsDir, 0o755))
+
+	type request struct {
+		path string
+		ref  string
+		host string
+	}
+	var requests []request
+	downloadRemoteRuntimeImportFile = func(_ context.Context, owner, repo, remotePath, ref, host string) ([]byte, error) {
+		assert.Equal(t, "github", owner)
+		assert.Equal(t, "gh-aw", repo)
+		requests = append(requests, request{path: remotePath, ref: ref, host: host})
+		switch remotePath {
+		case ".github/skills/example/SKILL.md":
+			return []byte("---\nname: Example\n---\n{{#runtime-import ./nested.md}}\n"), nil
+		case ".github/skills/example/nested.md":
+			return []byte("nested\n"), nil
+		default:
+			return nil, fmt.Errorf("unexpected path %s", remotePath)
+		}
+	}
+
+	spec := &WorkflowSpec{
+		RepoSpec: RepoSpec{
+			RepoSlug: "github/gh-aw",
+			Version:  "0123456789abcdef0123456789abcdef01234567",
+		},
+		WorkflowPath: ".github/workflows/example.md",
+		Host:         "github.com",
+	}
+
+	err := fetchAndSaveRemoteRuntimeImports(
+		t.Context(),
+		"{{#runtime-import .github/skills/example/SKILL.md}}\n",
+		spec,
+		workflowsDir,
+		false,
+		true,
+		nil,
+	)
+	require.NoError(t, err)
+	assert.Equal(t, []request{
+		{path: ".github/skills/example/SKILL.md", ref: "0123456789abcdef0123456789abcdef01234567", host: "github.com"},
+		{path: ".github/skills/example/nested.md", ref: "0123456789abcdef0123456789abcdef01234567", host: "github.com"},
+	}, requests)
+	assert.FileExists(t, filepath.Join(tmpDir, ".github", "skills", "example", "SKILL.md"))
+	assert.FileExists(t, filepath.Join(tmpDir, ".github", "skills", "example", "nested.md"))
+}
+
+// TestFetchFrontmatterImportsRecursive_RepoRootSlashPath verifies that when
+// originalBaseDir is empty (workflow lives at the repo root) and an import
+// path contains a "/" (e.g. "shared/helper.md"), the path is used as-is
+// rather than being incorrectly prefixed with currentBaseDir.
+func TestFetchFrontmatterImportsRecursive_RepoRootSlashPath(t *testing.T) {
+	tmpDir := t.TempDir()
+
+	var downloadedPaths []string
+	mockDownload := func(_ context.Context, _, _, remoteFilePath, _ string) ([]byte, error) {
+		downloadedPaths = append(downloadedPaths, remoteFilePath)
+		return []byte("# stub\n"), nil
+	}
+
+	// shared/control.md imports shared/helper.md (a slash path).
+	controlContent := `---
+imports:
+  - shared/helper.md
+---
+# Control
+`
+
+	seen := make(map[string]struct{})
+	opts := frontmatterImportsOpts{
+		owner:           "github",
+		repo:            "gh-aw",
+		ref:             "main",
+		originalBaseDir: "", // empty: workflow lives at the repo root
+		targetDir:       tmpDir,
+		verbose:         false,
+		force:           true,
+		tracker:         &FileTracker{OriginalContent: make(map[string][]byte)},
+		seen:            seen,
+		downloadFn:      mockDownload,
+	}
+
+	// currentBaseDir mirrors shared/control.md's location.
+	fetchFrontmatterImportsRecursive(t.Context(), controlContent, "shared", opts)
+
+	// "shared/helper.md" (slash path, empty originalBaseDir) must be used as-is,
+	// NOT prefixed with currentBaseDir ("shared/shared/helper.md" would be wrong).
+	require.Len(t, downloadedPaths, 1, "downloader must be called exactly once")
+	assert.Equal(t, "shared/helper.md", downloadedPaths[0],
+		"slash import with empty originalBaseDir must be used as-is")
 }
 
 // --- extractDispatchWorkflowNames tests ---
@@ -885,6 +1270,371 @@ safe-outputs:
 	assert.Empty(t, entries, "no files should be created for an invalid RepoSlug")
 }
 
+// --- fetchAndSaveRemoteCallWorkflows tests ---
+
+// TestFetchAndSaveRemoteCallWorkflows_NoSafeOutputs verifies the function is a no-op when
+// the workflow has no safe-outputs section.
+func TestFetchAndSaveRemoteCallWorkflows_NoSafeOutputs(t *testing.T) {
+	content := `---
+engine: copilot
+---
+
+# Workflow
+`
+	spec := &WorkflowSpec{
+		RepoSpec: RepoSpec{
+			RepoSlug: "github/gh-aw",
+			Version:  "main",
+		},
+		WorkflowPath: ".github/workflows/orchestrator.md",
+	}
+
+	tmpDir := t.TempDir()
+	err := fetchAndSaveRemoteCallWorkflows(context.Background(), content, spec, tmpDir, false, false, nil)
+	require.NoError(t, err)
+
+	entries, readErr := os.ReadDir(tmpDir)
+	require.NoError(t, readErr)
+	assert.Empty(t, entries)
+}
+
+// TestFetchAndSaveRemoteCallWorkflows_EmptyRepoSlug verifies the function is a no-op for
+// local workflows.
+func TestFetchAndSaveRemoteCallWorkflows_EmptyRepoSlug(t *testing.T) {
+	content := `---
+engine: copilot
+safe-outputs:
+  call-workflow:
+    - worker
+---
+
+# Workflow
+`
+	spec := &WorkflowSpec{
+		RepoSpec: RepoSpec{
+			RepoSlug: "", // local workflow
+		},
+		WorkflowPath: ".github/workflows/orchestrator.md",
+	}
+
+	tmpDir := t.TempDir()
+	err := fetchAndSaveRemoteCallWorkflows(context.Background(), content, spec, tmpDir, false, false, nil)
+	require.NoError(t, err)
+
+	entries, readErr := os.ReadDir(tmpDir)
+	require.NoError(t, readErr)
+	assert.Empty(t, entries)
+}
+
+// TestFetchAndSaveRemoteCallWorkflows_OnlyMacros verifies that macro-only worker lists
+// are skipped without error.
+func TestFetchAndSaveRemoteCallWorkflows_OnlyMacros(t *testing.T) {
+	content := `---
+engine: copilot
+safe-outputs:
+  call-workflow:
+    - ${{ vars.WORKER }}
+---
+
+# Workflow
+`
+	spec := &WorkflowSpec{
+		RepoSpec: RepoSpec{
+			RepoSlug: "github/gh-aw",
+			Version:  "main",
+		},
+		WorkflowPath: ".github/workflows/orchestrator.md",
+	}
+
+	tmpDir := t.TempDir()
+	err := fetchAndSaveRemoteCallWorkflows(context.Background(), content, spec, tmpDir, false, false, nil)
+	require.NoError(t, err)
+
+	entries, readErr := os.ReadDir(tmpDir)
+	require.NoError(t, readErr)
+	assert.Empty(t, entries)
+}
+
+// TestFetchAndSaveRemoteCallWorkflows_SkipExistingWithoutForce verifies that a pre-existing
+// worker from the same source is silently skipped.
+func TestFetchAndSaveRemoteCallWorkflows_SkipExistingWithoutForce(t *testing.T) {
+	tmpDir := t.TempDir()
+	// Pre-existing worker whose source matches what we would install.
+	existingContent := []byte(`---
+source: github/gh-aw/.github/workflows/worker.md@v1.0.0
+engine: copilot
+---
+# Existing worker
+`)
+	existingFile := filepath.Join(tmpDir, "worker.md")
+	require.NoError(t, os.WriteFile(existingFile, existingContent, 0600))
+
+	content := `---
+engine: copilot
+safe-outputs:
+  call-workflow:
+    - worker
+---
+
+# Orchestrator
+`
+	spec := &WorkflowSpec{
+		RepoSpec: RepoSpec{
+			RepoSlug: "github/gh-aw",
+			Version:  "v1.0.0",
+		},
+		WorkflowPath: ".github/workflows/orchestrator.md",
+	}
+
+	err := fetchAndSaveRemoteCallWorkflows(context.Background(), content, spec, tmpDir, false, false, nil)
+	require.NoError(t, err)
+
+	// File must be unchanged (no download attempted because source matches).
+	gotContent, readErr := os.ReadFile(existingFile)
+	require.NoError(t, readErr)
+	assert.Equal(t, existingContent, gotContent)
+}
+
+// TestFetchAndSaveRemoteCallWorkflows_ConflictDifferentSource verifies that an existing
+// worker from a different source causes an error when force=false.
+func TestFetchAndSaveRemoteCallWorkflows_ConflictDifferentSource(t *testing.T) {
+	tmpDir := t.TempDir()
+	conflictContent := `---
+source: otherorg/other-repo/.github/workflows/worker.md@v1
+---
+# Worker from other repo
+`
+	require.NoError(t, os.WriteFile(filepath.Join(tmpDir, "worker.md"), []byte(conflictContent), 0600))
+
+	content := `---
+engine: copilot
+safe-outputs:
+  call-workflow:
+    - worker
+---
+
+# Orchestrator
+`
+	spec := &WorkflowSpec{
+		RepoSpec: RepoSpec{
+			RepoSlug: "github/gh-aw",
+			Version:  "main",
+		},
+		WorkflowPath: ".github/workflows/orchestrator.md",
+	}
+
+	err := fetchAndSaveRemoteCallWorkflows(context.Background(), content, spec, tmpDir, false, false, nil)
+	require.Error(t, err)
+	require.ErrorContains(t, err, "call-workflow worker")
+	require.ErrorContains(t, err, "already exists")
+}
+
+// TestFetchAndSaveRemoteCallWorkflows_DownloadsWorker verifies that a worker is fetched
+// from the remote repository and written with a source field.
+func TestFetchAndSaveRemoteCallWorkflows_DownloadsWorker(t *testing.T) {
+	tmpDir := t.TempDir()
+
+	workerContent := `---
+engine: copilot
+---
+# Worker
+`
+	downloader := func(_ context.Context, _, _, path, _ string) ([]byte, error) {
+		if filepath.Ext(path) == ".md" {
+			return []byte(workerContent), nil
+		}
+		return nil, errors.New("not found")
+	}
+
+	content := `---
+engine: copilot
+safe-outputs:
+  call-workflow:
+    - worker
+---
+
+# Orchestrator
+`
+	spec := &WorkflowSpec{
+		RepoSpec: RepoSpec{
+			RepoSlug: "github/gh-aw",
+			Version:  "main",
+		},
+		WorkflowPath: ".github/workflows/orchestrator.md",
+	}
+
+	tracker := &FileTracker{
+		OriginalContent: make(map[string][]byte),
+		gitRoot:         tmpDir,
+	}
+
+	err := fetchAndSaveRemoteCallWorkflows(context.Background(), content, spec, tmpDir, false, false, tracker, downloader)
+	require.NoError(t, err)
+
+	workerPath := filepath.Join(tmpDir, "worker.md")
+	got, readErr := os.ReadFile(workerPath)
+	require.NoError(t, readErr)
+	assert.Contains(t, string(got), "source:", "worker should have a source field injected")
+	assert.Contains(t, string(got), "github/gh-aw", "worker source should include the repo slug")
+
+	// New file must be in CreatedFiles.
+	assert.Contains(t, tracker.CreatedFiles, workerPath)
+}
+
+// TestFetchAndSaveRemoteCallWorkflows_YmlFallback verifies that when the .md download
+// fails, the function retries with a .yml extension.
+func TestFetchAndSaveRemoteCallWorkflows_YmlFallback(t *testing.T) {
+	tmpDir := t.TempDir()
+
+	ymlContent := `name: Reusable worker
+on:
+  workflow_call:
+jobs:
+  run: {runs-on: ubuntu-latest, steps: [{run: echo hello}]}
+`
+	downloader := func(_ context.Context, _, _, remotePath, _ string) ([]byte, error) {
+		switch filepath.Ext(remotePath) {
+		case ".md":
+			return nil, errors.New("not found")
+		case ".yml":
+			return []byte(ymlContent), nil
+		}
+		return nil, fmt.Errorf("unexpected path: %s", remotePath)
+	}
+
+	content := `---
+engine: copilot
+safe-outputs:
+  call-workflow:
+    - worker
+---
+
+# Orchestrator
+`
+	spec := &WorkflowSpec{
+		RepoSpec: RepoSpec{
+			RepoSlug: "github/gh-aw",
+			Version:  "main",
+		},
+		WorkflowPath: ".github/workflows/orchestrator.md",
+	}
+
+	tracker := &FileTracker{
+		OriginalContent: make(map[string][]byte),
+		gitRoot:         tmpDir,
+	}
+
+	err := fetchAndSaveRemoteCallWorkflows(context.Background(), content, spec, tmpDir, false, false, tracker, downloader)
+	require.NoError(t, err)
+
+	ymlPath := filepath.Join(tmpDir, "worker.yml")
+	got, readErr := os.ReadFile(ymlPath)
+	require.NoError(t, readErr)
+	assert.YAMLEq(t, ymlContent, string(got), "yml fallback content should be written verbatim")
+
+	// New .yml file must be in CreatedFiles.
+	assert.Contains(t, tracker.CreatedFiles, ymlPath)
+}
+
+// TestFetchAndSaveRemoteCallWorkflows_TrackingBeforeWrite verifies that TrackModified is
+// called with the original file content (i.e. before os.WriteFile overwrites it), so that
+// RollbackAllFiles can restore the correct previous state.
+func TestFetchAndSaveRemoteCallWorkflows_TrackingBeforeWrite(t *testing.T) {
+	tmpDir := t.TempDir()
+
+	originalContent := `---
+source: github/gh-aw/.github/workflows/worker.md@v0.9.0
+engine: copilot
+---
+# Old worker
+`
+	workerPath := filepath.Join(tmpDir, "worker.md")
+	require.NoError(t, os.WriteFile(workerPath, []byte(originalContent), 0600))
+
+	newContent := `---
+engine: copilot
+---
+# New worker
+`
+	downloader := func(_ context.Context, _, _, remotePath, _ string) ([]byte, error) {
+		if filepath.Ext(remotePath) == ".md" {
+			return []byte(newContent), nil
+		}
+		return nil, errors.New("not found")
+	}
+
+	content := `---
+engine: copilot
+safe-outputs:
+  call-workflow:
+    - worker
+---
+
+# Orchestrator
+`
+	spec := &WorkflowSpec{
+		RepoSpec: RepoSpec{
+			RepoSlug: "github/gh-aw",
+			Version:  "v1.0.0",
+		},
+		WorkflowPath: ".github/workflows/orchestrator.md",
+	}
+
+	tracker := &FileTracker{
+		OriginalContent: make(map[string][]byte),
+		gitRoot:         tmpDir,
+	}
+
+	err := fetchAndSaveRemoteCallWorkflows(context.Background(), content, spec, tmpDir, false, true, tracker, downloader)
+	require.NoError(t, err)
+
+	// The tracker must have captured the *original* content, not the newly written bytes.
+	absWorkerPath, _ := filepath.Abs(workerPath)
+	captured, ok := tracker.OriginalContent[absWorkerPath]
+	require.True(t, ok, "worker.md should be in OriginalContent")
+	assert.Equal(t, []byte(originalContent), captured, "tracker should capture original content before overwrite")
+}
+
+// TestFetchAndSaveRemoteCallWorkflows_MapFormConfig verifies that the map-form
+// call-workflow configuration (workflows: [...]) is also handled.
+func TestFetchAndSaveRemoteCallWorkflows_MapFormConfig(t *testing.T) {
+	tmpDir := t.TempDir()
+
+	downloader := func(_ context.Context, _, _, remotePath, _ string) ([]byte, error) {
+		if filepath.Ext(remotePath) == ".md" {
+			return []byte("# worker\n"), nil
+		}
+		return nil, errors.New("not found")
+	}
+
+	content := `---
+engine: copilot
+safe-outputs:
+  call-workflow:
+    workflows:
+      - worker-a
+      - worker-b
+---
+
+# Orchestrator
+`
+	spec := &WorkflowSpec{
+		RepoSpec: RepoSpec{
+			RepoSlug: "github/gh-aw",
+			Version:  "main",
+		},
+		WorkflowPath: ".github/workflows/orchestrator.md",
+	}
+
+	err := fetchAndSaveRemoteCallWorkflows(context.Background(), content, spec, tmpDir, false, false, nil, downloader)
+	require.NoError(t, err)
+
+	for _, name := range []string{"worker-a", "worker-b"} {
+		_, statErr := os.Stat(filepath.Join(tmpDir, name+".md"))
+		require.NoError(t, statErr, "%s.md should be created", name)
+	}
+}
+
 // --- extractResources tests ---
 
 // TestExtractResources_BasicList verifies that resource paths are extracted from the resources field.
@@ -920,7 +1670,7 @@ resources:
 	resources, err := extractResources(content)
 	require.Error(t, err, "should error when a resource entry contains macro syntax")
 	assert.Nil(t, resources, "should return nil resources on error")
-	assert.Contains(t, err.Error(), "${{", "error message should mention the disallowed syntax")
+	require.ErrorContains(t, err, "${{", "error message should mention the disallowed syntax")
 }
 
 // TestExtractResources_AllMacrosRejected verifies that all-macro lists return an error.
@@ -975,7 +1725,7 @@ on: issues
 	}
 
 	tmpDir := t.TempDir()
-	err := fetchAndSaveRemoteResources(content, spec, tmpDir, false, false, nil)
+	err := fetchAndSaveRemoteResources(t.Context(), content, spec, tmpDir, false, false, nil)
 	require.NoError(t, err, "should not error when no resources field")
 
 	entries, readErr := os.ReadDir(tmpDir)
@@ -1002,7 +1752,7 @@ resources:
 	}
 
 	tmpDir := t.TempDir()
-	err := fetchAndSaveRemoteResources(content, spec, tmpDir, false, false, nil)
+	err := fetchAndSaveRemoteResources(t.Context(), content, spec, tmpDir, false, false, nil)
 	require.NoError(t, err, "should not error for local workflow")
 
 	entries, readErr := os.ReadDir(tmpDir)
@@ -1030,9 +1780,9 @@ resources:
 	}
 
 	tmpDir := t.TempDir()
-	err := fetchAndSaveRemoteResources(content, spec, tmpDir, false, false, nil)
+	err := fetchAndSaveRemoteResources(t.Context(), content, spec, tmpDir, false, false, nil)
 	require.Error(t, err, "should error when resources contain macro syntax")
-	assert.Contains(t, err.Error(), "${{", "error should mention the disallowed syntax")
+	require.ErrorContains(t, err, "${{", "error should mention the disallowed syntax")
 
 	entries, readErr := os.ReadDir(tmpDir)
 	require.NoError(t, readErr)
@@ -1070,7 +1820,7 @@ resources:
 		WorkflowPath: ".github/workflows/my-workflow.md",
 	}
 
-	err := fetchAndSaveRemoteResources(content, spec, tmpDir, false, false, nil)
+	err := fetchAndSaveRemoteResources(t.Context(), content, spec, tmpDir, false, false, nil)
 	require.NoError(t, err)
 
 	gotContent, readErr := os.ReadFile(existingFile)
@@ -1099,7 +1849,7 @@ resources:
 	}
 
 	tmpDir := t.TempDir()
-	err := fetchAndSaveRemoteResources(content, spec, tmpDir, false, false, nil)
+	err := fetchAndSaveRemoteResources(t.Context(), content, spec, tmpDir, false, false, nil)
 	require.NoError(t, err, "path traversal should be silently rejected")
 
 	entries, readErr := os.ReadDir(tmpDir)
@@ -1125,7 +1875,7 @@ resources:
 	}
 
 	tmpDir := t.TempDir()
-	err := fetchAndSaveRemoteResources(content, spec, tmpDir, false, false, nil)
+	err := fetchAndSaveRemoteResources(t.Context(), content, spec, tmpDir, false, false, nil)
 	require.NoError(t, err, "invalid RepoSlug should return nil without error")
 
 	entries, readErr := os.ReadDir(tmpDir)
@@ -1168,7 +1918,7 @@ resources:
 		WorkflowPath: ".github/workflows/my-workflow.md",
 	}
 
-	err := fetchAndSaveRemoteResources(content, spec, tmpDir, false, false, tracker)
+	err := fetchAndSaveRemoteResources(t.Context(), content, spec, tmpDir, false, false, tracker)
 	require.NoError(t, err)
 	assert.Empty(t, tracker.CreatedFiles, "pre-existing file must not appear in CreatedFiles")
 	assert.Empty(t, tracker.ModifiedFiles, "pre-existing file must not appear in ModifiedFiles")
@@ -1189,7 +1939,7 @@ func TestFetchAndSaveDispatchWorkflowsFromParsedFile_EmptyRepoSlug(t *testing.T)
 		WorkflowPath: ".github/workflows/my-workflow.md",
 	}
 
-	fetchAndSaveDispatchWorkflowsFromParsedFile(filepath.Join(tmpDir, "nonexistent.md"), spec, tmpDir, false, false, nil)
+	fetchAndSaveDispatchWorkflowsFromParsedFile(t.Context(), filepath.Join(tmpDir, "nonexistent.md"), spec, tmpDir, false, false, nil)
 
 	entries, err := os.ReadDir(tmpDir)
 	require.NoError(t, err)
@@ -1205,7 +1955,7 @@ func TestFetchAndSaveDispatchWorkflowsFromParsedFile_InvalidRepoSlug(t *testing.
 		WorkflowPath: ".github/workflows/my-workflow.md",
 	}
 
-	fetchAndSaveDispatchWorkflowsFromParsedFile(filepath.Join(tmpDir, "nonexistent.md"), spec, tmpDir, false, false, nil)
+	fetchAndSaveDispatchWorkflowsFromParsedFile(t.Context(), filepath.Join(tmpDir, "nonexistent.md"), spec, tmpDir, false, false, nil)
 
 	entries, err := os.ReadDir(tmpDir)
 	require.NoError(t, err)
@@ -1222,7 +1972,7 @@ func TestFetchAndSaveDispatchWorkflowsFromParsedFile_ParseFailure(t *testing.T) 
 	}
 
 	// Point to a file that does not exist — ParseWorkflowFile will fail.
-	fetchAndSaveDispatchWorkflowsFromParsedFile(filepath.Join(tmpDir, "does-not-exist.md"), spec, tmpDir, false, false, nil)
+	fetchAndSaveDispatchWorkflowsFromParsedFile(t.Context(), filepath.Join(tmpDir, "does-not-exist.md"), spec, tmpDir, false, false, nil)
 
 	entries, err := os.ReadDir(tmpDir)
 	require.NoError(t, err)
@@ -1254,7 +2004,7 @@ permissions:
 		WorkflowPath: ".github/workflows/my-workflow.md",
 	}
 
-	fetchAndSaveDispatchWorkflowsFromParsedFile(mainPath, spec, workflowsDir, false, false, nil)
+	fetchAndSaveDispatchWorkflowsFromParsedFile(t.Context(), mainPath, spec, workflowsDir, false, false, nil)
 
 	// Only the main workflow itself should be in the directory.
 	entries, err := os.ReadDir(workflowsDir)
@@ -1324,7 +2074,7 @@ Process incoming issues.
 		WorkflowPath: ".github/workflows/main.md",
 	}
 
-	fetchAndSaveDispatchWorkflowsFromParsedFile(mainPath, spec, workflowsDir, false, false, nil)
+	fetchAndSaveDispatchWorkflowsFromParsedFile(t.Context(), mainPath, spec, workflowsDir, false, false, nil)
 
 	// The pre-existing dispatch workflow must not be modified.
 	got, err := os.ReadFile(triagePath)
@@ -1384,7 +2134,7 @@ imports:
 		WorkflowPath: ".github/workflows/main.md",
 	}
 
-	fetchAndSaveDispatchWorkflowsFromParsedFile(mainPath, spec, workflowsDir, false, false, tracker)
+	fetchAndSaveDispatchWorkflowsFromParsedFile(t.Context(), mainPath, spec, workflowsDir, false, false, tracker)
 
 	assert.Empty(t, tracker.CreatedFiles, "pre-existing dispatch workflow must not appear in CreatedFiles")
 	assert.Empty(t, tracker.ModifiedFiles, "pre-existing dispatch workflow must not appear in ModifiedFiles")
@@ -1438,7 +2188,7 @@ imports:
 		WorkflowPath: ".github/workflows/main.md",
 	}
 
-	fetchAndSaveDispatchWorkflowsFromParsedFile(mainPath, spec, workflowsDir, false, false, nil)
+	fetchAndSaveDispatchWorkflowsFromParsedFile(t.Context(), mainPath, spec, workflowsDir, false, false, nil)
 
 	// No file named after the macro entry should have been created.
 	macroFile := filepath.Join(workflowsDir, "${{ vars.DYNAMIC_WORKFLOW }}.md")
@@ -1525,9 +2275,9 @@ safe-outputs:
 
 	err := fetchAndSaveRemoteDispatchWorkflows(context.Background(), content, spec, workflowsDir, false, false, nil)
 	require.Error(t, err, "should error when existing file has a different source repo")
-	assert.Contains(t, err.Error(), "target-workflow", "error should name the conflicting file")
-	assert.Contains(t, err.Error(), "otherorg/other-repo", "error should mention existing source")
-	assert.Contains(t, err.Error(), "github/gh-aw", "error should mention the intended source")
+	require.ErrorContains(t, err, "target-workflow", "error should name the conflicting file")
+	require.ErrorContains(t, err, "otherorg/other-repo", "error should mention existing source")
+	require.ErrorContains(t, err, "github/gh-aw", "error should mention the intended source")
 }
 
 // TestFetchDispatchWorkflows_SameSourceSkips verifies that an existing dispatch-workflow
@@ -1592,8 +2342,8 @@ safe-outputs:
 
 	err := fetchAndSaveRemoteDispatchWorkflows(context.Background(), content, spec, workflowsDir, false, false, nil)
 	require.Error(t, err, "should error when existing file has no source field")
-	assert.Contains(t, err.Error(), "target-workflow", "error should name the conflicting file")
-	assert.Contains(t, err.Error(), "(no source field)", "error should show placeholder for missing source")
+	require.ErrorContains(t, err, "target-workflow", "error should name the conflicting file")
+	require.ErrorContains(t, err, "(no source field)", "error should show placeholder for missing source")
 }
 
 // TestFetchDispatchWorkflows_ForceOverwritesConflict verifies that --force bypasses conflict detection.
@@ -1626,11 +2376,64 @@ safe-outputs:
 	// The conflict check is bypassed; the download fails immediately via the injected
 	// mock downloader (avoids real network calls in unit tests).
 	// Download failures are best-effort, so the function returns nil overall.
-	mockDownloader := func(_, _, _, _ string) ([]byte, error) {
+	mockDownloader := func(_ context.Context, _, _, _, _ string) ([]byte, error) {
 		return nil, errors.New("download not available in unit tests")
 	}
 	err := fetchAndSaveRemoteDispatchWorkflows(context.Background(), content, spec, dir, false, true, nil, mockDownloader)
-	assert.NoError(t, err, "force=true should bypass conflict detection and return nil (download fails silently)")
+	require.NoError(t, err, "force=true should bypass conflict detection and return nil (download fails silently)")
+}
+
+func TestFetchAndSaveRemoteDispatchWorkflows_FetchesNestedFrontmatterImports(t *testing.T) {
+	dir := t.TempDir()
+	originalDownloadRemoteImportFile := downloadRemoteImportFile
+	t.Cleanup(func() {
+		downloadRemoteImportFile = originalDownloadRemoteImportFile
+	})
+
+	content := `---
+safe-outputs:
+  dispatch-workflow:
+    workflows:
+      - dependent-workflow
+---
+# Main
+`
+	spec := &WorkflowSpec{
+		RepoSpec:     RepoSpec{RepoSlug: "github/gh-aw", Version: "main"},
+		WorkflowPath: ".github/workflows/main.md",
+	}
+
+	mockDownloader := func(_ context.Context, _, _, filePath, _ string) ([]byte, error) {
+		switch filePath {
+		case ".github/workflows/dependent-workflow.md":
+			return []byte(`---
+imports:
+  - uses: shared/helper.md
+---
+# Dependent
+`), nil
+		default:
+			return nil, errors.New("unexpected workflow path: " + filePath)
+		}
+	}
+
+	downloadRemoteImportFile = func(_ context.Context, owner, repo, filePath, ref string) ([]byte, error) {
+		if owner != "github" || repo != "gh-aw" || ref != "main" {
+			return nil, errors.New("unexpected import coordinates")
+		}
+		if filePath == ".github/workflows/shared/helper.md" {
+			return []byte("---\n# Helper\n"), nil
+		}
+		return nil, errors.New("unexpected import path: " + filePath)
+	}
+
+	err := fetchAndSaveRemoteDispatchWorkflows(context.Background(), content, spec, dir, false, false, nil, mockDownloader)
+	require.NoError(t, err)
+
+	_, err = os.Stat(filepath.Join(dir, "dependent-workflow.md"))
+	require.NoError(t, err)
+	_, err = os.Stat(filepath.Join(dir, "shared", "helper.md"))
+	require.NoError(t, err)
 }
 
 // ---------------------------------------------------------------------------
@@ -1662,9 +2465,9 @@ resources:
 		WorkflowPath: ".github/workflows/main.md",
 	}
 
-	err := fetchAndSaveRemoteResources(content, spec, dir, false, false, nil)
+	err := fetchAndSaveRemoteResources(t.Context(), content, spec, dir, false, false, nil)
 	require.Error(t, err, "should error when markdown resource exists from a different source")
-	assert.Contains(t, err.Error(), "helper.md", "error should name the conflicting resource")
+	require.ErrorContains(t, err, "helper.md", "error should name the conflicting resource")
 }
 
 // TestFetchResources_NonMarkdownConflict verifies that a non-markdown resource that already
@@ -1687,9 +2490,9 @@ resources:
 		WorkflowPath: ".github/workflows/main.md",
 	}
 
-	err := fetchAndSaveRemoteResources(content, spec, dir, false, false, nil)
+	err := fetchAndSaveRemoteResources(t.Context(), content, spec, dir, false, false, nil)
 	require.Error(t, err, "should error when non-markdown resource already exists")
-	assert.Contains(t, err.Error(), "helper.yml", "error should name the conflicting resource")
+	require.ErrorContains(t, err, "helper.yml", "error should name the conflicting resource")
 }
 
 // TestFetchResources_MarkdownSameSourceSkips verifies that an existing markdown resource
@@ -1717,8 +2520,8 @@ resources:
 		WorkflowPath: ".github/workflows/main.md",
 	}
 
-	err := fetchAndSaveRemoteResources(content, spec, dir, false, false, nil)
-	assert.NoError(t, err, "should not error when markdown resource is from the same source")
+	err := fetchAndSaveRemoteResources(t.Context(), content, spec, dir, false, false, nil)
+	require.NoError(t, err, "should not error when markdown resource is from the same source")
 }
 
 // ---------------------------------------------------------------------------
@@ -1763,7 +2566,7 @@ source: otherorg/other-repo/.github/workflows/triage-issue.md@v1
 	}
 
 	// Must not panic or error — post-write is best-effort.
-	fetchAndSaveDispatchWorkflowsFromParsedFile(mainPath, spec, workflowsDir, false, false, nil)
+	fetchAndSaveDispatchWorkflowsFromParsedFile(t.Context(), mainPath, spec, workflowsDir, false, false, nil)
 
 	// The conflicting file must NOT have been overwritten.
 	got, readErr := os.ReadFile(conflictPath)
@@ -1877,7 +2680,7 @@ safe-outputs:
 
 	err := fetchAllRemoteDependencies(context.Background(), content, spec, tmpDir, false, false, nil)
 	require.Error(t, err, "dispatch workflow conflict should be propagated")
-	assert.Contains(t, err.Error(), "dispatch workflow", "error should mention 'dispatch workflow'")
+	require.ErrorContains(t, err, "dispatch workflow", "error should mention 'dispatch workflow'")
 }
 
 // TestFetchAllRemoteDependencies_ResourceMacroErrorPropagated verifies that a resource
@@ -1900,5 +2703,5 @@ resources:
 	tmpDir := t.TempDir()
 	err := fetchAllRemoteDependencies(context.Background(), content, spec, tmpDir, false, false, nil)
 	require.Error(t, err, "resource macro error should be propagated")
-	assert.Contains(t, err.Error(), "failed to fetch resource dependencies", "error should be wrapped with dependency context")
+	require.ErrorContains(t, err, "failed to fetch resource dependencies", "error should be wrapped with dependency context")
 }

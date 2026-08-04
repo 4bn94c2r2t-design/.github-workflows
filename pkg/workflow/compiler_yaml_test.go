@@ -3,13 +3,16 @@
 package workflow
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 
 	"github.com/github/gh-aw/pkg/testutil"
+	"github.com/goccy/go-yaml"
 )
 
 func TestCompileWorkflowWithInvalidYAML(t *testing.T) {
@@ -192,6 +195,25 @@ Invalid YAML with missing comma in array.`,
 			description:         "missing comma in array should be detected",
 		},
 		{
+			name: "github_tool_scalar_with_nested_key",
+			content: `---
+on: push
+tools:
+  github: "invalid-string"
+    toolsets: [default]
+engine: claude
+strict: false
+---
+
+# Test Workflow
+
+Invalid YAML with scalar github tool config that has nested keys.`,
+			expectedErrorLine:   4, // highlight the invalid github scalar value line, not the nested key line
+			expectedErrorColumn: 11,
+			expectedMessagePart: "tools.github tool config must be a mapping (object), not a scalar value",
+			description:         "invalid github tool scalar should point to the scalar line with actionable message",
+		},
+		{
 			name:                "mixed_tabs_and_spaces",
 			content:             "---\non: push\npermissions:\n  contents: read\n\tissues: write\nengine: claude\n---\n\n# Test Workflow\n\nInvalid YAML with mixed tabs and spaces.",
 			expectedErrorLine:   5, // Line 5 in file (line 4 in YAML content - the line with tab)
@@ -217,7 +239,7 @@ strict: false
 Invalid YAML with invalid number format.`,
 			expectedErrorLine:   3, // The timeout-minutes field is on line 3
 			expectedErrorColumn: 17,
-			expectedMessagePart: "got number, want integer", // Schema validation catches this
+			expectedMessagePart: "expected integer or string, got number", // Synthesized from oneOf type conflicts
 			description:         "invalid number format should trigger schema validation error",
 		},
 		{
@@ -406,6 +428,22 @@ Test content.`,
 			expectPointer:   true,
 			description:     "missing colon shows formatted output",
 		},
+		{
+			name: "error_on_line_2_included_in_snippet",
+			content: `---
+private
+engine: copilot
+on: push
+---
+
+# Test
+
+Test content.`,
+			expectedLineCol: "[2:1]", // Line 2 in file (first frontmatter line, missing colon)
+			expectedInError: []string{"missing ':' after key", "private"},
+			expectPointer:   true,
+			description:     "error on line 2 (first frontmatter line) must appear in the code snippet",
+		},
 	}
 
 	for _, tt := range tests {
@@ -546,6 +584,174 @@ Content.`,
 				t.Errorf("%s: error should contain 'error:' type indicator, got: %s", tt.description, errorStr)
 			}
 		})
+	}
+}
+
+func TestEngineTypeValidationErrorUsesSingleSourceLocationAndSnippet(t *testing.T) {
+	tmpDir := testutil.TempDir(t, "engine-type-error-test")
+
+	// Integer engine values bypass validateEngineBeforeSchema, so this verifies the
+	// schema-validation path still reports one authoritative location plus snippet.
+	content := `---
+on: push
+name: test
+engine: 123
+---
+
+# Test
+`
+
+	testFile := filepath.Join(tmpDir, "test.md")
+	if err := os.WriteFile(testFile, []byte(content), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	compiler := NewCompiler()
+	err := compiler.CompileWorkflow(testFile)
+	if err == nil {
+		t.Fatal("expected compilation to fail")
+	}
+
+	errorStr := err.Error()
+	if !strings.Contains(errorStr, testFile+":4:8: error:") {
+		t.Errorf("error should point to engine value location in header, got: %s", errorStr)
+	}
+	if strings.Contains(errorStr, "(line ") || strings.Contains(errorStr, ", col ") {
+		t.Errorf("single schema failure should not repeat a second line/col location in the message body, got: %s", errorStr)
+	}
+	if !strings.Contains(errorStr, "4 | engine: 123") {
+		t.Errorf("error should include the engine source line snippet, got: %s", errorStr)
+	}
+}
+
+// TestInvalidEngineReportedBeforeImportErrors verifies that an invalid engine: value
+// is reported immediately, even when imports also fail. Previously the import error
+// would shadow the engine typo.
+func TestInvalidEngineReportedBeforeImportErrors(t *testing.T) {
+	tmpDir := testutil.TempDir(t, "engine-before-import-test")
+
+	content := `---
+engine: copiilot
+imports:
+  - shared/skip-if-issue-open.md
+on: push
+---
+
+# Test
+
+Content.`
+	testFile := filepath.Join(tmpDir, "test.md")
+	if err := os.WriteFile(testFile, []byte(content), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	compiler := NewCompiler()
+	err := compiler.CompileWorkflow(testFile)
+	if err == nil {
+		t.Fatal("expected compilation to fail")
+	}
+
+	errorStr := err.Error()
+
+	// Should report the invalid engine, not the missing import
+	if !strings.Contains(errorStr, "invalid engine") {
+		t.Errorf("error should contain 'invalid engine' (reported before import errors), got: %s", errorStr)
+	}
+
+	// Should include a "Did you mean: copilot?" suggestion
+	if !strings.Contains(errorStr, "Did you mean: copilot?") {
+		t.Errorf("error should include the exact suggestion line, got: %s", errorStr)
+	}
+
+	// Should preserve filename:line:col formatting for editor navigation.
+	if !strings.Contains(errorStr, testFile) {
+		t.Errorf("error should include the source file path, got: %s", errorStr)
+	}
+	if !regexp.MustCompile(regexp.QuoteMeta(testFile) + `:\d+:\d+: error:`).MatchString(errorStr) {
+		t.Errorf("error should have filename:line:col format, got: %s", errorStr)
+	}
+
+	// Should NOT report the missing import (engine error is primary)
+	if strings.Contains(errorStr, "import file not found") {
+		t.Errorf("import error should be suppressed when engine is invalid, got: %s", errorStr)
+	}
+}
+
+func TestInvalidEngineReportedBeforeSchemaErrors(t *testing.T) {
+	tmpDir := testutil.TempDir(t, "engine-before-schema-test")
+
+	content := `---
+on: push
+engine: copiilot
+bogus-field: true
+---
+
+# Test
+`
+	testFile := filepath.Join(tmpDir, "test.md")
+	if err := os.WriteFile(testFile, []byte(content), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	compiler := NewCompiler()
+	err := compiler.CompileWorkflow(testFile)
+	if err == nil {
+		t.Fatal("expected compilation to fail")
+	}
+
+	errorStr := err.Error()
+	if !strings.Contains(errorStr, "invalid engine: copiilot") {
+		t.Errorf("error should prioritize the invalid engine typo, got: %s", errorStr)
+	}
+	if !strings.Contains(errorStr, "Did you mean: copilot?") {
+		t.Errorf("error should include the closest engine suggestion, got: %s", errorStr)
+	}
+	if strings.Contains(errorStr, "Unknown property: bogus-field") {
+		t.Errorf("schema error should not shadow the invalid engine typo, got: %s", errorStr)
+	}
+	if !strings.Contains(errorStr, testFile+":3:1: error:") {
+		t.Errorf("error should point to the engine field location, got: %s", errorStr)
+	}
+}
+
+// TestImportNotFoundHint verifies that a tailored hint is shown when an import cannot be resolved.
+func TestImportNotFoundHint(t *testing.T) {
+	tmpDir := testutil.TempDir(t, "import-hint-test")
+
+	content := `---
+engine: copilot
+imports:
+  - shared/missing-file.md
+on: push
+---
+
+# Test
+
+Content.`
+	testFile := filepath.Join(tmpDir, "test.md")
+	if err := os.WriteFile(testFile, []byte(content), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	compiler := NewCompiler()
+	err := compiler.CompileWorkflow(testFile)
+	if err == nil {
+		t.Fatal("expected compilation to fail")
+	}
+
+	errorStr := err.Error()
+
+	// Should show the import error
+	if !strings.Contains(errorStr, "import file not found") {
+		t.Errorf("error should contain 'import file not found', got: %s", errorStr)
+	}
+
+	// Should include a helpful hint pointing to the import path
+	if !strings.Contains(errorStr, "hint:") {
+		t.Errorf("error should contain a hint, got: %s", errorStr)
+	}
+	if !strings.Contains(errorStr, "shared/missing-file.md") {
+		t.Errorf("hint should mention the import path 'shared/missing-file.md', got: %s", errorStr)
 	}
 }
 
@@ -787,6 +993,52 @@ Test content.`
 	// Check for environment in output
 	if !strings.Contains(yamlStr, "environment:") {
 		t.Error("Expected environment in generated YAML")
+	}
+}
+
+func TestGenerateYAMLWithEnvironmentValueContainingColonSpace(t *testing.T) {
+	tmpDir := testutil.TempDir(t, "yaml-env-colon-space-test")
+
+	frontmatter := `---
+name: Test Workflow
+on: push
+permissions:
+  contents: read
+engine:
+  id: copilot
+  env:
+    ANTHROPIC_CUSTOM_HEADERS: "x-aw-gw-github-repo: ${{ github.repository }}"
+strict: false
+---
+
+# Test Workflow
+
+Test content.`
+
+	testFile := filepath.Join(tmpDir, "test.md")
+	if err := os.WriteFile(testFile, []byte(frontmatter), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	compiler := NewCompiler()
+	if err := compiler.CompileWorkflow(testFile); err != nil {
+		t.Fatalf("CompileWorkflow() error: %v", err)
+	}
+
+	lockFile := filepath.Join(tmpDir, "test.lock.yml")
+	content, err := os.ReadFile(lockFile)
+	if err != nil {
+		t.Fatalf("Failed to read lock file: %v", err)
+	}
+	yamlStr := string(content)
+
+	if !strings.Contains(yamlStr, `ANTHROPIC_CUSTOM_HEADERS: "x-aw-gw-github-repo: ${{ github.repository }}"`) {
+		t.Fatalf("Expected quoted env value in generated YAML, got:\n%s", yamlStr)
+	}
+
+	var parsed map[string]any
+	if err := yaml.Unmarshal(content, &parsed); err != nil {
+		t.Fatalf("Generated lock file should be valid YAML: %v\nYAML:\n%s", err, yamlStr)
 	}
 }
 
@@ -1351,18 +1603,28 @@ func TestLockMetadataVersionInReleaseBuilds(t *testing.T) {
 		name          string
 		isRelease     bool
 		version       string
+		actionTag     string
 		expectVersion bool
 	}{
 		{
 			name:          "dev build should not include version",
 			isRelease:     false,
 			version:       "dev",
+			actionTag:     "",
 			expectVersion: false,
 		},
 		{
 			name:          "release build should include version",
 			isRelease:     true,
 			version:       "v0.1.2",
+			actionTag:     "",
+			expectVersion: true,
+		},
+		{
+			name:          "action-tag compile should include current ref",
+			isRelease:     false,
+			version:       "401bd13",
+			actionTag:     "v9.9.9",
 			expectVersion: true,
 		},
 	}
@@ -1389,6 +1651,7 @@ Test prompt.
 
 			// Compile the workflow
 			compiler := NewCompiler()
+			compiler.SetActionTag(tt.actionTag)
 			err := compiler.CompileWorkflow(workflowPath)
 			if err != nil {
 				t.Fatalf("Failed to compile workflow: %v", err)
@@ -1436,5 +1699,516 @@ Test prompt.
 				}
 			}
 		})
+	}
+}
+
+func TestCompileWorkflowMetadataIncludesEngineVersionsAndRunnerIdentifier(t *testing.T) {
+	tmpDir := testutil.TempDir(t, "lock-metadata-engine-versions")
+
+	workflowContent := `---
+engine:
+  id: copilot
+  copilot-sdk: true
+runs-on:
+  - self-hosted
+  - linux
+on: issues
+---
+# Test Workflow
+
+Test prompt.
+`
+	workflowPath := filepath.Join(tmpDir, "metadata-engine-versions.md")
+	if err := os.WriteFile(workflowPath, []byte(workflowContent), 0o644); err != nil {
+		t.Fatalf("Failed to write workflow file: %v", err)
+	}
+
+	compiler := NewCompiler()
+	if err := compiler.CompileWorkflow(workflowPath); err != nil {
+		t.Fatalf("Failed to compile workflow: %v", err)
+	}
+
+	lockFile := strings.TrimSuffix(workflowPath, ".md") + ".lock.yml"
+	lockContent, err := os.ReadFile(lockFile)
+	if err != nil {
+		t.Fatalf("Failed to read lock file: %v", err)
+	}
+
+	var metadataLine string
+	var manifestLine string
+	for line := range strings.SplitSeq(string(lockContent), "\n") {
+		if trimmed, ok := strings.CutPrefix(line, "# gh-aw-metadata: "); ok {
+			metadataLine = trimmed
+		}
+		if trimmed, ok := strings.CutPrefix(line, "# gh-aw-manifest: "); ok {
+			manifestLine = trimmed
+		}
+	}
+	if metadataLine == "" {
+		t.Fatal("Could not find gh-aw-metadata in lock file")
+	}
+	if strings.Contains(metadataLine, "\n") {
+		t.Fatal("Expected gh-aw-metadata payload to remain a single-line JSON string")
+	}
+
+	var metadata LockMetadata
+	if err := json.Unmarshal([]byte(metadataLine), &metadata); err != nil {
+		t.Fatalf("Failed to parse lock metadata JSON: %v", err)
+	}
+
+	if got := metadata.EngineVersions["copilot"]; got == "" {
+		t.Fatal("Expected copilot version in metadata engine_versions")
+	}
+	if got := metadata.EngineVersions["copilot-sdk"]; got == "" {
+		t.Fatal("Expected copilot-sdk version in metadata engine_versions when copilot-sdk is enabled")
+	}
+	if metadata.EngineBaseURLCustomized {
+		t.Fatal("Expected engine_base_url_customized=false for default copilot configuration")
+	}
+	if metadata.AgentImageRunner != `["self-hosted","linux"]` {
+		t.Fatalf("Expected serialized array runner identifier, got: %q", metadata.AgentImageRunner)
+	}
+
+	if manifestLine == "" {
+		t.Fatal("Could not find gh-aw-manifest in lock file")
+	}
+	if strings.Contains(manifestLine, "\n") {
+		t.Fatal("Expected gh-aw-manifest payload to remain a single-line JSON string")
+	}
+	var manifest map[string]any
+	if err := json.Unmarshal([]byte(manifestLine), &manifest); err != nil {
+		t.Fatalf("Failed to parse gh-aw-manifest JSON: %v", err)
+	}
+	if _, exists := manifest["engine_versions"]; exists {
+		t.Fatal("gh-aw-manifest must not duplicate engine_versions metadata")
+	}
+	if _, exists := manifest["agent_image_runner"]; exists {
+		t.Fatal("gh-aw-manifest must not duplicate agent_image_runner metadata")
+	}
+}
+
+func TestCompileWorkflowMetadataMarksCopilotCustomConfig(t *testing.T) {
+	tmpDir := testutil.TempDir(t, "lock-metadata-copilot-custom-config")
+
+	workflowContent := `---
+engine:
+  id: copilot
+  api-target: api.acme.ghe.com
+on: issues
+---
+# Test Workflow
+
+Test prompt.
+`
+	workflowPath := filepath.Join(tmpDir, "metadata-copilot-custom-config.md")
+	if err := os.WriteFile(workflowPath, []byte(workflowContent), 0o644); err != nil {
+		t.Fatalf("Failed to write workflow file: %v", err)
+	}
+
+	compiler := NewCompiler()
+	if err := compiler.CompileWorkflow(workflowPath); err != nil {
+		t.Fatalf("Failed to compile workflow: %v", err)
+	}
+
+	lockFile := strings.TrimSuffix(workflowPath, ".md") + ".lock.yml"
+	lockContent, err := os.ReadFile(lockFile)
+	if err != nil {
+		t.Fatalf("Failed to read lock file: %v", err)
+	}
+
+	var metadataLine string
+	for line := range strings.SplitSeq(string(lockContent), "\n") {
+		if trimmed, ok := strings.CutPrefix(line, "# gh-aw-metadata: "); ok {
+			metadataLine = trimmed
+		}
+	}
+	if metadataLine == "" {
+		t.Fatal("Could not find gh-aw-metadata in lock file")
+	}
+
+	var metadata LockMetadata
+	if err := json.Unmarshal([]byte(metadataLine), &metadata); err != nil {
+		t.Fatalf("Failed to parse lock metadata JSON: %v", err)
+	}
+
+	if !metadata.EngineBaseURLCustomized {
+		t.Fatal("Expected engine_base_url_customized=true when copilot api-target is customized")
+	}
+}
+
+func TestNormalizeBlankLines(t *testing.T) {
+	tests := []struct {
+		name  string
+		input string
+		want  string
+	}{
+		// Empty or all-whitespace input: return a single newline to match the
+		// original strings.TrimRight(…, "\n") + "\n" behaviour — the caller
+		// always expects a trailing newline even when there is no real content.
+		{"empty string", "", "\n"},
+		{"single blank line", "\n", "\n"},
+		{"all whitespace line", "   \n", "\n"},
+		{"no trailing newline", "hello", "hello\n"},
+		{"trailing blank lines stripped", "a\n\nb\n\n\n", "a\n\nb\n"},
+		{"blank lines in middle preserved", "a\n\nb\n", "a\n\nb\n"},
+		{"whitespace-only lines cleared", "a\n   \nb\n", "a\n\nb\n"},
+		{"single non-blank line", "key: value\n", "key: value\n"},
+		{"multiple trailing blank lines", "a\n\n\n\n", "a\n"},
+		{"only whitespace lines", "   \n   \n", "\n"},
+		{"structural trailing spaces trimmed", "key: value   \n", "key: value\n"},
+		{"structural trailing tabs trimmed", "a:\tb\t\nb: c\n", "a:\tb\nb: c\n"},
+		{"indentation preserved when trailing spaces trimmed", "  foo: bar  \n", "  foo: bar\n"},
+		{"two structural blanks kept at limit", "a\n\n\nb\n", "a\n\n\nb\n"},
+		{"three structural blanks capped to two", "a\n\n\n\nb\n", "a\n\n\nb\n"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := normalizeBlankLines(tc.input)
+			if got != tc.want {
+				t.Errorf("normalizeBlankLines(%q) = %q, want %q", tc.input, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestNormalizeBlankLinesPreservesBlockScalarContent(t *testing.T) {
+	input := strings.Join([]string{
+		"name: demo   ",
+		"jobs:",
+		"  build:",
+		"    steps:",
+		"      - run: |",
+		"          echo hello   ",
+		"",
+		"",
+		"",
+		"          echo world\\  ",
+		"",
+	}, "\n")
+
+	output := normalizeBlankLines(input)
+	if !strings.HasPrefix(output, "name: demo\n") {
+		t.Fatalf("normalizeBlankLines should trim structural trailing spaces, got %q", output)
+	}
+
+	parseRun := func(content string) string {
+		t.Helper()
+
+		var doc map[string]any
+		if err := yaml.Unmarshal([]byte(content), &doc); err != nil {
+			t.Fatalf("yaml.Unmarshal failed: %v", err)
+		}
+
+		jobs := doc["jobs"].(map[string]any)
+		build := jobs["build"].(map[string]any)
+		steps := build["steps"].([]any)
+		step := steps[0].(map[string]any)
+		return step["run"].(string)
+	}
+
+	if got, want := parseRun(output), parseRun(input); got != want {
+		t.Fatalf("block scalar content changed after normalization\nwant: %q\ngot:  %q", want, got)
+	}
+}
+
+// ========================================
+// Tests for yamlBlockScalarState / appendYAMLLine
+// ========================================
+
+// TestYamlBlockScalarStateUpdate verifies that the block-scalar state machine
+// correctly identifies payload lines and structural lines.
+func TestYamlBlockScalarStateUpdate(t *testing.T) {
+	tests := []struct {
+		name   string
+		lines  []string
+		wantBS []bool // expected isBlockScalarContent for each line
+	}{
+		{
+			name: "no block scalar",
+			lines: []string{
+				"- name: foo  ",
+				"  run: echo hello  ",
+			},
+			wantBS: []bool{false, false},
+		},
+		{
+			name: "literal block scalar payload preserved",
+			lines: []string{
+				"  run: |",
+				"    echo hello   ",
+				"    echo world\\  ",
+			},
+			wantBS: []bool{false, true, true},
+		},
+		{
+			name: "blank line inside block scalar does not exit",
+			lines: []string{
+				"  run: |",
+				"    line1   ",
+				"",
+				"    line2   ",
+			},
+			wantBS: []bool{false, true, true, true},
+		},
+		{
+			name: "outdented line exits block scalar",
+			lines: []string{
+				"  run: |",
+				"    content   ",
+				"  other: value  ",
+			},
+			wantBS: []bool{false, true, false},
+		},
+		{
+			name: "folded block scalar (>) also tracked",
+			lines: []string{
+				"  script: >",
+				"    folded content   ",
+			},
+			wantBS: []bool{false, true},
+		},
+		{
+			name: "blank line between header and content stays pending",
+			lines: []string{
+				"  run: |",
+				"",
+				"    content   ",
+			},
+			wantBS: []bool{false, false, true},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var blockScalarState yamlBlockScalarState
+			for i, line := range tt.lines {
+				got := blockScalarState.update(line)
+				if got != tt.wantBS[i] {
+					t.Errorf("line %d %q: update() = %v, want %v", i, line, got, tt.wantBS[i])
+				}
+			}
+		})
+	}
+}
+
+// TestAppendYAMLLine verifies that structural lines are trimmed and block-scalar
+// content is preserved verbatim.
+func TestAppendYAMLLine(t *testing.T) {
+	tests := []struct {
+		name      string
+		yamlLines []string // source lines (no prefix)
+		prefix    string
+		want      string
+	}{
+		{
+			name: "structural trailing spaces are trimmed",
+			yamlLines: []string{
+				"- name: foo   ",
+				"  key: value   ",
+			},
+			prefix: "      ",
+			want:   "      - name: foo\n        key: value\n",
+		},
+		{
+			name: "block scalar payload preserved verbatim",
+			yamlLines: []string{
+				"run: |",
+				"  echo hello   ",
+				"  echo world\\  ",
+			},
+			prefix: "      ",
+			want:   "      run: |\n        echo hello   \n        echo world\\  \n",
+		},
+		{
+			name: "blank lines always bare newlines",
+			yamlLines: []string{
+				"run: |",
+				"  line1   ",
+				"",
+				"  line2   ",
+			},
+			prefix: "      ",
+			want:   "      run: |\n        line1   \n\n        line2   \n",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var b strings.Builder
+			var blockScalarState yamlBlockScalarState
+			for _, line := range tt.yamlLines {
+				isBS := blockScalarState.update(line)
+				appendYAMLLine(&b, tt.prefix, line, isBS)
+			}
+			if got := b.String(); got != tt.want {
+				t.Errorf("appendYAMLLine output mismatch\ngot:  %q\nwant: %q", got, tt.want)
+			}
+		})
+	}
+}
+
+// ========================================
+// Tests for writeStepsSection
+// ========================================
+
+// TestWriteStepsSection verifies that writeStepsSection trims trailing whitespace
+// from structural YAML lines while preserving block-scalar payload verbatim.
+func TestWriteStepsSection(t *testing.T) {
+	tests := []struct {
+		name      string
+		stepsYAML string
+		wantLines []string // substrings that must appear in the output
+		wantNot   []string // substrings that must NOT appear in the output
+	}{
+		{
+			name:      "structural trailing spaces trimmed",
+			stepsYAML: "pre-steps:\n- name: My Step   \n  run: echo hi   \n",
+			wantLines: []string{"- name: My Step\n", "run: echo hi\n"},
+			wantNot:   []string{"My Step   ", "echo hi   "},
+		},
+		{
+			name: "block scalar payload preserved verbatim",
+			// `\\  ` in the Go string literal represents a literal backslash followed by
+			// two trailing spaces in the actual content. This is the critical case: a shell
+			// line ending in `\  ` (backslash + spaces) must not be trimmed because the
+			// spaces prevent the backslash from acting as a line-continuation character.
+			stepsYAML: "pre-steps:\n- name: Script\n  run: |\n    echo hello   \n    echo world\\  \n",
+			wantLines: []string{"echo hello   ", "echo world\\  "},
+		},
+		{
+			name:      "blank lines emitted as bare newlines",
+			stepsYAML: "pre-steps:\n- name: A\n  run: echo a\n\n- name: B\n  run: echo b\n",
+			wantLines: []string{"- name: A", "- name: B"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var b strings.Builder
+			writeStepsSection(&b, tt.stepsYAML)
+			got := b.String()
+
+			for _, want := range tt.wantLines {
+				if !strings.Contains(got, want) {
+					t.Errorf("expected output to contain %q\ngot: %q", want, got)
+				}
+			}
+			for _, notWant := range tt.wantNot {
+				if strings.Contains(got, notWant) {
+					t.Errorf("expected output NOT to contain %q\ngot: %q", notWant, got)
+				}
+			}
+		})
+	}
+}
+
+// TestAddCustomStepsAsIsTrimsStructuralTrailingSpaces verifies that addCustomStepsAsIs
+// trims trailing whitespace from structural YAML lines but preserves block-scalar payload.
+func TestAddCustomStepsAsIsTrimsStructuralTrailingSpaces(t *testing.T) {
+	compiler := NewCompiler()
+
+	tests := []struct {
+		name        string
+		customSteps string
+		wantLines   []string // substrings that must appear
+		wantNot     []string // substrings that must NOT appear
+	}{
+		{
+			name:        "structural trailing spaces are trimmed",
+			customSteps: "steps:\n- name: My Step   \n  uses: actions/checkout@v4   \n",
+			wantLines:   []string{"- name: My Step\n", "uses: actions/checkout@v4\n"},
+			wantNot:     []string{"My Step   ", "checkout@v4   "},
+		},
+		{
+			name: "block scalar run content preserved verbatim",
+			// `\\  ` in the Go string literal represents a literal backslash followed by
+			// two trailing spaces. Trimming would change `\  ` → `\`, flipping the shell
+			// backslash-newline continuation semantics — so payload must be kept verbatim.
+			customSteps: "steps:\n- name: Script\n  run: |\n    echo trailing   \n    echo bs\\  \n",
+			wantLines:   []string{"echo trailing   ", "echo bs\\  "},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var b strings.Builder
+			compiler.addCustomStepsAsIs(&b, tt.customSteps)
+			got := b.String()
+
+			for _, want := range tt.wantLines {
+				if !strings.Contains(got, want) {
+					t.Errorf("expected output to contain %q\ngot: %q", want, got)
+				}
+			}
+			for _, notWant := range tt.wantNot {
+				if strings.Contains(got, notWant) {
+					t.Errorf("expected output NOT to contain %q\ngot: %q", notWant, got)
+				}
+			}
+		})
+	}
+}
+
+// TestInterpolationStepPresentWithGitHubFalse verifies the bug fix for the scenario where
+// a workflow has tools.github: false (no GitHub MCP server), no template expressions, and no
+// {{#if}} blocks. Before the fix the compiler skipped the "Interpolate variables and render
+// templates" step because it didn't account for the {{#runtime-import}} self-import macro that
+// is always emitted in normal (non-inline) compilation mode. This caused the agent to receive
+// an unresolved macro and no effective instructions.
+func TestInterpolationStepPresentWithGitHubFalse(t *testing.T) {
+	tmpDir := testutil.TempDir(t, "interpolation-step-github-false")
+	workflowDir := filepath.Join(tmpDir, ".github", "workflows")
+	if err := os.MkdirAll(workflowDir, 0755); err != nil {
+		t.Fatalf("failed to create workflow directory: %v", err)
+	}
+
+	// Minimal workflow that previously triggered the bug:
+	// - engine.id set (no GitHub tool inferred)
+	// - tools.github: false (hasGitHubContext == false)
+	// - no {{#if}} or ${{ }} in body (hasTemplatePattern == false, hasExpressions == false)
+	workflowContent := `---
+on: repository_dispatch
+permissions:
+  contents: read
+engine:
+  id: claude
+tools:
+  edit:
+  github: false
+safe-outputs:
+  create-pull-request:
+---
+
+Do some important work.
+`
+	workflowPath := filepath.Join(workflowDir, "test-workflow.md")
+	if err := os.WriteFile(workflowPath, []byte(workflowContent), 0644); err != nil {
+		t.Fatalf("failed to write workflow file: %v", err)
+	}
+
+	compiler := NewCompiler()
+	if err := compiler.CompileWorkflow(workflowPath); err != nil {
+		t.Fatalf("compilation failed: %v", err)
+	}
+
+	lockPath := strings.TrimSuffix(workflowPath, ".md") + ".lock.yml"
+	lockBytes, err := os.ReadFile(lockPath)
+	if err != nil {
+		t.Fatalf("failed to read lock file: %v", err)
+	}
+	lockContent := string(lockBytes)
+
+	// The compiled lock must contain a runtime-import macro (always emitted in normal mode).
+	if !strings.Contains(lockContent, "{{#runtime-import") {
+		t.Error("expected lock file to contain a {{#runtime-import}} macro")
+	}
+
+	// And it must contain the interpolation step to resolve that macro.
+	if !strings.Contains(lockContent, "Interpolate variables and render templates") {
+		t.Error("expected lock file to contain 'Interpolate variables and render templates' step, " +
+			"but it was absent; the {{#runtime-import}} macro will not be resolved at runtime")
+	}
+	if !strings.Contains(lockContent, "interpolate_prompt.cjs") {
+		t.Error("expected lock file to reference interpolate_prompt.cjs in the interpolation step")
 	}
 }

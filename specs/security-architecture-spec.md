@@ -7,7 +7,7 @@ sidebar:
 
 # GitHub Agentic Workflows Security Architecture Specification
 
-**Version**: 1.0.0  
+**Version**: 1.0.1  
 **Status**: Candidate Recommendation  
 **Latest Version**: https://github.com/github/gh-aw/blob/main/specs/security-architecture-spec.md  
 **Editors**: GitHub Next (GitHub, Inc.)
@@ -150,7 +150,7 @@ Implementations are evaluated at three compliance levels:
 
 ### 3.1 Multi-Layered Architecture
 
-The security architecture employs six independent security layers that provide defense-in-depth:
+The security architecture employs seven independent security layers that provide defense-in-depth:
 
 ```text
 ┌─────────────────────────────────────────────────────┐
@@ -275,7 +275,7 @@ The input sanitization layer protects against template injection and prompt inje
 - Commit messages
 - User-provided input fields
 
-**IS-02**: Sanitized content MUST be made available through a dedicated output variable (e.g., `needs.activation.outputs.text`).
+**IS-02**: Sanitized content MUST be made available through a dedicated output variable (e.g., `steps.sanitized.outputs.text`).
 
 **IS-03**: Workflows MUST NOT use raw GitHub event context (e.g., `github.event.issue.title`) directly in AI agent prompts.
 
@@ -388,7 +388,7 @@ The output isolation layer enforces separation between AI agent operations (read
 
 **OI-01**: A conforming implementation MUST separate workflow execution into distinct job types:
 
-1. **Activation Job**: Performs sanitization and produces `needs.activation.outputs.text`
+1. **Activation Job**: Performs sanitization and produces `steps.sanitized.outputs.text`
 2. **Agent Job**: Executes AI agent with read-only permissions
 3. **Safe Output Jobs**: Perform validated GitHub API operations with write permissions
 
@@ -617,7 +617,49 @@ roles: all                         # Least restrictive
 
 **PM-11**: Role checks MUST be performed at runtime using membership validation.
 
+The separate `pre_activation` job defined in Section 7.6.1 is the normative runtime mechanism that satisfies **PM-11**. Role validation MUST complete in `pre_activation` before the `activation` job begins. Implementations MUST NOT replace this gate with a later best-effort check in `activation`, `agent`, or `safe_outputs`.
+
 **PM-12**: Failed role checks MUST cancel workflow execution with a warning message.
+
+#### 7.6.1 Pre-Activation Pattern
+
+Role-based access control is implemented via a dedicated `pre_activation` job that runs before the activation job. This ensures that only authorized users can trigger the full workflow execution chain.
+
+**PM-10a**: A conforming implementation MUST implement role checks in a separate `pre_activation` job that precedes the `activation` job:
+
+```yaml
+jobs:
+  pre_activation:
+    runs-on: ubuntu-slim
+    permissions:
+      contents: read
+    outputs:
+      activated: ${{ steps.check_membership.outputs.is_team_member == 'true' }}
+    steps:
+      - name: Check team membership for workflow
+        id: check_membership
+        uses: actions/github-script@<SHA>  # Pin to a specific commit SHA in production
+        env:
+          GH_AW_REQUIRED_ROLES: admin,maintainer,write
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          script: |
+            const { main } = require('/opt/gh-aw/actions/check_membership.cjs');
+            await main();
+
+  activation:
+    needs: pre_activation
+    if: needs.pre_activation.outputs.activated == 'true'
+    # ... remainder of activation job
+```
+
+**PM-10b**: The `pre_activation` job MUST output an `activated` boolean that the `activation` job uses as an execution gate via its `if:` condition.
+
+**PM-10c**: The `pre_activation` job MUST run with read-only permissions (`contents: read`). It MUST NOT have write permissions of any kind.
+
+**PM-10d**: The `GH_AW_REQUIRED_ROLES` environment variable MUST be set from the workflow's `roles` frontmatter field. The default value MUST be `admin,maintainer,write` when no `roles` field is specified.
+
+This pattern separates the membership check from the input sanitization that occurs in the `activation` job, enabling independent auditing of each security gate.
 
 ### 7.7 Token Validation
 
@@ -705,6 +747,8 @@ The sandbox isolation layer provides process-level and container-level isolation
 ### 9.1 Overview
 
 The threat detection layer analyzes AI agent output for security threats before safe output jobs execute.
+
+> Note: Repository-specific GitHub-tool access-control policies such as `trusted-users` are complementary runtime controls, but they are specified in the companion GitHub MCP access-control documents (`scratchpad/github-mcp-access-control-specification.md` and `scratchpad/guard-policies-specification.md`), not in the threat-detection requirements below.
 
 ### 9.2 Threat Detection Requirements
 
@@ -831,7 +875,7 @@ Compilation-time security checks validate workflow definitions before generating
 - `${{ github.actor }}`
 - `${{ github.repository }}`
 - `${{ github.run_id }}`
-- `${{ needs.activation.outputs.text }}` (sanitized)
+- `${{ steps.sanitized.outputs.text }}` (sanitized)
 
 **CS-05**: Expression safety violations MUST cause compilation failure with suggestions for safe alternatives.
 
@@ -873,6 +917,16 @@ Compilation-time security checks validate workflow definitions before generating
 - Replacement field or pattern
 - Migration instructions
 
+### 10.8 Compile-Time vs Runtime Validation Tradeoffs
+
+The security model uses both compile-time and runtime validation because each layer covers different failure modes:
+
+1. Compile-time checks provide deterministic early rejection for static misconfiguration (schema, expressions, permissions, network declarations, and action pinning) before execution cost is incurred.
+2. Runtime checks provide enforcement against context-dependent threats that cannot be fully proven statically (actor identity, repository origin, token materialization, network path activation, and runtime output integrity).
+3. Controls that can be reliably expressed statically SHOULD be enforced at compile time first to reduce runtime attack surface and operational variance.
+4. Controls that depend on event payloads, credentials, or mutable platform state MUST be enforced at runtime even when a compile-time approximation exists.
+5. Security-critical controls MAY be enforced in both phases when defense-in-depth materially reduces bypass risk.
+
 ---
 
 ## 11. Runtime Security Enforcement
@@ -902,6 +956,15 @@ if: github.event.pull_request.head.repo.id == github.repository_id
 **RS-05**: For `workflow_run` triggers, the implementation MUST validate:
 - Repository ID match: `github.event.workflow_run.repository.id == github.repository_id`
 - Not from fork: `!github.event.workflow_run.repository.fork`
+
+**RS-05a**: For `workflow_dispatch` triggers where the `aw_context` input encodes a pull request context (`item_type == "pull_request"`), the implementation MUST enforce all of the following before executing a PR checkout:
+
+1. **Repository scope**: If `aw_context.repo` is present, the implementation MUST compare it against the current repository identity (`context.repo.owner/context.repo.repo`). A mismatch MUST cause checkout to be skipped with a warning; cross-repository PR checkout is NOT supported.
+2. **Actor trust**: The triggering actor MUST satisfy `assertTrustedCheckoutRuntime()` — the runtime repository MUST NOT be a fork, and the actor MUST hold write-or-higher repository permission (or be a verified bot/app actor).
+3. **Parse resilience**: Malformed `aw_context` JSON MUST be caught; the implementation MUST emit a warning and skip checkout rather than propagating the parse error.
+4. **Ref isolation**: The PR head MUST be fetched exclusively via `refs/pull/N/head` from the current repository's origin, using array-based execution (no shell interpolation).
+
+The implementation MUST NOT perform checkout when `aw_context.item_number` is absent or falsy.
 
 ### 11.4 Role Validation
 
@@ -981,6 +1044,19 @@ concurrency:
 - All runs must complete (e.g., audit workflows)
 - Cancellation could leave inconsistent state
 - Sequential queueing is preferred over cancellation
+
+### 11.9 Runtime Enforcement Operations Sequence
+
+A conforming implementation MUST execute runtime controls in this order:
+
+1. **Concurrency gate setup**: Apply `concurrency` grouping and cancellation policy before executing job logic (RS-16 through RS-22).
+2. **Freshness gate**: Validate source-vs-compiled timestamps and fail fast on stale lock files (RS-01 through RS-03).
+3. **Repository trust gate**: Validate repository identity and fork constraints for the active trigger (RS-04, RS-05, and RS-05a).
+4. **Actor authorization gate**: Validate role membership and required privileges before any mutation-capable step (RS-06 through RS-08).
+5. **Credential gate**: Validate token shape and expression-only sourcing before token use (RS-09 through RS-11).
+6. **Network boundary gate**: Activate sandbox/proxy/iptables controls before running agent or MCP execution paths (RS-12 and RS-13).
+7. **Output integrity gate**: Validate agent output schema and required fields before dispatching safe outputs (RS-14 and RS-15).
+8. **Termination and audit**: Fail closed on any gate violation and emit a deterministic security failure reason for auditability.
 
 ---
 
@@ -1063,6 +1139,8 @@ A conforming implementation MUST provide a compliance test suite covering all MU
 - **T-CS-004**: Verify network configuration validation
 - **T-CS-005**: Verify action pinning enforcement
 - **T-CS-006**: Verify deprecated feature rejection
+- **T-SG07-001**: Verify fail-secure behavior on schema validation error — when `gh-aw compile` processes a workflow containing a schema validation error (e.g., an unrecognized top-level key, a field with a value that violates the JSON Schema type or enum constraint), compilation **MUST** fail with a non-zero exit code and a diagnostic message identifying the invalid field and the violated schema constraint. The output lock file **MUST NOT** be written or updated when compilation fails due to a schema validation error. **Assertion**: `gh-aw compile` exits non-zero; no `.lock.yml` file is created or modified; stderr contains the schema violation description. **Expected result**: compilation failure; no output artifact produced.
+- **T-SG07-002**: Verify fail-secure behavior on MUST-level requirement violation — when `gh-aw compile` processes a workflow that violates a MUST-level security requirement (e.g., declaring `permissions: contents: write` without a `safe-outputs` configuration, triggering CTR-001), compilation **MUST** fail with a non-zero exit code and a diagnostic message identifying the violated requirement by its rule identifier (e.g., `CTR-001`) and providing actionable remediation guidance. The output lock file **MUST NOT** be written or updated when compilation fails due to a MUST-level requirement violation. **Assertion**: `gh-aw compile` exits non-zero; no `.lock.yml` file is created or modified; stderr contains the rule identifier and remediation guidance. **Expected result**: compilation failure; no output artifact produced.
 
 #### 12.2.8 Runtime Security Tests
 
@@ -1078,6 +1156,14 @@ A conforming implementation MUST provide a compliance test suite covering all MU
 - **T-RS-010**: Verify cancel-in-progress behavior
 - **T-RS-011**: Verify dynamic group identifier generation
 
+#### 12.2.9 Companion GitHub MCP Access-Control Tests
+
+GitHub-tool-specific runtime access-control behaviors are tracked in the companion specifications `scratchpad/github-mcp-access-control-specification.md` and `scratchpad/guard-policies-specification.md`.
+
+- **T-GH-047 to T-GH-060** cover blocked-user enforcement, label-based promotion, minimum-integrity ordering, and related guard-policy runtime decisions for GitHub MCP integrations.
+- These companion test IDs are defined in `scratchpad/github-mcp-access-control-specification.md` Section 11.1.8 (Blocked-User Tests) and Section 11.1.9 (Integrity Level Tests).
+- Dedicated `trusted-users` runtime-enforcement test IDs are not yet mirrored in this top-level suite; maintainers SHOULD consult the companion GitHub MCP access-control specification and implementation tests until they are promoted here.
+
 ### 12.3 Compliance Checklist
 
 | Requirement | Test ID | Level | Status |
@@ -1086,6 +1172,7 @@ A conforming implementation MUST provide a compliance test suite covering all MU
 | Output Isolation | T-OI-001 to T-OI-007 | 1 | Required |
 | Permission Management | T-PM-001 to T-PM-007 | 1 | Required |
 | Compilation-Time Checks | T-CS-001 to T-CS-006 | 1 | Required |
+| Fail-Secure (SG-07) | T-SG07-001, T-SG07-002 | 1 | Required |
 | Network Isolation | T-NI-001 to T-NI-009 | 2 | Required |
 | Sandbox Isolation | T-SI-001 to T-SI-007 | 2 | Required |
 | Runtime Enforcement | T-RS-001 to T-RS-011 | 2 | Required |
@@ -1219,6 +1306,51 @@ Legend:
   │    = Dependency or sequence
 ```
 
+#### Job Dependency Graph
+
+The following diagram shows the concrete job execution order within a compiled gh-aw workflow, as generated in `.lock.yml` files:
+
+```text
+pre_activation (role check — membership validation)
+      │
+      │  if: activated == 'true'
+      ▼
+activation (timestamp check, input sanitization → outputs.text)
+      │
+      │  if: pre_activation.outputs.activated == 'true'
+      ▼
+agent (AI execution — read-only permissions, AWF sandbox)
+      │
+      ├──────────────────────┐
+      │                      │
+      ▼                      ▼
+detection               [other jobs]
+(threat analysis —      (optional parallel
+ no permissions)         post-agent jobs)
+      │
+      │  if: detection.outputs.success == 'true'
+      ▼
+safe_outputs (validated write operations — write permissions)
+      │
+      ▼
+conclusion (cleanup, summary — optional)
+```
+
+**Key properties of this dependency chain**:
+
+| Job | Depends On | Purpose | Permissions |
+|-----|------------|---------|-------------|
+| `pre_activation` | — | Role-based access control | `contents: read` |
+| `activation` | `pre_activation` | Timestamp validation, input sanitization | `contents: read` |
+| `agent` | `activation` | AI agent execution | `contents: read`, `actions: read` |
+| `detection` | `agent` | Threat analysis of agent output | `{}` (none) |
+| `safe_outputs` | `agent`, `detection` (conditional: `success == 'true'`) | Validated write to GitHub API | `contents: read`, `issues: write`, etc. |
+| `conclusion` | `safe_outputs` | Cleanup and execution summary | `contents: read` |
+
+The `detection` job acts as a security gate: `safe_outputs` only runs when `needs.detection.outputs.success == 'true'`.
+
+> Note: The optional `conclusion` job shown above is non-normative. Implementations MAY add cleanup or reporting jobs after `safe_outputs`, but conformance does not require a `conclusion` job and such jobs MUST NOT weaken the required isolation or permission boundaries.
+
 ### Appendix B: Sanitization Examples
 
 #### Example 1: @Mention Neutralization
@@ -1299,7 +1431,7 @@ Success!
 
 **Explanation**: Terminal color codes (`\x1b[...m`) removed to prevent terminal injection.
 
-#### Example 6: Comprehensive Sanitization
+#### Example 6: Combined Threat Sanitization
 
 **Input** (markdown with multiple threats):
 ```markdown
@@ -1415,6 +1547,8 @@ safe-outputs:
 ```
 
 **Behavior**: AI detection + TruffleHog scan before PR creation.
+
+In compiled workflows, this pattern yields a dedicated `detection` job that serves as the runtime threat-detection layer between the `agent` job and any `safe_outputs` write operations.
 
 #### Example 4: Concurrency Control
 
@@ -1581,7 +1715,105 @@ network:
 
 **Error**: `strict mode does not allow wildcard (*) in network domains`
 
-### Appendix G: Security Best Practices
+### Appendix G: Lock File Validation Checklist
+
+Use this checklist to verify that a compiled `.lock.yml` workflow file meets all security requirements.
+
+#### G.1 Action Pinning
+
+- [ ] All `uses:` statements reference actions with 40-character SHA commits (not tags or branch names)
+- [ ] Each pinned SHA is accompanied by a version comment (e.g., `# v6`)
+- [ ] No `uses:` statement references a mutable tag (e.g., `@v6`, `@main`, `@latest`)
+
+#### G.2 Permission Separation
+
+- [ ] Top-level `permissions: {}` sets all permissions to `none` by default
+- [ ] `agent` job has only read-only permissions (`contents: read`, `actions: read`, `pull-requests: read`)
+- [ ] `agent` job does NOT have write permissions of any kind
+- [ ] `safe_outputs` job has write permissions only for the specific operations it performs
+- [ ] `activation` job has only `contents: read`
+- [ ] `pre_activation` job has only `contents: read`
+
+#### G.3 Fork Protection
+
+- [ ] `activation` job `if:` condition includes repository ID check for `pull_request` events:  
+  `github.event.pull_request.head.repo.id == github.repository_id`
+- [ ] `pre_activation` job `if:` condition (if present) includes the same fork protection
+
+#### G.4 Input Sanitization
+
+- [ ] `activation` job runs the timestamp validation step (`check_workflow_timestamp_api.cjs`)
+- [ ] `activation` job runs the sanitize content step (`sanitize_content_core.cjs`)
+- [ ] Agent prompts use `steps.sanitized.outputs.text` (sanitized), not raw `github.event.*` context
+
+#### G.5 Threat Detection
+
+- [ ] A `detection` job exists between the `agent` job and `safe_outputs`
+- [ ] `detection` job has `permissions: {}` (no permissions)
+- [ ] `safe_outputs` job has `if:` condition that checks `needs.detection.outputs.success == 'true'`
+
+#### G.6 Role-Based Access Control
+
+- [ ] A `pre_activation` job exists with a membership check step (`check_membership.cjs`)
+- [ ] `activation` job has `needs: pre_activation` and `if: needs.pre_activation.outputs.activated == 'true'`
+- [ ] `GH_AW_REQUIRED_ROLES` environment variable is set appropriately
+
+#### G.7 AWF Sandbox (Copilot Engine)
+
+- [ ] Agent job installs the AWF binary (`install_awf_binary.sh`)
+- [ ] Agent job runs the Copilot CLI within the AWF container
+
+#### G.8 Concurrency Control
+
+- [ ] `concurrency.group` uses a dynamic identifier including the workflow name and event context (PR number, issue number, or ref)
+- [ ] `cancel-in-progress` is set appropriately for the workflow type:
+  - PR workflows: `true` (latest cancels older)
+  - Issue/audit workflows: `false` or omitted (sequential)
+
+#### G.9 Runtime Validation
+
+- [ ] Activation job checks workflow timestamp to ensure `.lock.yml` is up-to-date
+- [ ] Conclusion job (if present) is documented and performs only cleanup/summary operations
+
+---
+
+#### G.10 Formal Test Coverage Audit
+
+The following table maps each Appendix G checklist category against the formal tests in
+`pkg/workflow/security_architecture_sg_formal_test.go`. Each cell may list zero, one, or
+more test function names. Cells marked **covered** have at least one dedicated test;
+cells marked **gap** lack direct formal test coverage; cells marked **partial** have
+related coverage that does not fully satisfy the checklist item.
+
+| Checklist Category | Formal Test(s) | Coverage |
+|---|---|---|
+| **G.1** Action pinning | _(none)_ | **gap** — no formal test verifies that compiled `uses:` lines are SHA-pinned; relies on actionlint/poutine in CI |
+| **G.2** Permission separation — agent job | `TestFormalSG02_AgentJobHasNoWritePermissions`, `TestFormalSG04_LeastPrivilegeBasePermissions` | covered |
+| **G.2** Permission separation — safe_outputs job | `TestFormalStaged_HandlerRequiresNoWritePerms` | **partial** — verifies that a globally staged handler does not accumulate write grants via `ComputePermissionsForSafeOutputs`, but does not inspect the compiled `safe_outputs` job itself or verify that its `permissions:` block is limited to the configured operations |
+| **G.3** Fork protection | `TestFormalBasicConformance_AllFourControls` | **partial** — verifies `safe_outputs` job presence, permission management, and compilation-time checks; does not inspect the activation job's `if:` expression or assert a repository-ID fork guard |
+| **G.4** Input sanitization | `TestFormalSG01_InputSanitizationInvariant` | **partial** — verifies that a generic `run:` step with a `${{ }}` expression is rewritten and an `env:` block is injected; does not assert either required activation step or that compiled prompts consume `steps.sanitized.outputs.text` |
+| **G.5** Threat detection | `TestFormalSG06_ThreatDetectionAuditArtifact`, `TestFormalThreatDetection_EnabledByDefault`, `TestFormalThreatDetection_ExplicitDisable` | **partial** — detection-job presence and configuration defaults are covered; `permissions: {}` on the detection job and the `needs.detection.outputs.success` gate on `safe_outputs` are not directly asserted |
+| **G.6** RBAC — job topology (PM-10b) | `TestFormalJobTopology_PipelineOrderEnforced` (verifies `pre_activation → activation` needs dependency) | covered |
+| **G.6** RBAC — membership check step (PM-11) | _(none)_ | **gap** — `TestFormalJobTopology_PipelineOrderEnforced` verifies job ordering but does NOT assert that the `pre_activation` job contains a `check_membership.cjs` step; no dedicated PM-11 formal test exists in this file |
+| **G.7** AWF sandbox | `TestFormalSG05_SandboxIsolationPresence` | **partial** — verifies `isSandboxEnabled()` return value for configuration combinations (AWF type, disabled flag, firewall); does not compile a workflow or assert `install_awf_binary.sh` step presence or execution inside the AWF container |
+| **G.8** Concurrency control | _(none)_ | **gap** — no formal test verifies `concurrency.group` is set or that `cancel-in-progress` matches workflow type |
+| **G.9** Runtime validation — timestamp check | _(none)_ | **gap** — `TestFormalSG07_FailSecureOnSecurityError` tests write-permission rejection at compile time and is unrelated to the G.9 checklist items; neither the activation timestamp step nor conclusion-job behavior is asserted by any test in this file |
+
+**Summary of coverage gaps (as of 2026-07-11)**:
+
+- **G.1 Action pinning**: Formal test gap. CI tooling (actionlint, poutine) provides runtime coverage; consider adding a dedicated test that parses compiled lock file `uses:` patterns.
+- **G.2 Permission separation — safe_outputs job**: Partial coverage. `TestFormalStaged_HandlerRequiresNoWritePerms` does not inspect the compiled `safe_outputs` job's own `permissions:` block. A dedicated test compiling a safe-outputs workflow and asserting its permission scope would close this gap.
+- **G.3 Fork protection**: Partial coverage. `TestFormalBasicConformance_AllFourControls` does not inspect the activation job's `if:` expression or verify a repository-ID fork guard. A test asserting the exact `if:` condition on the compiled activation job is needed.
+- **G.4 Input sanitization**: Partial coverage. `TestFormalSG01_InputSanitizationInvariant` covers expression rewriting but not the full three-item checklist (activation step presence; `steps.sanitized.outputs.text` consumption in compiled prompts).
+- **G.5 Threat detection**: Partial coverage. Detection-job presence and defaults are covered. Tests asserting `permissions: {}` on the detection job and the `needs.detection.outputs.success` gate on `safe_outputs` are missing.
+- **G.6 RBAC (PM-11) membership check step**: Formal test gap. `pre_activation` job topology is verified, but the presence of `check_membership.cjs` as a step inside that job is not asserted by any test in this file. A dedicated `TestFormalPM11_PreActivationContainsMembershipStep` test should be added. See: specs/security-architecture-spec-validation.md §4b (PM-11 note).
+- **G.7 AWF sandbox**: Partial coverage. Configuration-logic checks are covered; lock-file-level assertions (`install_awf_binary.sh`, AWF container execution) are missing.
+- **G.8 Concurrency control**: Formal test gap. Concurrency group format is validated only by manual review. Consider a test that compiles a PR-trigger workflow and asserts `concurrency.group` contains the PR number expression.
+- **G.9 Runtime validation — timestamp check**: Formal test gap. No formal test verifies the activation timestamp step or conclusion-job behavior.
+
+---
+
+### Appendix H: Security Best Practices
 
 #### BP-01: Always Use Sanitized Context
 
@@ -1594,7 +1826,7 @@ prompt: |
 **Do**:
 ```yaml
 prompt: |
-  Analyze this issue: ${{ needs.activation.outputs.text }}
+  Analyze this issue: ${{ steps.sanitized.outputs.text }}
 ```
 
 #### BP-02: Enable Strict Mode for Production
@@ -1696,6 +1928,10 @@ roles: [admin, maintainer]  # Restrict to trusted roles
 
 - **[GHA-SECURITY]** "Security hardening for GitHub Actions." GitHub Documentation. https://docs.github.com/en/actions/security-guides/security-hardening-for-github-actions
 
+- **[GHAW-GUARD-POLICIES]** "Guard Policies Integration Specification." GitHub Agentic Workflows, version 0.1.0 draft. https://github.com/github/gh-aw/blob/main/scratchpad/guard-policies-specification.md
+
+- **[GHAW-GITHUB-ACCESS]** "GitHub MCP Server Access Control Specification." GitHub Agentic Workflows, version 1.1.0 draft. https://github.com/github/gh-aw/blob/main/scratchpad/github-mcp-access-control-specification.md
+
 ### Informative References
 
 - **[MCP-SPEC]** "Model Context Protocol Specification." Anthropic. https://modelcontextprotocol.io/specification
@@ -1718,13 +1954,26 @@ roles: [admin, maintainer]  # Restrict to trusted roles
 
 ## Change Log
 
+### Version 1.0.1 (Editorial Update)
+
+**Published**: August 1, 2026
+
+**Added RS-05a** — `workflow_dispatch` + `aw_context` PR checkout validation:
+- Documents the four-property security contract for the new `workflow_dispatch`
+  event path in `checkout_pr_branch.cjs`: repository-scope check, actor trust,
+  parse resilience, and ref isolation.
+- Updates Section 11.9 (Runtime Enforcement Operations Sequence) to reference RS-05a
+  alongside RS-04 and RS-05 in the repository trust gate.
+- Backed by 9 unit test cases in `actions/setup/js/checkout_pr_branch.test.cjs`
+  (cross-repo mismatch, invalid JSON, missing `item_number`, successful checkout, etc.).
+
 ### Version 1.0.0 (Candidate Recommendation)
 
 **Published**: January 29, 2026  
 **Status**: Candidate Recommendation
 
 **Initial Release**:
-- Formalized security architecture with six independent layers
+- Formalized security architecture with seven independent layers
 - Defined three conformance classes (Basic, Standard, Complete)
 - Specified input sanitization requirements and procedures
 - Specified output isolation patterns and guarantees
@@ -1735,7 +1984,7 @@ roles: [admin, maintainer]  # Restrict to trusted roles
 - Specified compilation-time security checks
 - Specified runtime security enforcement
 - Defined compliance testing requirements and test categories
-- Included comprehensive appendices with examples and best practices
+- Included appendices with examples and best practices
 
 **Key Design Decisions**:
 - Defense-in-depth approach with independent, composable layers
@@ -1752,4 +2001,32 @@ roles: [admin, maintainer]  # Restrict to trusted roles
 ---
 
 *Copyright © 2026 GitHub, Inc. All rights reserved.*
+
+---
+
+## Sync Notes
+
+This section cross-references the normative compliance validation document and defines the revalidation cadence for this specification.
+
+### Validation Document
+
+The compliance validation pass for this specification is documented in:
+
+- **`specs/security-architecture-spec-validation.md`** — records the results of the most recent full validation pass against each MUST/SHALL requirement, including test IDs, pass/fail status, and any open findings. All conforming implementations **SHOULD** consult this document to understand the current validation state before making security architecture changes.
+
+### Revalidation Trigger
+
+A full revalidation pass **MUST** be triggered and the results in `specs/security-architecture-spec-validation.md` **MUST** be updated whenever:
+
+1. This specification is incremented to a new minor version (e.g., `1.0.x` → `1.1.0` or higher).
+2. A new MUST-level requirement is added or an existing MUST-level requirement is modified or removed in any section.
+3. A security incident or CVE is attributed to a control defined in this specification.
+4. The reference implementation (GitHub Agentic Workflows) ships a change that affects a control described in Sections 4–11.
+
+The revalidation cadence **SHOULD** also include a review of `specs/security-architecture-spec-validation.md` on every minor version bump, even in the absence of the above triggers, to ensure the validation summary table remains current.
+
+### Last Revalidation
+
+The most recent full validation pass against this specification was completed on **2026-07-15**. The results are recorded in `specs/security-architecture-spec-validation.md`. Any changes to MUST-level requirements after this date require a new validation pass per the triggers above.
+
 *This specification is provided under the MIT License.*

@@ -286,12 +286,12 @@ describe("log_parser_shared.cjs", () => {
         formatInitCallback,
       });
 
-      expect(result.markdown).toContain("## 🚀 Initialization");
+      expect(result.markdown).toContain("<summary>Initialization</summary>");
       expect(result.markdown).toContain("Model: test-model");
-      expect(result.markdown).toContain("## 🤖 Reasoning");
+      expect(result.markdown).toContain("<summary>Reasoning</summary>");
       expect(result.markdown).toContain("Let me help with that.");
       expect(result.markdown).toContain("Tool: Bash");
-      expect(result.markdown).toContain("## 🤖 Commands and Tools");
+      expect(result.markdown).toContain("<summary>Commands and Tools</summary>");
       expect(result.commandSummary).toHaveLength(1);
       expect(result.commandSummary[0]).toContain("✅");
       expect(result.commandSummary[0]).toContain("echo hello");
@@ -305,8 +305,8 @@ describe("log_parser_shared.cjs", () => {
         formatInitCallback: () => "",
       });
 
-      expect(result.markdown).toContain("## 🤖 Reasoning");
-      expect(result.markdown).toContain("## 🤖 Commands and Tools");
+      expect(result.markdown).toContain("<summary>Reasoning</summary>");
+      expect(result.markdown).toContain("<summary>Commands and Tools</summary>");
       expect(result.markdown).toContain("No commands or tools used.");
       expect(result.commandSummary).toHaveLength(0);
     });
@@ -375,7 +375,7 @@ describe("log_parser_shared.cjs", () => {
 
       const result = generateInformationSection(lastEntry);
 
-      expect(result).toContain("## 📊 Information");
+      expect(result).toContain("<summary>Information</summary>");
       expect(result).toContain("**Turns:** 5");
       expect(result).toContain("**Duration:** 2m 5s");
       expect(result).toContain("**Total Cost:** $0.0123");
@@ -475,7 +475,8 @@ describe("log_parser_shared.cjs", () => {
 
       const result = generateInformationSection(null);
 
-      expect(result).toBe("\n## 📊 Information\n\n");
+      expect(result).toContain("<summary>Information</summary>");
+      expect(result).toContain("No information available.");
     });
   });
 
@@ -1777,9 +1778,11 @@ describe("log_parser_shared.cjs", () => {
       expect(result).toContain("Conversation:");
 
       // Check for Agent message
+      expect(result).toContain("[1] ◆ I'll help you explore the repository structure first.");
       expect(result).toContain("◆ I'll help you explore the repository structure first.");
 
       // Check for tool execution with success icon and first 2 lines of output
+      expect(result).toContain("[2] ✓ $ ls -la");
       expect(result).toContain("✓ $ ls -la");
       expect(result).toContain("   ├ file1.txt");
       expect(result).toContain("   └ file2.txt (+ 1 more)");
@@ -1915,6 +1918,26 @@ describe("log_parser_shared.cjs", () => {
       expect(result).toContain("  Cost: $0.0023");
     });
 
+    it("should use a safe outer fence when agent output contains fenced code", async () => {
+      const { generateCopilotCliStyleSummary } = await import("./log_parser_shared.cjs");
+
+      const logEntries = [
+        {
+          type: "assistant",
+          message: {
+            content: [{ type: "text", text: "Here is code:\n```js\nconsole.log('hi')\n```" }],
+          },
+        },
+      ];
+
+      const result = generateCopilotCliStyleSummary(logEntries, { parserName: "Agent" });
+
+      expect(result).toMatch(/^````\n/);
+      expect(result).toMatch(/\n````$/);
+      expect(result).toContain("```js");
+      expect(result).toContain("console.log('hi')");
+    });
+
     it("should show error icon for failed tools", async () => {
       const { generateCopilotCliStyleSummary } = await import("./log_parser_shared.cjs");
 
@@ -1936,6 +1959,7 @@ describe("log_parser_shared.cjs", () => {
 
       const result = generateCopilotCliStyleSummary(logEntries, { parserName: "Agent" });
 
+      expect(result).toContain("[1] ✗ github-search_issues");
       expect(result).toContain("✗ github-search_issues");
       expect(result).toContain("   └ Error: API rate limit exceeded");
       expect(result).toContain("  Tools: 0/1 succeeded");
@@ -2138,6 +2162,22 @@ describe("log_parser_shared.cjs", () => {
       expect(result).toContain("**Title:** Bug found");
       expect(result).toContain("<details>");
       expect(result).toContain("<summary>Preview</summary>");
+    });
+
+    it("should render entry data as JSON code block in markdown mode", async () => {
+      const { formatSafeOutputsPreview } = await import("./log_parser_shared.cjs");
+
+      const safeOutputs = JSON.stringify({
+        type: "add_comment",
+        body: "Review complete",
+        data: { verdict: "APPROVE", criteria_passed: 5 },
+      });
+      const result = formatSafeOutputsPreview(safeOutputs, { isPlainText: false });
+
+      expect(result).toContain("**Data:**");
+      expect(result).toContain("```json");
+      expect(result).toContain('"verdict": "APPROVE"');
+      expect(result).toContain('"criteria_passed": 5');
     });
 
     it("should format multiple entries", async () => {

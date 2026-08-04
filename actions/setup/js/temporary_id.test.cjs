@@ -2,6 +2,7 @@ import { describe, it, expect, beforeEach, vi } from "vitest";
 
 // Mock core for loadTemporaryIdMap
 const mockCore = {
+  info: vi.fn(),
   warning: vi.fn(),
 };
 global.core = mockCore;
@@ -52,6 +53,14 @@ describe("temporary_id.cjs", () => {
       expect(isTemporaryId("aw_123456789abc")).toBe(true); // 12 chars - at the limit
     });
 
+    it("should return true for valid #aw_ prefixed strings (canonical form)", async () => {
+      const { isTemporaryId } = await import("./temporary_id.cjs");
+      expect(isTemporaryId("#aw_abc")).toBe(true);
+      expect(isTemporaryId("#aw_abc1")).toBe(true);
+      expect(isTemporaryId("#aw_pr_fix")).toBe(true);
+      expect(isTemporaryId("#aw_123456789abc")).toBe(true); // 12 chars - at the limit
+    });
+
     it("should return true for valid aw_ prefixed strings with underscores", async () => {
       const { isTemporaryId } = await import("./temporary_id.cjs");
       expect(isTemporaryId("aw_id_123")).toBe(true); // Contains underscore - now valid
@@ -83,6 +92,12 @@ describe("temporary_id.cjs", () => {
       const { normalizeTemporaryId } = await import("./temporary_id.cjs");
       expect(normalizeTemporaryId("aw_ABC123")).toBe("aw_abc123");
       expect(normalizeTemporaryId("AW_Test123")).toBe("aw_test123");
+    });
+
+    it("should strip leading # before lowercasing", async () => {
+      const { normalizeTemporaryId } = await import("./temporary_id.cjs");
+      expect(normalizeTemporaryId("#aw_ABC123")).toBe("aw_abc123");
+      expect(normalizeTemporaryId("#aw_pr_fix")).toBe("aw_pr_fix");
     });
   });
 
@@ -186,6 +201,57 @@ describe("temporary_id.cjs", () => {
       expect(result).toBe("Check #aw_test-id for details");
       expect(mockCore.warning).toHaveBeenCalledOnce();
       expect(mockCore.warning).toHaveBeenCalledWith(expect.stringContaining("#aw_test-id"));
+    });
+  });
+
+  describe("replaceTemporaryIdReferencesInPatch", () => {
+    it("should replace #aw_ID in text context within patch content", async () => {
+      const { replaceTemporaryIdReferencesInPatch } = await import("./temporary_id.cjs");
+      const map = new Map([["aw_abc123", { repo: "owner/repo", number: 100 }]]);
+      const text = '+    [QuarantinedTest("#aw_abc123")]';
+      expect(replaceTemporaryIdReferencesInPatch(text, map, "owner/repo")).toBe('+    [QuarantinedTest("#100")]');
+    });
+
+    it("should replace #aw_ID in URL context without '#' prefix", async () => {
+      const { replaceTemporaryIdReferencesInPatch } = await import("./temporary_id.cjs");
+      const map = new Map([["aw_navqry1", { repo: "dotnet/aspnetcore", number: 66195 }]]);
+      const text = '+    [QuarantinedTest("https://github.com/dotnet/aspnetcore/issues/#aw_navqry1")]';
+      expect(replaceTemporaryIdReferencesInPatch(text, map, "dotnet/aspnetcore")).toBe('+    [QuarantinedTest("https://github.com/dotnet/aspnetcore/issues/66195")]');
+    });
+
+    it("should handle mixed URL and text context references", async () => {
+      const { replaceTemporaryIdReferencesInPatch } = await import("./temporary_id.cjs");
+      const map = new Map([["aw_issue1", { repo: "owner/repo", number: 42 }]]);
+      const text = "URL: https://github.com/owner/repo/issues/#aw_issue1 and ref #aw_issue1";
+      expect(replaceTemporaryIdReferencesInPatch(text, map, "owner/repo")).toBe("URL: https://github.com/owner/repo/issues/42 and ref #42");
+    });
+
+    it("should preserve unresolved references in patch content", async () => {
+      const { replaceTemporaryIdReferencesInPatch } = await import("./temporary_id.cjs");
+      const map = new Map();
+      const text = "+    link: https://github.com/owner/repo/issues/#aw_unknown1";
+      expect(replaceTemporaryIdReferencesInPatch(text, map, "owner/repo")).toBe("+    link: https://github.com/owner/repo/issues/#aw_unknown1");
+    });
+
+    it("should handle cross-repo references in text context", async () => {
+      const { replaceTemporaryIdReferencesInPatch } = await import("./temporary_id.cjs");
+      const map = new Map([["aw_abc123", { repo: "other/repo", number: 100 }]]);
+      const text = "See #aw_abc123 for details";
+      expect(replaceTemporaryIdReferencesInPatch(text, map, "owner/repo")).toBe("See other/repo#100 for details");
+    });
+
+    it("should be case-insensitive for URL context", async () => {
+      const { replaceTemporaryIdReferencesInPatch } = await import("./temporary_id.cjs");
+      const map = new Map([["aw_abc123", { repo: "owner/repo", number: 100 }]]);
+      const text = "https://github.com/owner/repo/issues/#AW_ABC123";
+      expect(replaceTemporaryIdReferencesInPatch(text, map, "owner/repo")).toBe("https://github.com/owner/repo/issues/100");
+    });
+
+    it("should handle multiline patch content", async () => {
+      const { replaceTemporaryIdReferencesInPatch } = await import("./temporary_id.cjs");
+      const map = new Map([["aw_navqry1", { repo: "dotnet/aspnetcore", number: 66195 }]]);
+      const text = ["diff --git a/test.cs b/test.cs", "--- a/test.cs", "+++ b/test.cs", "@@ -1,3 +1,4 @@", " existing line", '+[QuarantinedTest("https://github.com/dotnet/aspnetcore/issues/#aw_navqry1")]', " another line"].join("\n");
+      expect(replaceTemporaryIdReferencesInPatch(text, map, "dotnet/aspnetcore")).toContain('QuarantinedTest("https://github.com/dotnet/aspnetcore/issues/66195")');
     });
   });
 
@@ -435,6 +501,42 @@ describe("temporary_id.cjs", () => {
       expect(result.errorMessage).toContain("Invalid temporary ID format");
       expect(result.errorMessage).toContain("#aw_test-id");
     });
+
+    it("should strip surrounding double quotes from temporary ID", async () => {
+      const { resolveIssueNumber } = await import("./temporary_id.cjs");
+      const map = new Map([["aw_blazwasm", { repo: "owner/repo", number: 42 }]]);
+      const result = resolveIssueNumber('"aw_blazwasm"', map);
+      expect(result.resolved).toEqual({ repo: "owner/repo", number: 42 });
+      expect(result.wasTemporaryId).toBe(true);
+      expect(result.errorMessage).toBe(null);
+    });
+
+    it("should strip surrounding single quotes from temporary ID", async () => {
+      const { resolveIssueNumber } = await import("./temporary_id.cjs");
+      const map = new Map([["aw_foo123", { repo: "owner/repo", number: 7 }]]);
+      const result = resolveIssueNumber("'aw_foo123'", map);
+      expect(result.resolved).toEqual({ repo: "owner/repo", number: 7 });
+      expect(result.wasTemporaryId).toBe(true);
+      expect(result.errorMessage).toBe(null);
+    });
+
+    it("should strip surrounding double quotes from numeric issue number", async () => {
+      const { resolveIssueNumber } = await import("./temporary_id.cjs");
+      const map = new Map();
+      const result = resolveIssueNumber('"789"', map);
+      expect(result.resolved).toEqual({ repo: "testowner/testrepo", number: 789 });
+      expect(result.wasTemporaryId).toBe(false);
+      expect(result.errorMessage).toBe(null);
+    });
+
+    it("should not strip mismatched surrounding quotes from temporary ID", async () => {
+      const { resolveIssueNumber } = await import("./temporary_id.cjs");
+      const map = new Map();
+      const result = resolveIssueNumber("\"aw_foo123'", map);
+      expect(result.resolved).toBe(null);
+      expect(result.wasTemporaryId).toBe(false);
+      expect(result.errorMessage).not.toBe(null);
+    });
   });
 
   describe("serializeTemporaryIdMap", () => {
@@ -513,6 +615,94 @@ describe("temporary_id.cjs", () => {
       const map = new Map();
       const text = "See #aw_abc123, #aw_test123, and #aw_xyz9";
       expect(hasUnresolvedTemporaryIds(text, map)).toBe(true);
+    });
+
+    it("should treat ID as resolved when present in artifactUrlMap", async () => {
+      const { hasUnresolvedTemporaryIds } = await import("./temporary_id.cjs");
+      const tempIdMap = new Map();
+      const artifactUrlMap = new Map([["aw_chart1", "https://github.com/owner/repo/actions/runs/1/artifacts/42"]]);
+      const text = "![chart](#aw_chart1)";
+      expect(hasUnresolvedTemporaryIds(text, tempIdMap, artifactUrlMap)).toBe(false);
+    });
+
+    it("should still detect unresolved ID when not in either map", async () => {
+      const { hasUnresolvedTemporaryIds } = await import("./temporary_id.cjs");
+      const tempIdMap = new Map([["aw_issue1", { repo: "owner/repo", number: 1 }]]);
+      const artifactUrlMap = new Map([["aw_chart1", "https://github.com/owner/repo/actions/runs/1/artifacts/42"]]);
+      const text = "See #aw_issue1 and ![chart](#aw_chart1) and #aw_unknown";
+      expect(hasUnresolvedTemporaryIds(text, tempIdMap, artifactUrlMap)).toBe(true);
+    });
+
+    it("should return false when all IDs are covered across both maps", async () => {
+      const { hasUnresolvedTemporaryIds } = await import("./temporary_id.cjs");
+      const tempIdMap = new Map([["aw_issue1", { repo: "owner/repo", number: 1 }]]);
+      const artifactUrlMap = new Map([["aw_chart1", "https://github.com/owner/repo/actions/runs/1/artifacts/42"]]);
+      const text = "See #aw_issue1 and ![chart](#aw_chart1)";
+      expect(hasUnresolvedTemporaryIds(text, tempIdMap, artifactUrlMap)).toBe(false);
+    });
+  });
+
+  describe("replaceArtifactUrlReferences", () => {
+    it("should replace #aw_ID with the artifact URL", async () => {
+      const { replaceArtifactUrlReferences } = await import("./temporary_id.cjs");
+      const artifactUrlMap = new Map([["aw_chart1", "https://github.com/owner/repo/actions/runs/1/artifacts/42"]]);
+      const text = "![chart](#aw_chart1)";
+      expect(replaceArtifactUrlReferences(text, artifactUrlMap)).toBe("![chart](https://github.com/owner/repo/actions/runs/1/artifacts/42)");
+    });
+
+    it("should be case-insensitive for the temporary ID", async () => {
+      const { replaceArtifactUrlReferences } = await import("./temporary_id.cjs");
+      const artifactUrlMap = new Map([["aw_chart1", "https://github.com/owner/repo/actions/runs/1/artifacts/42"]]);
+      const text = "![chart](#aw_Chart1)";
+      expect(replaceArtifactUrlReferences(text, artifactUrlMap)).toBe("![chart](https://github.com/owner/repo/actions/runs/1/artifacts/42)");
+    });
+
+    it("should leave non-artifact temporary IDs unchanged", async () => {
+      const { replaceArtifactUrlReferences } = await import("./temporary_id.cjs");
+      const artifactUrlMap = new Map([["aw_chart1", "https://github.com/owner/repo/actions/runs/1/artifacts/42"]]);
+      const text = "See #aw_issue1 and ![chart](#aw_chart1)";
+      expect(replaceArtifactUrlReferences(text, artifactUrlMap)).toBe("See #aw_issue1 and ![chart](https://github.com/owner/repo/actions/runs/1/artifacts/42)");
+    });
+
+    it("should handle multiple artifact references in the same text", async () => {
+      const { replaceArtifactUrlReferences } = await import("./temporary_id.cjs");
+      const artifactUrlMap = new Map([
+        ["aw_img1", "https://github.com/owner/repo/actions/runs/1/artifacts/10"],
+        ["aw_img2", "https://github.com/owner/repo/actions/runs/1/artifacts/20"],
+      ]);
+      const text = "![before](#aw_img1) and ![after](#aw_img2)";
+      expect(replaceArtifactUrlReferences(text, artifactUrlMap)).toBe("![before](https://github.com/owner/repo/actions/runs/1/artifacts/10) and ![after](https://github.com/owner/repo/actions/runs/1/artifacts/20)");
+    });
+
+    it("should return text unchanged when artifactUrlMap is empty", async () => {
+      const { replaceArtifactUrlReferences } = await import("./temporary_id.cjs");
+      const artifactUrlMap = new Map();
+      const text = "![chart](#aw_chart1)";
+      expect(replaceArtifactUrlReferences(text, artifactUrlMap)).toBe(text);
+    });
+
+    it("should return text unchanged when artifactUrlMap is null/undefined", async () => {
+      const { replaceArtifactUrlReferences } = await import("./temporary_id.cjs");
+      const text = "![chart](#aw_chart1)";
+      expect(replaceArtifactUrlReferences(text, null)).toBe(text);
+      expect(replaceArtifactUrlReferences(text, undefined)).toBe(text);
+    });
+
+    it("should warn about malformed #aw_ references (too short) when map is non-empty", async () => {
+      const { replaceArtifactUrlReferences } = await import("./temporary_id.cjs");
+      const artifactUrlMap = new Map([["aw_chart1", "https://github.com/owner/repo/actions/runs/1/artifacts/42"]]);
+      // "#aw_ab" has only 2 characters after "aw_" (too short, minimum is 3)
+      const text = "![bad](#aw_ab)";
+      replaceArtifactUrlReferences(text, artifactUrlMap);
+      expect(mockCore.warning).toHaveBeenCalledWith(expect.stringContaining("#aw_ab"));
+    });
+
+    it("should warn about malformed #aw_ references containing hyphens when map is non-empty", async () => {
+      const { replaceArtifactUrlReferences } = await import("./temporary_id.cjs");
+      const artifactUrlMap = new Map([["aw_chart1", "https://github.com/owner/repo/actions/runs/1/artifacts/42"]]);
+      const text = "![bad](#aw_bad-id)";
+      replaceArtifactUrlReferences(text, artifactUrlMap);
+      expect(mockCore.warning).toHaveBeenCalledWith(expect.stringContaining("#aw_bad-id"));
     });
   });
 
@@ -1007,6 +1197,92 @@ describe("temporary_id.cjs", () => {
       expect(result.resolved).toBeNull();
       expect(result.wasTemporaryId).toBe(false);
       expect(result.errorMessage).toContain("Invalid number");
+    });
+  });
+
+  describe("resolveSafeOutputIssueTarget", () => {
+    const repoParts = { owner: "testowner", repo: "testrepo" };
+
+    it("should return number: null when no alias fields are present", async () => {
+      const { resolveSafeOutputIssueTarget } = await import("./temporary_id.cjs");
+      const result = resolveSafeOutputIssueTarget({ message: { body: "hello" }, repoParts, handlerType: "test_handler" });
+      expect(result.success).toBe(true);
+      expect(result.number).toBeNull();
+    });
+
+    it("should return number: null when alias fields are all null or undefined", async () => {
+      const { resolveSafeOutputIssueTarget } = await import("./temporary_id.cjs");
+      const result = resolveSafeOutputIssueTarget({ message: { item_number: null, issue_number: undefined }, repoParts, handlerType: "test_handler" });
+      expect(result.success).toBe(true);
+      expect(result.number).toBeNull();
+    });
+
+    it("should resolve an explicit item_number", async () => {
+      const { resolveSafeOutputIssueTarget } = await import("./temporary_id.cjs");
+      const result = resolveSafeOutputIssueTarget({ message: { item_number: 42 }, repoParts, handlerType: "test_handler" });
+      expect(result.success).toBe(true);
+      expect(result.number).toBe(42);
+    });
+
+    it("should resolve issue_number alias when item_number is absent", async () => {
+      const { resolveSafeOutputIssueTarget } = await import("./temporary_id.cjs");
+      const result = resolveSafeOutputIssueTarget({ message: { issue_number: 99 }, repoParts, handlerType: "test_handler" });
+      expect(result.success).toBe(true);
+      expect(result.number).toBe(99);
+    });
+
+    it("should prefer item_number over issue_number when both are present", async () => {
+      const { resolveSafeOutputIssueTarget } = await import("./temporary_id.cjs");
+      const result = resolveSafeOutputIssueTarget({ message: { item_number: 10, issue_number: 20 }, repoParts, handlerType: "test_handler" });
+      expect(result.success).toBe(true);
+      expect(result.number).toBe(10);
+    });
+
+    it("should resolve a resolved temporary ID", async () => {
+      const { resolveSafeOutputIssueTarget } = await import("./temporary_id.cjs");
+      const resolvedTemporaryIds = { aw_issue1: { repo: "testowner/testrepo", number: 55 } };
+      const result = resolveSafeOutputIssueTarget({ message: { item_number: "aw_issue1" }, resolvedTemporaryIds, repoParts, handlerType: "test_handler" });
+      expect(result.success).toBe(true);
+      expect(result.number).toBe(55);
+    });
+
+    it("should defer when temporary ID is not yet resolved", async () => {
+      const { resolveSafeOutputIssueTarget } = await import("./temporary_id.cjs");
+      const result = resolveSafeOutputIssueTarget({ message: { item_number: "aw_notyet1" }, resolvedTemporaryIds: {}, repoParts, handlerType: "my_handler" });
+      expect(result.success).toBe(false);
+      expect(result.deferred).toBe(true);
+      expect(result.error).toContain("aw_notyet1");
+      expect(mockCore.warning).not.toHaveBeenCalled();
+    });
+
+    it("should return error for invalid item number", async () => {
+      const { resolveSafeOutputIssueTarget } = await import("./temporary_id.cjs");
+      const result = resolveSafeOutputIssueTarget({ message: { item_number: "not-valid" }, repoParts, handlerType: "test_handler" });
+      expect(result.success).toBe(false);
+      expect(result.deferred).toBeFalsy();
+      expect(result.error).toContain("Invalid item number");
+    });
+
+    it("should accept custom aliases", async () => {
+      const { resolveSafeOutputIssueTarget } = await import("./temporary_id.cjs");
+      const result = resolveSafeOutputIssueTarget({ message: { issue_number: 77 }, repoParts, handlerType: "test_handler", aliases: ["issue_number"] });
+      expect(result.success).toBe(true);
+      expect(result.number).toBe(77);
+    });
+
+    it("should use a pre-built tempIdMap when provided", async () => {
+      const { resolveSafeOutputIssueTarget } = await import("./temporary_id.cjs");
+      const tempIdMap = new Map([["aw_map1", { repo: "testowner/testrepo", number: 88 }]]);
+      const result = resolveSafeOutputIssueTarget({ message: { item_number: "aw_map1" }, tempIdMap, repoParts, handlerType: "test_handler" });
+      expect(result.success).toBe(true);
+      expect(result.number).toBe(88);
+    });
+
+    it("should support hyphenated aliases like pr-number", async () => {
+      const { resolveSafeOutputIssueTarget } = await import("./temporary_id.cjs");
+      const result = resolveSafeOutputIssueTarget({ message: { "pr-number": 33 }, repoParts, handlerType: "test_handler", aliases: ["item_number", "issue_number", "pr-number"] });
+      expect(result.success).toBe(true);
+      expect(result.number).toBe(33);
     });
   });
 });

@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/github/gh-aw/pkg/setutil"
 	"github.com/github/gh-aw/pkg/testutil"
 
 	"github.com/goccy/go-yaml"
@@ -264,7 +265,7 @@ func TestGenerateDependabotConfig(t *testing.T) {
 	tempDir := testutil.TempDir(t, "test-*")
 	dependabotPath := filepath.Join(tempDir, "dependabot.yml")
 
-	ecosystems := map[string]bool{"npm": true}
+	ecosystems := map[string]struct{}{"npm": {}}
 
 	// Test creating new dependabot.yml
 	err := compiler.generateDependabotConfig(dependabotPath, ecosystems, false)
@@ -327,7 +328,7 @@ func TestGenerateDependabotConfig_PreserveExisting(t *testing.T) {
 	existingData, _ := yaml.Marshal(&existingConfig)
 	os.WriteFile(dependabotPath, existingData, 0644)
 
-	ecosystems := map[string]bool{"npm": true}
+	ecosystems := map[string]struct{}{"npm": {}}
 
 	// Try to generate without force - should preserve
 	err := compiler.generateDependabotConfig(dependabotPath, ecosystems, false)
@@ -336,11 +337,227 @@ func TestGenerateDependabotConfig_PreserveExisting(t *testing.T) {
 	}
 
 	// Verify file was preserved (no error means it was skipped)
-	data, _ := os.ReadFile(dependabotPath)
+	data, err := os.ReadFile(dependabotPath)
+	if err != nil {
+		t.Fatalf("failed to read dependabot.yml: %v", err)
+	}
 	var config DependabotConfig
-	yaml.Unmarshal(data, &config)
+	if err := yaml.Unmarshal(data, &config); err != nil {
+		t.Fatalf("failed to unmarshal dependabot.yml: %v", err)
+	}
 	if len(config.Updates) != 1 {
 		t.Error("existing config should be preserved without force flag")
+	}
+}
+
+func TestReconcileManagedDependabotIgnores_NoDependabotFile(t *testing.T) {
+	compiler := NewCompiler()
+	tempDir := testutil.TempDir(t, "test-*")
+	dependabotPath := filepath.Join(tempDir, "dependabot.yml")
+
+	err := compiler.ReconcileManagedDependabotIgnores(dependabotPath)
+	if err != nil {
+		t.Fatalf("expected no error when dependabot.yml is missing, got: %v", err)
+	}
+
+	if _, statErr := os.Stat(dependabotPath); !os.IsNotExist(statErr) {
+		t.Fatal("dependabot.yml should not be created when missing")
+	}
+}
+
+func TestDependabotConfigPath(t *testing.T) {
+	root := "/path/to/repo"
+	expected := filepath.Join(root, ".github", "dependabot.yml")
+	if actual := DependabotConfigPath(root); actual != expected {
+		t.Fatalf("expected dependabot path %q, got %q", expected, actual)
+	}
+}
+
+func TestReconcileManagedDependabotIgnoresInRepo(t *testing.T) {
+	compiler := NewCompiler()
+	tempDir := testutil.TempDir(t, "test-*")
+	githubDir := filepath.Join(tempDir, ".github")
+	if err := os.MkdirAll(githubDir, 0755); err != nil {
+		t.Fatalf("failed to create .github directory: %v", err)
+	}
+
+	dependabotPath := filepath.Join(githubDir, "dependabot.yml")
+	original := `version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: "/.github/workflows"
+    schedule:
+      interval: weekly
+    ignore:
+      - dependency-name: "actions/checkout"
+`
+	if err := os.WriteFile(dependabotPath, []byte(original), 0644); err != nil {
+		t.Fatalf("failed to write test dependabot.yml: %v", err)
+	}
+
+	err := compiler.ReconcileManagedDependabotIgnoresInRepo(tempDir)
+	if err != nil {
+		t.Fatalf("expected no error, got: %v", err)
+	}
+
+	updated, err := os.ReadFile(dependabotPath)
+	if err != nil {
+		t.Fatalf("failed to read updated dependabot.yml: %v", err)
+	}
+
+	updatedStr := string(updated)
+	if !strings.Contains(updatedStr, `dependency-name: "github/gh-aw-actions"`) {
+		t.Fatal("managed github/gh-aw-actions ignore entry should be added")
+	}
+}
+
+func TestReconcileManagedDependabotIgnores_NoGitHubActionsUpdate(t *testing.T) {
+	compiler := NewCompiler()
+	tempDir := testutil.TempDir(t, "test-*")
+	dependabotPath := filepath.Join(tempDir, "dependabot.yml")
+
+	original := `version: 2
+updates:
+  - package-ecosystem: npm
+    directory: "/.github/workflows"
+    schedule:
+      interval: weekly
+`
+	if err := os.WriteFile(dependabotPath, []byte(original), 0644); err != nil {
+		t.Fatalf("failed to write test dependabot.yml: %v", err)
+	}
+
+	err := compiler.ReconcileManagedDependabotIgnores(dependabotPath)
+	if err != nil {
+		t.Fatalf("expected no error, got: %v", err)
+	}
+
+	updated, err := os.ReadFile(dependabotPath)
+	if err != nil {
+		t.Fatalf("failed to read updated dependabot.yml: %v", err)
+	}
+	if string(updated) != original {
+		t.Fatal("dependabot.yml should be unchanged when github-actions updates are absent")
+	}
+}
+
+func TestReconcileManagedDependabotIgnores_AddsManagedEntry(t *testing.T) {
+	compiler := NewCompiler()
+	tempDir := testutil.TempDir(t, "test-*")
+	dependabotPath := filepath.Join(tempDir, "dependabot.yml")
+
+	original := `version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: "/.github/workflows"
+    schedule:
+      interval: weekly
+    ignore:
+      - dependency-name: "actions/checkout"
+`
+	if err := os.WriteFile(dependabotPath, []byte(original), 0644); err != nil {
+		t.Fatalf("failed to write test dependabot.yml: %v", err)
+	}
+
+	err := compiler.ReconcileManagedDependabotIgnores(dependabotPath)
+	if err != nil {
+		t.Fatalf("expected no error, got: %v", err)
+	}
+
+	updated, err := os.ReadFile(dependabotPath)
+	if err != nil {
+		t.Fatalf("failed to read updated dependabot.yml: %v", err)
+	}
+
+	updatedStr := string(updated)
+	if !strings.Contains(updatedStr, `dependency-name: "actions/checkout"`) {
+		t.Fatal("user-defined ignore entry should be preserved")
+	}
+	if !strings.Contains(updatedStr, `dependency-name: "github/gh-aw-actions"`) {
+		t.Fatal("managed github/gh-aw-actions ignore entry should be added")
+	}
+	if !strings.Contains(updatedStr, managedDependabotIgnoreComment) {
+		t.Fatal("managed ignore entry should include the compiler-managed inline comment")
+	}
+}
+
+func TestReconcileManagedDependabotIgnores_ReplacesNullIgnoreWithManagedEntry(t *testing.T) {
+	compiler := NewCompiler()
+	tempDir := testutil.TempDir(t, "test-*")
+	dependabotPath := filepath.Join(tempDir, "dependabot.yml")
+
+	original := `version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: "/.github/workflows"
+    schedule:
+      interval: weekly
+    ignore:
+`
+	if err := os.WriteFile(dependabotPath, []byte(original), 0644); err != nil {
+		t.Fatalf("failed to write test dependabot.yml: %v", err)
+	}
+
+	err := compiler.ReconcileManagedDependabotIgnores(dependabotPath)
+	if err != nil {
+		t.Fatalf("expected no error, got: %v", err)
+	}
+
+	updated, err := os.ReadFile(dependabotPath)
+	if err != nil {
+		t.Fatalf("failed to read updated dependabot.yml: %v", err)
+	}
+
+	updatedStr := string(updated)
+	if !strings.Contains(updatedStr, "ignore:") {
+		t.Fatal("ignore block should still be present")
+	}
+	if !strings.Contains(updatedStr, `dependency-name: "github/gh-aw-actions"`) {
+		t.Fatal("managed github/gh-aw-actions ignore entry should be added when ignore is null")
+	}
+}
+
+func TestReconcileManagedDependabotIgnores_MigratesLegacyWildcardPattern(t *testing.T) {
+	compiler := NewCompiler()
+	tempDir := testutil.TempDir(t, "test-*")
+	dependabotPath := filepath.Join(tempDir, "dependabot.yml")
+
+	// Simulate an existing dependabot.yml with the old /**  pattern added by a previous compiler version.
+	original := `version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: "/.github/workflows"
+    schedule:
+      interval: weekly
+    ignore:
+      - dependency-name: "github/gh-aw-actions/**" # Managed by gh aw compile. Version-locked to the gh-aw compiler; do not bump.
+      - dependency-name: "actions/checkout"
+`
+	if err := os.WriteFile(dependabotPath, []byte(original), 0644); err != nil {
+		t.Fatalf("failed to write test dependabot.yml: %v", err)
+	}
+
+	err := compiler.ReconcileManagedDependabotIgnores(dependabotPath)
+	if err != nil {
+		t.Fatalf("expected no error, got: %v", err)
+	}
+
+	updated, err := os.ReadFile(dependabotPath)
+	if err != nil {
+		t.Fatalf("failed to read updated dependabot.yml: %v", err)
+	}
+
+	updatedStr := string(updated)
+	// The correct (non-wildcard) entry must be present so DependaBot respects the rule.
+	if !strings.Contains(updatedStr, `dependency-name: "github/gh-aw-actions"`) {
+		t.Fatal("correct managed github/gh-aw-actions ignore entry should be added alongside the legacy entry")
+	}
+	// User-defined entries must be preserved.
+	if !strings.Contains(updatedStr, `dependency-name: "actions/checkout"`) {
+		t.Fatal("user-defined ignore entry should be preserved during migration")
+	}
+	if !strings.Contains(updatedStr, managedDependabotIgnoreComment) {
+		t.Fatal("managed ignore entry should include the compiler-managed inline comment")
 	}
 }
 
@@ -391,9 +608,14 @@ func TestGenerateDependabotManifests_WithDependencies(t *testing.T) {
 	}
 
 	// Verify package.json content
-	data, _ := os.ReadFile(packageJSONPath)
+	data, err := os.ReadFile(packageJSONPath)
+	if err != nil {
+		t.Fatalf("failed to read package.json: %v", err)
+	}
 	var pkgJSON PackageJSON
-	json.Unmarshal(data, &pkgJSON)
+	if err := json.Unmarshal(data, &pkgJSON); err != nil {
+		t.Fatalf("failed to unmarshal package.json: %v", err)
+	}
 
 	if len(pkgJSON.Dependencies) != 1 {
 		t.Errorf("expected 1 dependency, got %d", len(pkgJSON.Dependencies))
@@ -766,10 +988,10 @@ func TestGenerateDependabotConfig_MultipleEcosystems(t *testing.T) {
 	tempDir := testutil.TempDir(t, "test-*")
 	dependabotPath := filepath.Join(tempDir, "dependabot.yml")
 
-	ecosystems := map[string]bool{
-		"npm":   true,
-		"pip":   true,
-		"gomod": true,
+	ecosystems := map[string]struct{}{
+		"npm":   {},
+		"pip":   {},
+		"gomod": {},
 	}
 
 	// Test creating new dependabot.yml with multiple ecosystems
@@ -803,9 +1025,9 @@ func TestGenerateDependabotConfig_MultipleEcosystems(t *testing.T) {
 	}
 
 	// Check that all ecosystems are present
-	ecosystemsFound := make(map[string]bool)
+	ecosystemsFound := make(map[string]struct{})
 	for _, update := range config.Updates {
-		ecosystemsFound[update.PackageEcosystem] = true
+		ecosystemsFound[update.PackageEcosystem] = struct{}{}
 		if update.Directory != "/.github/workflows" {
 			t.Errorf("expected directory '/.github/workflows', got %q", update.Directory)
 		}
@@ -815,7 +1037,7 @@ func TestGenerateDependabotConfig_MultipleEcosystems(t *testing.T) {
 	}
 
 	for ecosystem := range ecosystems {
-		if !ecosystemsFound[ecosystem] {
+		if !setutil.Contains(ecosystemsFound, ecosystem) {
 			t.Errorf("ecosystem %q not found in dependabot.yml", ecosystem)
 		}
 	}

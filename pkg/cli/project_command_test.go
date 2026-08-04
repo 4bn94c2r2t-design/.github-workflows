@@ -3,6 +3,11 @@
 package cli
 
 import (
+	"context"
+	"encoding/json"
+	"errors"
+	"slices"
+	"strconv"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -13,7 +18,8 @@ func TestNewProjectCommand(t *testing.T) {
 	cmd := NewProjectCommand()
 	require.NotNil(t, cmd, "Command should be created")
 	assert.Equal(t, "project", cmd.Use, "Command name should be 'project'")
-	assert.Contains(t, cmd.Short, "GitHub Projects V2", "Short description should mention Projects V2")
+	assert.Equal(t, "Create and manage GitHub Projects V2 boards", cmd.Short, "Short description should describe project creation and management")
+	assert.Contains(t, cmd.Long, "Create GitHub Projects V2 boards linked to repositories.", "Long description should describe creation behavior")
 	assert.NotEmpty(t, cmd.Commands(), "Command should have subcommands")
 }
 
@@ -21,12 +27,14 @@ func TestNewProjectNewCommand(t *testing.T) {
 	cmd := NewProjectNewCommand()
 	require.NotNil(t, cmd, "Command should be created")
 	assert.Equal(t, "new <title>", cmd.Use, "Command usage should be 'new <title>'")
-	assert.Contains(t, cmd.Short, "Create a new GitHub Project V2", "Short description should be about creating projects")
+	assert.Contains(t, cmd.Short, "Create a new GitHub Project V2 board", "Short description should mention board creation")
+	assert.Contains(t, cmd.Long, "https://github.github.com/gh-aw/reference/auth-projects/", "Long description should reference the configured docs host")
+	assert.NotContains(t, cmd.Long, "https://github.github.io/gh-aw/reference/auth-projects/", "Long description should not reference the old docs host")
 
 	// Check flags
 	ownerFlag := cmd.Flags().Lookup("owner")
 	require.NotNil(t, ownerFlag, "Should have --owner flag")
-	assert.Equal(t, "o", ownerFlag.Shorthand, "Owner flag should have short form 'o'")
+	assert.Empty(t, ownerFlag.Shorthand, "Owner flag should not define a shorthand to avoid -o collision with output")
 
 	linkFlag := cmd.Flags().Lookup("link")
 	require.NotNil(t, linkFlag, "Should have --link flag")
@@ -156,7 +164,7 @@ func TestProjectNewCommandArgs(t *testing.T) {
 			if tt.shouldErr {
 				assert.Error(t, err, "Should return error for invalid arguments")
 			} else {
-				assert.NoError(t, err, "Should not return error for valid arguments")
+				require.NoError(t, err, "Should not return error for valid arguments")
 			}
 		})
 	}
@@ -425,4 +433,295 @@ func TestProjectConfigWithProjectSetup(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestGraphQLRequestBodyStructure verifies that the JSON bodies sent by createProject and
+// linkProjectToRepo use the {"query": ..., "variables": {...}} structure required by
+// gh api graphql --input -, rather than raw -f key=value argument concatenation.
+// These tests guard against regression to the vulnerable pattern flagged by Semgrep #627/#628.
+func TestGraphQLRequestBodyStructure(t *testing.T) {
+	assertQueryAndVariables := func(t *testing.T, body map[string]any, expectedVarKeys ...string) {
+		t.Helper()
+		assert.Contains(t, body, "query", "request body must have 'query' key (not inline string concat)")
+		assert.Contains(t, body, "variables", "request body must have 'variables' key (not raw -f args)")
+		vars, ok := body["variables"].(map[string]any)
+		require.True(t, ok, "variables must be a JSON object")
+		for _, k := range expectedVarKeys {
+			assert.Contains(t, vars, k, "variables must include key %q", k)
+		}
+	}
+
+	t.Run("createProject request body has query and variables", func(t *testing.T) {
+		ownerId := "U_kgDOABCDEF"
+		title := "My Project"
+
+		body := map[string]any{
+			"query": `mutation($ownerId: ID!, $title: String!) {
+				createProjectV2(input: { ownerId: $ownerId, title: $title }) {
+					projectV2 { id number title url }
+				}
+			}`,
+			"variables": map[string]any{
+				"ownerId": ownerId,
+				"title":   title,
+			},
+		}
+
+		data, err := json.Marshal(body)
+		require.NoError(t, err, "request body must marshal without error")
+
+		var parsed map[string]any
+		require.NoError(t, json.Unmarshal(data, &parsed))
+
+		assertQueryAndVariables(t, parsed, "ownerId", "title")
+		vars := parsed["variables"].(map[string]any)
+		assert.Equal(t, ownerId, vars["ownerId"], "ownerId must be preserved via JSON marshaling")
+		assert.Equal(t, title, vars["title"], "title must be preserved via JSON marshaling")
+	})
+
+	t.Run("createProject body safely encodes special characters in ownerId and title", func(t *testing.T) {
+		// Regression guard: values with special chars must be JSON-encoded, not concatenated.
+		// Raw concatenation of ownerId into -f ownerId=<value> would allow injection.
+		ownerId := `U_abc"injected`
+		title := `title with "quotes" and \backslash`
+
+		body := map[string]any{
+			"query": `mutation($ownerId: ID!, $title: String!) {}`,
+			"variables": map[string]any{
+				"ownerId": ownerId,
+				"title":   title,
+			},
+		}
+
+		data, err := json.Marshal(body)
+		require.NoError(t, err, "json.Marshal must handle special characters without error")
+
+		// Verify the JSON is valid and round-trips values exactly.
+		var parsed map[string]any
+		require.NoError(t, json.Unmarshal(data, &parsed), "marshaled body must be valid JSON")
+		vars := parsed["variables"].(map[string]any)
+		assert.Equal(t, ownerId, vars["ownerId"], "ownerId with special chars must survive JSON round-trip")
+		assert.Equal(t, title, vars["title"], "title with special chars must survive JSON round-trip")
+	})
+
+	t.Run("linkProjectToRepo repoIdQuery body has query and variables", func(t *testing.T) {
+		owner := "myorg"
+		name := "myrepo"
+
+		body := map[string]any{
+			"query": `query($owner: String!, $name: String!) { repository(owner: $owner, name: $name) { id } }`,
+			"variables": map[string]any{
+				"owner": owner,
+				"name":  name,
+			},
+		}
+
+		data, err := json.Marshal(body)
+		require.NoError(t, err)
+
+		var parsed map[string]any
+		require.NoError(t, json.Unmarshal(data, &parsed))
+
+		assertQueryAndVariables(t, parsed, "owner", "name")
+		vars := parsed["variables"].(map[string]any)
+		assert.Equal(t, owner, vars["owner"])
+		assert.Equal(t, name, vars["name"])
+	})
+
+	t.Run("linkProjectToRepo mutation body has query and variables", func(t *testing.T) {
+		projectId := "PVT_kwDOBHjIqs4A_abc"
+		repositoryId := "R_kgDOXYZdef"
+
+		body := map[string]any{
+			"query": `mutation($projectId: ID!, $repositoryId: ID!) {
+				linkProjectV2ToRepository(input: { projectId: $projectId, repositoryId: $repositoryId }) {
+					repository { id }
+				}
+			}`,
+			"variables": map[string]any{
+				"projectId":    projectId,
+				"repositoryId": repositoryId,
+			},
+		}
+
+		data, err := json.Marshal(body)
+		require.NoError(t, err)
+
+		var parsed map[string]any
+		require.NoError(t, json.Unmarshal(data, &parsed))
+
+		assertQueryAndVariables(t, parsed, "projectId", "repositoryId")
+		vars := parsed["variables"].(map[string]any)
+		assert.Equal(t, projectId, vars["projectId"])
+		assert.Equal(t, repositoryId, vars["repositoryId"])
+	})
+}
+
+func TestValidateOwnerUsesStringLoginField(t *testing.T) {
+	oldRunGH := projectCommandRunGH
+	defer func() { projectCommandRunGH = oldRunGH }()
+
+	tests := []struct {
+		name      string
+		ownerType string
+		owner     string
+	}{
+		{name: "organization login false stays string", ownerType: "org", owner: "false"},
+		{name: "user login null stays string", ownerType: "user", owner: "null"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var captured []string
+			projectCommandRunGH = func(spinnerMessage string, args ...string) ([]byte, error) {
+				captured = append([]string(nil), args...)
+				return []byte(`{}`), nil
+			}
+
+			err := validateOwner(context.Background(), tt.ownerType, tt.owner, false)
+			require.NoError(t, err)
+
+			require.Contains(t, captured, "login="+tt.owner)
+			loginIndex := slices.Index(captured, "login="+tt.owner)
+			require.Positive(t, loginIndex)
+			assert.Equal(t, "-f", captured[loginIndex-1], "login must be passed with -f so gh keeps String! values as strings")
+		})
+	}
+}
+
+func TestGetOwnerNodeIdUsesStringLoginField(t *testing.T) {
+	oldRunGH := projectCommandRunGH
+	defer func() { projectCommandRunGH = oldRunGH }()
+
+	tests := []struct {
+		name      string
+		ownerType string
+		owner     string
+		wantJQ    string
+		wantQuery string
+	}{
+		{
+			name:      "organization login false stays string",
+			ownerType: "org",
+			owner:     "false",
+			wantJQ:    ".data.organization.id",
+			wantQuery: `query($login: String!) { organization(login: $login) { id } }`,
+		},
+		{
+			name:      "user login null stays string",
+			ownerType: "user",
+			owner:     "null",
+			wantJQ:    ".data.user.id",
+			wantQuery: `query($login: String!) { user(login: $login) { id } }`,
+		},
+		{
+			name:      "special characters are passed via login field",
+			ownerType: "org",
+			owner:     `octo"cat\team`,
+			wantJQ:    ".data.organization.id",
+			wantQuery: `query($login: String!) { organization(login: $login) { id } }`,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var captured []string
+			projectCommandRunGH = func(spinnerMessage string, args ...string) ([]byte, error) {
+				captured = append([]string(nil), args...)
+				return []byte("NODE_ID_123"), nil
+			}
+
+			nodeID, err := getOwnerNodeId(context.Background(), tt.ownerType, tt.owner, false)
+			require.NoError(t, err)
+			assert.Equal(t, "NODE_ID_123", nodeID)
+
+			queryArg := "query=" + tt.wantQuery
+			require.Contains(t, captured, queryArg)
+			queryIndex := slices.Index(captured, queryArg)
+			require.Positive(t, queryIndex)
+			assert.Equal(t, "-f", captured[queryIndex-1], "query must be passed with -f")
+
+			require.Contains(t, captured, "login="+tt.owner)
+			loginIndex := slices.Index(captured, "login="+tt.owner)
+			require.Positive(t, loginIndex)
+			assert.Equal(t, "-f", captured[loginIndex-1], "login must be passed with -f so gh keeps String! values as strings")
+
+			jqIndex := slices.Index(captured, "--jq")
+			require.Positive(t, jqIndex)
+			require.Less(t, jqIndex, len(captured)-1)
+			assert.Equal(t, tt.wantJQ, captured[jqIndex+1])
+		})
+	}
+}
+
+func TestGetStatusFieldUsesStringLoginAndIntNumberFields(t *testing.T) {
+	oldRunGH := projectCommandRunGH
+	defer func() { projectCommandRunGH = oldRunGH }()
+
+	tests := []struct {
+		name         string
+		info         projectURLInfo
+		wantProject  string
+		wantProjectJ string
+		wantFieldsJ  string
+	}{
+		{
+			name:         "organization login false stays string",
+			info:         projectURLInfo{scope: "orgs", ownerLogin: "false", projectNumber: 42},
+			wantProject:  "project-org",
+			wantProjectJ: ".data.organization.projectV2.id",
+			wantFieldsJ:  ".data.organization.projectV2.fields.nodes",
+		},
+		{
+			name:         "user login null stays string",
+			info:         projectURLInfo{scope: "users", ownerLogin: "null", projectNumber: 7},
+			wantProject:  "project-user",
+			wantProjectJ: ".data.user.projectV2.id",
+			wantFieldsJ:  ".data.user.projectV2.fields.nodes",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var calls [][]string
+			projectCommandRunGH = func(spinnerMessage string, args ...string) ([]byte, error) {
+				call := append([]string(nil), args...)
+				calls = append(calls, call)
+				switch jqPathArg(t, call) {
+				case tt.wantProjectJ:
+					return []byte(tt.wantProject), nil
+				case tt.wantFieldsJ:
+					return []byte(`[{"id":"status-field","name":"Status","options":[{"name":"Todo","color":"GRAY"}]}]`), nil
+				default:
+					return nil, errors.New("unexpected jq path")
+				}
+			}
+
+			field, err := getStatusField(context.Background(), tt.info, false)
+			require.NoError(t, err)
+			assert.Equal(t, tt.wantProject, field.projectID)
+			assert.Equal(t, "status-field", field.fieldID)
+			require.Len(t, field.options, 1)
+			assert.Equal(t, "Todo", field.options[0].Name)
+
+			require.Len(t, calls, 2)
+			for _, call := range calls {
+				loginIndex := slices.Index(call, "login="+tt.info.ownerLogin)
+				require.Positive(t, loginIndex)
+				assert.Equal(t, "-f", call[loginIndex-1], "login must be passed with -f so gh keeps String! values as strings")
+
+				numberIndex := slices.Index(call, "number="+strconv.Itoa(tt.info.projectNumber))
+				require.Positive(t, numberIndex)
+				assert.Equal(t, "-F", call[numberIndex-1], "project number must keep -F so gh coerces Int! values correctly")
+			}
+		})
+	}
+}
+
+func jqPathArg(t *testing.T, args []string) string {
+	t.Helper()
+	jqIndex := slices.Index(args, "--jq")
+	require.Positive(t, jqIndex)
+	require.Less(t, jqIndex, len(args)-1)
+	return args[jqIndex+1]
 }

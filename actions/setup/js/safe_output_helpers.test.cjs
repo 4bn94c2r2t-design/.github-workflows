@@ -95,6 +95,29 @@ describe("safe_output_helpers", () => {
         expect(result.contextType).toBe("issue");
       });
 
+      it("should resolve workflow_dispatch issue context from aw_context", () => {
+        const result = helpers.resolveTarget({
+          ...baseParams,
+          context: {
+            eventName: "workflow_dispatch",
+            repo: { owner: "test-owner", repo: "test-repo" },
+            payload: {
+              inputs: {
+                aw_context: JSON.stringify({
+                  event_type: "issue_comment",
+                  item_type: "issue",
+                  item_number: 321,
+                  repo: "test-owner/test-repo",
+                }),
+              },
+            },
+          },
+        });
+        expect(result.success).toBe(true);
+        expect(result.number).toBe(321);
+        expect(result.contextType).toBe("issue");
+      });
+
       it("should resolve triggering PR context", () => {
         const result = helpers.resolveTarget({
           ...baseParams,
@@ -272,6 +295,24 @@ describe("safe_output_helpers", () => {
         expect(result.contextType).toBe("pull request");
       });
 
+      it("should resolve issue_comment on PR context for PR-only handlers", () => {
+        const result = helpers.resolveTarget({
+          ...baseParams,
+          context: {
+            eventName: "issue_comment",
+            payload: {
+              issue: {
+                number: 246,
+                pull_request: { url: "https://api.github.com/repos/o/r/pulls/246" },
+              },
+            },
+          },
+        });
+        expect(result.success).toBe(true);
+        expect(result.number).toBe(246);
+        expect(result.contextType).toBe("pull request");
+      });
+
       it("should fail when triggering and not in PR context", () => {
         const result = helpers.resolveTarget({
           ...baseParams,
@@ -303,6 +344,39 @@ describe("safe_output_helpers", () => {
         });
         expect(result.success).toBe(true);
         expect(result.number).toBe(789);
+        expect(result.contextType).toBe("pull request");
+      });
+
+      it("should resolve wildcard with pr_number alias", () => {
+        const result = helpers.resolveTarget({
+          ...baseParams,
+          targetConfig: "*",
+          item: { pr_number: 790 },
+        });
+        expect(result.success).toBe(true);
+        expect(result.number).toBe(790);
+        expect(result.contextType).toBe("pull request");
+      });
+
+      it("should resolve wildcard with pr alias", () => {
+        const result = helpers.resolveTarget({
+          ...baseParams,
+          targetConfig: "*",
+          item: { pr: "791" },
+        });
+        expect(result.success).toBe(true);
+        expect(result.number).toBe(791);
+        expect(result.contextType).toBe("pull request");
+      });
+
+      it("should resolve wildcard with pull_number alias", () => {
+        const result = helpers.resolveTarget({
+          ...baseParams,
+          targetConfig: "*",
+          item: { pull_number: 792 },
+        });
+        expect(result.success).toBe(true);
+        expect(result.number).toBe(792);
         expect(result.contextType).toBe("pull request");
       });
 
@@ -374,6 +448,18 @@ describe("safe_output_helpers", () => {
         expect(result.success).toBe(true);
         expect(result.number).toBe(456);
       });
+
+      it("should handle string pr_number alias", () => {
+        const result = helpers.resolveTarget({
+          targetConfig: "*",
+          item: { pr_number: "457" },
+          context: { eventName: "push", payload: {} },
+          itemType: "test",
+          supportsPR: false,
+        });
+        expect(result.success).toBe(true);
+        expect(result.number).toBe(457);
+      });
     });
 
     describe("with supportsIssue=true (for issues-only)", () => {
@@ -392,6 +478,29 @@ describe("safe_output_helpers", () => {
         const result = helpers.resolveTarget(baseParams);
         expect(result.success).toBe(true);
         expect(result.number).toBe(123);
+        expect(result.contextType).toBe("issue");
+      });
+
+      it("should resolve workflow_dispatch issue context from aw_context", () => {
+        const result = helpers.resolveTarget({
+          ...baseParams,
+          context: {
+            eventName: "workflow_dispatch",
+            repo: { owner: "test-owner", repo: "test-repo" },
+            payload: {
+              inputs: {
+                aw_context: JSON.stringify({
+                  event_type: "issue_comment",
+                  item_type: "issue",
+                  item_number: 654,
+                  repo: "test-owner/test-repo",
+                }),
+              },
+            },
+          },
+        });
+        expect(result.success).toBe(true);
+        expect(result.number).toBe(654);
         expect(result.contextType).toBe("issue");
       });
 

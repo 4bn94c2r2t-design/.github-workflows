@@ -109,25 +109,124 @@ func TestTimeoutLogic(t *testing.T) {
 	}
 }
 
-// TestMCPServerDefaultTimeout tests that the MCP server sets a default timeout
-func TestMCPServerDefaultTimeout(t *testing.T) {
-	// Test that when no timeout is specified, MCP server uses 1 minute
-	timeoutValue := 0
-	if timeoutValue == 0 {
-		timeoutValue = 1
+// TestEffectiveMCPLogsToolTimeoutMinutes verifies that the MCP logs tool
+// scales its implicit timeout with larger fetch windows while preserving
+// explicit user-provided timeouts.
+func TestEffectiveMCPLogsToolTimeoutMinutes(t *testing.T) {
+	tests := []struct {
+		name             string
+		requestedTimeout int
+		count            int
+		workflowName     string
+		want             int
+	}{
+		{
+			name:             "explicit timeout is preserved",
+			requestedTimeout: 5,
+			count:            100,
+			workflowName:     "my-workflow",
+			want:             5,
+		},
+		{
+			name:             "explicit timeout is preserved even without workflow name",
+			requestedTimeout: 5,
+			count:            100,
+			workflowName:     "",
+			want:             5,
+		},
+		{
+			name:             "small fetch window keeps one minute default (named workflow)",
+			requestedTimeout: 0,
+			count:            40,
+			workflowName:     "my-workflow",
+			want:             1,
+		},
+		{
+			name:             "fetch window above forty runs gets two minutes (named workflow)",
+			requestedTimeout: 0,
+			count:            41,
+			workflowName:     "my-workflow",
+			want:             2,
+		},
+		{
+			name:             "eighty run fetch window stays in two minute tier (named workflow)",
+			requestedTimeout: 0,
+			count:            80,
+			workflowName:     "my-workflow",
+			want:             2,
+		},
+		{
+			name:             "eighty one run fetch window enters three minute tier (named workflow)",
+			requestedTimeout: 0,
+			count:            81,
+			workflowName:     "my-workflow",
+			want:             3,
+		},
+		{
+			name:             "default hundred run window gets three minutes (named workflow)",
+			requestedTimeout: 0,
+			count:            100,
+			workflowName:     "my-workflow",
+			want:             3,
+		},
+		{
+			name:             "unspecified count falls back to default window size (named workflow)",
+			requestedTimeout: 0,
+			count:            0,
+			workflowName:     "my-workflow",
+			want:             3,
+		},
+		// All-workflow cases: minimum 5 minutes when no workflow_name is given
+		{
+			name:             "small count uses all-workflow minimum (no workflow name)",
+			requestedTimeout: 0,
+			count:            3,
+			workflowName:     "",
+			want:             defaultMCPLogsMinTimeoutMinutesAllWorkflows,
+		},
+		{
+			name:             "default count uses all-workflow minimum (no workflow name)",
+			requestedTimeout: 0,
+			count:            100,
+			workflowName:     "",
+			want:             defaultMCPLogsMinTimeoutMinutesAllWorkflows,
+		},
+		{
+			name:             "very large count exceeds all-workflow minimum (no workflow name)",
+			requestedTimeout: 0,
+			count:            250,
+			workflowName:     "",
+			want:             (250 + mcpLogsRunsPerDefaultTimeoutMinute - 1) / mcpLogsRunsPerDefaultTimeoutMinute, // ceil(250/mcpLogsRunsPerDefaultTimeoutMinute) > defaultMCPLogsMinTimeoutMinutesAllWorkflows
+		},
+		// Timeout cap cases: user-supplied value must not exceed maxMCPLogsSubprocessTimeoutMinutes
+		{
+			name:             "explicit timeout exactly at max is preserved",
+			requestedTimeout: maxMCPLogsSubprocessTimeoutMinutes,
+			count:            100,
+			workflowName:     "my-workflow",
+			want:             maxMCPLogsSubprocessTimeoutMinutes,
+		},
+		{
+			name:             "explicit timeout above max is capped",
+			requestedTimeout: maxMCPLogsSubprocessTimeoutMinutes + 1,
+			count:            100,
+			workflowName:     "my-workflow",
+			want:             maxMCPLogsSubprocessTimeoutMinutes,
+		},
+		{
+			name:             "very large explicit timeout is capped",
+			requestedTimeout: 100000,
+			count:            100,
+			workflowName:     "",
+			want:             maxMCPLogsSubprocessTimeoutMinutes,
+		},
 	}
 
-	if timeoutValue != 1 {
-		t.Errorf("Expected MCP server default timeout to be 1 but got %d", timeoutValue)
-	}
-
-	// Test that explicit timeout overrides the default
-	timeoutValue = 5
-	if timeoutValue == 0 {
-		timeoutValue = 1
-	}
-
-	if timeoutValue != 5 {
-		t.Errorf("Expected explicit timeout to be preserved but got %d", timeoutValue)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := effectiveMCPLogsToolTimeoutMinutes(tt.requestedTimeout, tt.count, tt.workflowName); got != tt.want {
+				t.Errorf("effectiveMCPLogsToolTimeoutMinutes(%d, %d, %q) = %d, want %d", tt.requestedTimeout, tt.count, tt.workflowName, got, tt.want)
+			}
+		})
 	}
 }

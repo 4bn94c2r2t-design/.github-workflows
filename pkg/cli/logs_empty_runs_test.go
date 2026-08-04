@@ -5,7 +5,6 @@ package cli
 import (
 	"bytes"
 	"encoding/json"
-	"os"
 	"testing"
 
 	"github.com/github/gh-aw/pkg/testutil"
@@ -22,12 +21,6 @@ func TestBuildLogsDataEmptyRuns(t *testing.T) {
 	if logsData.Summary.TotalRuns != 0 {
 		t.Errorf("Expected TotalRuns to be 0, got %d", logsData.Summary.TotalRuns)
 	}
-	if logsData.Summary.TotalTokens != 0 {
-		t.Errorf("Expected TotalTokens to be 0, got %d", logsData.Summary.TotalTokens)
-	}
-	if logsData.Summary.TotalCost != 0 {
-		t.Errorf("Expected TotalCost to be 0, got %f", logsData.Summary.TotalCost)
-	}
 
 	// Verify runs array is empty
 	if len(logsData.Runs) != 0 {
@@ -37,28 +30,18 @@ func TestBuildLogsDataEmptyRuns(t *testing.T) {
 
 // TestRenderLogsJSONEmptyRuns tests that JSON rendering works correctly with zero runs
 func TestRenderLogsJSONEmptyRuns(t *testing.T) {
+	t.Parallel()
 	tmpDir := testutil.TempDir(t, "test-*")
 
 	// Create logs data with no runs
 	logsData := buildLogsData([]ProcessedRun{}, tmpDir, nil)
 
-	// Redirect stdout to capture JSON output
-	oldStdout := os.Stdout
-	r, w, _ := os.Pipe()
-	os.Stdout = w
-
-	// Render JSON
-	err := renderLogsJSON(logsData)
+	// Render JSON to buffer
+	var buf bytes.Buffer
+	err := renderLogsJSONToWriter(&buf, logsData, true)
 	if err != nil {
 		t.Fatalf("Failed to render JSON: %v", err)
 	}
-
-	// Restore stdout and read captured output
-	w.Close()
-	os.Stdout = oldStdout
-
-	var buf bytes.Buffer
-	_, _ = buf.ReadFrom(r)
 	output := buf.String()
 
 	// Verify it's valid JSON
@@ -71,12 +54,8 @@ func TestRenderLogsJSONEmptyRuns(t *testing.T) {
 	if parsedData.Summary.TotalRuns != 0 {
 		t.Errorf("Expected TotalRuns 0, got %d", parsedData.Summary.TotalRuns)
 	}
-	if parsedData.Summary.TotalTokens != 0 {
-		t.Errorf("Expected TotalTokens 0, got %d", parsedData.Summary.TotalTokens)
-	}
 
-	// Verify the JSON contains the total_tokens field
-	// This is the key test - the field should be present even when zero
+	// Verify the JSON summary is valid
 	var jsonMap map[string]any
 	if err := json.Unmarshal([]byte(output), &jsonMap); err != nil {
 		t.Fatalf("Failed to parse JSON as map: %v", err)
@@ -86,8 +65,10 @@ func TestRenderLogsJSONEmptyRuns(t *testing.T) {
 	if !ok {
 		t.Fatalf("Expected summary to be a map, got %T", jsonMap["summary"])
 	}
-
-	if _, exists := summary["total_tokens"]; !exists {
-		t.Errorf("Expected total_tokens field to exist in summary, but it was missing. Summary: %+v", summary)
+	if _, exists := summary["total_runs"]; !exists {
+		t.Fatalf("Expected total_runs field in summary. Summary: %+v", summary)
+	}
+	if _, exists := summary["total_tokens"]; exists {
+		t.Fatalf("Expected total_tokens to be omitted when token data is unavailable. Summary: %+v", summary)
 	}
 }

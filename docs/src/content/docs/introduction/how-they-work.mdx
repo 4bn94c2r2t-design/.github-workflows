@@ -23,7 +23,18 @@ Analyze this issue and provide helpful triage comments...
 
 ## AI Engines
 
-Workflows support **GitHub Copilot** (default), **Claude by Anthropic**, and **Codex**. Each [engine](/gh-aw/reference/engines/) (AI model/provider) interprets natural language instructions and executes them using configured tools and permissions.
+Workflows support **GitHub Copilot** (default), **Claude by Anthropic**, **Codex**, and **Gemini by Google**. Each [engine](/gh-aw/reference/engines/) (AI model/provider) interprets natural language instructions and executes them using configured tools and permissions.
+
+Each engine authenticates with its own secret or permission:
+
+| Engine | Frontmatter `engine:` | Secret or permission required |
+|---|---|---|
+| Copilot (default) | `copilot` | [`copilot-requests: write`](/gh-aw/reference/auth/#copilot-requests-write-permission) permission or [`COPILOT_GITHUB_TOKEN`](/gh-aw/reference/auth/#copilot_github_token) |
+| Claude | `claude` | [`ANTHROPIC_API_KEY`](/gh-aw/reference/auth/#anthropic_api_key) |
+| Codex | `codex` | [`OPENAI_API_KEY`](/gh-aw/reference/auth/#openai_api_key) (or `CODEX_API_KEY`) |
+| Gemini | `gemini` | [`GEMINI_API_KEY`](/gh-aw/reference/auth/#gemini_api_key) |
+
+See [Authentication](/gh-aw/reference/auth/) for the full setup instructions for each engine.
 
 ## Tools and Model Context Protocol (MCP)
 
@@ -66,3 +77,8 @@ Enable [Continuous AI](https://githubnext.com/projects/continuous-ai) patterns l
 ## Best Practices
 
 Start simple and iterate with clear, specific instructions. Test workflows using `gh aw compile --watch` and `gh aw run`, monitor costs with `gh aw logs`, and review AI-generated content before merging. Use [`safe outputs`](/gh-aw/reference/safe-outputs/) (pre-approved GitHub operations) for controlled creation of issues, comments, and PRs.
+
+## Workshop
+
+> [!TIP]
+> **Ready to practice?** The [**gh-aw-workshop**](https://github.com/githubnext/gh-aw-workshop) is a self-contained, step-by-step workshop that reinforces these concepts with hands-on exercises. Fork it and work through the lessons at your own pace.

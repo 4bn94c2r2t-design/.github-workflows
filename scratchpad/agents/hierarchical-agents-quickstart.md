@@ -1,6 +1,6 @@
 # Quick Start: Hierarchical Agents
 
-This guide helps you quickly understand and use the new meta-orchestrator agents.
+This guide explains the new meta-orchestrator agents and their operational usage.
 
 ## What Are Meta-Orchestrators?
 
@@ -207,7 +207,7 @@ Issues are tagged with priority:
 - **P0 (Critical):** Fix immediately - system broken
 - **P1 (High):** Fix within 1-2 days - significant impact
 - **P2 (Medium):** Fix within 1-2 weeks - quality improvement
-- **P3 (Low):** Fix when convenient - nice to have
+- **P3 (Low):** Fix when capacity allows — non-blocking
 
 ### Common Labels
 
@@ -310,6 +310,23 @@ Track these to measure effectiveness:
 - Fewer campaign conflicts
 - Faster issue resolution
 - Better resource utilization
+
+## Requirements
+
+The following table traces each major Quick-Start step to the specification or acceptance criterion that governs it. Every step must satisfy its linked requirement before the feature is considered complete.
+
+| Quick-Start Step | Specification / Acceptance Criterion |
+|------------------|--------------------------------------|
+| Check Workflow Health Dashboard pinned issue for critical issues | Workflow Health Manager must create or update a pinned issue on each run; spec: `scratchpad/agents/hierarchical-agents.md` §Workflow Health Manager |
+| Address P0/P1 issues immediately | Priority labels `priority-p0` and `priority-p1` must be applied to all issues created by meta-orchestrators; spec: `scratchpad/agents/hierarchical-agents.md` §Key Principles |
+| Review Campaign Manager report if campaigns are active | Campaign Manager must generate a discussion report on each daily run when ≥1 active campaign exists; spec: `scratchpad/agents/hierarchical-agents.md` §Campaign Manager |
+| Review Agent Performance Report discussion | Agent Performance Analyzer must publish a performance-report discussion on each daily run; spec: `scratchpad/agents/hierarchical-agents.md` §Agent Performance Analyzer |
+| Check Agent Performance report for best practices before creating a workflow | Agent Performance Analyzer must surface at least the top-3 performing agents with actionable patterns; spec: `scratchpad/agents/hierarchical-agents.md` §Agent Performance Analyzer Success Metrics |
+| Check Campaign Manager for potential conflicts when starting a campaign | Campaign Manager must detect and report cross-campaign conflicts in each portfolio report; spec: `scratchpad/agents/hierarchical-agents.md` §Campaign Manager Responsibilities |
+| Recompile workflow with `gh aw compile <workflow>.md` after schedule changes | Compilation must succeed without errors and regenerate the `.lock.yml` file; spec: `DEVGUIDE.md` §Compilation |
+| Increase `safe-outputs.create-issue.max` if meta-orchestrators hit limits | Safe output limits must be configurable in workflow frontmatter; spec: `scratchpad/safe-outputs-specification.md` |
+
+These requirements are derived from the feature specifications in `scratchpad/agents/hierarchical-agents.md` and the safe-outputs contract in `scratchpad/safe-outputs-specification.md`. Any change to a Quick-Start step must be accompanied by a corresponding update to the linked specification.
 
 ---
 

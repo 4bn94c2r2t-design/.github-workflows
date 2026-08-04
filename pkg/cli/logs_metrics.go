@@ -17,12 +17,15 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 
 	"github.com/github/gh-aw/pkg/console"
 	"github.com/github/gh-aw/pkg/constants"
+	"github.com/github/gh-aw/pkg/errorutil"
 	"github.com/github/gh-aw/pkg/fileutil"
 	"github.com/github/gh-aw/pkg/logger"
+	"github.com/github/gh-aw/pkg/typeutil"
 	"github.com/github/gh-aw/pkg/workflow"
 )
 
@@ -31,6 +34,16 @@ var logsMetricsLog = logger.New("cli:logs_metrics")
 // Shared utilities are now in workflow package
 // extractJSONMetrics is available as an alias
 var extractJSONMetrics = workflow.ExtractJSONMetrics
+
+func buildReportProvenance(run WorkflowRun, timestamp, experimentName, variant string) ReportProvenance {
+	return ReportProvenance{
+		Timestamp:      timestamp,
+		WorkflowName:   run.WorkflowName,
+		RunID:          run.DatabaseID,
+		ExperimentName: experimentName,
+		Variant:        variant,
+	}
+}
 
 // extractLogMetrics extracts metrics from downloaded log files
 // workflowPath is optional and can be provided to help detect GitHub Copilot coding agent runs
@@ -59,7 +72,7 @@ func extractLogMetrics(logDir string, verbose bool, workflowPath ...string) (Log
 	var detectedEngine workflow.CodingAgentEngine
 	infoFilePath := filepath.Join(logDir, "aw_info.json")
 	logsMetricsLog.Printf("Checking for aw_info.json at: %s", infoFilePath)
-	if _, err := os.Stat(infoFilePath); err == nil {
+	if fileutil.FileExists(infoFilePath) {
 		logsMetricsLog.Print("Found aw_info.json, extracting engine")
 		// aw_info.json exists, try to extract engine information
 		if engine := extractEngineFromAwInfo(infoFilePath, verbose); engine != nil {
@@ -75,15 +88,23 @@ func extractLogMetrics(logDir string, verbose bool, workflowPath ...string) (Log
 			}
 		}
 	} else {
-		logsMetricsLog.Printf("No aw_info.json found at %s: %v", infoFilePath, err)
-		if verbose {
-			fmt.Fprintln(os.Stderr, console.FormatWarningMessage("No aw_info.json found at "+infoFilePath))
+		if _, statErr := os.Stat(infoFilePath); statErr != nil {
+			logsMetricsLog.Printf("No aw_info.json found at %s: %v", infoFilePath, statErr)
+			if verbose {
+				fmt.Fprintln(os.Stderr, console.FormatWarningMessage(fmt.Sprintf("No aw_info.json found at %s: %v", infoFilePath, statErr)))
+			}
+		} else {
+			// Path exists but is not a regular file (for example, a directory).
+			logsMetricsLog.Printf("No aw_info.json file found at %s", infoFilePath)
+			if verbose {
+				fmt.Fprintln(os.Stderr, console.FormatWarningMessage("No aw_info.json file found at "+infoFilePath))
+			}
 		}
 	}
 
 	// Check for safe_output.jsonl artifact file
 	awOutputPath := filepath.Join(logDir, "safe_output.jsonl")
-	if _, err := os.Stat(awOutputPath); err == nil {
+	if fileutil.FileExists(awOutputPath) {
 		if verbose {
 			// Report that the agentic output file was found
 			fileInfo, statErr := os.Stat(awOutputPath)
@@ -137,7 +158,7 @@ func extractLogMetrics(logDir string, verbose bool, workflowPath ...string) (Log
 	// Try events.jsonl first – it provides a precise, structured event list from the Copilot CLI
 	// session state and is the most reliable source for tool calls, turns, and usage metrics.
 	// Fall back to walking .log files if events.jsonl is not present or cannot be parsed.
-	var err error
+	var walkErr error
 	eventsJSONLParsed := false
 	if eventsJSONLPath := findEventsJSONLFile(logDir); eventsJSONLPath != "" {
 		if verbose {
@@ -148,11 +169,11 @@ func extractLogMetrics(logDir string, verbose bool, workflowPath ...string) (Log
 				fmt.Fprintln(os.Stderr, console.FormatInfoMessage("Found events.jsonl, using as primary metrics source"))
 			}
 		}
-		eventsMetrics, eventsErr := parseEventsJSONLFile(eventsJSONLPath, verbose)
+		eventsMetrics, eventsErr := parseEventsJSONLMetrics(eventsJSONLPath, verbose)
 		if eventsErr == nil {
 			metrics = eventsMetrics
 			eventsJSONLParsed = true
-			logsMetricsLog.Printf("events.jsonl parsed: turns=%d premiumRequests=%d toolCalls=%d",
+			logsMetricsLog.Printf("events.jsonl parsed: turns=%d tokens=%d toolCalls=%d",
 				metrics.Turns, metrics.TokenUsage, len(metrics.ToolCalls))
 		} else {
 			logsMetricsLog.Printf("Failed to parse events.jsonl, falling back to log files: %v", eventsErr)
@@ -164,13 +185,21 @@ func extractLogMetrics(logDir string, verbose bool, workflowPath ...string) (Log
 
 	// Walk through all .log files when events.jsonl was not available or failed to parse
 	if !eventsJSONLParsed {
-		err = filepath.Walk(logDir, func(path string, info os.FileInfo, err error) error {
+		walkErr = filepath.Walk(logDir, func(path string, info os.FileInfo, err error) error {
 			if err != nil {
 				return err
 			}
 
-			// Skip directories
+			// Skip directories. workflow-logs/ is explicitly excluded because it contains
+			// GitHub Actions runner captures of each job/step's stdout rather than the agent
+			// artifact data. Parsing those files would double-count token usage and turns;
+			// the same agent session output appears in both the agent artifact
+			// (e.g. agent-stdio.log) and the workflow run logs (workflow-logs/).
 			if info.IsDir() {
+				if info.Name() == "workflow-logs" {
+					logsMetricsLog.Printf("Skipping workflow-logs directory (GHA runner logs, not agent metrics): %s", path)
+					return filepath.SkipDir
+				}
 				return nil
 			}
 
@@ -215,7 +244,7 @@ func extractLogMetrics(logDir string, verbose bool, workflowPath ...string) (Log
 		// structure since they're tracked separately and displayed in their own table
 		logsMetricsLog.Printf("Parsed gateway.jsonl: %d servers, %d requests",
 			len(gatewayMetrics.Servers), gatewayMetrics.TotalRequests)
-	} else if gatewayErr != nil && !strings.Contains(gatewayErr.Error(), "not found") {
+	} else if gatewayErr != nil && !errorutil.IsNotFoundError(gatewayErr) {
 		// Only log if it's an error other than "not found"
 		logsMetricsLog.Printf("Failed to parse gateway.jsonl: %v", gatewayErr)
 		if verbose {
@@ -227,7 +256,7 @@ func extractLogMetrics(logDir string, verbose bool, workflowPath ...string) (Log
 		logsMetricsLog.Printf("Metrics extraction completed: tokens=%d, cost=%.4f, turns=%d",
 			metrics.TokenUsage, metrics.EstimatedCost, metrics.Turns)
 	}
-	return metrics, err
+	return metrics, walkErr
 }
 
 // ExtractLogMetricsFromRun extracts log metrics from a processed run's log directory
@@ -246,8 +275,10 @@ func ExtractLogMetricsFromRun(processedRun ProcessedRun) workflow.LogMetrics {
 	return metrics
 }
 
-// extractMissingToolsFromRun extracts missing tool reports from a workflow run's artifacts
-func extractMissingToolsFromRun(runDir string, run WorkflowRun, verbose bool) ([]MissingToolReport, error) {
+// extractMissingToolsFromRun extracts missing tool reports from a workflow run's artifacts.
+// experimentName and variant are the pre-resolved experiment assignment for this run; pass empty
+// strings when no experiment context is available.
+func extractMissingToolsFromRun(runDir string, run WorkflowRun, verbose bool, experimentName, variant string) ([]MissingToolReport, error) {
 	logsMetricsLog.Printf("Extracting missing tools from run: %d", run.DatabaseID)
 	var missingTools []MissingToolReport
 
@@ -274,13 +305,19 @@ func extractMissingToolsFromRun(runDir string, run WorkflowRun, verbose bool) ([
 			if stat.IsDir() {
 				// Directory form – look for nested file
 				nested := filepath.Join(agentOutputPath, constants.AgentOutputArtifactName)
-				if _, nestedErr := os.Stat(nested); nestedErr == nil {
+				if fileutil.FileExists(nested) {
 					resolvedAgentOutputFile = nested
 					if verbose {
 						fmt.Fprintln(os.Stderr, console.FormatInfoMessage("agent_output.json is a directory; using nested file "+nested))
 					}
 				} else if verbose {
-					fmt.Fprintln(os.Stderr, console.FormatWarningMessage(fmt.Sprintf("agent_output.json directory present but nested file missing: %v", nestedErr)))
+					if _, nestedErr := os.Stat(nested); nestedErr != nil {
+						fmt.Fprintln(os.Stderr, console.FormatWarningMessage(
+							fmt.Sprintf("agent_output.json directory present but nested file missing: %v", nestedErr)))
+					} else {
+						fmt.Fprintln(os.Stderr, console.FormatWarningMessage(
+							"agent_output.json directory present but nested path is not a file"))
+					}
 				}
 			} else {
 				// Regular file
@@ -343,12 +380,10 @@ func extractMissingToolsFromRun(runDir string, run WorkflowRun, verbose bool) ([
 			// Check if this is a missing-tool entry
 			if item.Type == "missing_tool" {
 				missingTool := MissingToolReport{
-					Tool:         item.Tool,
-					Reason:       item.Reason,
-					Alternatives: item.Alternatives,
-					Timestamp:    item.Timestamp,
-					WorkflowName: run.WorkflowName,
-					RunID:        run.DatabaseID,
+					Tool:             item.Tool,
+					Reason:           item.Reason,
+					Alternatives:     item.Alternatives,
+					ReportProvenance: buildReportProvenance(run, item.Timestamp, experimentName, variant),
 				}
 				missingTools = append(missingTools, missingTool)
 
@@ -372,8 +407,10 @@ func extractMissingToolsFromRun(runDir string, run WorkflowRun, verbose bool) ([
 	return missingTools, nil
 }
 
-// extractNoopsFromRun extracts noop messages from a workflow run's artifacts
-func extractNoopsFromRun(runDir string, run WorkflowRun, verbose bool) ([]NoopReport, error) {
+// extractNoopsFromRun extracts noop messages from a workflow run's artifacts.
+// experimentName and variant are the pre-resolved experiment assignment for this run; pass empty
+// strings when no experiment context is available.
+func extractNoopsFromRun(runDir string, run WorkflowRun, verbose bool, experimentName, variant string) ([]NoopReport, error) {
 	logsMetricsLog.Printf("Extracting noops from run: %d", run.DatabaseID)
 	var noops []NoopReport
 
@@ -400,13 +437,19 @@ func extractNoopsFromRun(runDir string, run WorkflowRun, verbose bool) ([]NoopRe
 			if stat.IsDir() {
 				// Directory form – look for nested file
 				nested := filepath.Join(agentOutputPath, constants.AgentOutputArtifactName)
-				if _, nestedErr := os.Stat(nested); nestedErr == nil {
+				if fileutil.FileExists(nested) {
 					resolvedAgentOutputFile = nested
 					if verbose {
 						fmt.Fprintln(os.Stderr, console.FormatInfoMessage("agent_output.json is a directory; using nested file "+nested))
 					}
 				} else if verbose {
-					fmt.Fprintln(os.Stderr, console.FormatWarningMessage(fmt.Sprintf("agent_output.json directory present but nested file missing: %v", nestedErr)))
+					if _, nestedErr := os.Stat(nested); nestedErr != nil {
+						fmt.Fprintln(os.Stderr, console.FormatWarningMessage(
+							fmt.Sprintf("agent_output.json directory present but nested file missing: %v", nestedErr)))
+					} else {
+						fmt.Fprintln(os.Stderr, console.FormatWarningMessage(
+							"agent_output.json directory present but nested path is not a file"))
+					}
 				}
 			} else {
 				// Regular file
@@ -467,10 +510,8 @@ func extractNoopsFromRun(runDir string, run WorkflowRun, verbose bool) ([]NoopRe
 			// Check if this is a noop entry
 			if item.Type == "noop" {
 				noop := NoopReport{
-					Message:      item.Message,
-					Timestamp:    item.Timestamp,
-					WorkflowName: run.WorkflowName,
-					RunID:        run.DatabaseID,
+					Message:          item.Message,
+					ReportProvenance: buildReportProvenance(run, item.Timestamp, experimentName, variant),
 				}
 				noops = append(noops, noop)
 
@@ -494,8 +535,10 @@ func extractNoopsFromRun(runDir string, run WorkflowRun, verbose bool) ([]NoopRe
 	return noops, nil
 }
 
-// extractMissingDataFromRun extracts missing data reports from a workflow run's artifacts
-func extractMissingDataFromRun(runDir string, run WorkflowRun, verbose bool) ([]MissingDataReport, error) {
+// extractMissingDataFromRun extracts missing data reports from a workflow run's artifacts.
+// experimentName and variant are the pre-resolved experiment assignment for this run; pass empty
+// strings when no experiment context is available.
+func extractMissingDataFromRun(runDir string, run WorkflowRun, verbose bool, experimentName, variant string) ([]MissingDataReport, error) {
 	logsMetricsLog.Printf("Extracting missing data from run: %d", run.DatabaseID)
 	var missingData []MissingDataReport
 
@@ -522,13 +565,19 @@ func extractMissingDataFromRun(runDir string, run WorkflowRun, verbose bool) ([]
 			if stat.IsDir() {
 				// Directory form – look for nested file
 				nested := filepath.Join(agentOutputPath, constants.AgentOutputArtifactName)
-				if _, nestedErr := os.Stat(nested); nestedErr == nil {
+				if fileutil.FileExists(nested) {
 					resolvedAgentOutputFile = nested
 					if verbose {
 						fmt.Fprintln(os.Stderr, console.FormatInfoMessage("agent_output.json is a directory; using nested file "+nested))
 					}
 				} else if verbose {
-					fmt.Fprintln(os.Stderr, console.FormatWarningMessage(fmt.Sprintf("agent_output.json directory present but nested file missing: %v", nestedErr)))
+					if _, nestedErr := os.Stat(nested); nestedErr != nil {
+						fmt.Fprintln(os.Stderr, console.FormatWarningMessage(
+							fmt.Sprintf("agent_output.json directory present but nested file missing: %v", nestedErr)))
+					} else {
+						fmt.Fprintln(os.Stderr, console.FormatWarningMessage(
+							"agent_output.json directory present but nested path is not a file"))
+					}
 				}
 			} else {
 				// Regular file
@@ -592,13 +641,11 @@ func extractMissingDataFromRun(runDir string, run WorkflowRun, verbose bool) ([]
 			// Check if this is a missing_data entry
 			if item.Type == "missing_data" {
 				missingDataItem := MissingDataReport{
-					DataType:     item.DataType,
-					Reason:       item.Reason,
-					Context:      item.Context,
-					Alternatives: item.Alternatives,
-					Timestamp:    item.Timestamp,
-					WorkflowName: run.WorkflowName,
-					RunID:        run.DatabaseID,
+					DataType:         item.DataType,
+					Reason:           item.Reason,
+					Context:          item.Context,
+					Alternatives:     item.Alternatives,
+					ReportProvenance: buildReportProvenance(run, item.Timestamp, experimentName, variant),
 				}
 				missingData = append(missingData, missingDataItem)
 
@@ -622,14 +669,16 @@ func extractMissingDataFromRun(runDir string, run WorkflowRun, verbose bool) ([]
 	return missingData, nil
 }
 
-// extractMCPFailuresFromRun extracts MCP server failure reports from a workflow run's logs
-func extractMCPFailuresFromRun(runDir string, run WorkflowRun, verbose bool) ([]MCPFailureReport, error) {
+// extractMCPFailuresFromRun extracts MCP server failure reports from a workflow run's logs.
+// experimentName and variant are the pre-resolved experiment assignment for this run; pass empty
+// strings when no experiment context is available.
+func extractMCPFailuresFromRun(runDir string, run WorkflowRun, verbose bool, experimentName, variant string) ([]MCPFailureReport, error) {
 	logsMetricsLog.Printf("Extracting MCP failures from run: %d", run.DatabaseID)
 	var mcpFailures []MCPFailureReport
 
 	// Look for agent output logs that contain the system init entry with MCP server status
 	// This information is available in the raw log files, typically with names containing "log"
-	err := filepath.Walk(runDir, func(path string, info os.FileInfo, err error) error {
+	walkErr := filepath.Walk(runDir, func(path string, info os.FileInfo, err error) error {
 		if err != nil {
 			return err
 		}
@@ -647,7 +696,7 @@ func extractMCPFailuresFromRun(runDir string, run WorkflowRun, verbose bool) ([]
 			!strings.Contains(fileName, "agent_output") &&
 			!strings.Contains(fileName, "access") {
 
-			failures, parseErr := extractMCPFailuresFromLogFile(path, run, verbose)
+			failures, parseErr := extractMCPFailuresFromLogFile(path, run, verbose, experimentName, variant)
 			if parseErr != nil {
 				if verbose {
 					fmt.Fprintln(os.Stderr, console.FormatWarningMessage(fmt.Sprintf("Failed to parse MCP failures from %s: %v", filepath.Base(path), parseErr)))
@@ -660,8 +709,8 @@ func extractMCPFailuresFromRun(runDir string, run WorkflowRun, verbose bool) ([]
 		return nil
 	})
 
-	if err != nil {
-		return mcpFailures, fmt.Errorf("error walking run directory: %w", err)
+	if walkErr != nil {
+		return mcpFailures, fmt.Errorf("error walking run directory: %w", walkErr)
 	}
 
 	if verbose && len(mcpFailures) > 0 {
@@ -673,7 +722,7 @@ func extractMCPFailuresFromRun(runDir string, run WorkflowRun, verbose bool) ([]
 }
 
 // extractMCPFailuresFromLogFile parses a single log file for MCP server failures
-func extractMCPFailuresFromLogFile(logPath string, run WorkflowRun, verbose bool) ([]MCPFailureReport, error) {
+func extractMCPFailuresFromLogFile(logPath string, run WorkflowRun, verbose bool, experimentName, variant string) ([]MCPFailureReport, error) {
 	var mcpFailures []MCPFailureReport
 
 	content, err := os.ReadFile(logPath)
@@ -688,38 +737,7 @@ func extractMCPFailuresFromLogFile(logPath string, run WorkflowRun, verbose bool
 	if err := json.Unmarshal(content, &logEntries); err == nil {
 		// Successfully parsed as JSON array, process entries
 		for _, entry := range logEntries {
-			if entryType, ok := entry["type"].(string); ok && entryType == "system" {
-				if subtype, ok := entry["subtype"].(string); ok && subtype == "init" {
-					if mcpServers, ok := entry["mcp_servers"].([]any); ok {
-						for _, serverInterface := range mcpServers {
-							if server, ok := serverInterface.(map[string]any); ok {
-								serverName, hasName := server["name"].(string)
-								status, hasStatus := server["status"].(string)
-
-								if hasName && hasStatus && status == "failed" {
-									failure := MCPFailureReport{
-										ServerName:   serverName,
-										Status:       status,
-										WorkflowName: run.WorkflowName,
-										RunID:        run.DatabaseID,
-									}
-
-									// Try to extract timestamp if available
-									if timestamp, hasTimestamp := entry["timestamp"].(string); hasTimestamp {
-										failure.Timestamp = timestamp
-									}
-
-									mcpFailures = append(mcpFailures, failure)
-
-									if verbose {
-										fmt.Fprintln(os.Stderr, console.FormatWarningMessage(fmt.Sprintf("Found MCP server failure: %s (status: %s)", serverName, status)))
-									}
-								}
-							}
-						}
-					}
-				}
-			}
+			processMCPFailureEntry(entry, run, verbose, experimentName, variant, &mcpFailures)
 		}
 	} else {
 		// Fallback: Try to parse as JSON lines (Claude logs are typically NDJSON format)
@@ -737,40 +755,308 @@ func extractMCPFailuresFromLogFile(logPath string, run WorkflowRun, verbose bool
 			}
 
 			// Look for system init entries that contain MCP server information
-			if entryType, ok := entry["type"].(string); ok && entryType == "system" {
-				if subtype, ok := entry["subtype"].(string); ok && subtype == "init" {
-					if mcpServers, ok := entry["mcp_servers"].([]any); ok {
-						for _, serverInterface := range mcpServers {
-							if server, ok := serverInterface.(map[string]any); ok {
-								serverName, hasName := server["name"].(string)
-								status, hasStatus := server["status"].(string)
-
-								if hasName && hasStatus && status == "failed" {
-									failure := MCPFailureReport{
-										ServerName:   serverName,
-										Status:       status,
-										WorkflowName: run.WorkflowName,
-										RunID:        run.DatabaseID,
-									}
-
-									// Try to extract timestamp if available
-									if timestamp, hasTimestamp := entry["timestamp"].(string); hasTimestamp {
-										failure.Timestamp = timestamp
-									}
-
-									mcpFailures = append(mcpFailures, failure)
-
-									if verbose {
-										fmt.Fprintln(os.Stderr, console.FormatWarningMessage(fmt.Sprintf("Found MCP server failure: %s (status: %s)", serverName, status)))
-									}
-								}
-							}
-						}
-					}
-				}
-			}
+			processMCPFailureEntry(entry, run, verbose, experimentName, variant, &mcpFailures)
 		}
 	}
 
 	return mcpFailures, nil
+}
+
+func processMCPFailureEntry(entry map[string]any, run WorkflowRun, verbose bool, experimentName, variant string, mcpFailures *[]MCPFailureReport) {
+	entryType, ok := typeutil.LookupString(entry, "type")
+	if !ok || entryType != "system" {
+		return
+	}
+
+	subtype, ok := typeutil.LookupString(entry, "subtype")
+	if !ok || subtype != "init" {
+		return
+	}
+
+	mcpServers, ok := entry["mcp_servers"].([]any)
+	if !ok {
+		return
+	}
+
+	timestamp, _ := typeutil.LookupString(entry, "timestamp") // Optional field, ignore if missing.
+
+	for _, serverInterface := range mcpServers {
+		server, ok := serverInterface.(map[string]any)
+		if !ok {
+			continue
+		}
+
+		serverName, hasName := typeutil.LookupString(server, "name")
+		status, hasStatus := typeutil.LookupString(server, "status")
+		if !hasName || !hasStatus || status != "failed" {
+			continue
+		}
+
+		failure := MCPFailureReport{
+			ServerName:       serverName,
+			Status:           status,
+			ReportProvenance: buildReportProvenance(run, timestamp, experimentName, variant),
+		}
+
+		*mcpFailures = append(*mcpFailures, failure)
+
+		if verbose {
+			fmt.Fprintln(os.Stderr, console.FormatWarningMessage(fmt.Sprintf("Found MCP server failure: %s (status: %s)", serverName, status)))
+		}
+	}
+}
+
+// extractSkillActivationsFromRun extracts skill invocation records from a workflow run.
+// It applies to all skills in the workflow: Phase 1 reads explicit skill_invocation entries
+// from agent_output.json; Phase 2 always runs to supplement with any additional skills
+// detected in raw agent log files that were not already reported in Phase 1.
+// agent_output entries take precedence when the same skill name appears in both sources.
+// experimentName and variant are the pre-resolved experiment assignment for this run; pass
+// empty strings when no experiment context is available.
+func extractSkillActivationsFromRun(runDir string, run WorkflowRun, verbose bool, experimentName, variant string) ([]SkillActivation, error) {
+	logsMetricsLog.Printf("Extracting skill activations from run: %d", run.DatabaseID)
+
+	// Phase 1 – look for explicit skill_invocation items in agent_output.json.
+	agentOutputActivations, err := extractSkillActivationsFromAgentOutput(runDir, run, verbose, experimentName, variant)
+	if err != nil && verbose {
+		fmt.Fprintln(os.Stderr, console.FormatWarningMessage(
+			fmt.Sprintf("Failed to read skill activations from agent output for run %d: %v", run.DatabaseID, err),
+		))
+	}
+
+	// Phase 2 – scan raw agent log files for engine-specific patterns.
+	// Always runs so that skills not covered by agent_output.json are also captured.
+	// Skills already found in Phase 1 are skipped to avoid duplicates.
+	logActivations, logErr := extractSkillActivationsFromLogFiles(runDir, run, verbose, experimentName, variant)
+	if logErr != nil && verbose {
+		fmt.Fprintln(os.Stderr, console.FormatWarningMessage(
+			fmt.Sprintf("Failed to parse skill activations from logs for run %d: %v", run.DatabaseID, logErr),
+		))
+	}
+
+	// Merge: agent_output entries take precedence; add log-parsed entries for skills
+	// not already present in the agent_output results.
+	seen := make(map[string]struct{}, len(agentOutputActivations))
+	activations := make([]SkillActivation, 0, len(agentOutputActivations)+len(logActivations))
+	for _, act := range agentOutputActivations {
+		seen[act.Name] = struct{}{}
+		activations = append(activations, act)
+	}
+	for _, act := range logActivations {
+		if _, already := seen[act.Name]; !already {
+			activations = append(activations, act)
+		}
+	}
+
+	if verbose && len(activations) > 0 {
+		fmt.Fprintln(os.Stderr, console.FormatInfoMessage(
+			fmt.Sprintf("Found %d skill activation(s) for run %d", len(activations), run.DatabaseID),
+		))
+	}
+	logsMetricsLog.Printf("Found %d skill activation(s)", len(activations))
+	return activations, nil
+}
+
+// extractSkillActivationsFromAgentOutput reads agent_output.json and returns any
+// items whose type is "skill_invocation".
+func extractSkillActivationsFromAgentOutput(runDir string, run WorkflowRun, verbose bool, experimentName, variant string) ([]SkillActivation, error) {
+	var activations []SkillActivation
+
+	resolvedFile := resolveAgentOutputFile(runDir, verbose)
+	if resolvedFile == "" {
+		return activations, nil
+	}
+
+	cleanPath := filepath.Clean(resolvedFile)
+	content, readErr := os.ReadFile(cleanPath)
+	if readErr != nil {
+		return activations, readErr
+	}
+
+	var safeOutput struct {
+		Items  []json.RawMessage `json:"items"`
+		Errors []string          `json:"errors,omitempty"`
+	}
+	if err := json.Unmarshal(content, &safeOutput); err != nil {
+		return activations, err
+	}
+
+	for _, itemRaw := range safeOutput.Items {
+		var item struct {
+			Type      string `json:"type"`
+			Name      string `json:"name,omitempty"`
+			Status    string `json:"status,omitempty"`
+			Timestamp string `json:"timestamp,omitempty"`
+		}
+		if err := json.Unmarshal(itemRaw, &item); err != nil {
+			continue
+		}
+		if item.Type != "skill_invocation" {
+			continue
+		}
+		if strings.TrimSpace(item.Name) == "" {
+			continue
+		}
+		status := item.Status
+		if status == "" {
+			status = "invoked"
+		}
+		act := SkillActivation{
+			Name:             item.Name,
+			Status:           status,
+			Source:           "agent_output",
+			ReportProvenance: buildReportProvenance(run, item.Timestamp, experimentName, variant),
+		}
+		activations = append(activations, act)
+		if verbose {
+			fmt.Fprintln(os.Stderr, console.FormatInfoMessage(
+				fmt.Sprintf("Found skill_invocation entry: %s (status: %s)", item.Name, status),
+			))
+		}
+	}
+
+	logsMetricsLog.Printf("Found %d skill activation(s) in agent output", len(activations))
+	return activations, nil
+}
+
+// resolveAgentOutputFile returns the path to agent_output.json in runDir, trying
+// the new flattened layout first and then the legacy nested layout.
+// Returns an empty string when no file is found.
+func resolveAgentOutputFile(runDir string, verbose bool) string {
+	agentOutputJSONPath := filepath.Join(runDir, constants.AgentOutputFilename)
+	if stat, err := os.Stat(agentOutputJSONPath); err == nil && !stat.IsDir() {
+		return agentOutputJSONPath
+	}
+
+	// Legacy: agent-output directory
+	agentOutputPath := filepath.Join(runDir, constants.AgentOutputArtifactName)
+	if stat, err := os.Stat(agentOutputPath); err == nil {
+		if stat.IsDir() {
+			nested := filepath.Join(agentOutputPath, constants.AgentOutputArtifactName)
+			if fileutil.FileExists(nested) {
+				return nested
+			}
+			return ""
+		}
+		return agentOutputPath
+	}
+
+	// Recursive fallback
+	if found, ok := findAgentOutputFile(runDir); ok {
+		return found
+	}
+	return ""
+}
+
+// skillInvocationPatterns holds the regular expressions used to detect skill
+// invocations in raw agent log lines.  They are compiled once at package init
+// to avoid repeated allocations on every log-file scan.
+//
+// Supported patterns:
+//  1. `skill(<name>)` — Copilot coding agent explicit invocation form.
+//  2. `[skills] invoked: <name>` — structured log prefix (future/custom engines).
+//  3. `Skill invoked: <name>` — human-readable form (future/custom engines).
+var skillInvocationPatterns = []*skillPattern{
+	{
+		re:   regexp.MustCompile(`(?i)\bskill\(([A-Za-z0-9][A-Za-z0-9_.-]*)\)`),
+		name: "skill(name)",
+	},
+	{
+		re:   regexp.MustCompile(`(?i)\[skills\]\s+invoked:\s+([A-Za-z0-9][A-Za-z0-9_. -]*\S)`),
+		name: "[skills] invoked: name",
+	},
+	{
+		re:   regexp.MustCompile(`(?i)\bskill\s+invoked\s*:\s+([A-Za-z0-9][A-Za-z0-9_. -]*\S)`),
+		name: "skill invoked: name",
+	},
+}
+
+type skillPattern struct {
+	re   *regexp.Regexp
+	name string
+}
+
+// extractSkillActivationsFromLogFiles walks agent log files in runDir and
+// returns SkillActivation records for every unique skill name found.
+func extractSkillActivationsFromLogFiles(runDir string, run WorkflowRun, verbose bool, experimentName, variant string) ([]SkillActivation, error) {
+	seen := make(map[string]struct{})
+	var activations []SkillActivation
+
+	walkErr := filepath.Walk(runDir, func(path string, info os.FileInfo, err error) error {
+		if err != nil {
+			return err
+		}
+		if info.IsDir() {
+			return nil
+		}
+
+		// Only inspect agent log files; skip output artifacts.
+		fileName := strings.ToLower(info.Name())
+		isLogFile := strings.HasSuffix(fileName, ".log") ||
+			(strings.HasSuffix(fileName, ".txt") && strings.Contains(fileName, "log"))
+		isOutputArtifact := strings.Contains(fileName, "aw_output") ||
+			strings.Contains(fileName, "agent_output") ||
+			strings.Contains(fileName, "access")
+		if !isLogFile || isOutputArtifact {
+			return nil
+		}
+
+		found, parseErr := extractSkillActivationsFromLogFile(path, run, verbose, seen, experimentName, variant)
+		if parseErr != nil && verbose {
+			fmt.Fprintln(os.Stderr, console.FormatWarningMessage(
+				fmt.Sprintf("Failed to parse skill activations from %s: %v", filepath.Base(path), parseErr),
+			))
+			return nil
+		}
+		activations = append(activations, found...)
+		return nil
+	})
+
+	return activations, walkErr
+}
+
+// extractSkillActivationsFromLogFile parses a single agent log file and returns
+// SkillActivation records for each unique skill name found.  seen is used as a
+// cross-file deduplication set so that the same skill is not reported twice.
+func extractSkillActivationsFromLogFile(logPath string, run WorkflowRun, verbose bool, seen map[string]struct{}, experimentName, variant string) ([]SkillActivation, error) {
+	content, err := os.ReadFile(logPath)
+	if err != nil {
+		return nil, err
+	}
+
+	var activations []SkillActivation
+	for line := range strings.SplitSeq(string(content), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		for _, pat := range skillInvocationPatterns {
+			matches := pat.re.FindStringSubmatch(line)
+			if len(matches) < 2 {
+				continue
+			}
+			skillName := strings.TrimSpace(matches[1])
+			if skillName == "" {
+				continue
+			}
+			if _, already := seen[skillName]; already {
+				continue
+			}
+			seen[skillName] = struct{}{}
+			act := SkillActivation{
+				Name:             skillName,
+				Status:           "invoked",
+				Source:           "log_parse",
+				ReportProvenance: buildReportProvenance(run, "", experimentName, variant),
+			}
+			activations = append(activations, act)
+			if verbose {
+				fmt.Fprintln(os.Stderr, console.FormatInfoMessage(
+					fmt.Sprintf("Detected skill invocation from log (%s): %s", pat.name, skillName),
+				))
+			}
+		}
+	}
+
+	return activations, nil
 }

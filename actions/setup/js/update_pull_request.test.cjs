@@ -20,9 +20,13 @@ const mockCore = {
 
 const mockGithub = {
   rest: {
+    issues: {
+      get: vi.fn(),
+    },
     pulls: {
       get: vi.fn(),
       update: vi.fn(),
+      updateBranch: vi.fn(),
     },
   },
 };
@@ -72,6 +76,17 @@ describe("update_pull_request.cjs - executePRUpdate function", () => {
         html_url: "https://github.com/testowner/testrepo/pull/100",
       },
     });
+    mockGithub.rest.issues.get.mockResolvedValue({
+      data: {
+        number: 100,
+        title: "Test PR",
+        body: "Original body content",
+        state: "open",
+        labels: [],
+        assignees: [],
+        html_url: "https://github.com/testowner/testrepo/pull/100",
+      },
+    });
 
     mockGithub.rest.pulls.update.mockResolvedValue({
       data: {
@@ -79,6 +94,11 @@ describe("update_pull_request.cjs - executePRUpdate function", () => {
         title: "Test PR",
         body: "Updated body",
         html_url: "https://github.com/testowner/testrepo/pull/100",
+      },
+    });
+    mockGithub.rest.pulls.updateBranch.mockResolvedValue({
+      data: {
+        message: "Branch updated",
       },
     });
   });
@@ -736,5 +756,308 @@ describe("update_pull_request.cjs - executePRUpdate function", () => {
       const startMarkerCount = (bodyAfterSecond.match(/<!-- gh-aw-island-start:12345 -->/g) || []).length;
       expect(startMarkerCount).toBe(1);
     });
+  });
+});
+
+describe("update_pull_request.cjs - update_branch behavior", () => {
+  beforeEach(async () => {
+    vi.clearAllMocks();
+    vi.resetModules();
+
+    updatePRModule = await import("./update_pull_request.cjs");
+
+    mockGithub.rest.pulls.get.mockResolvedValue({
+      data: {
+        number: 100,
+        title: "Test PR",
+        body: "Original body content",
+        html_url: "https://github.com/testowner/testrepo/pull/100",
+      },
+    });
+
+    mockGithub.rest.pulls.update.mockResolvedValue({
+      data: {
+        number: 100,
+        title: "Updated PR",
+        body: "Original body content",
+        html_url: "https://github.com/testowner/testrepo/pull/100",
+      },
+    });
+
+    mockGithub.rest.pulls.updateBranch.mockResolvedValue({
+      data: {
+        message: "Branch updated",
+      },
+    });
+  });
+
+  it("should include update_branch when item requests it", () => {
+    const result = updatePRModule.buildPRUpdateData({ update_branch: true }, {});
+
+    expect(result.success).toBe(true);
+    expect(result.data.update_branch).toBe(true);
+  });
+
+  it("should inherit update_branch from config when item does not set it", () => {
+    const result = updatePRModule.buildPRUpdateData({}, { update_branch: true });
+
+    expect(result.success).toBe(true);
+    expect(result.data.update_branch).toBe(true);
+  });
+
+  it("should call updateBranch when update_branch is enabled and no other fields are updated", async () => {
+    const handler = await updatePRModule.main({ update_branch: true });
+
+    const result = await handler({ pull_request_number: 100 });
+
+    expect(result.success).toBe(true);
+    expect(mockGithub.rest.pulls.updateBranch).toHaveBeenCalledWith({
+      owner: "testowner",
+      repo: "testrepo",
+      pull_number: 100,
+    });
+    // The handler now fetches the PR twice: once before mutation for before_state and
+    // once after updateBranch so after_state includes the real retained-update fields.
+    expect(mockGithub.rest.pulls.get).toHaveBeenCalledTimes(2);
+    expect(mockGithub.rest.pulls.get).toHaveBeenNthCalledWith(1, {
+      owner: "testowner",
+      repo: "testrepo",
+      pull_number: 100,
+    });
+    expect(mockGithub.rest.pulls.get).toHaveBeenNthCalledWith(2, {
+      owner: "testowner",
+      repo: "testrepo",
+      pull_number: 100,
+    });
+    expect(mockGithub.rest.pulls.update).not.toHaveBeenCalled();
+    expect(result.before_state).toMatchObject({
+      title: "Test PR",
+      state: "",
+      base: "",
+      draft: false,
+      head_sha: "",
+    });
+    expect(result.after_state).toMatchObject({
+      title: "Test PR",
+      state: "",
+      base: "",
+      draft: false,
+      head_sha: "",
+    });
+  });
+
+  it("should call updateBranch before pulls.update when update_branch and title update are both requested", async () => {
+    const handler = await updatePRModule.main({});
+
+    await handler({
+      pull_request_number: 100,
+      title: "Updated PR",
+      update_branch: true,
+    });
+
+    expect(mockGithub.rest.pulls.updateBranch).toHaveBeenCalled();
+    expect(mockGithub.rest.pulls.update).toHaveBeenCalledWith({
+      owner: "testowner",
+      repo: "testrepo",
+      pull_number: 100,
+      title: "Updated PR",
+    });
+  });
+
+  it("should retry updateBranch on transient failures", async () => {
+    mockGithub.rest.pulls.updateBranch.mockRejectedValueOnce(new Error("timeout contacting github")).mockResolvedValueOnce({
+      data: { message: "Branch updated after retry" },
+    });
+
+    const handler = await updatePRModule.main({ update_branch: true });
+    const result = await handler({ pull_request_number: 100 });
+
+    expect(result.success).toBe(true);
+    expect(mockGithub.rest.pulls.updateBranch).toHaveBeenCalledTimes(2);
+  });
+
+  it("should log update-branch operation failure when updateBranch fails", async () => {
+    mockGithub.rest.pulls.updateBranch.mockRejectedValueOnce(new Error("branch update forbidden"));
+
+    const handler = await updatePRModule.main({ update_branch: true });
+    const result = await handler({ pull_request_number: 100 });
+
+    expect(result.success).toBe(false);
+    expect(result.error).toContain("update pull request #100 branch from base failed");
+    expect(mockGithub.rest.pulls.updateBranch).toHaveBeenCalledTimes(1);
+    expect(mockCore.warning).toHaveBeenCalledWith(expect.stringContaining("Failed to update pull request #100 branch from base"));
+  });
+
+  it("should treat no-new-commits updateBranch response as a non-fatal no-op", async () => {
+    const noNewCommitsError = new Error("There are no new commits on the base branch.");
+    noNewCommitsError.status = 422;
+    mockGithub.rest.pulls.updateBranch.mockRejectedValueOnce(noNewCommitsError);
+
+    const handler = await updatePRModule.main({ update_branch: true });
+    const result = await handler({ pull_request_number: 100 });
+
+    expect(result.success).toBe(true);
+    expect(mockGithub.rest.pulls.updateBranch).toHaveBeenCalledTimes(1);
+    expect(mockGithub.rest.pulls.update).not.toHaveBeenCalled();
+    expect(mockCore.warning).toHaveBeenCalledWith(expect.stringContaining("branch from base (non-fatal)"));
+  });
+
+  it("should continue title/body updates when updateBranch reports merge conflict", async () => {
+    const mergeConflictError = new Error("merge conflict between base and head");
+    mergeConflictError.status = 422;
+    mockGithub.rest.pulls.updateBranch.mockRejectedValueOnce(mergeConflictError);
+
+    const handler = await updatePRModule.main({ update_branch: true });
+    const result = await handler({
+      pull_request_number: 100,
+      title: "Updated PR",
+    });
+
+    expect(result.success).toBe(true);
+    expect(mockGithub.rest.pulls.updateBranch).toHaveBeenCalledTimes(1);
+    expect(mockGithub.rest.pulls.update).toHaveBeenCalledWith({
+      owner: "testowner",
+      repo: "testrepo",
+      pull_number: 100,
+      title: "Updated PR",
+    });
+    expect(mockCore.warning).toHaveBeenCalledWith(expect.stringContaining("branch from base (non-fatal)"));
+  });
+
+  it("should treat head-ref-missing updateBranch response as a non-fatal stale-target skip", async () => {
+    const staleHeadError = new Error("head ref does not exist - https://docs.github.com/rest/pulls/pulls#update-a-pull-request-branch");
+    staleHeadError.status = 422;
+    mockGithub.rest.pulls.updateBranch.mockRejectedValueOnce(staleHeadError);
+
+    const handler = await updatePRModule.main({ update_branch: true });
+    const result = await handler({ pull_request_number: 100 });
+
+    expect(result.success).toBe(true);
+    expect(mockGithub.rest.pulls.updateBranch).toHaveBeenCalledTimes(1);
+    expect(mockGithub.rest.pulls.update).not.toHaveBeenCalled();
+    expect(mockCore.warning).toHaveBeenCalledWith(expect.stringContaining("branch from base (non-fatal)"));
+  });
+
+  it("should continue title/body updates when updateBranch reports head ref missing", async () => {
+    const staleHeadError = new Error("head ref does not exist - https://docs.github.com/rest/pulls/pulls#update-a-pull-request-branch");
+    staleHeadError.status = 422;
+    mockGithub.rest.pulls.updateBranch.mockRejectedValueOnce(staleHeadError);
+
+    const handler = await updatePRModule.main({ update_branch: true });
+    const result = await handler({
+      pull_request_number: 100,
+      title: "Updated PR",
+    });
+
+    expect(result.success).toBe(true);
+    expect(mockGithub.rest.pulls.updateBranch).toHaveBeenCalledTimes(1);
+    expect(mockGithub.rest.pulls.update).toHaveBeenCalledWith({
+      owner: "testowner",
+      repo: "testrepo",
+      pull_number: 100,
+      title: "Updated PR",
+    });
+    expect(mockCore.warning).toHaveBeenCalledWith(expect.stringContaining("branch from base (non-fatal)"));
+  });
+
+  it("should treat head-ref-missing as non-fatal regardless of updateBranch status", async () => {
+    const unexpectedStatusError = new Error("head ref does not exist - https://docs.github.com/rest/pulls/pulls#update-a-pull-request-branch");
+    unexpectedStatusError.status = 404;
+    mockGithub.rest.pulls.updateBranch.mockRejectedValueOnce(unexpectedStatusError);
+
+    const handler = await updatePRModule.main({ update_branch: true });
+    const result = await handler({ pull_request_number: 100 });
+
+    expect(result.success).toBe(true);
+    expect(mockGithub.rest.pulls.updateBranch).toHaveBeenCalledTimes(1);
+    expect(mockGithub.rest.pulls.update).not.toHaveBeenCalled();
+    expect(mockCore.warning).toHaveBeenCalledWith(expect.stringContaining("branch from base (non-fatal)"));
+  });
+
+  it("should keep head-ref-missing fatal when updateBranch has no numeric status", async () => {
+    const missingStatusError = new Error("head ref does not exist - https://docs.github.com/rest/pulls/pulls#update-a-pull-request-branch");
+    mockGithub.rest.pulls.updateBranch.mockRejectedValueOnce(missingStatusError);
+
+    const handler = await updatePRModule.main({ update_branch: true });
+    const result = await handler({ pull_request_number: 100 });
+
+    expect(result.success).toBe(false);
+    expect(result.error).toContain("update pull request #100 branch from base failed");
+    expect(mockGithub.rest.pulls.updateBranch).toHaveBeenCalledTimes(1);
+    expect(mockCore.warning).toHaveBeenCalledWith(expect.not.stringContaining("(non-fatal)"));
+  });
+
+  it("should continue title/body updates when updateBranch gets workflows-permission 403", async () => {
+    const permissionError = new Error("refusing to allow a GitHub App to create or update workflow `.github/workflows/test.lock.yml` without `workflows` permission");
+    permissionError.status = 403;
+    mockGithub.rest.pulls.updateBranch.mockRejectedValueOnce(permissionError);
+
+    const handler = await updatePRModule.main({ update_branch: true });
+    const result = await handler({
+      pull_request_number: 100,
+      title: "Updated PR",
+    });
+
+    expect(result.success).toBe(true);
+    expect(mockGithub.rest.pulls.updateBranch).toHaveBeenCalledTimes(1);
+    expect(mockGithub.rest.pulls.update).toHaveBeenCalledWith({
+      owner: "testowner",
+      repo: "testrepo",
+      pull_number: 100,
+      title: "Updated PR",
+    });
+    expect(mockCore.warning).toHaveBeenCalledWith(expect.stringContaining("branch from base (non-fatal)"));
+  });
+
+  it("should continue title/body updates when updateBranch gets workflows-scope-required 403 (scope phrase variant)", async () => {
+    // Message matches only the "`workflows` scope may be required" branch of hasWorkflowsScopeRequired.
+    const scopeError = new Error("Validation failed; `workflows` scope may be required due to timeout in check.");
+    scopeError.status = 403;
+    // The message contains "timeout" which makes isTransientError return true, so withRetry
+    // retries once (maxRetries: 1, see executePRUpdate). Both attempts must fail to reach the
+    // non-fatal catch path. Update this assertion if maxRetries changes.
+    mockGithub.rest.pulls.updateBranch.mockRejectedValue(scopeError);
+
+    const handler = await updatePRModule.main({ update_branch: true });
+    const result = await handler({
+      pull_request_number: 100,
+      title: "Updated PR",
+    });
+
+    expect(result.success).toBe(true);
+    // Called twice: initial attempt + 1 retry (maxRetries: 1 in executePRUpdate)
+    expect(mockGithub.rest.pulls.updateBranch).toHaveBeenCalledTimes(2);
+    expect(mockGithub.rest.pulls.update).toHaveBeenCalledWith({
+      owner: "testowner",
+      repo: "testrepo",
+      pull_number: 100,
+      title: "Updated PR",
+    });
+    expect(mockCore.warning).toHaveBeenCalledWith(expect.stringContaining("branch from base (non-fatal)"));
+  });
+
+  it("should continue title/body updates when updateBranch gets unable-to-determine-workflow 403 (unable-to-determine variant)", async () => {
+    // Message matches only the "unable to determine if workflow can be created or updated" branch
+    // of hasWorkflowsScopeRequired, independently of the scope-phrase variant above.
+    const unableToDetermineError = new Error("Unable to determine if workflow can be created or updated; contact support.");
+    unableToDetermineError.status = 403;
+    // No "timeout" in the message, so isTransientError returns false — no retry, called once.
+    mockGithub.rest.pulls.updateBranch.mockRejectedValueOnce(unableToDetermineError);
+
+    const handler = await updatePRModule.main({ update_branch: true });
+    const result = await handler({
+      pull_request_number: 100,
+      title: "Updated PR",
+    });
+
+    expect(result.success).toBe(true);
+    expect(mockGithub.rest.pulls.updateBranch).toHaveBeenCalledTimes(1);
+    expect(mockGithub.rest.pulls.update).toHaveBeenCalledWith({
+      owner: "testowner",
+      repo: "testrepo",
+      pull_number: 100,
+      title: "Updated PR",
+    });
+    expect(mockCore.warning).toHaveBeenCalledWith(expect.stringContaining("branch from base (non-fatal)"));
   });
 });

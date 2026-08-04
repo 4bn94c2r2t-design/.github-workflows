@@ -6,12 +6,17 @@ import (
 	"regexp"
 	"strings"
 
+	"github.com/github/gh-aw/pkg/constants"
+
 	"github.com/github/gh-aw/pkg/console"
 	"github.com/github/gh-aw/pkg/logger"
 	"github.com/goccy/go-yaml"
 )
 
 var workflowUpdateLog = logger.New("parser:workflow_update")
+
+// cronPattern matches unquoted cron expressions after "cron:" (pre-compiled for performance)
+var cronPattern = regexp.MustCompile(`(?m)^(\s*-?\s*cron:\s*)([0-9][^\n"']*)$`)
 
 // UpdateWorkflowFrontmatter updates the frontmatter of a workflow file using a callback function
 func UpdateWorkflowFrontmatter(workflowPath string, updateFunc func(frontmatter map[string]any) error, verbose bool) error {
@@ -45,13 +50,13 @@ func UpdateWorkflowFrontmatter(workflowPath string, updateFunc func(frontmatter 
 	}
 
 	// Reconstruct the file content
-	updatedContent, err := reconstructWorkflowFile(string(updatedFrontmatter), result.Markdown)
+	updatedContent, err := ReconstructWorkflowFile(string(updatedFrontmatter), result.Markdown)
 	if err != nil {
 		return fmt.Errorf("failed to reconstruct workflow file: %w", err)
 	}
 
 	// Write the updated content back to the file
-	if err := os.WriteFile(workflowPath, []byte(updatedContent), 0644); err != nil {
+	if err := os.WriteFile(workflowPath, []byte(updatedContent), constants.FilePermPublic); err != nil {
 		return fmt.Errorf("failed to write updated workflow file: %w", err)
 	}
 
@@ -81,8 +86,8 @@ func EnsureToolsSection(frontmatter map[string]any) map[string]any {
 	return tools
 }
 
-// reconstructWorkflowFile reconstructs a complete workflow file from frontmatter YAML and markdown content
-func reconstructWorkflowFile(frontmatterYAML, markdownContent string) (string, error) {
+// ReconstructWorkflowFile reconstructs a complete workflow file from frontmatter YAML and markdown content.
+func ReconstructWorkflowFile(frontmatterYAML, markdownContent string) (string, error) {
 	var lines []string
 
 	// Add opening frontmatter delimiter
@@ -110,10 +115,6 @@ func reconstructWorkflowFile(frontmatterYAML, markdownContent string) (string, e
 // causes validation errors since they start with numbers but contain spaces and special chars.
 func QuoteCronExpressions(yamlContent string) string {
 	workflowUpdateLog.Print("Quoting cron expressions in YAML content")
-	// Pattern to match unquoted cron expressions after "cron:"
-	// Matches: cron: 0 14 * * 1-5
-	// Captures the cron value to be quoted
-	cronPattern := regexp.MustCompile(`(?m)^(\s*-?\s*cron:\s*)([0-9][^\n"']*)$`)
 
 	// Replace unquoted cron expressions with quoted versions
 	return cronPattern.ReplaceAllStringFunc(yamlContent, func(match string) string {

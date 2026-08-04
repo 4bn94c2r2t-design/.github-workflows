@@ -1,14 +1,23 @@
 package workflow
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"strings"
 
 	"github.com/github/gh-aw/pkg/console"
+	"github.com/github/gh-aw/pkg/logger"
 )
 
-var pushToPullRequestBranchValidationLog = newValidationLogger("push_to_pull_request_branch_validation")
+var pushToPullRequestBranchValidationLog = logger.New("workflow:push_to_pull_request_branch_validation")
+
+var fetchRepositoryVisibility = getRepositoryVisibilityForSlug
+
+type repositoryVisibilityResponse struct {
+	Visibility string `json:"visibility"`
+	Private    *bool  `json:"private"`
+}
 
 // computeIsPublicRepo queries the GitHub API to determine whether the repository
 // associated with this compiler instance is publicly visible.
@@ -17,29 +26,64 @@ var pushToPullRequestBranchValidationLog = newValidationLogger("push_to_pull_req
 // for private/internal repos, when no repository slug is set, or when the API
 // call fails (e.g. no authentication, network error). This fail-safe default
 // ensures safety warnings are always shown when visibility cannot be determined.
-func (c *Compiler) computeIsPublicRepo() bool {
+func (c *Compiler) computeRepositoryVisibility() string {
 	slug := c.repositorySlug
 	if slug == "" || strings.Count(slug, "/") != 1 {
-		pushToPullRequestBranchValidationLog.Printf("Skipping public-repo check: slug %q is not in owner/repo format", slug)
-		return false
+		pushToPullRequestBranchValidationLog.Printf("Skipping repository visibility check: slug %q is not in owner/repo format", slug)
+		return ""
 	}
 	owner, repo, _ := strings.Cut(slug, "/")
 	if owner == "" || repo == "" {
-		pushToPullRequestBranchValidationLog.Printf("Skipping public-repo check: slug %q has empty owner or repo", slug)
-		return false
+		pushToPullRequestBranchValidationLog.Printf("Skipping repository visibility check: slug %q has empty owner or repo", slug)
+		return ""
 	}
 
 	pushToPullRequestBranchValidationLog.Printf("Checking repository visibility for: %s", slug)
-	output, err := RunGH("Checking repository visibility...", "api", "/repos/"+slug, "--jq", ".visibility")
+	visibility, err := fetchRepositoryVisibility(slug)
 	if err != nil {
 		pushToPullRequestBranchValidationLog.Printf("Could not determine repository visibility: %v", err)
-		return false
+		return ""
 	}
+	pushToPullRequestBranchValidationLog.Printf("Repository visibility: %s", visibility)
+	return visibility
+}
 
-	visibility := strings.TrimSpace(string(output))
+func (c *Compiler) computeIsPublicRepo() bool {
+	visibility := c.computeRepositoryVisibility()
 	isPublic := visibility == "public"
 	pushToPullRequestBranchValidationLog.Printf("Repository visibility: %s (isPublic=%v)", visibility, isPublic)
 	return isPublic
+}
+
+func getRepositoryVisibilityForSlug(slug string) (string, error) {
+	output, err := RunGH("Checking repository visibility...", "api", "/repos/"+slug)
+	if err != nil {
+		return "", err
+	}
+	return parseRepositoryVisibility(output), nil
+}
+
+func parseRepositoryVisibility(output []byte) string {
+	var response repositoryVisibilityResponse
+	if err := json.Unmarshal(output, &response); err != nil {
+		return ""
+	}
+
+	visibility := strings.ToLower(strings.TrimSpace(response.Visibility))
+	switch visibility {
+	case "public", "private", "internal":
+		return visibility
+	}
+
+	if response.Private != nil {
+		if *response.Private {
+			return "private"
+		} else {
+			return "public"
+		}
+	}
+
+	return ""
 }
 
 // validatePushToPullRequestBranchWarnings emits warnings for common misconfiguration
@@ -52,7 +96,7 @@ func (c *Compiler) computeIsPublicRepo() bool {
 //     those branches at runtime. This warning is suppressed for public repositories
 //     because all PR branches are always accessible in public repos.
 //
-//  2. No constraints — target: "*" without title-prefix or labels means the agent may
+//  2. No constraints — target: "*" without required-title-prefix or required-labels means the agent may
 //     push to any PR in the repository with no additional gating.
 func (c *Compiler) validatePushToPullRequestBranchWarnings(safeOutputs *SafeOutputsConfig, checkoutConfigs []*CheckoutConfig) {
 	if safeOutputs == nil || safeOutputs.PushToPullRequestBranch == nil {
@@ -82,25 +126,25 @@ func (c *Compiler) validatePushToPullRequestBranchWarnings(safeOutputs *SafeOutp
 				"    fetch: [\"*\"]      # fetch all remote branches",
 				"    fetch-depth: 0   # fetch full history",
 			}, "\n")
-			fmt.Fprintln(os.Stderr, console.FormatWarningMessage(msg))
+			fmt.Fprintln(os.Stderr, console.FormatWarningMessageStderr(msg))
 			c.IncrementWarningCount()
 		}
 	}
 
 	// Warning 2: no constraints restricting which PRs can be targeted.
-	if cfg.TitlePrefix == "" && len(cfg.Labels) == 0 {
+	if cfg.TitlePrefix == "" && len(cfg.RequiredLabels) == 0 {
 		msg := strings.Join([]string{
 			"push-to-pull-request-branch: target: \"*\" allows pushing to any PR branch with no additional constraints.",
-			"Consider adding title-prefix: or labels: to restrict which PRs can receive pushes.",
+			"Consider adding required-title-prefix: or required-labels: to restrict which PRs can receive pushes.",
 			"",
 			"Example:",
 			"",
 			"  push-to-pull-request-branch:",
 			"    target: \"*\"",
-			"    title-prefix: \"[bot] \"  # only PRs whose title starts with this prefix",
-			"    labels: [automated]      # only PRs that carry all of these labels",
+			"    required-title-prefix: \"[bot] \"  # only PRs whose title starts with this prefix",
+			"    required-labels: [automated]      # only PRs that carry all of these labels",
 		}, "\n")
-		fmt.Fprintln(os.Stderr, console.FormatWarningMessage(msg))
+		fmt.Fprintln(os.Stderr, console.FormatWarningMessageStderr(msg))
 		c.IncrementWarningCount()
 	}
 }

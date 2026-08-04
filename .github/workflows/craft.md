@@ -1,22 +1,39 @@
 ---
+private: true
+emoji: "✍️"
 description: Generates new agentic workflow markdown files based on user requests when invoked with /craft command
 on:
   slash_command:
+    strategy: centralized
     name: craft
     events: [issues]
+max-daily-ai-credits: 10000
 permissions:
   contents: read
   issues: read
   pull-requests: read
-engine: copilot
+  copilot-requests: write
+engine:
+  id: copilot
+  copilot-sdk: true
+max-tool-denials: 3
+imports:
+  - shared/otlp.md
+sandbox:
+  agent:
+    sudo: false
 tools:
+  cli-proxy: true
   edit:
   bash:
     - "*"
   github:
+    mode: gh-proxy
     toolsets: [default]
 steps:
   - name: Install gh-aw extension
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     run: |
       gh extension remove gh-aw || true
       gh extension install .
@@ -26,12 +43,17 @@ safe-outputs:
     max: 1
   push-to-pull-request-branch:
   messages:
-    footer: "> ⚒️ *Crafted with care by [{workflow_name}]({run_url})*{effective_tokens_suffix}{history_link}"
+    footer: "> ⚒️ *Crafted with care by [{workflow_name}]({run_url})*{ai_credits_suffix}{history_link}"
     run-started: "🛠️ Master Crafter at work! [{workflow_name}]({run_url}) is forging a new workflow on this {event_type}..."
     run-success: "⚒️ Masterpiece complete! [{workflow_name}]({run_url}) has crafted your workflow. May it serve you well! 🎖️"
     run-failure: "🛠️ Forge cooling down! [{workflow_name}]({run_url}) {status}. The anvil awaits another attempt..."
 features:
-  copilot-requests: true
+  gh-aw-detection: true
+evals:
+  - id: workflow_file_generated
+    question: Did the agent generate a new agentic workflow markdown file based on the user request?
+  - id: workflow_committed_or_pr
+    question: Was the generated workflow file committed to the repository or a PR created for review?
 ---
 
 # Workflow Craft Agent
@@ -231,6 +253,7 @@ permissions:
 engine: copilot
 tools:
   github:
+    mode: gh-proxy
     toolsets: [default]
 safe-outputs:
   add-comment:
@@ -282,9 +305,3 @@ Now analyze the user's request: "${{ steps.sanitized.outputs.text }}"
 4. Compile and validate
 5. Push changes using `push-to-pull-request-branch`
 6. Report success with details
-
-**Important**: If no action is needed after completing your analysis, you **MUST** call the `noop` safe-output tool with a brief explanation. Failing to call any safe-output tool is the most common cause of safe-output workflow failures.
-
-```json
-{"noop": {"message": "No action needed: [brief explanation of what was analyzed and why]"}}
-```

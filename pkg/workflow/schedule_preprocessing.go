@@ -82,11 +82,12 @@ func (c *Compiler) normalizeScheduleString(scheduleStr string, itemIndex int) (p
 
 	// Validate final cron expression has correct syntax (5 fields)
 	// FUZZY cron expressions are not supported by GitHub Actions
+	// R-SAFE-003: missing workflow identifier causes fuzzy schedule to remain unscattered; fail with a descriptive error.
 	if parser.IsFuzzyCron(parsedCron) {
 		if itemIndex >= 0 {
-			return "", "", fmt.Errorf("fuzzy cron expression '%s' in item %d must be scattered to proper cron format before compilation (ensure workflow identifier is set)", parsedCron, itemIndex)
+			return "", "", fmt.Errorf("fuzzy cron expression '%s' in item %d must be scattered to proper cron format before compilation (missing workflow identifier: ensure the workflow identifier is set)", parsedCron, itemIndex)
 		}
-		return "", "", fmt.Errorf("fuzzy cron expression '%s' must be scattered to proper cron format before compilation (ensure workflow identifier is set)", parsedCron)
+		return "", "", fmt.Errorf("fuzzy cron expression '%s' must be scattered to proper cron format before compilation (missing workflow identifier: ensure the workflow identifier is set)", parsedCron)
 	}
 	if !parser.IsCronExpression(parsedCron) {
 		if itemIndex >= 0 {
@@ -168,6 +169,19 @@ func (c *Compiler) preprocessScheduleFields(frontmatter map[string]any, markdown
 			onMap := triggerIR.ToYAMLMap()
 			frontmatter["on"] = onMap
 
+			// Propagate any job-level conditions into the frontmatter if: field
+			if len(triggerIR.Conditions) > 0 {
+				condition := strings.Join(triggerIR.Conditions, " && ")
+				schedulePreprocessingLog.Printf("Setting if condition from trigger shorthand: %s", condition)
+				// Merge with any existing if condition, stripping any ${{ }} wrapper first
+				if existing, ok := frontmatter["if"].(string); ok && existing != "" {
+					existing = stripExpressionWrapper(existing)
+					frontmatter["if"] = "(" + existing + ") && (" + condition + ")"
+				} else {
+					frontmatter["if"] = condition
+				}
+			}
+
 			return nil
 		}
 
@@ -176,7 +190,7 @@ func (c *Compiler) preprocessScheduleFields(frontmatter map[string]any, markdown
 		if err != nil {
 			// Check if this is an explicit rejection of unsupported syntax
 			// vs. just not being a valid schedule at all
-			if strings.Contains(err.Error(), "syntax is not supported") {
+			if errors.Is(err, parser.ErrUnsupportedSyntax) {
 				// This is an explicit rejection - return the error
 				return err
 			}
@@ -383,7 +397,7 @@ func (c *Compiler) createTriggerParseError(filePath, content, triggerStr string,
 		}
 
 		// Format and return the error
-		formattedErr := console.FormatError(compilerErr)
+		formattedErr := console.FormatErrorStderr(compilerErr)
 		return errors.New(formattedErr)
 	}
 
@@ -425,19 +439,14 @@ func (c *Compiler) addFriendlyScheduleComments(yamlStr string, frontmatter map[s
 		// If we're in the schedule array and find a cron line, add the friendly comment
 		if inScheduleArray && strings.Contains(trimmedLine, "cron:") {
 			scheduleItemIndex++
-			result = append(result, line)
 
-			// Add friendly format comment if available
+			// Add friendly format comment inline on the same line as the cron expression.
+			// Placing it on a separate line triggers yamllint's comments-indentation rule
+			// because the comment indentation would differ from the next non-comment line.
 			if friendly, exists := c.scheduleFriendlyFormats[scheduleItemIndex]; exists {
-				// Get the indentation of the cron line
-				indentation := ""
-				if len(line) > len(trimmedLine) {
-					indentation = line[:len(line)-len(trimmedLine)]
-				}
-				// Add comment with friendly format on the next line
-				comment := indentation + "  # Friendly format: " + friendly
-				result = append(result, comment)
+				line = line + "  # Friendly format: " + friendly
 			}
+			result = append(result, line)
 			continue
 		}
 
@@ -458,16 +467,11 @@ func (c *Compiler) addDailyCronWarning(cronExpr string) {
 
 		// Construct the warning message
 		warningMsg := fmt.Sprintf(
-			"Schedule uses fixed daily time (%s:%s UTC). Consider using fuzzy schedule 'daily' instead to distribute workflow execution times and reduce load spikes.",
-			hour, minute,
+			"Schedule uses fixed daily time (%s UTC). Consider using fuzzy schedule 'daily' instead to distribute workflow execution times and reduce load spikes.",
+			formatCronTime(hour, minute),
 		)
 
-		// This warning is added to the warning count
-		// It will be collected and displayed by the compilation process
-		c.IncrementWarningCount()
-
-		// Store the warning for later display
-		c.addScheduleWarning(warningMsg)
+		c.emitScheduleWarning(warningMsg)
 	}
 }
 
@@ -489,11 +493,7 @@ func (c *Compiler) addHourlyCronWarning(cronExpr string) {
 			minute, interval,
 		)
 
-		// This warning is added to the warning count
-		c.IncrementWarningCount()
-
-		// Store the warning for later display
-		c.addScheduleWarning(warningMsg)
+		c.emitScheduleWarning(warningMsg)
 	}
 }
 
@@ -524,16 +524,31 @@ func (c *Compiler) addWeeklyCronWarning(cronExpr string) {
 
 		// Construct the warning message
 		warningMsg := fmt.Sprintf(
-			"Schedule uses fixed weekly time (%s %s:%s UTC). Consider using fuzzy schedule 'weekly on %s' instead to distribute workflow execution times and reduce load spikes.",
-			weekdayName, hour, minute, strings.ToLower(weekdayName),
+			"Schedule uses fixed weekly time (%s %s UTC). Consider using fuzzy schedule 'weekly on %s' instead to distribute workflow execution times and reduce load spikes.",
+			weekdayName, formatCronTime(hour, minute), strings.ToLower(weekdayName),
 		)
 
-		// This warning is added to the warning count
-		c.IncrementWarningCount()
-
-		// Store the warning for later display
-		c.addScheduleWarning(warningMsg)
+		c.emitScheduleWarning(warningMsg)
 	}
+}
+
+func formatCronTime(hour, minute string) string {
+	if len(hour) == 1 {
+		hour = "0" + hour
+	}
+	if len(minute) == 1 {
+		minute = "0" + minute
+	}
+	return hour + ":" + minute
+}
+
+func (c *Compiler) emitScheduleWarning(warning string) {
+	// This warning is added to the warning count.
+	// It will be collected and displayed by the compilation process.
+	c.IncrementWarningCount()
+
+	// Store the warning for later display.
+	c.addScheduleWarning(warning)
 }
 
 // addScheduleWarning adds a warning to the compiler's schedule warnings list

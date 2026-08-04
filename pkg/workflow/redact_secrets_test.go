@@ -83,6 +83,13 @@ func TestCollectSecretReferences(t *testing.T) {
 	}
 }
 
+func TestEscapeSingleQuoteBackslash(t *testing.T) {
+	got := escapeSingleQuoteBackslash(`owner's\workflow`)
+	if got != `owner\'s\\workflow` {
+		t.Fatalf("escapeSingleQuoteBackslash() = %q", got)
+	}
+}
+
 func TestCollectActionReferences(t *testing.T) {
 	tests := []struct {
 		name     string
@@ -302,8 +309,8 @@ Test workflow for secret redaction.
 	}
 
 	// Verify the redaction step uses actions/github-script
-	if !strings.Contains(lockStr, "uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd") {
-		t.Error("Expected redaction step to use actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd")
+	if !strings.Contains(lockStr, "uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3") {
+		t.Error("Expected redaction step to use actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3")
 	}
 
 	// Verify the redaction step runs with if: always()

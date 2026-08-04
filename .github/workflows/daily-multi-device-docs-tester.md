@@ -1,4 +1,6 @@
 ---
+private: true
+emoji: "📝"
 name: Multi-Device Docs Tester
 description: Tests documentation site functionality and responsive design across multiple device form factors
 on:
@@ -13,32 +15,37 @@ permissions:
   contents: read
   issues: read
   pull-requests: read
+
+sandbox:
+  agent:
+    sudo: false
+
 tracker-id: daily-multi-device-docs-tester
+max-turns: 80  # 10 devices × ~5 turns each + setup/report overhead
+model: copilot/gpt-5.4
 engine:
-  id: claude
-  max-turns: 80  # 10 devices × ~5 turns each + setup/report overhead
+  id: pi
 strict: true
 timeout-minutes: 30
 runtimes:
   node:
     version: "24"
 tools:
-  timeout: 120  # Playwright navigation on Astro dev server can take >60s; increase to 120s
+  cli-proxy: true
+  github:
+    mode: gh-proxy
+  timeout: 120  # Multi-device runs include preview startup and Playwright tests
   playwright:
-    version: "v1.56.1"
+    mode: cli
   bash:
-    - "npm install*"
-    - "npm run dev*"
-    - "npx astro*"
-    - "npx playwright*"
-    - "curl*"
-    - "kill*"
-    - "lsof*"
-    - "ls*"      # List files for directory navigation
-    - "pwd*"     # Print working directory
-    - "cd*"      # Change directory
+    - "*"
 safe-outputs:
-  upload-asset:
+  upload-artifact:
+    max-uploads: 3
+    retention-days: 30
+    skip-archive: true
+    defaults:
+      if-no-files: ignore
   create-issue:
     expires: 2d
     labels: [cookie]
@@ -46,11 +53,69 @@ safe-outputs:
 network:
   allowed:
     - node
+    - chrome
+    - playwright
 
 imports:
-  - shared/docs-server-lifecycle.md
-  - shared/reporting.md
-  - shared/observability-otlp.md
+  - uses: shared/daily-audit-base.md
+    with:
+      title-prefix: "[multi-device-docs] "
+      expires: 3d
+
+  - shared/otlp.md
+pre-agent-steps:
+  - name: Resolve slide deck PDF
+    env:
+      EXPR_GITHUB_WORKSPACE: ${{ github.workspace }}
+    run: |
+      cd "$EXPR_GITHUB_WORKSPACE/docs" || exit 1
+      node ../scripts/ensure-docs-slide-pdf.js
+  - name: Configure Playwright CLI launch options
+    env:
+      EXPR_GITHUB_WORKSPACE: ${{ github.workspace }}
+    run: |
+      mkdir -p "$EXPR_GITHUB_WORKSPACE/.playwright"
+      cat > "$EXPR_GITHUB_WORKSPACE/.playwright/cli.config.json" <<'EOF'
+      {
+        "browser": {
+          "launchOptions": {
+            "chromiumSandbox": false,
+            "args": ["--no-sandbox", "--disable-setuid-sandbox"]
+          }
+        }
+      }
+      EOF
+  - name: Playwright browser launch preflight
+    id: playwright-preflight
+    env:
+      EXPR_GITHUB_WORKSPACE: ${{ github.workspace }}
+    run: |
+      PREFLIGHT_LOG="$EXPR_GITHUB_WORKSPACE/.playwright/preflight.log"
+      set +e
+      playwright-cli open --config "$EXPR_GITHUB_WORKSPACE/.playwright/cli.config.json" about:blank > "$PREFLIGHT_LOG" 2>&1
+      PREFLIGHT_STATUS=$?
+      playwright-cli close >> "$PREFLIGHT_LOG" 2>&1 || true
+      if [ $PREFLIGHT_STATUS -ne 0 ]; then
+        echo "preflight_failed=1" >> "$GITHUB_OUTPUT"
+        echo "preflight_log=$PREFLIGHT_LOG" >> "$GITHUB_OUTPUT"
+        echo "Playwright preflight failed; agent will report infrastructure blocker separately."
+      else
+        echo "preflight_failed=0" >> "$GITHUB_OUTPUT"
+      fi
+  - name: Install and build docs
+    env:
+      EXPR_GITHUB_WORKSPACE: ${{ github.workspace }}
+    run: |
+      cd "$EXPR_GITHUB_WORKSPACE/docs" || exit 1
+      npm install
+      npm run build
+features:
+  gh-aw-detection: true
+evals:
+  - id: device_tests_completed
+    question: Did the agent test the documentation site across the requested device form factors?
+  - id: results_reported
+    question: Did the agent report the multi-device test results and any responsive design or functionality findings?
 ---
 
 {{#runtime-import? .github/shared-instructions.md}}
@@ -66,29 +131,49 @@ You are a documentation testing specialist. Your task is to comprehensively test
 - Devices to test: ${{ inputs.devices }}
 - Working directory: ${{ github.workspace }}
 
+**🚨 MANDATORY: You MUST call either `noop` or `create-issue` before exiting, regardless of outcome.**
+This workflow has `strict: true` — it will fail if no safe output is produced. Call `noop` if all tests pass (or if testing could not be completed for any reason), and `create-issue` if problems are found. Do this as your LAST action before finishing.
+
 **IMPORTANT SETUP NOTES:**
 1. You're already in the repository root
 2. The docs folder is at: `${{ github.workspace }}/docs`
 3. Use absolute paths or change directory explicitly
 4. Keep token usage low by being efficient with your code and minimizing iterations
-5. **Playwright is available via MCP tools only** - do NOT try to `require('playwright')` or install it via npm
+5. **Playwright is available as `playwright-cli` commands in bash** — use `playwright-cli <command>` to automate the browser
+6. Use this Playwright config for every browser command: `${{ github.workspace }}/.playwright/cli.config.json`
+7. If `${{ github.workspace }}/.playwright/preflight.log` contains a Chromium startup error, treat this run as an infrastructure blocker (not a docs regression)
 
 ## Your Mission
 
-Start the documentation development server and perform comprehensive multi-device testing. Test layout responsiveness, accessibility, interactive elements, and visual rendering across all device types. Use a single Playwright browser instance for efficiency.
+Start the documentation preview server and perform comprehensive multi-device testing. Test layout responsiveness, accessibility, interactive elements, and visual rendering across all device types. Use a single Playwright browser instance for efficiency.
 
-## Step 1: Install Dependencies and Start Server
+## Step 1: Start Server
 
-Navigate to the docs folder and install dependencies:
+The docs dependencies are already installed and the site is already built. Start the Astro preview server inside this container:
 
 ```bash
-cd ${{ github.workspace }}/docs
-npm install
+cd "${{ github.workspace }}/docs"
+LOG_FILE="/tmp/docs-server.log"
+nohup npm run preview -- --port 4321 > "$LOG_FILE" 2>&1 &
+echo "Server PID: $!, log: $LOG_FILE"
 ```
 
-Follow the shared **Documentation Server Lifecycle Management** instructions:
-1. Start the dev server (section "Starting the Documentation Preview Server")
-2. Wait for server readiness (section "Waiting for Server Readiness")
+Then wait for the server to be ready:
+
+```bash
+LOG_FILE="/tmp/docs-server.log"
+MAX_WAIT=120
+WAITED=0
+until curl -sf http://localhost:4321/gh-aw/ > /dev/null 2>&1; do
+  WAITED=$((WAITED + 3))
+  if [ $WAITED -ge $MAX_WAIT ]; then
+    echo "Server log:" && cat "$LOG_FILE"
+    echo "ERROR: Server did not start after ${MAX_WAIT}s" && exit 1
+  fi
+  sleep 3
+done
+echo "Docs server ready at http://localhost:4321/gh-aw/"
+```
 
 ## Step 2: Device Configuration
 
@@ -100,47 +185,43 @@ Test these device types based on input `${{ inputs.devices }}`:
 
 ## Step 3: Run Playwright Tests
 
-**IMPORTANT: Using Playwright in gh-aw Workflows**
+**Using Playwright in gh-aw Workflows (CLI mode)**
 
-Playwright is provided through an MCP server interface, **NOT** as an npm package. You must use the MCP Playwright tools:
+Playwright is pre-installed as `@playwright/cli`. Use `playwright-cli <command>` in bash — no MCP tools or Docker container is involved:
 
-- ✅ **Correct**: Use `mcp__playwright__browser_run_code` with `page.goto(..., { waitUntil: 'domcontentloaded' })`
+- ✅ **Correct**: `playwright-cli open --config "${{ github.workspace }}/.playwright/cli.config.json" "http://localhost:4321/gh-aw/"`
+- ✅ **Correct**: `playwright-cli goto "http://localhost:4321/gh-aw/"`
+- ✅ **Correct**: Use `playwright-cli run-code "async page => { ... }"` for custom Playwright code
+- ❌ **Incorrect**: Do NOT use `playwright-cli browser_*` command names in this workflow (they are MCP tool names, not playwright-cli commands)
 - ❌ **Incorrect**: Do NOT try to `require('playwright')` or create standalone Node.js scripts
-- ❌ **Incorrect**: Do NOT install playwright via npm - it's already available through MCP
+- ❌ **Incorrect**: Do NOT use `mcp__playwright__*` tool names — those are the deprecated MCP mode
 
 **⚠️ CRITICAL: Navigation Timeout Prevention**
 
-The Astro development server uses Vite, which loads many JavaScript modules per page. Using the default `waitUntil: 'load'` or `waitForLoadState('networkidle')` will cause 60s timeouts because the browser waits for all modules to finish. **Always use `waitUntil: 'domcontentloaded'`** for navigation:
-
-- ✅ **Correct**: `page.goto(url, { waitUntil: 'domcontentloaded', timeout: 30000 })`
-- ❌ **Never use**: `page.waitForLoadState('networkidle')` — causes guaranteed timeouts
-- ❌ **Never use**: `mcp__playwright__browser_navigate` for first load — it uses default 'load' wait which times out
-
-**Example Usage:**
+Use `waitUntil: 'domcontentloaded'` for navigation to keep checks fast and consistent:
 
 ```bash
-# First, get the container's bridge IP (needed for Playwright - see shared lifecycle instructions)
-SERVER_IP=$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{print $7; exit}')
-if [ -z "$SERVER_IP" ]; then SERVER_IP=$(hostname -I | awk '{print $1}'); fi
-echo "Playwright server URL: http://${SERVER_IP}:4321/gh-aw/"
+playwright-cli run-code "async page => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto('http://localhost:4321/gh-aw/', { waitUntil: 'domcontentloaded', timeout: 30000 });
+  return { url: page.url(), title: await page.title() };
+}"
 ```
 
-```javascript
-// Use browser_run_code to execute Playwright commands.
-// IMPORTANT: Replace 172.30.0.20 below with the actual SERVER_IP from the bash command above.
-// Do NOT use "localhost" — Playwright runs with --network host so its localhost differs.
-// ALWAYS use waitUntil: 'domcontentloaded' to prevent timeout on the Vite dev server.
-mcp__playwright__browser_run_code({
-  code: `async (page) => {
-    await page.setViewportSize({ width: 390, height: 844 });
-    await page.goto('http://172.30.0.20:4321/gh-aw/', { waitUntil: 'domcontentloaded', timeout: 30000 });  // substitute actual SERVER_IP
-    return { url: page.url(), title: await page.title() };
-  }`
-})
+Before device testing, run this preflight gate:
+
+```bash
+PREFLIGHT_LOG="${{ github.workspace }}/.playwright/preflight.log"
+if [ -f "$PREFLIGHT_LOG" ] && grep -qi "error\|failed\|operation not permitted" "$PREFLIGHT_LOG"; then
+  echo "Playwright preflight failed before docs checks. See $PREFLIGHT_LOG"
+  cat "$PREFLIGHT_LOG"
+  # Call noop and stop. Do not classify this as a documentation regression.
+fi
 ```
 
-For each device viewport, use Playwright MCP tools to:
-- Set viewport size and navigate to `http://${SERVER_IP}:4321/gh-aw/` (substitute the bridge IP you obtained above, NOT localhost)
+For each device viewport, use playwright-cli to:
+- Open browser with `--config "${{ github.workspace }}/.playwright/cli.config.json"` once per run
+- Set viewport size and navigate to `http://localhost:4321/gh-aw/`
 - Take screenshots and run accessibility audits
 - Test interactions (navigation, search, buttons)
 - Check for layout issues (overflow, truncation, broken layouts)
@@ -219,12 +300,19 @@ Label with: `documentation`, `testing`, `automated`
 
 ## Step 6: Cleanup
 
-Follow the shared **Documentation Server Lifecycle Management** instructions for cleanup (section "Stopping the Documentation Server").
+No manual server cleanup is required. The server process will be cleaned up automatically when the agent job exits.
 
 ## Summary
 
-**Always provide a safe output:**
+**⚠️ MANDATORY: Always provide a safe output before finishing:**
 - **If issues found**: Create GitHub issue with test results, findings, and recommendations
 - **If no issues found**: Call `noop` tool with completion message including total devices tested and pass status
+- **If testing could not be completed** (e.g., server failed to start, permission errors): Call `noop` with an explanation of what was attempted and what blocked completion
 
-The workflow requires explicit safe output (either issue creation or noop) to confirm completion.
+The workflow will fail if you do not call either the `create-issue` or `noop` tool before exiting, regardless of whether testing succeeded or not.
+
+### Output Format
+
+Use `###` (h3) or lower for all report headers; never use `#` or `##` inside the report body. Wrap long lists, tables, and detailed findings in `<details><summary><b>...</b></summary>...</details>` blocks for progressive disclosure.
+
+Structure reports as: overview → key metrics/issues → collapsible detail → next actions.

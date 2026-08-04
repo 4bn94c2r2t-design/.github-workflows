@@ -54,6 +54,7 @@
         { "$ref": "#/$defs/DispatchWorkflowOutput" },
         { "$ref": "#/$defs/AutofixCodeScanningAlertOutput" },
         { "$ref": "#/$defs/SubmitPullRequestReviewOutput" },
+        { "$ref": "#/$defs/DismissPullRequestReviewOutput" },
         { "$ref": "#/$defs/ReplyToPullRequestReviewCommentOutput" },
         { "$ref": "#/$defs/ResolvePullRequestReviewThreadOutput" }
       ]
@@ -77,10 +78,29 @@
           "minLength": 1
         },
         "labels": {
-          "type": "array",
-          "description": "Optional labels to add to the issue",
+          "type": ["array", "string"],
+          "description": "Optional labels to add to the issue. Accepts an array of strings or a comma-separated string (e.g. \"bug, reliability\") that is normalized into an array.",
           "items": {
             "type": "string"
+          }
+        },
+        "fields": {
+          "type": "array",
+          "description": "Optional issue fields to set after creating the issue",
+          "items": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string",
+                "description": "Issue field name"
+              },
+              "value": {
+                "oneOf": [{ "type": "string" }, { "type": "number" }],
+                "description": "Issue field value"
+              }
+            },
+            "required": ["name", "value"],
+            "additionalProperties": false
           }
         }
       },
@@ -99,6 +119,15 @@
           "type": "string",
           "description": "Comment body content",
           "minLength": 1
+        },
+        "comment_id": {
+          "oneOf": [{ "type": "number" }, { "type": "string" }],
+          "description": "Optional existing issue/PR comment ID to update in place."
+        },
+        "target": {
+          "type": "string",
+          "enum": ["status"],
+          "description": "When set to 'status', update the activation status comment for this run (if available) instead of creating a new comment."
         }
       },
       "required": ["type", "body"],
@@ -317,6 +346,14 @@
           "description": "Review decision: APPROVE to approve the PR, REQUEST_CHANGES to request changes, or COMMENT for general feedback. Defaults to COMMENT when omitted.",
           "enum": ["APPROVE", "REQUEST_CHANGES", "COMMENT"],
           "default": "COMMENT"
+        },
+        "pull_request_number": {
+          "type": ["number", "string"],
+          "description": "Pull request number to submit the review on (optional - uses triggering PR if not provided). Required when the workflow target is '*' (any PR)."
+        },
+        "repo": {
+          "type": "string",
+          "description": "Target repository in 'owner/repo' format (optional - uses configured target repository if not provided)."
         }
       },
       "required": ["type"],
@@ -364,6 +401,39 @@
         }
       },
       "required": ["type", "comment_id", "body"],
+      "additionalProperties": false
+    },
+    "DismissPullRequestReviewOutput": {
+      "title": "Dismiss Pull Request Review Output",
+      "description": "Output for dismissing an existing pull request review authored by the current workflow actor.",
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "dismiss_pull_request_review"
+        },
+        "review_id": {
+          "type": ["number", "string"],
+          "description": "The numeric review ID to dismiss, or 'auto' to dismiss all dismissible (APPROVED or CHANGES_REQUESTED) reviews authored by the current workflow actor. Defaults to 'auto' when omitted."
+        },
+        "justification": {
+          "type": "string",
+          "description": "Dismissal justification message (minimum 20 characters).",
+          "minLength": 20
+        },
+        "author": {
+          "type": "string",
+          "description": "Optional review author login. If provided, it must match the current workflow actor."
+        },
+        "pull_request_number": {
+          "type": ["number", "string"],
+          "description": "Pull request number (optional - uses triggering PR if not provided)"
+        },
+        "repo": {
+          "type": "string",
+          "description": "Optional target repository in owner/repo format."
+        }
+      },
+      "required": ["type", "justification"],
       "additionalProperties": false
     },
     "ResolvePullRequestReviewThreadOutput": {
@@ -776,6 +846,11 @@
           "type": "object",
           "description": "Input parameters for the workflow_dispatch event, matching the workflow's input schema",
           "additionalProperties": true
+        },
+        "ref": {
+          "type": "string",
+          "description": "Optional git ref or branch name to dispatch against (highest priority when provided). Requires safe-outputs.dispatch-workflow.allowed-refs configuration.",
+          "minLength": 1
         }
       },
       "required": ["type", "workflow_name"],

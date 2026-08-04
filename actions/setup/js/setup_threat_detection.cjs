@@ -17,36 +17,64 @@ const path = require("path");
 const { checkFileExists } = require("./file_helpers.cjs");
 const { AGENT_OUTPUT_FILENAME } = require("./constants.cjs");
 const { ERR_VALIDATION } = require("./error_codes.cjs");
+const { getErrorMessage } = require("./error_helpers.cjs");
+const { getPromptPath } = require("./messages_core.cjs");
 
 /**
  * Main entry point for setting up threat detection
  * @returns {Promise<void>}
  */
 async function main() {
+  const continueOnError = (process.env.GH_AW_DETECTION_CONTINUE_ON_ERROR || "true").toLowerCase() !== "false";
+
   // Read the threat detection template from file
-  // At runtime, markdown files are copied to ${RUNNER_TEMP}/gh-aw/prompts/ by the setup action
-  const templatePath = `${process.env.RUNNER_TEMP}/gh-aw/prompts/threat_detection.md`;
+  const templatePath = getPromptPath("threat_detection.md");
   if (!fs.existsSync(templatePath)) {
     core.setFailed(`${ERR_VALIDATION}: Threat detection template not found at: ${templatePath}`);
     return;
   }
-  const templateContent = fs.readFileSync(templatePath, "utf-8");
-  // Check if prompt file exists
+  let templateContent;
+  try {
+    templateContent = fs.readFileSync(templatePath, "utf-8");
+  } catch (err) {
+    throw new Error(`Failed to read file ${templatePath}: ${getErrorMessage(err)}`, { cause: err });
+  }
+  // Check if prompt file exists (soft check; detection can continue with fallback context)
   // The agent artifact is downloaded to /tmp/gh-aw/threat-detection/
   // GitHub Actions preserves the directory structure from the uploaded artifact
   // (stripping the common /tmp/gh-aw/ prefix from the uploaded paths)
   // So /tmp/gh-aw/aw-prompts/prompt.txt becomes /tmp/gh-aw/threat-detection/aw-prompts/prompt.txt
   const threatDetectionDir = "/tmp/gh-aw/threat-detection";
   const promptPath = path.join(threatDetectionDir, "aw-prompts/prompt.txt");
-  if (!checkFileExists(promptPath, threatDetectionDir, "Prompt file", true)) {
-    return;
+  let promptFileInfo;
+  if (!fs.existsSync(promptPath)) {
+    promptFileInfo = `${promptPath} (unavailable)`;
+    core.warning(`${ERR_VALIDATION}: Missing workflow prompt context at ${promptPath}. ` + "Ensure the agent artifact includes /tmp/gh-aw/aw-prompts/prompt.txt. " + "Threat detection will continue with fallback workflow context.");
+  } else {
+    let promptStats;
+    try {
+      promptStats = fs.statSync(promptPath);
+    } catch (err) {
+      core.warning(`${ERR_VALIDATION}: Failed to inspect workflow prompt context at ${promptPath}: ${getErrorMessage(err)}. ` + "Threat detection will continue with fallback workflow context.");
+      promptFileInfo = `${promptPath} (unavailable)`;
+      promptStats = null;
+    }
+    if (!promptStats) {
+      // Already recorded fallback warning above.
+    } else if (promptStats.size === 0) {
+      promptFileInfo = `${promptPath} (unavailable)`;
+      core.warning(`${ERR_VALIDATION}: Workflow prompt context is empty at ${promptPath}. ` + "Threat detection will continue with fallback workflow context.");
+    } else {
+      core.info(`Prompt file found: ${promptPath} (${promptStats.size} bytes)`);
+      promptFileInfo = `${promptPath} (${promptStats.size} bytes)`;
+    }
   }
 
   // Check if agent output file exists
   // The agent-output artifact is also downloaded to /tmp/gh-aw/threat-detection/
   // The artifact contains /tmp/gh-aw/agent_output.json which becomes /tmp/gh-aw/threat-detection/agent_output.json
   const agentOutputPath = path.join(threatDetectionDir, AGENT_OUTPUT_FILENAME);
-  if (!checkFileExists(agentOutputPath, threatDetectionDir, "Agent output file", true)) {
+  if (!checkFileExists(agentOutputPath, threatDetectionDir, "Agent output file", true, continueOnError)) {
     return;
   }
 
@@ -68,20 +96,57 @@ async function main() {
   }
 
   if (patchFiles.length === 0 && hasPatch) {
-    core.setFailed(`${ERR_VALIDATION}: Patch/bundle file(s) expected but not found in: ${threatDetectionDir}`);
+    if (continueOnError) {
+      core.warning(`${ERR_VALIDATION}: Patch/bundle file(s) expected but not found in: ${threatDetectionDir}. Continuing because GH_AW_DETECTION_CONTINUE_ON_ERROR=true`);
+    } else {
+      core.setFailed(`${ERR_VALIDATION}: Patch/bundle file(s) expected but not found in: ${threatDetectionDir}`);
+    }
     return;
   }
 
   // Get file info for template replacement
-  const promptFileInfo = promptPath + " (" + fs.statSync(promptPath).size + " bytes)";
-  const agentOutputFileInfo = agentOutputPath + " (" + fs.statSync(agentOutputPath).size + " bytes)";
+  let agentOutputStats;
+  try {
+    agentOutputStats = fs.statSync(agentOutputPath);
+  } catch (err) {
+    core.setFailed(`${ERR_VALIDATION}: Failed to inspect agent output file ${agentOutputPath}: ${getErrorMessage(err)}`);
+    return;
+  }
+  const agentOutputFileInfo = agentOutputPath + " (" + agentOutputStats.size + " bytes)";
+  const commentMemoryDir = path.join(threatDetectionDir, "comment-memory");
+  let commentMemoryFileInfo = "No comment-memory files found";
+  if (fs.existsSync(commentMemoryDir)) {
+    try {
+      const commentMemoryFiles = fs
+        .readdirSync(commentMemoryDir)
+        .filter(file => file.endsWith(".md"))
+        .map(file => {
+          const fullPath = path.join(commentMemoryDir, file);
+          const stats = fs.statSync(fullPath);
+          return `${fullPath} (${stats.size} bytes)`;
+        });
+      if (commentMemoryFiles.length > 0) {
+        commentMemoryFileInfo = commentMemoryFiles.join("\n");
+      }
+    } catch (err) {
+      core.warning(`${ERR_VALIDATION}: Failed to inspect comment-memory files in ${commentMemoryDir}: ${getErrorMessage(err)}. Continuing without comment-memory file details.`);
+    }
+  }
 
   // Build patch/bundle file info for template replacement
   let patchFileInfo = "No patch or bundle file found";
   if (patchFiles.length > 0) {
     patchFileInfo = patchFiles
       .map(p => {
-        const size = fs.existsSync(p) ? fs.statSync(p).size : 0;
+        if (!fs.existsSync(p)) {
+          return `${p} (0 bytes, ${p.endsWith(".bundle") ? "git-bundle" : "git-patch"})`;
+        }
+        let size = 0;
+        try {
+          size = fs.statSync(p).size;
+        } catch (err) {
+          core.warning(`${ERR_VALIDATION}: Failed to inspect patch artifact ${p}: ${getErrorMessage(err)}. Reporting size as 0 bytes.`);
+        }
         const type = p.endsWith(".bundle") ? "git-bundle" : "git-patch";
         return `${p} (${size} bytes, ${type})`;
       })
@@ -94,6 +159,7 @@ async function main() {
     .replace(/{WORKFLOW_DESCRIPTION}/g, process.env.WORKFLOW_DESCRIPTION || "No description provided")
     .replace(/{WORKFLOW_PROMPT_FILE}/g, promptFileInfo)
     .replace(/{AGENT_OUTPUT_FILE}/g, agentOutputFileInfo)
+    .replace(/{COMMENT_MEMORY_FILES}/g, commentMemoryFileInfo)
     .replace(/{AGENT_PATCH_FILE}/g, patchFileInfo);
 
   // Append custom prompt instructions if provided
@@ -103,8 +169,12 @@ async function main() {
   }
 
   // Write prompt file
-  fs.mkdirSync("/tmp/gh-aw/aw-prompts", { recursive: true });
-  fs.writeFileSync("/tmp/gh-aw/aw-prompts/prompt.txt", promptContent);
+  try {
+    fs.mkdirSync("/tmp/gh-aw/aw-prompts", { recursive: true });
+    fs.writeFileSync("/tmp/gh-aw/aw-prompts/prompt.txt", promptContent);
+  } catch (err) {
+    throw new Error(`Failed to prepare threat detection prompt file: ${getErrorMessage(err)}`, { cause: err });
+  }
   core.exportVariable("GH_AW_PROMPT", "/tmp/gh-aw/aw-prompts/prompt.txt");
 
   // Note: creation of /tmp/gh-aw/threat-detection and detection.log is handled by a separate shell step

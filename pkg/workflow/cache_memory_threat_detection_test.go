@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/goccy/go-yaml"
 )
 
 // TestCacheMemoryWithThreatDetection verifies that when threat detection is enabled,
@@ -15,10 +17,11 @@ import (
 // an update_cache_memory job to save the cache after detection succeeds
 func TestCacheMemoryWithThreatDetection(t *testing.T) {
 	tests := []struct {
-		name              string
-		frontmatter       string
-		expectedInLock    []string
-		notExpectedInLock []string
+		name                                string
+		frontmatter                         string
+		expectedInLock                      []string
+		notExpectedInLock                   []string
+		expectUpdateCacheMemoryActionsWrite bool
 	}{
 		{
 			name: "cache-memory with threat detection enabled",
@@ -50,20 +53,23 @@ Test workflow with cache-memory and threat detection enabled.`,
 				"uses: actions/upload-artifact@",
 				"if: always()",
 				"name: cache-memory",
+				"include-hidden-files: true",
+				"path: /tmp/gh-aw/cache-memory",
 				// Should have update_cache_memory job (depends on detection job)
 				"update_cache_memory:",
 				"- detection",
 				"if: >",
-				"always() && (needs.detection.result == 'success' || needs.detection.result == 'skipped') &&",
-				"needs.agent.result != 'skipped'",
+				"always() && needs.detection.result == 'success' &&",
+				"needs.agent.result == 'success'",
 				"- name: Download cache-memory artifact (default)",
 				"- name: Save cache-memory to cache (default)",
 				"uses: actions/cache/save@",
 			},
 			notExpectedInLock: []string{
 				// Should NOT use regular actions/cache in agent job
-				"- name: Cache cache-memory file share data\n      uses: actions/cache@",
+				"- name: Restore cache-memory file share data\n      uses: actions/cache@",
 			},
+			expectUpdateCacheMemoryActionsWrite: true,
 		},
 		{
 			name: "cache-memory without threat detection",
@@ -83,8 +89,8 @@ tools:
 
 Test workflow with cache-memory but no threat detection.`,
 			expectedInLock: []string{
-				// Without threat detection, should use regular actions/cache
-				"- name: Cache cache-memory file share data",
+				// Without threat detection, should still restore from cache before execution
+				"- name: Restore cache-memory file share data",
 				"uses: actions/cache@",
 				"key: memory-none-nopolicy-${{ env.GH_AW_WORKFLOW_ID_SANITIZED }}-${{ github.run_id }}",
 			},
@@ -93,8 +99,8 @@ Test workflow with cache-memory but no threat detection.`,
 				"- name: Upload cache-memory data as artifact",
 				// Should NOT have update_cache_memory job
 				"update_cache_memory:",
-				// Should NOT use restore action
-				"uses: actions/cache/restore@",
+				// Should NOT use restore action for cache-memory
+				"- name: Restore cache-memory file share data\n      uses: actions/cache/restore@",
 			},
 		},
 		{
@@ -132,8 +138,10 @@ Test workflow with multiple cache-memory and threat detection enabled.`,
 				"- name: Upload cache-memory data as artifact (default)",
 				"if: always()",
 				"name: cache-memory-default",
+				"include-hidden-files: true",
+				"path: /tmp/gh-aw/cache-memory",
 				"- name: Upload cache-memory data as artifact (session)",
-				"name: cache-memory-session",
+				"name: cache-memory-session\n          include-hidden-files: true\n          path: /tmp/gh-aw/cache-memory-session",
 				// Should have update_cache_memory job with both caches
 				"update_cache_memory:",
 				"- name: Download cache-memory artifact (default)",
@@ -143,7 +151,7 @@ Test workflow with multiple cache-memory and threat detection enabled.`,
 			},
 			notExpectedInLock: []string{
 				// Should NOT use regular actions/cache
-				"- name: Cache cache-memory file share data (default)",
+				"- name: Restore cache-memory file share data (default)\n        uses: actions/cache@",
 			},
 		},
 		{
@@ -238,6 +246,44 @@ Test workflow with restore-only cache-memory and threat detection enabled.`,
 					t.Errorf("Expected lock YAML NOT to contain %q, but it did.\nContext around match (lines %d-%d):\n%s", notExpected, start+1, end, context)
 				}
 			}
+
+			if tt.expectUpdateCacheMemoryActionsWrite {
+				actionsPermission := extractJobPermission(t, lockContent, "update_cache_memory", "actions")
+				if actionsPermission != "write" {
+					t.Errorf("Expected update_cache_memory job permissions.actions = %q, got %q", "write", actionsPermission)
+				}
+			}
 		})
 	}
+}
+
+func extractJobPermission(t *testing.T, lockContent, jobName, permissionName string) string {
+	t.Helper()
+
+	var workflow map[string]any
+	if err := yaml.Unmarshal([]byte(lockContent), &workflow); err != nil {
+		t.Fatalf("Failed to parse lock YAML: %v", err)
+	}
+
+	jobs, ok := workflow["jobs"].(map[string]any)
+	if !ok {
+		t.Fatal("Expected compiled workflow to contain a jobs map")
+	}
+
+	job, ok := jobs[jobName].(map[string]any)
+	if !ok {
+		t.Fatalf("Expected compiled workflow to contain job %q", jobName)
+	}
+
+	permissions, ok := job["permissions"].(map[string]any)
+	if !ok {
+		t.Fatalf("Expected job %q to contain a permissions map", jobName)
+	}
+
+	value, ok := permissions[permissionName].(string)
+	if !ok {
+		t.Fatalf("Expected job %q permission %q to be a string", jobName, permissionName)
+	}
+
+	return value
 }

@@ -67,7 +67,7 @@ func TestInitRepository_WithNilRootCmd(t *testing.T) {
 	require.NoError(t, err, "Failed to init git repo")
 
 	// InitRepository with nil rootCmd and completions disabled should succeed
-	err = InitRepository(InitOptions{Verbose: false, MCP: false, CodespaceRepos: []string{}, CodespaceEnabled: false, Completions: false, CreatePR: false, RootCmd: nil})
+	err = InitRepository(InitOptions{Verbose: false, Skill: true, Agent: true, MCP: false, CodespaceRepos: []string{}, CodespaceEnabled: false, Completions: false, CreatePR: false, RootCmd: nil})
 	require.NoError(t, err, "InitRepository with nil rootCmd should succeed when completions are disabled")
 }
 
@@ -96,7 +96,7 @@ func TestInitRepository_WithRootCmd(t *testing.T) {
 	}
 
 	// InitRepository with real rootCmd should succeed
-	err = InitRepository(InitOptions{Verbose: false, MCP: false, CodespaceRepos: []string{}, CodespaceEnabled: false, Completions: false, CreatePR: false, RootCmd: rootCmd})
+	err = InitRepository(InitOptions{Verbose: false, Skill: true, Agent: true, MCP: false, CodespaceRepos: []string{}, CodespaceEnabled: false, Completions: false, CreatePR: false, RootCmd: rootCmd})
 	require.NoError(t, err, "InitRepository with rootCmd should succeed")
 }
 
@@ -123,7 +123,7 @@ func TestInstallShellCompletion_TypeAssertion(t *testing.T) {
 		// Should fail type assertion
 		err := InstallShellCompletion(false, nil)
 		require.Error(t, err, "Should fail with nil rootCmd")
-		assert.Contains(t, err.Error(), "must be a *cobra.Command",
+		require.ErrorContains(t, err, "must be a *cobra.Command",
 			"Should fail with type assertion error message")
 	})
 }

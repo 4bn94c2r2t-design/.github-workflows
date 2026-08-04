@@ -1,20 +1,16 @@
 ---
+private: true
+emoji: "🧹"
 name: Tidy
-description: Automatically formats and tidies code files (Go, JS, TypeScript) when code changes are pushed or on command
+description: Automatically formats and tidies code files (Go, JS, TypeScript) on schedule or command
 on:
   schedule:
     - cron: 'daily around 7:00'  # ~7 AM UTC
   workflow_dispatch:
   slash_command:
+    strategy: centralized
     events: [pull_request_comment]
   reaction: "eyes"
-  push:
-    branches: [main]
-    paths:
-      - '**/*.go'
-      - '**/*.js'
-      - '**/*.cjs'
-      - '**/*.ts'
 
 permissions:
   contents: read
@@ -31,8 +27,12 @@ timeout-minutes: 10
 network:
   allowed: ["defaults", "go"]
 
+imports:
+  - shared/otlp.md
 tools:
+  cli-proxy: true
   github:
+    mode: gh-proxy
     toolsets: [default]
   edit:
   bash: ["make:*", "git restore:*", "git status"]
@@ -48,19 +48,25 @@ safe-outputs:
   missing-tool:
 steps:
   - name: Setup Node.js
-    uses: actions/setup-node@v6.3.0
+    uses: actions/setup-node@v7.0.0
     with:
       node-version: "24"
       cache: npm
       cache-dependency-path: actions/setup/js/package-lock.json
   - name: Setup Go
-    uses: actions/setup-go@v6.4.0
+    uses: actions/setup-go@v7.0.0
     with:
       go-version-file: go.mod
       cache: true
   - name: Install development dependencies
     run: make deps-dev
 strict: true
+evals:
+  - id: tidy_completed
+    question: Did the agent run code formatting and tidying tools on the codebase?
+  - id: pr_created_or_noop
+    question: Was a pull request created with formatting and tidying fixes, or was noop used when no changes were needed?
+
 ---
 
 # Code Tidying Agent
@@ -139,9 +145,3 @@ The repository has all necessary tools installed:
 - All dependencies are already installed
 
 Start by checking for existing tidy pull requests, then proceed with the tidying process.
-
-**Important**: If no action is needed after completing your analysis, you **MUST** call the `noop` safe-output tool with a brief explanation. Failing to call any safe-output tool is the most common cause of safe-output workflow failures.
-
-```json
-{"noop": {"message": "No action needed: [brief explanation of what was analyzed and why]"}}
-```

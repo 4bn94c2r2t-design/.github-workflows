@@ -9,6 +9,8 @@ import CopyEntireFileButton from '../../../components/CopyEntireFileButton.astro
 import Video from '../../../components/Video.astro';
 import { Tabs, TabItem } from '@astrojs/starlight/components';
 
+An agentic workflow is a Markdown file in `.github/workflows/` that describes automation in natural language. The `gh aw compile` command turns it into a hardened GitHub Actions workflow that runs your chosen AI engine — Copilot, Claude, Codex, or Gemini — on a schedule or in response to repository events, with sandboxed execution and safe outputs controlling any writes back to GitHub.
+
 **⏱️ Estimated time: 5-15 minutes** depending on complexity
 
 You can author new agentic workflows using a coding agent or other AI chat system, under your guidance. For interactive coding agents, this can be a conversation about what you want the workflow to do, with the agent asking clarifying questions and generating the workflow for you.
@@ -99,6 +101,10 @@ After merging the pull request, you can run the workflow to see it in action. Ei
 - trigger runs manually from the Actions tab in GitHub.com, or
 - use [the `gh aw run` command](/gh-aw/setup/cli/#run) to trigger runs from your terminal.
 
+## Choose the Right Step Lifecycle Hook
+
+When you add deterministic setup or cleanup to a workflow, choose the smallest hook that matches the lifecycle point you need. See [Custom Steps and Jobs](/gh-aw/reference/steps-jobs/#choosing-the-right-step-hook) for the canonical ordering guide, including the distinction between pre-checkout `pre-steps:` and the later `pre-agent-steps:` phase.
+
 ## Initialize the Repository
 
 Running `gh aw init` is **required** to enable the authoring experience in the GitHub code agent. This step configures your repository so that you can create and modify agentic workflows directly from [github.com](https://github.com) or the GitHub mobile app, using the Copilot coding agent.
@@ -115,7 +121,7 @@ Initialize this repository for GitHub Agentic Workflows using https://raw.github
 
 This command:
 
-- Creates a **dispatcher agent** at `.github/agents/agentic-workflows.agent.md`, which registers the `agentic-workflows` custom agent in GitHub Copilot and enables workflow authoring via `/agent agentic-workflows` in Copilot Chat on github.com and the GitHub mobile app.
+- Creates a **dispatcher skill** at `.github/skills/agentic-workflows/SKILL.md`, which registers the `agentic-workflows` skill in GitHub Copilot and enables workflow authoring with the `agentic-workflows` skill in Copilot Chat on github.com and the GitHub mobile app.
 - Sets up **MCP server integration** so that Copilot has access to gh-aw tools when creating or editing workflows.
 - Updates `.gitattributes` to mark generated `.lock.yml` files correctly.
 - Configures **VS Code settings** for the best local authoring experience.
@@ -123,8 +129,11 @@ This command:
 Once initialized, you and your team can create and edit workflows by opening a Copilot Chat session on github.com or the GitHub app and running:
 
 ```text wrap
-/agent agentic-workflows Create a new workflow that...
+agentic-workflows Create a new workflow that...
 ```
+
+> [!NOTE]
+> The `agentic-workflows` Copilot Chat skill requires a GitHub Copilot subscription. If you use Claude Code or another CLI coding agent without Copilot access, run `gh aw init --engine claude` instead — it skips the Copilot-specific MCP and skill files while still writing `.gitattributes`, VS Code settings, and the custom agent file. Then use the `create.md` approach in the [VSCode/Claude/Codex/Copilot](#vscodeclaudecodexcopilot) section above for guided workflow authoring.
 
 ## Manual Editing
 
@@ -160,7 +169,12 @@ You can now trigger runs of the workflow either from the Actions tab in GitHub.c
 
 ## Adding an Existing Workflow
 
-To add a workflow from another repository, see [Reusing Workflows](/gh-aw/guides/packaging-imports/#adding-workflows).
+To add a workflow from another repository, see [Reusing Workflows](/gh-aw/guides/reusing-workflows/#adding-existing-workflows).
+
+## Workshop
+
+> [!TIP]
+> **Want a hands-on exercise to practice creating workflows?** The [**gh-aw-workshop**](https://github.com/githubnext/gh-aw-workshop) walks you through building, running, and customizing agentic workflows step by step. Fork it and follow along at your own pace.
 
 ## Learn More About Agentic Authoring
 

@@ -1,8 +1,11 @@
 ---
-description: Monitors and updates agentic CLI tools (Claude Code, GitHub Copilot CLI, OpenAI Codex, GitHub MCP Server, Playwright MCP, Playwright Browser, MCP Gateway) for new versions
+private: true
+emoji: "🔢"
+description: Monitors and updates agentic CLI tools (Claude Code, GitHub Copilot CLI, OpenAI Codex, GitHub MCP Server, Playwright MCP, Playwright CLI, Playwright Browser, MCP Gateway, Pi) and Docker images (actionlint, syft, grype, grant, zizmor, poutine, runner-guard, yamllint) for new versions
 on:
   schedule: daily
   workflow_dispatch:
+max-daily-ai-credits: 10000
 permissions:
   contents: read
   pull-requests: read
@@ -10,11 +13,16 @@ permissions:
 strict: false
 engine: claude
 network: 
-   allowed: [defaults, node, go, "api.github.com", "ghcr.io"]
+   allowed: [defaults, node, go, "api.github.com", containers]
 imports:
-  - shared/jqschema.md
+  - ../skills/jqschema/SKILL.md
   - shared/reporting.md
+  - shared/otlp.md
+sandbox:
+  agent:
+    sudo: false
 tools:
+  cli-proxy: true
   web-fetch:
   cache-memory: true
   bash:
@@ -27,11 +35,20 @@ safe-outputs:
     labels: [automation, dependencies, cookie]
     close-older-issues: true
 timeout-minutes: 45
+features:
+  gh-aw-detection: true
+evals:
+  - id: cli_versions_checked
+    question: Did the agent check for new versions of agentic CLI tools (Claude Code, GitHub Copilot CLI, Codex, MCP servers, etc.)?
+  - id: docker_images_checked
+    question: Did the agent check for new versions and digest changes of Docker images in pkg/cli/docker_images.go (actionlint, syft, grype, grant, zizmor, poutine, runner-guard, yamllint)?
+  - id: updates_applied_or_noop
+    question: Were version or digest updates applied and a PR created, or was noop used when all tools were already up to date?
 ---
 
 # CLI Version Checker
 
-Monitor and update agentic CLI tools: Claude Code, GitHub Copilot CLI, OpenAI Codex, GitHub MCP Server, Playwright MCP, Playwright Browser, and MCP Gateway.
+Monitor and update agentic CLI tools: Claude Code, GitHub Copilot CLI, OpenAI Codex, GitHub MCP Server, Playwright MCP, Playwright CLI, Playwright Browser, MCP Gateway, and Pi.
 
 **Repository**: ${{ github.repository }} | **Run**: ${{ github.run_id }}
 
@@ -40,9 +57,9 @@ Monitor and update agentic CLI tools: Claude Code, GitHub Copilot CLI, OpenAI Co
 **EFFICIENCY FIRST**: Before starting:
 1. Check cache-memory at `/tmp/gh-aw/cache-memory/` for previous version checks and help outputs
 2. If cached versions exist and are recent (< 24h), verify if updates are needed before proceeding
-3. If no version changes detected, exit early with success
+3. If no CLI version, Docker image version, or Docker image digest changes are detected, exit early with success
 
-**CRITICAL**: If ANY version changes are detected, you MUST create an issue using safe-outputs.create-issue. Do not skip issue creation even for minor updates.
+**CRITICAL**: If ANY version or digest changes are detected, you MUST create an issue using safe-outputs.create-issue. Do not skip issue creation even for minor updates.
 
 For each CLI/MCP server:
 1. Fetch latest version from NPM registry or GitHub releases (use npm view commands for package metadata)
@@ -66,6 +83,9 @@ For each CLI/MCP server:
 - **Playwright MCP**: Use `npm view @playwright/mcp version`
   - Repository: https://github.com/microsoft/playwright
   - Package: https://www.npmjs.com/package/@playwright/mcp
+- **Playwright CLI**: Use `npm view @playwright/cli version`
+  - Repository: https://github.com/microsoft/playwright-cli
+  - Package: https://www.npmjs.com/package/@playwright/cli
 - **Playwright Browser**: `https://api.github.com/repos/microsoft/playwright/releases/latest`
   - Release Notes: https://github.com/microsoft/playwright/releases
   - Docker Image: `mcr.microsoft.com/playwright:v{VERSION}`
@@ -74,6 +94,9 @@ For each CLI/MCP server:
   - Release Notes: https://github.com/github/gh-aw-mcpg/releases
   - Docker Image: `ghcr.io/github/gh-aw-mcpg:v{VERSION}`
   - Used as default sandbox.agent container (see `pkg/constants/constants.go`)
+- **Pi**: Use `npm view @earendil-works/pi-coding-agent version`
+  - Package: https://www.npmjs.com/package/@earendil-works/pi-coding-agent
+  - Constant: `DefaultPiVersion` in `pkg/constants/version_constants.go`
 **Optimization**: Fetch all versions in parallel using multiple npm view or WebFetch calls in a single turn.
 
 ### Research & Analysis
@@ -114,143 +137,41 @@ For each update, analyze intermediate versions:
   - **CRITICAL**: Convert PR/issue references to full URLs (e.g., `https://github.com/github/copilot-cli/pull/123`)
 - **Claude Code**: No public repository, rely on NPM metadata and CLI help output
 - **Playwright MCP**: Uses Playwright versioning, check NPM package metadata for changes
+- **Playwright CLI**: Check NPM package metadata and GitHub releases for changes
+  - Fetch release notes from https://github.com/microsoft/playwright-cli/releases/tag/v{VERSION}
+  - **CRITICAL**: Convert PR/issue references to full URLs (e.g., `https://github.com/microsoft/playwright-cli/pull/123`)
 - **MCP Gateway**: Fetch release notes from https://github.com/github/gh-aw-mcpg/releases/tag/{VERSION}
   - Parse release body for changelog entries
   - **CRITICAL**: Convert PR/issue references to full URLs (e.g., `https://github.com/github/gh-aw-mcpg/pull/123`)
   - Note: Used as default sandbox.agent container in MCP Gateway configuration
+- **Pi**: No public GitHub repository; rely on NPM metadata and CLI help output
+  - Use `npm view @earendil-works/pi-coding-agent --json` for package metadata
+  - Compare CLI help output between versions
 **NPM Metadata Fallback**: When GitHub release notes are unavailable, use:
 - `npm view <package> --json` for package metadata
 - Compare CLI help outputs between versions
 - Check for version changelog in package description
 
 ### Tool Installation & Discovery
-**CACHE OPTIMIZATION**: 
-- Before installing, check cache-memory for previous help outputs (main and subcommands)
-- Only install and run --help if version has changed
-- Store main help outputs in cache-memory at `/tmp/gh-aw/cache-memory/[tool]-[version]-help.txt`
-- Store subcommand help outputs at `/tmp/gh-aw/cache-memory/[tool]-[version]-[subcommand]-help.txt`
+Check cache-memory first (`/tmp/gh-aw/cache-memory/`). Only install and run `--help` if the version changed; then save outputs to cache.
 
-For each CLI tool update:
-1. Install the new version globally (skip if already installed from cache check):
-   - Claude Code: `npm install -g @anthropic-ai/claude-code@<version>`
-   - Copilot CLI: `npm install -g @github/copilot@<version>`
-   - Codex: `npm install -g @openai/codex@<version>`
-   - Playwright MCP: `npm install -g @playwright/mcp@<version>`
-2. Invoke help to discover commands and flags (compare with cached output if available):
-   - Run `claude-code --help`
-   - Run `copilot --help` or `copilot help copilot`
-   - Run `codex --help`
-   - Run `npx @playwright/mcp@<version> --help` (if available)
-3. **Explore subcommand help** for each tool (especially Copilot CLI):
-   - Identify all available subcommands from main help output
-   - For each subcommand, run its help command (e.g., `copilot help config`, `copilot help environment`, `copilot config --help`)
-   - Store each subcommand help output in cache-memory at `/tmp/gh-aw/cache-memory/[tool]-[version]-[subcommand]-help.txt`
-   - **Priority subcommands for Copilot CLI**: `config`, `environment` (explicitly requested)
-   - Example commands:
-     - `copilot help copilot`
-     - `copilot help config` or `copilot config --help`
-     - `copilot help environment` or `copilot environment --help`
-4. Compare help output with previous version to identify:
-   - New commands or subcommands
-   - New command-line flags or options
-   - Deprecated or removed features
-   - Changed default behaviors
-   - **NEW**: Changes in subcommand functionality or flags
-5. Save all help outputs (main and subcommands) to cache-memory for future runs
+For each CLI tool update, install (`npm install -g <package>@<version>`), run `--help` on the main command and key subcommands (Copilot: `config`, `environment`), and compare with the cached output to identify new flags, removed features, or behavior changes.
 
 ### Update Process
-1. Edit `./pkg/constants/constants.go` with new version(s)
-2. **REQUIRED**: Run `make recompile` to update workflows (MUST be run after any constant changes)
-3. Verify changes with `git status`
-4. **REQUIRED**: Create issue via safe-outputs with detailed analysis (do NOT skip this step)
+1. Edit `./pkg/constants/constants.go` with new CLI version(s)
+2. Edit `./pkg/cli/docker_images.go` with new Docker image version(s) and digest(s), including digest-only changes where the tag is unchanged
+3. Run `make fmt` after editing any Go files
+4. **REQUIRED**: Run `make recompile` in the **foreground** — do NOT background it with `&` or follow it with `sleep`. Wait for it to finish completely before proceeding. Example: `make recompile && echo "done"`.
+5. Verify changes with `git status`
+6. **REQUIRED**: Create issue via safe-outputs with detailed analysis (do NOT skip this step)
 
 ## Issue Format
 
 **Follow the Report Structure Pattern defined in `shared/reporting.md`.**
 
-For each updated CLI, include:
-- **Version**: old → new (list intermediate versions if multiple)
-- **Release Timeline**: dates and intervals
-- **Changes**: Categorized as Breaking/Features/Fixes/Security/Performance
-- **Impact Assessment**: Risk level, affected features, migration notes
-- **Changelog Links**: Use plain URLs without backticks
-- **CLI Changes**: New commands, flags, or removed features discovered via help
-- **Subcommand Changes**: Changes in subcommand functionality or flags (especially `config` and `environment` for Copilot CLI)
-- **GitHub Release Notes**: Include highlights and PR summaries when available from GitHub releases
+For each updated CLI, include: version old → new, release timeline, changes categorized as Breaking/Features/Fixes/Security/Performance, impact assessment, changelog links, and any CLI/subcommand changes discovered via help output.
 
-**IMPORTANT**: Use h3 (###) or lower for all headers. Wrap full changelogs and migration guides in `<details>` tags as shown in the Report Structure Pattern.
-
-**URL Formatting Rules**:
-- Use plain URLs without backticks around package names
-- **CORRECT**: https://www.npmjs.com/package/@github/copilot
-- **INCORRECT**: `https://www.npmjs.com/package/@github/copilot` (has backticks)
-- **INCORRECT**: https://www.npmjs.com/package/`@github/copilot` (package name wrapped in backticks)
-
-**Pull Request Link Formatting**:
-- **CRITICAL**: Always use full URLs for pull requests that refer to external repositories
-- **CORRECT**: https://github.com/openai/codex/pull/6211
-- **INCORRECT**: #6211 (relative reference only works for same repository)
-- When copying PR references from release notes, convert `#1234` to full URLs like `https://github.com/owner/repo/pull/1234`
-
-Legacy template reference (adapt to use Report Structure Pattern above):
-```
-### Update [CLI Name]
-- Previous: [version] → New: [version]
-- Timeline: [dates and frequency]
-
-### Breaking Changes
-[list or "None"]
-
-### Key Features
-- [New feature 1]
-- [New feature 2]
-
-<details>
-<summary>View Full Changelog</summary>
-
-### Release Highlights (from GitHub)
-[Include key highlights from GitHub release notes if available]
-
-### Bug Fixes
-[list]
-
-### Security Updates
-[CVEs/patches or "None"]
-
-### CLI Discovery
-[New commands/flags or "None detected"]
-
-### Subcommand Changes
-[Changes in subcommands like config/environment or "None detected"]
-
-### Merged PRs (from GitHub)
-[List significant merged PRs from release notes if available]
-
-### Subcommand Help Analysis
-[Document changes in subcommand help output, particularly for config and environment commands]
-
-</details>
-
-<details>
-<summary>View Migration Guide</summary>
-
-[Step-by-step update instructions, code changes needed if any]
-
-</details>
-
-### Impact Assessment
-- Risk: [Low/Medium/High]
-- Affects: [features]
-
-### Recommendations
-[Update priority, testing strategy, rollout plan]
-
-### Package Links
-- **NPM Package**: https://www.npmjs.com/package/package-name-here
-- **Repository**: [GitHub URL if available]
-- **Release Notes**: [GitHub releases URL if available]
-- **Specific Release**: [Direct link to version's release notes if available]
-```
+**Important**: Use h3 (###) or lower for all headers. Wrap full changelogs in `<details>` tags. Use plain URLs (no backticks) and convert `#1234` PR references to full external URLs like `https://github.com/owner/repo/pull/1234`.
 
 ## Guidelines
 - Only update stable versions (no pre-releases)
@@ -267,59 +188,126 @@ Legacy template reference (adapt to use Report Structure Pattern above):
   - MCP Gateway: Always fetch from https://github.com/github/gh-aw-mcpg/releases
   - Copilot CLI: Try to fetch, but may be inaccessible (private repo)
   - Playwright MCP: Check NPM metadata, uses Playwright versioning
+  - Playwright CLI: Fetch from https://github.com/microsoft/playwright-cli/releases
+  - Pi: No public GitHub repository; rely on NPM metadata (`npm view @earendil-works/pi-coding-agent --json`)
 - **EXPLORE SUBCOMMANDS**: Install and test CLI tools to discover new features via `--help` and explore each subcommand
   - For Copilot CLI, explicitly check: `config`, `environment` and any other available subcommands
   - Use commands like `copilot help <subcommand>` or `<tool> <subcommand> --help`
 - Compare help output between old and new versions (both main help and subcommand help)
 - **SAVE TO CACHE**: Store help outputs (main and all subcommands) and version check results in cache-memory
-- **REQUIRED**: Always run `make recompile` after updating constants to regenerate workflow lock files
+- **REQUIRED**: Always run `make recompile` in the **foreground** (not backgrounded) after updating constants — wait for completion before proceeding
 - **DO NOT COMMIT** `*.lock.yml` or `pkg/workflow/js/*.js` files directly
 
-## Common JSON Parsing Issues
+## Docker Image Version Checking
 
-When using npm commands or other CLI tools, their output may include informational messages with Unicode symbols that break JSON parsing:
+After checking CLI tools, also check the Docker images defined in `./pkg/cli/docker_images.go` for version and digest updates. Resolve the registry digest for every image on every run and compare it with the digest pinned in the Go constant. A changed digest is an update even when the image tag is unchanged.
 
-**Problem Patterns**:
-- `Unexpected token 'ℹ', "ℹ Timeout "... is not valid JSON`
-- `Unexpected token '⚠', "⚠ pip pack"... is not valid JSON`
-- `Unexpected token '✓', "✓ Success"... is not valid JSON`
+### Docker Image Sources
 
-**Solutions**:
+Fetch the latest release for each image from its GitHub repository:
 
-### 1. Filter stderr (Recommended)
-Redirect stderr to suppress npm warnings/info:
+| Constant | Current image | GitHub releases URL |
+|---|---|---|
+| `ActionlintImage` | `rhysd/actionlint:<version>@sha256:<digest>` | `https://api.github.com/repos/rhysd/actionlint/releases/latest` |
+| `SyftImage` | `anchore/syft:<version>@sha256:<digest>` | `https://api.github.com/repos/anchore/syft/releases/latest` |
+| `GrypeImage` | `anchore/grype:<version>@sha256:<digest>` | `https://api.github.com/repos/anchore/grype/releases/latest` |
+| `GrantImage` | `anchore/grant:<version>@sha256:<digest>` | `https://api.github.com/repos/anchore/grant/releases/latest` |
+| `ZizmorImage` | `ghcr.io/zizmorcore/zizmor:<version>@sha256:<digest>` | `https://api.github.com/repos/zizmorcore/zizmor/releases/latest` |
+| `PoutineImage` | `ghcr.io/boostsecurityio/poutine:<version>@sha256:<digest>` | `https://api.github.com/repos/boostsecurityio/poutine/releases/latest` |
+| `RunnerGuardImage` | `ghcr.io/vigilant-llc/runner-guard:<version>@sha256:<digest>` | `https://api.github.com/repos/vigilant-llc/runner-guard/releases/latest` |
+| `YamllintImage` | `pipelinecomponents/yamllint:<version>@sha256:<digest>` | `https://api.github.com/repos/PipelineComponents/yamllint/releases/latest` |
+
+**Optimization**: Fetch all GitHub release endpoints in parallel in a single turn.
+
+### 3-Day Cooldown
+
+Before considering any Docker image version update, check that the release is **at least 3 days old**:
+1. Parse the `published_at` field from the GitHub releases API response.
+2. Compute `(current date) - published_at`. If less than 3 days, **skip** that image — do not update it or include it in the issue.
+3. Only proceed with images whose latest release is ≥ 3 days old.
+
+This avoids picking up immature or quickly-retracted releases. Digest-only updates for an already-pinned version are not subject to the release cooldown.
+
+### Fetching the Container SHA
+
+For every Docker image, fetch the registry digest for the target tag. For a newer version, apply the 3-day cooldown first. Also fetch and compare the digest when the version is unchanged so mutable or republished tags are reflected in `docker_images.go`.
+
+**Docker Hub images** (actionlint, syft, grype, grant, yamllint):
 ```bash
-npm view @github/copilot version 2>/dev/null
-npm view @anthropic-ai/claude-code --json 2>/dev/null
+# Get a Docker Hub anonymous token for the repo
+TOKEN=$(curl -s "https://auth.docker.io/token?scope=repository:anchore/syft:pull&service=registry.docker.io" | jq -r .token)
+# Fetch the manifest digest (amd64 manifest list or single-arch)
+curl -sI \
+  -H "Authorization: ******" \
+  -H "Accept: application/vnd.docker.distribution.manifest.v2+json" \
+  -H "Accept: application/vnd.docker.distribution.manifest.list.v2+json" \
+  "https://registry-1.docker.io/v2/anchore/syft/manifests/v1.49.0" \
+  | grep -i "Docker-Content-Digest:" | awk '{print $2}' | tr -d '\r'
+```
+Replace the `scope` repository slug and the tag as appropriate for each image.
+
+**GHCR images** (zizmor, poutine, runner-guard):
+```bash
+# Use docker manifest inspect (no auth required for public GHCR images)
+docker manifest inspect "ghcr.io/zizmorcore/zizmor:v1.0.0" --verbose 2>/dev/null \
+  | jq -r 'if type == "array" then .[0].Descriptor.digest else .config.digest end'
+```
+If `docker` is unavailable, fall back to the GHCR anonymous API:
+```bash
+TOKEN=$(curl -s "https://ghcr.io/token?scope=repository:zizmorcore/zizmor:pull&service=ghcr.io" | jq -r .token)
+curl -sI \
+  -H "Authorization: ******" \
+  -H "Accept: application/vnd.docker.distribution.manifest.v2+json" \
+  -H "Accept: application/vnd.docker.distribution.manifest.list.v2+json" \
+  "https://ghcr.io/v2/zizmorcore/zizmor/manifests/v1.0.0" \
+  | grep -i "Docker-Content-Digest:" | awk '{print $2}' | tr -d '\r'
 ```
 
-### 2. Use grep to filter output
-Remove lines with Unicode symbols before parsing:
-```bash
-npm view @github/copilot --json | grep -v "^[ℹ⚠✓]"
-```
+**CRITICAL**: Always record the digest as `sha256:<hex>`. This is the value that goes after `@` in the image reference.
 
-### 3. Use jq for reliable extraction
-Let jq handle malformed input:
-```bash
-# Extract version field only, ignoring non-JSON lines
-npm view @github/copilot --json 2>/dev/null | jq -r '.version'
-```
+### Comparing and Updating docker_images.go
 
-### 4. Check tool output before parsing
-Always validate JSON before attempting to parse:
-```bash
-output=$(npm view package --json 2>/dev/null)
-if echo "$output" | jq empty 2>/dev/null; then
-  # Valid JSON, safe to parse
-  version=$(echo "$output" | jq -r '.version')
-else
-  # Invalid JSON, handle error
-  echo "Warning: npm output is not valid JSON"
-fi
-```
+Compare each fetched digest with the `@sha256:...` value in `./pkg/cli/docker_images.go`. If the constant has no digest, treat it as needing an update. Edit the file whenever the version or digest differs:
 
-**Best Practice**: Combine stderr filtering with jq extraction for most reliable results:
+- **All images**: pin the selected version tag and registry digest in the existing string format, e.g.:
+  ```
+  SyftImage = "anchore/syft:v1.49.0@sha256:<new-digest>"
+  ```
+- **Digest-only changes**: preserve the current version tag and replace only the digest, e.g.:
+  ```
+  ActionlintImage = "rhysd/actionlint:1.7.13@sha256:<new-digest>"
+  ```
+- **Images currently tagged `:latest`**: replace `latest` with the latest stable release tag that passed the cooldown and pin its digest, e.g.:
+  ```
+  ZizmorImage = "ghcr.io/zizmorcore/zizmor:v1.0.0@sha256:<digest>"
+  ```
+
+### Docker Image Update Process
+
+1. Fetch all latest releases in parallel via `api.github.com`.
+2. Apply the 3-day cooldown to version updates — skip a newer release if it is < 3 days old.
+3. Fetch the container digest for every selected tag, including unchanged versions (see "Fetching the Container SHA" above).
+4. Compare each fetched digest with `./pkg/cli/docker_images.go` and edit the constant for version changes, digest changes, or missing digests.
+5. Run `make fmt` to format any changed Go files.
+6. Include Docker image update details in the issue created by safe-outputs.
+
+### Docker Image Section in the Issue
+
+For each updated Docker image, include:
+- Image name and constant (e.g., `SyftImage`)
+- Version change: old → new (or "unchanged" for a digest-only update)
+- Release date and cooldown confirmation (e.g., "Released 2026-07-20 — 5 days ago, cooldown passed")
+- Digest change: old digest → new digest (or "missing → new digest")
+- Container digest (e.g., `sha256:abc123...`)
+- Full image reference: `anchore/syft:v1.49.0@sha256:abc123...`
+- Link to the GitHub release
+- Summary of release notes (Breaking / Features / Fixes / Security)
+
+Wrap long changelogs in `<details>` tags. Use plain URLs (no backticks). Convert `#1234` references to full external URLs.
+
+## JSON Parsing Tips
+
+Filter stderr and use jq to avoid Unicode token errors from npm output:
 ```bash
 npm view @github/copilot --json 2>/dev/null | jq -r '.version'
 ```
@@ -332,9 +320,3 @@ npm view @github/copilot --json 2>/dev/null | jq -r '.version'
 - Skip PR creation if recompile fails
 - Exit successfully if no updates found
 - Document incomplete research if rate-limited
-
-**Important**: If no action is needed after completing your analysis, you **MUST** call the `noop` safe-output tool with a brief explanation. Failing to call any safe-output tool is the most common cause of safe-output workflow failures.
-
-```json
-{"noop": {"message": "No action needed: [brief explanation of what was analyzed and why]"}}
-```

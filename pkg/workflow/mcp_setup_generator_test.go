@@ -203,6 +203,11 @@ func TestMCPGatewayVersionFromFrontmatter(t *testing.T) {
 			// Test 1: Verify docker image collection uses the correct version
 			dockerImages := collectDockerImages(workflowData.Tools, workflowData, ActionModeRelease)
 			expectedImage := constants.DefaultMCPGatewayContainer + ":" + tt.expectedVersion
+			// collectDockerImages applies embedded container pins when available, so resolve
+			// the pinned reference for the expected image if one exists.
+			if pin, ok := lookupContainerPin(expectedImage, nil); ok && pin.PinnedImage != "" {
+				expectedImage = pin.PinnedImage
+			}
 
 			found := false
 			for _, img := range dockerImages {
@@ -432,6 +437,7 @@ tools:
   github:
     mode: remote
     toolsets: [repos, issues]
+mcp-servers:
   tavily:
     type: http
     url: "https://mcp.tavily.com/mcp/"
@@ -476,8 +482,337 @@ Test that TAVILY_API_KEY is passed to gateway container.
 		"Docker command should include -e TAVILY_API_KEY before the container image")
 }
 
-// TestMultipleHTTPMCPSecretsPassedToGatewayContainer verifies that multiple HTTP MCP servers
-// with different secrets all get their environment variables passed to the gateway container
+// TestMCPGatewayDockerCommandUsesRunnerIdentityAndSocketGroup verifies the gateway docker command
+// computes and uses runner UID/GID and docker socket group values in the generated command.
+func TestMCPGatewayDockerCommandUsesRunnerIdentityAndSocketGroup(t *testing.T) {
+	frontmatter := `---
+on: workflow_dispatch
+engine: copilot
+tools:
+  github:
+    mode: remote
+    toolsets: [repos]
+---
+
+# Test Docker Socket Group
+`
+
+	compiler := NewCompiler()
+
+	tmpDir := t.TempDir()
+	inputFile := filepath.Join(tmpDir, "test.md")
+
+	err := os.WriteFile(inputFile, []byte(frontmatter), 0644)
+	require.NoError(t, err, "Failed to write test input file")
+
+	err = compiler.CompileWorkflow(inputFile)
+	require.NoError(t, err, "Compilation should succeed")
+
+	outputFile := stringutil.MarkdownToLockFile(inputFile)
+	content, err := os.ReadFile(outputFile)
+	require.NoError(t, err, "Failed to read output file")
+	yamlStr := string(content)
+
+	userSnippet := `--user '"${MCP_GATEWAY_UID}"':'"${MCP_GATEWAY_GID}"'`
+	groupAddSnippet := `--group-add '"${DOCKER_SOCK_GID}"'`
+	mountSnippet := `-v '"${DOCKER_SOCK_PATH}"':/var/run/docker.sock`
+	defaultGatewayPortSnippet := `export MCP_GATEWAY_PORT="8080"`
+	uidComputeSnippet := `MCP_GATEWAY_UID=$(id -u 2>/dev/null || echo '0')`
+	runnerGIDComputeSnippet := `MCP_GATEWAY_GID=$(id -g 2>/dev/null || echo '0')`
+	// Docker socket path and GID resolution has been refactored to a dedicated shell script.
+	// The script handles override variables (GH_AW_DOCKER_SOCK_PATH, GH_AW_DOCKER_SOCK_GID),
+	// DOCKER_HOST parsing, stat -Lc symlink following, and numeric validation.
+	// See actions/setup/sh/resolve_docker_socket_gid.sh for implementation and comprehensive tests.
+	resolveDockerSocketSnippet := `source "${RUNNER_TEMP}/gh-aw/actions/resolve_docker_socket_gid.sh"`
+	dockerHostEnvSnippet := `-e DOCKER_HOST=unix:///var/run/docker.sock`
+	containerNameSnippet := `--name awmg-mcpg`
+	require.Contains(t, yamlStr, defaultGatewayPortSnippet,
+		"Default MCP gateway port should be exported as 8080")
+	require.Contains(t, yamlStr, uidComputeSnippet,
+		"Shell should compute MCP_GATEWAY_UID before docker command")
+	require.Contains(t, yamlStr, runnerGIDComputeSnippet,
+		"Shell should compute MCP_GATEWAY_GID before docker command")
+	// In bridge/network-isolation mode, --add-host host.docker.internal:127.0.0.1 is never
+	// added (the container loopback differs from the host loopback). --add-host with
+	// host-gateway is injected whenever the sandbox is active (shouldRewriteLocalhostToDocker)
+	// so the gateway container can reach any host-side server (mcp-scripts, custom HTTP MCP
+	// tools with localhost URLs) running on the runner host.
+	require.NotContains(t, yamlStr, `--add-host host.docker.internal:127.0.0.1`,
+		"Docker command should not add host.docker.internal:127.0.0.1 mapping in bridge mode")
+	require.Contains(t, yamlStr, `--add-host host.docker.internal:host-gateway`,
+		"Docker command should add host-gateway mapping in bridge mode when sandbox is active")
+	require.Contains(t, yamlStr, `docker run -i --rm --network bridge`,
+		"Docker command should use bridge networking in default network isolation mode")
+	require.Contains(t, yamlStr, userSnippet,
+		"Docker command should include runner UID/GID user mapping")
+	require.Contains(t, yamlStr, resolveDockerSocketSnippet,
+		"Shell should source the resolve_docker_socket_gid.sh script to set DOCKER_SOCK_PATH and DOCKER_SOCK_GID")
+	require.Contains(t, yamlStr, groupAddSnippet,
+		"Docker command should include docker socket supplementary group mapping")
+	require.Contains(t, yamlStr, mountSnippet,
+		"Docker command should mount the resolved Docker socket path")
+	require.Contains(t, yamlStr, dockerHostEnvSnippet,
+		"Docker command should set DOCKER_HOST to the fixed mount destination inside the gateway")
+	require.Contains(t, yamlStr, containerNameSnippet,
+		"Docker command should assign a well-known name to the gateway container for cleanup")
+	require.Less(t, strings.Index(yamlStr, uidComputeSnippet), strings.Index(yamlStr, userSnippet),
+		"MCP_GATEWAY_UID should be computed before it is used in the docker command")
+	require.Less(t, strings.Index(yamlStr, runnerGIDComputeSnippet), strings.Index(yamlStr, userSnippet),
+		"MCP_GATEWAY_GID should be computed before it is used in the docker command")
+	require.Less(t, strings.Index(yamlStr, userSnippet), strings.Index(yamlStr, groupAddSnippet),
+		"Docker command should include user mapping before supplementary group mapping")
+	require.Less(t, strings.Index(yamlStr, resolveDockerSocketSnippet), strings.Index(yamlStr, groupAddSnippet),
+		"Docker socket resolution script should be sourced before DOCKER_SOCK_GID is used in the docker command")
+	require.Less(t, strings.Index(yamlStr, resolveDockerSocketSnippet), strings.Index(yamlStr, mountSnippet),
+		"Docker socket resolution script should be sourced before DOCKER_SOCK_PATH is used in the docker command")
+	require.Less(t, strings.Index(yamlStr, groupAddSnippet), strings.Index(yamlStr, mountSnippet),
+		"Docker command should add supplementary group before mounting the Docker socket")
+}
+
+func TestMCPGatewayDockerCommandUsesBridgeInNetworkIsolationMode(t *testing.T) {
+	frontmatter := `---
+on: workflow_dispatch
+engine: copilot
+sandbox:
+  agent:
+    sudo: false
+tools:
+  github:
+    mode: remote
+    toolsets: [repos]
+---
+
+# Test Docker Socket Group
+`
+
+	compiler := NewCompiler()
+
+	tmpDir := t.TempDir()
+	inputFile := filepath.Join(tmpDir, "test.md")
+
+	err := os.WriteFile(inputFile, []byte(frontmatter), 0644)
+	require.NoError(t, err, "Failed to write test input file")
+
+	err = compiler.CompileWorkflow(inputFile)
+	require.NoError(t, err, "Compilation should succeed")
+
+	outputFile := stringutil.MarkdownToLockFile(inputFile)
+	content, err := os.ReadFile(outputFile)
+	require.NoError(t, err, "Failed to read output file")
+	yamlStr := string(content)
+
+	require.Contains(t, yamlStr, `docker run -i --rm --network bridge`,
+		"Docker command should use bridge networking in network isolation mode")
+	require.Contains(t, yamlStr, `-p 127.0.0.1:`,
+		"Docker command should publish gateway port to host in network isolation mode")
+	require.NotContains(t, yamlStr, `--network host`,
+		"Docker command should not use host networking in network isolation mode")
+	require.NotContains(t, yamlStr, `--add-host host.docker.internal:127.0.0.1`,
+		"Docker command should not inject host.docker.internal:127.0.0.1 mapping in network isolation mode")
+	require.Contains(t, yamlStr, `--add-host host.docker.internal:host-gateway`,
+		"Docker command should inject host-gateway mapping in bridge mode when sandbox is active")
+	require.Contains(t, yamlStr, `export MCP_GATEWAY_DOMAIN="awmg-mcpg"`,
+		"MCP gateway domain should use the internal container name in network isolation mode")
+	require.Contains(t, yamlStr, `export MCP_GATEWAY_HOST_DOMAIN="localhost"`,
+		"MCP gateway host domain should be localhost in network isolation mode so host-side clients can connect")
+}
+
+// TestMCPGatewayDockerCommandGeminiNetworkIsolationUsesTopologyHostname verifies that
+// the Gemini engine uses the topology hostname (awmg-mcpg) as MCP_GATEWAY_HOST_DOMAIN
+// under network isolation, instead of localhost. The Gemini CLI honors HTTP_PROXY but
+// ignores NO_PROXY, so routing localhost:8080 through the squid proxy would be denied.
+func TestMCPGatewayDockerCommandGeminiNetworkIsolationUsesTopologyHostname(t *testing.T) {
+	frontmatter := `---
+on: workflow_dispatch
+engine: gemini
+sandbox:
+  agent:
+    sudo: false
+tools:
+  github:
+    mode: remote
+    toolsets: [repos]
+---
+
+# Test Gemini MCP Gateway Topology Hostname
+`
+
+	compiler := NewCompiler()
+
+	tmpDir := t.TempDir()
+	inputFile := filepath.Join(tmpDir, "test.md")
+
+	err := os.WriteFile(inputFile, []byte(frontmatter), 0644)
+	require.NoError(t, err, "Failed to write test input file")
+
+	err = compiler.CompileWorkflow(inputFile)
+	require.NoError(t, err, "Compilation should succeed")
+
+	outputFile := stringutil.MarkdownToLockFile(inputFile)
+	content, err := os.ReadFile(outputFile)
+	require.NoError(t, err, "Failed to read output file")
+	yamlStr := string(content)
+
+	require.Contains(t, yamlStr, `export MCP_GATEWAY_DOMAIN="awmg-mcpg"`,
+		"MCP gateway domain should use the topology container name in network isolation mode")
+	require.Contains(t, yamlStr, `export MCP_GATEWAY_HOST_DOMAIN="awmg-mcpg"`,
+		"Gemini MCP_GATEWAY_HOST_DOMAIN must use awmg-mcpg under network isolation so the Gemini CLI does not tunnel localhost through the squid egress proxy")
+	require.NotContains(t, yamlStr, `export MCP_GATEWAY_HOST_DOMAIN="localhost"`,
+		"Gemini MCP_GATEWAY_HOST_DOMAIN must not be localhost under network isolation")
+}
+
+// TestMCPGatewayDockerCommandUsesDockerSbxGatewayRouting verifies that docker-sbx workflows
+// publish the gateway on 0.0.0.0 and export host.docker.internal for both container-side and
+// microVM-side clients.
+func TestMCPGatewayDockerCommandUsesDockerSbxGatewayRouting(t *testing.T) {
+	frontmatter := `---
+on: workflow_dispatch
+engine: copilot
+sandbox:
+  agent:
+    runtime: docker-sbx
+    version: v0.28.0
+    sudo: true
+tools:
+  github:
+    mode: remote
+    toolsets: [repos]
+---
+
+# Test Docker SBX MCP Routing
+`
+
+	compiler := NewCompiler()
+
+	tmpDir := t.TempDir()
+	inputFile := filepath.Join(tmpDir, "test.md")
+
+	err := os.WriteFile(inputFile, []byte(frontmatter), 0644)
+	require.NoError(t, err, "Failed to write test input file")
+
+	err = compiler.CompileWorkflow(inputFile)
+	require.NoError(t, err, "Compilation should succeed")
+
+	outputFile := stringutil.MarkdownToLockFile(inputFile)
+	content, err := os.ReadFile(outputFile)
+	require.NoError(t, err, "Failed to read output file")
+	yamlStr := string(content)
+
+	require.Contains(t, yamlStr, `docker run -i --rm --network bridge`,
+		"Docker command should use bridge networking in docker-sbx mode")
+	require.Contains(t, yamlStr, `-p 0.0.0.0:`,
+		"Docker command should publish the gateway to 0.0.0.0 for docker-sbx")
+	require.Contains(t, yamlStr, `export MCP_GATEWAY_DOMAIN="host.docker.internal"`,
+		"MCP gateway domain should use host.docker.internal in docker-sbx mode")
+	require.Contains(t, yamlStr, `export MCP_GATEWAY_HOST_DOMAIN="host.docker.internal"`,
+		"MCP gateway host domain should use host.docker.internal in docker-sbx mode")
+}
+
+// TestMCPGatewayDockerCommandAddsHostGatewayForMCPScriptsInBridgeMode verifies that when
+// mcp-scripts are configured in network-isolation (bridge) mode, the gateway container command
+// includes --add-host host.docker.internal:host-gateway so the gateway can reach the
+// mcp-scripts HTTP server running on the runner host.
+func TestMCPGatewayDockerCommandAddsHostGatewayForMCPScriptsInBridgeMode(t *testing.T) {
+	frontmatter := `---
+on: workflow_dispatch
+engine: copilot
+sandbox:
+  agent:
+    sudo: false
+tools:
+  github:
+    mode: remote
+    toolsets: [repos]
+mcp-scripts:
+  my-tool:
+    description: "A test tool"
+    inputs:
+      text:
+        type: string
+        description: "Input text"
+    run: echo "$INPUT_TEXT"
+---
+
+# Test MCP Scripts Host Gateway
+`
+
+	compiler := NewCompiler()
+
+	tmpDir := t.TempDir()
+	inputFile := filepath.Join(tmpDir, "test.md")
+
+	err := os.WriteFile(inputFile, []byte(frontmatter), 0644)
+	require.NoError(t, err, "Failed to write test input file")
+
+	err = compiler.CompileWorkflow(inputFile)
+	require.NoError(t, err, "Compilation should succeed")
+
+	outputFile := stringutil.MarkdownToLockFile(inputFile)
+	content, err := os.ReadFile(outputFile)
+	require.NoError(t, err, "Failed to read output file")
+	yamlStr := string(content)
+
+	require.Contains(t, yamlStr, `docker run -i --rm --network bridge`,
+		"Docker command should use bridge networking in network isolation mode")
+	require.Contains(t, yamlStr, `--add-host host.docker.internal:host-gateway`,
+		"Docker command must add host-gateway mapping in bridge mode when mcp-scripts are present so the gateway can reach the mcp-scripts server on the host")
+	require.NotContains(t, yamlStr, `--add-host host.docker.internal:127.0.0.1`,
+		"Docker command should not inject the host loopback mapping in bridge mode")
+}
+
+// TestMCPGatewayDockerCommandAddsHostGatewayForLocalhostHTTPMCPInBridgeMode verifies that when
+// a custom HTTP MCP server with a localhost URL is configured in network-isolation (bridge) mode,
+// the gateway container command includes --add-host host.docker.internal:host-gateway so the
+// gateway can reach the rewritten host.docker.internal URL on the runner host. Without this
+// mapping the gateway container silently fails to resolve host.docker.internal after
+// rewriteLocalhostToDockerHost rewrites the URL.
+func TestMCPGatewayDockerCommandAddsHostGatewayForLocalhostHTTPMCPInBridgeMode(t *testing.T) {
+	frontmatter := `---
+on: workflow_dispatch
+engine: copilot
+sandbox:
+  agent:
+    sudo: false
+tools:
+  github:
+    mode: remote
+    toolsets: [repos]
+mcp-servers:
+  my-local-server:
+    type: http
+    url: "http://localhost:9000/mcp"
+    allowed: ["*"]
+---
+
+# Test localhost HTTP MCP Host Gateway
+`
+
+	compiler := NewCompiler()
+
+	tmpDir := t.TempDir()
+	inputFile := filepath.Join(tmpDir, "test.md")
+
+	err := os.WriteFile(inputFile, []byte(frontmatter), 0644)
+	require.NoError(t, err, "Failed to write test input file")
+
+	err = compiler.CompileWorkflow(inputFile)
+	require.NoError(t, err, "Compilation should succeed")
+
+	outputFile := stringutil.MarkdownToLockFile(inputFile)
+	content, err := os.ReadFile(outputFile)
+	require.NoError(t, err, "Failed to read output file")
+	yamlStr := string(content)
+
+	require.Contains(t, yamlStr, `docker run -i --rm --network bridge`,
+		"Docker command should use bridge networking in network isolation mode")
+	require.Contains(t, yamlStr, `--add-host host.docker.internal:host-gateway`,
+		"Docker command must add host-gateway mapping in bridge mode with a localhost HTTP MCP server so the gateway can reach the rewritten host.docker.internal URL")
+	require.NotContains(t, yamlStr, `--add-host host.docker.internal:127.0.0.1`,
+		"Docker command should not inject the host loopback mapping in bridge mode")
+}
+
+// TestMultipleHTTPMCPSecretsPassedToGatewayContainer verifies that multiple HTTP MCP servers with
+// different secrets all get their environment variables passed to the gateway container
 func TestMultipleHTTPMCPSecretsPassedToGatewayContainer(t *testing.T) {
 	frontmatter := `---
 on: workflow_dispatch
@@ -486,6 +821,7 @@ tools:
   github:
     mode: remote
     toolsets: [repos]
+mcp-servers:
   tavily:
     type: http
     url: "https://mcp.tavily.com/mcp/"
@@ -537,14 +873,10 @@ Test that multiple secrets are passed to gateway container.
 		"DD_APP_KEY should be passed to container")
 }
 
-// TestSafeOutputsHTTPServerPassesOutputEnvVar verifies that the "Start Safe Outputs MCP HTTP Server"
-// step explicitly sets GH_AW_SAFE_OUTPUTS so the background Node.js process writes outputs.jsonl
-// to the exact same path that downstream ingestion steps read from.
-//
-// Regression test for: safe outputs MCP server returns success but outputs.jsonl is empty (v0.65.5).
-// Root cause: without this env var the server fell back to process.env.RUNNER_TEMP which could
-// differ from the value captured by set-runtime-paths when RUNNER_TEMP is not exported explicitly.
-func TestSafeOutputsHTTPServerPassesOutputEnvVar(t *testing.T) {
+// TestSafeOutputsMCPContainerUsesRuntimePaths verifies that safe-outputs is configured as a
+// containerized MCP server and still receives the same runtime paths used by downstream
+// collection steps.
+func TestSafeOutputsMCPContainerUsesRuntimePaths(t *testing.T) {
 	frontmatter := `---
 on: issues
 engine: claude
@@ -573,25 +905,245 @@ Test that GH_AW_SAFE_OUTPUTS is passed to the HTTP server startup step.
 	content, err := os.ReadFile(outputFile)
 	require.NoError(t, err, "Failed to read output file")
 	yamlStr := string(content)
+	pinnedGhAwNodeImage := resolveMCPGatewayContainerImage(constants.DefaultGhAwNodeImage, nil)
 
-	// Verify the "Start Safe Outputs MCP HTTP Server" step exists
-	assert.Contains(t, yamlStr, "Start Safe Outputs MCP HTTP Server",
-		"Should have safe outputs server startup step")
+	assert.Contains(t, yamlStr, `"safeoutputs": {`,
+		"Should configure safeoutputs as an MCP server")
+	assert.Contains(t, yamlStr, `"container": "`+pinnedGhAwNodeImage+`"`,
+		"Safe outputs should run in the gh-aw node container")
+	assert.Contains(t, yamlStr, `"GH_AW_SAFE_OUTPUTS": "\${GH_AW_SAFE_OUTPUTS}"`,
+		"Safe outputs MCP server should receive the runtime output path")
+	assert.Contains(t, yamlStr, `"GH_AW_SAFE_OUTPUTS_CONFIG_PATH": "\${GH_AW_SAFE_OUTPUTS_CONFIG_PATH}"`,
+		"Safe outputs MCP server should receive the runtime config path")
+	assert.Contains(t, yamlStr, `"GH_AW_SAFE_OUTPUTS_TOOLS_PATH": "\${GH_AW_SAFE_OUTPUTS_TOOLS_PATH}"`,
+		"Safe outputs MCP server should receive the runtime tools path")
+	assert.Contains(t, yamlStr, `"GH_AW_POLICY_ALLOW_CREATE_PULL_REQUEST": "\${GH_AW_POLICY_ALLOW_CREATE_PULL_REQUEST}"`,
+		"Safe outputs MCP server should receive the runtime create-pull-request policy")
+	assert.Contains(t, yamlStr, `"RUNNER_TEMP": "\${RUNNER_TEMP}"`,
+		"Safe outputs MCP server should receive RUNNER_TEMP for staging helpers")
+	assert.NotContains(t, yamlStr, "Start Safe Outputs MCP HTTP Server",
+		"Should not launch safe outputs via a dedicated startup step")
+	assert.NotContains(t, yamlStr, "safe-outputs-config.outputs.safe_outputs_port",
+		"Should not depend on safe outputs port outputs")
+	assert.NotContains(t, yamlStr, "safe-outputs-config.outputs.safe_outputs_api_key",
+		"Should not depend on safe outputs API key outputs")
+}
 
-	// The critical fix: GH_AW_SAFE_OUTPUTS must be in the startup step's env block
-	// so the Node.js server process writes outputs.jsonl to the exact path that the
-	// ingestion step reads from.
-	assert.Contains(t, yamlStr,
-		"GH_AW_SAFE_OUTPUTS: ${{ steps.set-runtime-paths.outputs.GH_AW_SAFE_OUTPUTS }}",
-		"Start Safe Outputs step must include GH_AW_SAFE_OUTPUTS in env block so the server writes to the correct path")
+// TestOIDCEnvVarsPassedToGatewayContainer verifies that ACTIONS_ID_TOKEN_REQUEST_URL and
+// ACTIONS_ID_TOKEN_REQUEST_TOKEN are passed to the MCP gateway container when an HTTP MCP server
+// uses auth.type: "github-oidc". This is required for the gateway to mint OIDC tokens (spec §7.6.1).
+func TestOIDCEnvVarsPassedToGatewayContainer(t *testing.T) {
+	frontmatter := `---
+on: workflow_dispatch
+engine: copilot
+permissions:
+  id-token: write
+tools:
+  github:
+    mode: remote
+    toolsets: [repos]
+mcp-servers:
+  my-oidc-server:
+    type: http
+    url: "https://my-server.example.com/mcp"
+    auth:
+      type: github-oidc
+      audience: "https://my-server.example.com"
+    allowed: ["*"]
+---
 
-	// Verify the export is also present so the background process inherits the env var
-	assert.Contains(t, yamlStr, "export GH_AW_SAFE_OUTPUTS",
-		"GH_AW_SAFE_OUTPUTS must be exported so the background Node.js server process inherits it")
+# Test OIDC Env Vars
 
-	// Sanity check: other required env vars are still present
-	assert.Contains(t, yamlStr, "GH_AW_SAFE_OUTPUTS_PORT:",
-		"GH_AW_SAFE_OUTPUTS_PORT should be in startup step env block")
-	assert.Contains(t, yamlStr, "GH_AW_SAFE_OUTPUTS_CONFIG_PATH:",
-		"GH_AW_SAFE_OUTPUTS_CONFIG_PATH should be in startup step env block")
+Test that OIDC env vars are forwarded to the MCP gateway container.
+`
+
+	compiler := NewCompiler()
+
+	tmpDir := t.TempDir()
+	inputFile := filepath.Join(tmpDir, "test.md")
+
+	err := os.WriteFile(inputFile, []byte(frontmatter), 0644)
+	require.NoError(t, err, "Failed to write test input file")
+
+	err = compiler.CompileWorkflow(inputFile)
+	require.NoError(t, err, "Compilation should succeed")
+
+	outputFile := stringutil.MarkdownToLockFile(inputFile)
+	content, err := os.ReadFile(outputFile)
+	require.NoError(t, err, "Failed to read output file")
+	yamlStr := string(content)
+
+	// Verify OIDC env vars are passed to the docker container via -e flags
+	assert.Contains(t, yamlStr, "-e ACTIONS_ID_TOKEN_REQUEST_URL",
+		"ACTIONS_ID_TOKEN_REQUEST_URL should be passed to gateway container via -e flag")
+	assert.Contains(t, yamlStr, "-e ACTIONS_ID_TOKEN_REQUEST_TOKEN",
+		"ACTIONS_ID_TOKEN_REQUEST_TOKEN should be passed to gateway container via -e flag")
+	assert.NotContains(t, yamlStr, "-e ACTIONS_ID_TOKEN_REQUEST_URL=",
+		"ACTIONS_ID_TOKEN_REQUEST_URL must be forwarded without embedding its value")
+	assert.NotContains(t, yamlStr, "-e ACTIONS_ID_TOKEN_REQUEST_TOKEN=",
+		"ACTIONS_ID_TOKEN_REQUEST_TOKEN must be forwarded without embedding its value")
+	assert.Contains(t, yamlStr, "--exclude-env ACTIONS_ID_TOKEN_REQUEST_URL",
+		"ACTIONS_ID_TOKEN_REQUEST_URL must be excluded from the AWF agent")
+	assert.Contains(t, yamlStr, "--exclude-env ACTIONS_ID_TOKEN_REQUEST_TOKEN",
+		"ACTIONS_ID_TOKEN_REQUEST_TOKEN must be excluded from the AWF agent")
+
+	// Verify the docker command includes both -e flags before the container image
+	dockerCmdPatternURL := `docker run.*-e ACTIONS_ID_TOKEN_REQUEST_URL.*ghcr\.io/github/gh-aw-mcpg`
+	assert.Regexp(t, dockerCmdPatternURL, yamlStr,
+		"Docker command should include -e ACTIONS_ID_TOKEN_REQUEST_URL before the container image")
+	dockerCmdPatternToken := `docker run.*-e ACTIONS_ID_TOKEN_REQUEST_TOKEN.*ghcr\.io/github/gh-aw-mcpg`
+	assert.Regexp(t, dockerCmdPatternToken, yamlStr,
+		"Docker command should include -e ACTIONS_ID_TOKEN_REQUEST_TOKEN before the container image")
+}
+
+// TestOIDCEnvVarsNotPassedForEngineOIDCAuth verifies that engine WIF does not add OIDC env vars
+// to the gateway command, while the AWF agent excludes them.
+func TestOIDCEnvVarsNotPassedForEngineOIDCAuth(t *testing.T) {
+	frontmatter := `---
+on: workflow_dispatch
+engine:
+  id: claude
+  auth:
+    type: github-oidc
+    provider: anthropic
+    federation-rule-id: fr_01ABC
+    organization-id: org_01XYZ
+    service-account-id: sa_01DEF
+    workspace-id: ws_01GHI
+permissions:
+  id-token: write
+tools:
+  github:
+    mode: remote
+    toolsets: [repos]
+mcp-servers:
+  tavily:
+    type: http
+    url: "https://mcp.tavily.com/mcp/"
+    headers:
+      Authorization: "Bearer ${{ secrets.TAVILY_API_KEY }}"
+    allowed: ["*"]
+---
+
+# Test Engine OIDC
+
+Test that only HTTP MCP OIDC adds OIDC env vars to the gateway.
+`
+
+	compiler := NewCompiler()
+
+	tmpDir := t.TempDir()
+	inputFile := filepath.Join(tmpDir, "test.md")
+
+	err := os.WriteFile(inputFile, []byte(frontmatter), 0644)
+	require.NoError(t, err, "Failed to write test input file")
+
+	err = compiler.CompileWorkflow(inputFile)
+	require.NoError(t, err, "Compilation should succeed")
+
+	outputFile := stringutil.MarkdownToLockFile(inputFile)
+	content, err := os.ReadFile(outputFile)
+	require.NoError(t, err, "Failed to read output file")
+	yamlStr := string(content)
+
+	// Verify OIDC env vars are NOT in the docker command
+	assert.NotContains(t, yamlStr, "-e ACTIONS_ID_TOKEN_REQUEST_URL",
+		"ACTIONS_ID_TOKEN_REQUEST_URL should NOT be in docker command without HTTP MCP github-oidc auth")
+	assert.NotContains(t, yamlStr, "-e ACTIONS_ID_TOKEN_REQUEST_TOKEN",
+		"ACTIONS_ID_TOKEN_REQUEST_TOKEN should NOT be in docker command without HTTP MCP github-oidc auth")
+	assert.Contains(t, yamlStr, "--exclude-env ACTIONS_ID_TOKEN_REQUEST_URL",
+		"ACTIONS_ID_TOKEN_REQUEST_URL must always be excluded from the AWF agent")
+	assert.Contains(t, yamlStr, "--exclude-env ACTIONS_ID_TOKEN_REQUEST_TOKEN",
+		"ACTIONS_ID_TOKEN_REQUEST_TOKEN must always be excluded from the AWF agent")
+}
+
+// TestOTLPHeadersEnvVarPassedToGatewayContainer verifies that OTEL_EXPORTER_OTLP_HEADERS is
+// passed to the MCP gateway container when observability.otlp is configured. This ensures
+// that OTLP auth credentials are securely delivered via the container env rather than being
+// embedded in the stdin JSON config pipe.
+func TestOTLPHeadersEnvVarPassedToGatewayContainer(t *testing.T) {
+	frontmatter := `---
+on: workflow_dispatch
+engine: copilot
+tools:
+  github:
+    mode: remote
+    toolsets: [repos]
+observability:
+  otlp:
+    endpoint: "https://otel.example.com:4318"
+    headers: "${{ secrets.OTEL_HEADERS }}"
+---
+
+# Test OTLP Headers Env Var
+
+Test that OTEL_EXPORTER_OTLP_HEADERS is forwarded to the MCP gateway container.
+`
+
+	compiler := NewCompiler()
+
+	tmpDir := t.TempDir()
+	inputFile := filepath.Join(tmpDir, "test.md")
+
+	err := os.WriteFile(inputFile, []byte(frontmatter), 0644)
+	require.NoError(t, err, "Failed to write test input file")
+
+	err = compiler.CompileWorkflow(inputFile)
+	require.NoError(t, err, "Compilation should succeed")
+
+	outputFile := stringutil.MarkdownToLockFile(inputFile)
+	content, err := os.ReadFile(outputFile)
+	require.NoError(t, err, "Failed to read output file")
+	yamlStr := string(content)
+
+	// Verify OTEL_EXPORTER_OTLP_HEADERS is passed to the docker container via -e flag
+	assert.Contains(t, yamlStr, "-e OTEL_EXPORTER_OTLP_HEADERS",
+		"OTEL_EXPORTER_OTLP_HEADERS should be passed to gateway container via -e flag")
+
+	// Verify the docker command includes the -e flag before the container image
+	dockerCmdPattern := `docker run.*-e OTEL_EXPORTER_OTLP_HEADERS.*ghcr\.io/github/gh-aw-mcpg`
+	assert.Regexp(t, dockerCmdPattern, yamlStr,
+		"Docker command should include -e OTEL_EXPORTER_OTLP_HEADERS before the container image")
+
+	// Verify the headers value is NOT embedded in the JSON config pipe (security requirement)
+	assert.NotContains(t, yamlStr, `"headers": "${OTEL_EXPORTER_OTLP_HEADERS}"`,
+		"headers must not be embedded in the gateway JSON config")
+}
+
+// TestOTLPHeadersEnvVarNotPassedWithoutOTLP verifies that OTEL_EXPORTER_OTLP_HEADERS is NOT
+// added to the docker command when observability.otlp is not configured.
+func TestOTLPHeadersEnvVarNotPassedWithoutOTLP(t *testing.T) {
+	frontmatter := `---
+on: workflow_dispatch
+engine: copilot
+tools:
+  github:
+    mode: remote
+    toolsets: [repos]
+---
+
+# Test No OTLP
+
+Test that OTEL_EXPORTER_OTLP_HEADERS is NOT added when no OTLP is configured.
+`
+
+	compiler := NewCompiler()
+
+	tmpDir := t.TempDir()
+	inputFile := filepath.Join(tmpDir, "test.md")
+
+	err := os.WriteFile(inputFile, []byte(frontmatter), 0644)
+	require.NoError(t, err, "Failed to write test input file")
+
+	err = compiler.CompileWorkflow(inputFile)
+	require.NoError(t, err, "Compilation should succeed")
+
+	outputFile := stringutil.MarkdownToLockFile(inputFile)
+	content, err := os.ReadFile(outputFile)
+	require.NoError(t, err, "Failed to read output file")
+	yamlStr := string(content)
+
+	// Verify OTEL_EXPORTER_OTLP_HEADERS is NOT in the docker command
+	assert.NotContains(t, yamlStr, "-e OTEL_EXPORTER_OTLP_HEADERS",
+		"OTEL_EXPORTER_OTLP_HEADERS should NOT be in docker command without OTLP config")
 }

@@ -1,4 +1,6 @@
 ---
+private: true
+emoji: "⚡"
 description: Daily project performance summary (90-day window) with trend charts using mcp-scripts
 on:
   schedule: daily
@@ -9,23 +11,44 @@ permissions:
   issues: read
   pull-requests: read
   discussions: read
-engine: copilot
+
+sandbox:
+  agent:
+    sudo: false
+
+engine:
+  id: copilot
+  copilot-sdk: true
+max-tool-denials: 3
 strict: true
 tracker-id: daily-performance-summary
 tools:
+  cli-proxy: true
   github:
+    mode: gh-proxy
     toolsets: [default, discussions]
 safe-outputs:
   upload-asset:
-timeout-minutes: 30
+    max: 3
+    allowed-exts: [.png, .jpg, .jpeg, .svg]
+  close-discussion:
+    required-title-prefix: "[daily performance] "
+timeout-minutes: 40
 imports:
-  - uses: shared/daily-audit-discussion.md
+  - uses: shared/daily-audit-charts.md
     with:
       title-prefix: "[daily performance] "
   - shared/github-queries-mcp-script.md
-  - shared/trending-charts-simple.md
-  - shared/reporting.md
-  - shared/observability-otlp.md
+
+
+  - shared/otlp.md
+features:
+  gh-aw-detection: true
+evals:
+  - id: performance_data_collected
+    question: Did the agent collect performance data for the 90-day window?
+  - id: summary_with_charts_created
+    question: Was a daily performance summary with trend charts produced?
 ---
 
 {{#runtime-import? .github/shared-instructions.md}}
@@ -363,12 +386,12 @@ print("Velocity metrics chart saved!")
 
 ## Phase 4: Upload Charts
 
-Use the `upload asset` tool to upload all three charts:
-1. Upload `/tmp/gh-aw/python/charts/activity_overview.png`
-2. Upload `/tmp/gh-aw/python/charts/resolution_metrics.png`
-3. Upload `/tmp/gh-aw/python/charts/velocity_metrics.png`
-
-Collect the returned URLs for embedding in the discussion.
+Upload all three charts as assets:
+1. Call the `upload_asset` safe-output tool for each chart using its absolute path:
+   - `/tmp/gh-aw/python/charts/activity_overview.png`
+   - `/tmp/gh-aw/python/charts/resolution_metrics.png`
+   - `/tmp/gh-aw/python/charts/velocity_metrics.png`
+2. Record the returned asset URLs for each chart
 
 ## Phase 5: Close Previous Discussions
 
@@ -383,6 +406,8 @@ Before creating the new discussion, find and close previous daily performance di
 Create a new discussion with the comprehensive performance report.
 
 ### Discussion Format
+
+- **Report Formatting**: Use h3 (###) or lower for all headers in your report to maintain proper document hierarchy. Wrap long sections in `<details><summary>Section Name</summary>` tags to improve readability and reduce scrolling.
 
 **Title**: `[daily performance] Daily Performance Summary - YYYY-MM-DD`
 
@@ -407,7 +432,7 @@ Create a new discussion with the comprehensive performance report.
 
 ### 📈 Activity Overview
 
-![Activity Overview](URL_FROM_UPLOAD_ASSET_CHART_1)
+![Activity Overview](URL_FROM_UPLOAD_ASSET_1)
 
 [Brief 2-3 sentence analysis of activity distribution across PRs, issues, and discussions]
 
@@ -416,13 +441,13 @@ Create a new discussion with the comprehensive performance report.
 
 #### 🎯 Resolution Metrics
 
-![Resolution Metrics](URL_FROM_UPLOAD_ASSET_CHART_2)
+![Resolution Metrics](URL_FROM_UPLOAD_ASSET_2)
 
 [Analysis of PR merge rates and issue resolution rates]
 
 #### ⚡ Velocity Metrics
 
-![Velocity Metrics](URL_FROM_UPLOAD_ASSET_CHART_3)
+![Velocity Metrics](URL_FROM_UPLOAD_ASSET_3)
 
 [Analysis of response times, contributor activity, and discussion engagement]
 
@@ -489,9 +514,3 @@ This workflow uses mcp-script tools imported from `shared/github-queries-mcp-scr
 4. Call tools with parameters like: `github-pr-query with state: "all", limit: 1000, jq: "."`
 
 Begin your analysis now. **Use the mcp-script tools** to gather data, run Python analysis, generate charts, and create the discussion report.
-
-**Important**: If no action is needed after completing your analysis, you **MUST** call the `noop` safe-output tool with a brief explanation. Failing to call any safe-output tool is the most common cause of safe-output workflow failures.
-
-```json
-{"noop": {"message": "No action needed: [brief explanation of what was analyzed and why]"}}
-```

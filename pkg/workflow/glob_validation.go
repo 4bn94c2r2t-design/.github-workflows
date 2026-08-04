@@ -1,7 +1,7 @@
 // This file contains glob pattern validation logic for GitHub Actions workflow filters.
 //
 // The validation code is adapted from github.com/rhysd/actionlint (MIT License).
-// Source: https://github.com/rhysd/actionlint/blob/v1.7.11/glob.go
+// Source: https://github.com/rhysd/actionlint/blob/v1.7.12/glob.go
 //
 // It is maintained here as a self-contained copy to avoid importing the full actionlint
 // package (which has transitive dependency compatibility constraints). The glob validator
@@ -11,6 +11,7 @@
 //
 //   - validateRefGlob()  - Validates a glob pattern for Git ref names (branches/tags)
 //   - validatePathGlob() - Validates a glob pattern for file paths
+//   - validateGlobPatternList() - Iterates and validates a list of glob patterns
 //
 // Both return a slice of invalidGlobPattern describing any violations found.
 
@@ -211,7 +212,42 @@ func runGlobValidation(pat string, isRef bool) []invalidGlobPattern {
 	v := globValidator{}
 	v.isRef = isRef
 	v.validate(pat)
+	if len(v.errs) > 0 {
+		globValidationLog.Printf("Glob validation found %d error(s) for pattern %q (isRef=%t)", len(v.errs), pat, isRef)
+	}
 	return v.errs
+}
+
+// validateGlobPatternList validates patterns in order and stops at the first
+// invalid entry.
+//
+// For that first invalid pattern, onInvalid receives the list index, the pattern
+// value, and the collected validation messages. The return value from onInvalid
+// is returned directly to the caller, and onInvalid may include side effects
+// such as logging.
+//
+// Contract: onInvalid must return a non-nil error when called. Returning nil is
+// treated as success.
+func validateGlobPatternList(
+	patterns []string,
+	validate func(string) []invalidGlobPattern,
+	onInvalid func(index int, pattern string, messages []string) error,
+) error {
+	for i, pat := range patterns {
+		errs := validate(pat)
+		if len(errs) == 0 {
+			continue
+		}
+
+		msgs := make([]string, 0, len(errs))
+		for _, err := range errs {
+			msgs = append(msgs, err.Message)
+		}
+
+		return onInvalid(i, pat, msgs)
+	}
+
+	return nil
 }
 
 // validateRefGlob validates a GitHub Actions ref filter glob (branch or tag pattern).
@@ -240,6 +276,7 @@ func validatePathGlob(pat string) []invalidGlobPattern {
 	// Reject '.', '..', './<path>', and '../<path>' (#521 in actionlint)
 	stripped := strings.TrimPrefix(p, "!")
 	if stripped == "." || stripped == ".." || strings.HasPrefix(stripped, "./") || strings.HasPrefix(stripped, "../") {
+		globValidationLog.Printf("Path glob rejected due to invalid prefix: %s", stripped)
 		errs = append(errs, invalidGlobPattern{"'.', '..', and paths starting with './' or '../' are not allowed in glob path", 0})
 	}
 

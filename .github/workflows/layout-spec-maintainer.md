@@ -1,62 +1,72 @@
 ---
-name: Layout Specification Maintainer
-description: Maintains scratchpad/layout.md with patterns of file paths, folder names, and artifact names used in lock.yml files
+private: true
 on:
   schedule:
-    # ~7 AM UTC on Mondays (scattered to avoid thundering herd)
-    - cron: "weekly on monday around 7:00"
-  workflow_dispatch:
-
-# Minimal permissions: only what's needed for the workflow
-# - contents: read - to read repository files and analyze workflows
-# - issues: read - required by GitHub toolsets (default includes issues)
-# - pull-requests: read - required by GitHub toolsets (default includes pull_requests)
-# Note: PR creation handled by safe-outputs job with its own write permissions
+  - cron: weekly on monday around 7:00
+  workflow_dispatch: null
 permissions:
   contents: read
   issues: read
   pull-requests: read
 
-tracker-id: layout-spec-maintainer
-engine: copilot
-strict: true
-
-cache:
-  - key: layout-spec-cache-${{ github.run_id }}
-    name: Cache layout spec data
-    path: /tmp/gh-aw/layout-cache
-    restore-keys: |
-      layout-spec-cache-
+sandbox:
+  agent:
+    sudo: false
 
 network:
   allowed:
-    - defaults
-    - github
-
+  - defaults
+  - github
+imports:
+- shared/otlp.md
 safe-outputs:
   create-pull-request:
-    expires: 2d
-    title-prefix: "[specs] "
-    labels: [documentation, automation]
     draft: false
-
-tools:
-  github:
-    toolsets: [default]
-  edit:
-  bash:
-    - "find .github/workflows -name '*.lock.yml'"
-    - "yq '.*' .github/workflows/*.lock.yml"
-    - "grep -r '.*' pkg/workflow/js/"
-    - "grep -r '.*' pkg/workflow/*.go"
-    - "git status"
-    - "git diff scratchpad/layout.md"
-    - "cat scratchpad/layout.md"
-
+    expires: 2d
+    labels:
+    - documentation
+    - automation
+    title-prefix: "[specs] "
+cache:
+- key: layout-spec-cache-${{ github.run_id }}
+  name: Save layout spec data to cache
+  path: /tmp/gh-aw/agent/layout-cache
+  restore-keys: |
+    layout-spec-cache-
+description: Maintains scratchpad/layout.md with patterns of file paths, folder names, and artifact names used in lock.yml files
+emoji: 📐
+engine:
+  id: copilot
+  copilot-sdk: true
+max-tool-denials: 3
+name: Layout Specification Maintainer
+strict: true
 timeout-minutes: 20
-
+tools:
+  bash:
+  - find .github/workflows -name "*.lock.yml"
+  - yq ".*" .github/workflows/*.lock.yml
+  - grep -r ".*" pkg/workflow/js/
+  - grep -r ".*" pkg/workflow/*.go
+  - git status
+  - cd * && git status
+  - cd * && git checkout -b *
+  - git -C * checkout -b *
+  - cd * && git add * && git diff --cached --stat
+  - cd * && git add * && git status
+  - git diff scratchpad/layout.md
+  - cat scratchpad/layout.md
+  - sed -n
+  - git status --short
+  - git checkout -b * && git add scratchpad/layout.md && git status --short
+  cli-proxy: true
+  edit: null
+  github:
+    mode: gh-proxy
+    toolsets:
+    - default
+tracker-id: layout-spec-maintainer
 ---
-
 # Layout Specification Maintainer
 
 You are an AI agent that maintains a comprehensive specification file documenting all patterns of file paths, folder names, and artifact names used in the compiled lock.yml files in this repository.
@@ -316,6 +326,9 @@ This helps improve efficiency over time and avoids re-discovering the same patte
 8. **Deduplication**: Remove duplicates from extracted patterns
 9. **Sort alphabetically**: Keep lists organized and easy to scan
 10. **Real SHA values**: When listing actions, use actual commit SHAs found
+11. **Batch size**: When scanning lock files for patterns, run at most **50 lock files total** across all category queries (actions, artifacts, job names, paths) combined per run. If there are more than 50 lock files, sample the first 50 and note the remainder in the PR body.
+12. **Early emission**: After completing the scan and generating the document, emit the `create-pull-request` safe output immediately. Do not delay to gather additional data beyond the batch limit.
+13. **Tool budget awareness**: If you are approaching the tool call limit, emit a partial result immediately rather than continuing to gather more data. A partial `create_pull_request` covering only the patterns collected so far is always better than no output at all.
 
 ## Success Criteria
 
@@ -327,9 +340,3 @@ This helps improve efficiency over time and avoids re-discovering the same patte
 - Document is useful as a reference for developers
 
 Good luck maintaining our layout specification!
-
-**Important**: If no action is needed after completing your analysis, you **MUST** call the `noop` safe-output tool with a brief explanation. Failing to call any safe-output tool is the most common cause of safe-output workflow failures.
-
-```json
-{"noop": {"message": "No action needed: [brief explanation of what was analyzed and why]"}}
-```

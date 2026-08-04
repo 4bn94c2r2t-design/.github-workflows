@@ -5,10 +5,11 @@ import (
 	"os"
 	"strings"
 
+	"github.com/goccy/go-yaml"
+
 	"github.com/github/gh-aw/pkg/console"
 	"github.com/github/gh-aw/pkg/logger"
 	"github.com/github/gh-aw/pkg/parser"
-	"github.com/goccy/go-yaml"
 )
 
 var frontmatterLog = logger.New("workflow:frontmatter_extraction")
@@ -31,7 +32,10 @@ func (c *Compiler) indentYAMLLines(yamlContent, indent string) string {
 		if strings.TrimSpace(lines[i]) != "" {
 			result.WriteString("\n" + indent + lines[i])
 		} else {
-			result.WriteString("\n" + lines[i])
+			// Emit a bare newline for blank/whitespace-only lines so we don't
+			// carry the surrounding indentation as trailing whitespace, which
+			// yamllint flags as trailing-spaces.
+			result.WriteString("\n")
 		}
 	}
 
@@ -53,17 +57,37 @@ func (c *Compiler) extractTopLevelYAMLSection(frontmatter map[string]any, key st
 
 	// Check if value is a map that we should order alphabetically
 	if valueMap, ok := value.(map[string]any); ok {
+		// For the "on" section, exclude gh-aw-specific keys that are processed
+		// separately and must not appear in the compiled GitHub Actions workflow.
+		// The "needs" key (on.needs) controls job dependency wiring and is invalid
+		// as a top-level on: trigger key in GitHub Actions.
+		if key == "on" {
+			valueMap = excludeMapKeys(valueMap, "needs")
+		}
 		// Use OrderMapFields for alphabetical sorting (empty priority list = all alphabetical)
 		orderedValue := OrderMapFields(valueMap, []string{})
 		// Wrap the ordered value with the key using MapSlice
 		wrappedData := yaml.MapSlice{{Key: key, Value: orderedValue}}
-		yamlBytes, err = yaml.MarshalWithOptions(wrappedData, DefaultMarshalOptions...)
+		marshalOptions := DefaultMarshalOptions
+		if key == "on" || key == "services" {
+			// Indent sequence items (e.g. schedule cron lists, event `types:`
+			// arrays, and service `ports:` lists) under their parent key so that
+			// yamllint's default indentation rule (indent-sequences: true) is
+			// satisfied. Scoped to the `on:` and `services:` sections so that
+			// custom `steps:` marshaling elsewhere is unaffected.
+			marshalOptions = append(append([]yaml.EncodeOption{}, DefaultMarshalOptions...), yaml.IndentSequence(true))
+		}
+		yamlBytes, err = yaml.MarshalWithOptions(wrappedData, marshalOptions...)
 		if err != nil {
 			return ""
 		}
 	} else {
 		// Use standard marshaling for non-map types
-		yamlBytes, err = yaml.Marshal(map[string]any{key: value})
+		marshalOptions := DefaultMarshalOptions
+		if key == "on" || key == "services" {
+			marshalOptions = append(append([]yaml.EncodeOption{}, DefaultMarshalOptions...), yaml.IndentSequence(true))
+		}
+		yamlBytes, err = yaml.MarshalWithOptions(map[string]any{key: value}, marshalOptions...)
 		if err != nil {
 			return ""
 		}
@@ -77,6 +101,12 @@ func (c *Compiler) extractTopLevelYAMLSection(frontmatter map[string]any, key st
 	// The YAML library may drop quotes from cron expressions like "0 14 * * 1-5"
 	// which causes validation errors since they start with numbers but contain spaces
 	yamlStr = parser.QuoteCronExpressions(yamlStr)
+
+	// For top-level env values, quote plain scalars containing ": " because YAML
+	// treats this token sequence as a mapping separator in plain style.
+	if key == "env" {
+		yamlStr = quoteEnvValuesContainingColonSpace(yamlStr)
+	}
 
 	// Clean up null values - replace `: null` with `:` for cleaner output
 	// GitHub Actions treats `workflow_dispatch:` and `workflow_dispatch: null` identically
@@ -98,549 +128,6 @@ func (c *Compiler) extractTopLevelYAMLSection(frontmatter map[string]any, key st
 	}
 
 	return yamlStr
-}
-
-// commentOutProcessedFieldsInOnSection comments out draft, fork, forks, names, manual-approval, stop-after, skip-if-match, skip-if-no-match, skip-roles, reaction, lock-for-agent, steps, permissions, and stale-check fields in the on section
-// These fields are processed separately and should be commented for documentation
-// Exception: names fields in sections with __gh_aw_native_label_filter__ marker in frontmatter are NOT commented out
-func (c *Compiler) commentOutProcessedFieldsInOnSection(yamlStr string, frontmatter map[string]any) string {
-	frontmatterLog.Print("Processing 'on' section to comment out processed fields")
-
-	// Check frontmatter for native label filter markers
-	nativeLabelFilterSections := make(map[string]bool)
-	if onValue, exists := frontmatter["on"]; exists {
-		if onMap, ok := onValue.(map[string]any); ok {
-			for _, sectionKey := range []string{"issues", "pull_request", "discussion", "issue_comment"} {
-				if sectionValue, hasSec := onMap[sectionKey]; hasSec {
-					if sectionMap, ok := sectionValue.(map[string]any); ok {
-						if marker, hasMarker := sectionMap["__gh_aw_native_label_filter__"]; hasMarker {
-							if useNative, ok := marker.(bool); ok && useNative {
-								nativeLabelFilterSections[sectionKey] = true
-								frontmatterLog.Printf("Section %s uses native label filtering", sectionKey)
-							}
-						}
-					}
-				}
-			}
-		}
-	}
-
-	lines := strings.Split(yamlStr, "\n")
-	var result []string
-	inPullRequest := false
-	inIssues := false
-	inDiscussion := false
-	inIssueComment := false
-	inForksArray := false
-	inSkipIfMatch := false
-	inSkipIfNoMatch := false
-	inSkipIfCheckFailing := false
-	inSkipRolesArray := false
-	inSkipBotsArray := false
-	inRolesArray := false
-	inBotsArray := false
-	inGitHubApp := false
-	inOnSteps := false
-	inOnPermissions := false
-	currentSection := "" // Track which section we're in ("issues", "pull_request", "discussion", or "issue_comment")
-
-	for _, line := range lines {
-		// Check if we're entering a pull_request, issues, discussion, or issue_comment section.
-		// Skip these checks when inside on.permissions or on.steps to avoid false matches.
-		// Example: `    issues: read` inside on.permissions was previously matched as the
-		// `issues:` event trigger, incorrectly entering the inIssues state and suppressing
-		// the permission comment-out logic.
-		if !inOnPermissions && !inOnSteps {
-			if strings.Contains(line, "pull_request:") {
-				inPullRequest = true
-				inIssues = false
-				inDiscussion = false
-				inIssueComment = false
-				currentSection = "pull_request"
-				result = append(result, line)
-				continue
-			}
-			if strings.Contains(line, "issues:") {
-				inIssues = true
-				inPullRequest = false
-				inDiscussion = false
-				inIssueComment = false
-				currentSection = "issues"
-				result = append(result, line)
-				continue
-			}
-			if strings.Contains(line, "discussion:") {
-				inDiscussion = true
-				inPullRequest = false
-				inIssues = false
-				inIssueComment = false
-				currentSection = "discussion"
-				result = append(result, line)
-				continue
-			}
-			if strings.Contains(line, "issue_comment:") {
-				inIssueComment = true
-				inPullRequest = false
-				inIssues = false
-				inDiscussion = false
-				currentSection = "issue_comment"
-				result = append(result, line)
-				continue
-			}
-		}
-
-		// Check if we're leaving the pull_request, issues, discussion, or issue_comment section (new top-level key or end of indent)
-		if inPullRequest || inIssues || inDiscussion || inIssueComment {
-			// If line is not indented or is a new top-level key, we're out of the section
-			if strings.TrimSpace(line) != "" && !strings.HasPrefix(line, "    ") && !strings.HasPrefix(line, "\t") {
-				inPullRequest = false
-				inIssues = false
-				inDiscussion = false
-				inIssueComment = false
-				inForksArray = false
-				currentSection = ""
-			}
-		}
-
-		trimmedLine := strings.TrimSpace(line)
-
-		// Skip marker lines in the YAML output
-		if (inPullRequest || inIssues || inDiscussion || inIssueComment) && strings.Contains(trimmedLine, "__gh_aw_native_label_filter__:") {
-			// Don't include the marker line in the output
-			continue
-		}
-
-		// Check if we're entering the forks array
-		if inPullRequest && strings.HasPrefix(trimmedLine, "forks:") {
-			inForksArray = true
-		}
-
-		// Check if we're entering skip-roles array
-		if !inPullRequest && !inIssues && !inDiscussion && !inIssueComment && strings.HasPrefix(trimmedLine, "skip-roles:") {
-			// Check if this is an array (next line will be "- ")
-			// We'll set the flag and handle it on the next iteration
-			inSkipRolesArray = true
-		}
-
-		// Check if we're entering skip-bots array
-		if !inPullRequest && !inIssues && !inDiscussion && !inIssueComment && strings.HasPrefix(trimmedLine, "skip-bots:") {
-			// Check if this is an array (next line will be "- ")
-			// We'll set the flag and handle it on the next iteration
-			inSkipBotsArray = true
-		}
-
-		// Check if we're entering roles field
-		if !inPullRequest && !inIssues && !inDiscussion && !inIssueComment && strings.HasPrefix(trimmedLine, "roles:") {
-			// Check if this is an array (next line will be "- ") or inline value
-			inRolesArray = true
-		}
-
-		// Check if we're entering bots array
-		if !inPullRequest && !inIssues && !inDiscussion && !inIssueComment && strings.HasPrefix(trimmedLine, "bots:") {
-			// Check if this is an array (next line will be "- ") or inline value
-			inBotsArray = true
-		}
-
-		// Check if we're entering on.steps array
-		if !inPullRequest && !inIssues && !inDiscussion && !inIssueComment && strings.HasPrefix(trimmedLine, "steps:") {
-			inOnSteps = true
-		}
-
-		// Check if we're entering on.permissions object
-		if !inPullRequest && !inIssues && !inDiscussion && !inIssueComment && !inOnPermissions &&
-			strings.HasPrefix(trimmedLine, "permissions:") {
-			inOnPermissions = true
-		}
-
-		// Check if we're entering skip-if-match object
-		if !inPullRequest && !inIssues && !inDiscussion && !inIssueComment && !inSkipIfMatch {
-			// Check both uncommented and commented forms
-			if (strings.HasPrefix(trimmedLine, "skip-if-match:") && trimmedLine == "skip-if-match:") ||
-				(strings.HasPrefix(trimmedLine, "# skip-if-match:") && strings.Contains(trimmedLine, "pre-activation job")) {
-				inSkipIfMatch = true
-			}
-		}
-
-		// Check if we're entering skip-if-no-match object
-		if !inPullRequest && !inIssues && !inDiscussion && !inIssueComment && !inSkipIfNoMatch {
-			// Check both uncommented and commented forms
-			if (strings.HasPrefix(trimmedLine, "skip-if-no-match:") && trimmedLine == "skip-if-no-match:") ||
-				(strings.HasPrefix(trimmedLine, "# skip-if-no-match:") && strings.Contains(trimmedLine, "pre-activation job")) {
-				inSkipIfNoMatch = true
-			}
-		}
-
-		// Check if we're entering skip-if-check-failing object
-		if !inPullRequest && !inIssues && !inDiscussion && !inIssueComment && !inSkipIfCheckFailing {
-			// Check both uncommented and commented forms
-			if trimmedLine == "skip-if-check-failing:" ||
-				(strings.HasPrefix(trimmedLine, "# skip-if-check-failing:") && strings.Contains(trimmedLine, "pre-activation job")) {
-				inSkipIfCheckFailing = true
-			}
-		}
-
-		// Check if we're entering github-app object
-		if !inPullRequest && !inIssues && !inDiscussion && !inIssueComment && !inGitHubApp {
-			// Check both uncommented and commented forms
-			if (strings.HasPrefix(trimmedLine, "github-app:") && trimmedLine == "github-app:") ||
-				(strings.HasPrefix(trimmedLine, "# github-app:") && strings.Contains(trimmedLine, "pre-activation job")) {
-				inGitHubApp = true
-			}
-		}
-
-		// Check if we're leaving skip-if-match object (encountering another top-level field)
-		// Skip this check if we just entered skip-if-match on this line
-		if inSkipIfMatch && strings.TrimSpace(line) != "" &&
-			!strings.HasPrefix(trimmedLine, "skip-if-match:") &&
-			!strings.HasPrefix(trimmedLine, "# skip-if-match:") {
-			// Get the indentation of the current line
-			lineIndent := len(line) - len(strings.TrimLeft(line, " \t"))
-			// If this is a field at same level as skip-if-match (2 spaces) and not a comment, we're out of skip-if-match
-			if lineIndent == 2 && !strings.HasPrefix(trimmedLine, "#") {
-				inSkipIfMatch = false
-			}
-		}
-
-		// Check if we're leaving skip-if-no-match object (encountering another top-level field)
-		// Skip this check if we just entered skip-if-no-match on this line
-		if inSkipIfNoMatch && strings.TrimSpace(line) != "" &&
-			!strings.HasPrefix(trimmedLine, "skip-if-no-match:") &&
-			!strings.HasPrefix(trimmedLine, "# skip-if-no-match:") {
-			// Get the indentation of the current line
-			lineIndent := len(line) - len(strings.TrimLeft(line, " \t"))
-			// If this is a field at same level as skip-if-no-match (2 spaces) and not a comment, we're out of skip-if-no-match
-			if lineIndent == 2 && !strings.HasPrefix(trimmedLine, "#") {
-				inSkipIfNoMatch = false
-			}
-		}
-
-		// Check if we're leaving skip-if-check-failing object (encountering another top-level field)
-		// Skip this check if we just entered skip-if-check-failing on this line
-		if inSkipIfCheckFailing && strings.TrimSpace(line) != "" &&
-			!strings.HasPrefix(trimmedLine, "skip-if-check-failing:") &&
-			!strings.HasPrefix(trimmedLine, "# skip-if-check-failing:") {
-			// Get the indentation of the current line
-			lineIndent := len(line) - len(strings.TrimLeft(line, " \t"))
-			// If this is a field at same level as skip-if-check-failing (2 spaces) and not a comment, we're out
-			if lineIndent == 2 && !strings.HasPrefix(trimmedLine, "#") {
-				inSkipIfCheckFailing = false
-			}
-		}
-
-		// Check if we're leaving github-app object (encountering another top-level field)
-		// Skip this check if we just entered github-app on this line
-		if inGitHubApp && strings.TrimSpace(line) != "" &&
-			!strings.HasPrefix(trimmedLine, "github-app:") &&
-			!strings.HasPrefix(trimmedLine, "# github-app:") {
-			// Get the indentation of the current line
-			lineIndent := len(line) - len(strings.TrimLeft(line, " \t"))
-			// If this is a field at same level as github-app (2 spaces) and not a comment, we're out of github-app
-			if lineIndent == 2 && !strings.HasPrefix(trimmedLine, "#") {
-				inGitHubApp = false
-			}
-		}
-
-		// Check if we're leaving the forks array by encountering another top-level field at the same level
-		if inForksArray && inPullRequest && strings.TrimSpace(line) != "" {
-			// Get the indentation of the current line
-			lineIndent := len(line) - len(strings.TrimLeft(line, " \t"))
-
-			// If this is a non-dash line at the same level as the forks field (4 spaces), we're out of the array
-			if lineIndent == 4 && !strings.HasPrefix(trimmedLine, "-") && !strings.HasPrefix(trimmedLine, "forks:") {
-				inForksArray = false
-			}
-		}
-
-		// Check if we're leaving the skip-roles array by encountering another top-level field
-		if inSkipRolesArray && strings.TrimSpace(line) != "" {
-			// Get the indentation of the current line
-			lineIndent := len(line) - len(strings.TrimLeft(line, " \t"))
-
-			// If this is a non-dash line at the same level as skip-roles (2 spaces), we're out of the array
-			if lineIndent == 2 && !strings.HasPrefix(trimmedLine, "-") && !strings.HasPrefix(trimmedLine, "skip-roles:") && !strings.HasPrefix(trimmedLine, "#") {
-				inSkipRolesArray = false
-			}
-		}
-
-		// Check if we're leaving the skip-bots array by encountering another top-level field
-		if inSkipBotsArray && strings.TrimSpace(line) != "" {
-			// Get the indentation of the current line
-			lineIndent := len(line) - len(strings.TrimLeft(line, " \t"))
-
-			// If this is a non-dash line at the same level as skip-bots (2 spaces), we're out of the array
-			if lineIndent == 2 && !strings.HasPrefix(trimmedLine, "-") && !strings.HasPrefix(trimmedLine, "skip-bots:") && !strings.HasPrefix(trimmedLine, "#") {
-				inSkipBotsArray = false
-			}
-		}
-
-		// Check if we're leaving the roles array by encountering another top-level field
-		if inRolesArray && strings.TrimSpace(line) != "" {
-			// Get the indentation of the current line
-			lineIndent := len(line) - len(strings.TrimLeft(line, " \t"))
-
-			// If this is a non-dash line at the same level as roles (2 spaces), we're out of the array
-			if lineIndent == 2 && !strings.HasPrefix(trimmedLine, "-") && !strings.HasPrefix(trimmedLine, "roles:") && !strings.HasPrefix(trimmedLine, "#") {
-				inRolesArray = false
-			}
-		}
-
-		// Check if we're leaving the bots array by encountering another top-level field
-		if inBotsArray && strings.TrimSpace(line) != "" {
-			// Get the indentation of the current line
-			lineIndent := len(line) - len(strings.TrimLeft(line, " \t"))
-
-			// If this is a non-dash line at the same level as bots (2 spaces), we're out of the array
-			if lineIndent == 2 && !strings.HasPrefix(trimmedLine, "-") && !strings.HasPrefix(trimmedLine, "bots:") && !strings.HasPrefix(trimmedLine, "#") {
-				inBotsArray = false
-			}
-		}
-
-		// Check if we're leaving the on.steps array by encountering another top-level field
-		if inOnSteps && strings.TrimSpace(line) != "" {
-			lineIndent := len(line) - len(strings.TrimLeft(line, " \t"))
-			// If this is a line at the same level as steps (2 spaces) and not a dash or comment, we're out
-			if lineIndent == 2 && !strings.HasPrefix(trimmedLine, "-") && !strings.HasPrefix(trimmedLine, "steps:") && !strings.HasPrefix(trimmedLine, "#") {
-				inOnSteps = false
-			}
-		}
-
-		// Check if we're leaving the on.permissions object by encountering another top-level field
-		if inOnPermissions && strings.TrimSpace(line) != "" &&
-			!strings.HasPrefix(trimmedLine, "permissions:") &&
-			!strings.HasPrefix(trimmedLine, "# permissions:") {
-			lineIndent := len(line) - len(strings.TrimLeft(line, " \t"))
-			if lineIndent == 2 && !strings.HasPrefix(trimmedLine, "#") {
-				inOnPermissions = false
-			}
-		}
-
-		// Determine if we should comment out this line
-		shouldComment := false
-		var commentReason string
-
-		// Check for top-level fields that should be commented out (not inside pull_request, issues, discussion, or issue_comment)
-		if !inPullRequest && !inIssues && !inDiscussion && !inIssueComment {
-			if strings.HasPrefix(trimmedLine, "manual-approval:") {
-				shouldComment = true
-				commentReason = " # Manual approval processed as environment field in activation job"
-			} else if strings.HasPrefix(trimmedLine, "stop-after:") {
-				shouldComment = true
-				commentReason = " # Stop-after processed as stop-time check in pre-activation job"
-			} else if strings.HasPrefix(trimmedLine, "skip-if-match:") {
-				shouldComment = true
-				commentReason = " # Skip-if-match processed as search check in pre-activation job"
-			} else if inSkipIfMatch && (strings.HasPrefix(trimmedLine, "query:") || strings.HasPrefix(trimmedLine, "max:") || strings.HasPrefix(trimmedLine, "scope:")) {
-				// Comment out nested fields in skip-if-match object
-				shouldComment = true
-				commentReason = ""
-			} else if strings.HasPrefix(trimmedLine, "skip-if-no-match:") {
-				shouldComment = true
-				commentReason = " # Skip-if-no-match processed as search check in pre-activation job"
-			} else if inSkipIfNoMatch && (strings.HasPrefix(trimmedLine, "query:") || strings.HasPrefix(trimmedLine, "min:") || strings.HasPrefix(trimmedLine, "scope:")) {
-				// Comment out nested fields in skip-if-no-match object
-				shouldComment = true
-				commentReason = ""
-			} else if strings.HasPrefix(trimmedLine, "skip-if-check-failing:") {
-				shouldComment = true
-				commentReason = " # Skip-if-check-failing processed as check status gate in pre-activation job"
-			} else if inSkipIfCheckFailing && (strings.HasPrefix(trimmedLine, "include:") || strings.HasPrefix(trimmedLine, "exclude:") || strings.HasPrefix(trimmedLine, "branch:") || strings.HasPrefix(trimmedLine, "allow-pending:") || strings.HasPrefix(trimmedLine, "-")) {
-				// Comment out nested fields and list items in skip-if-check-failing object
-				shouldComment = true
-				commentReason = ""
-			} else if strings.HasPrefix(trimmedLine, "skip-roles:") {
-				shouldComment = true
-				commentReason = " # Skip-roles processed as role check in pre-activation job"
-			} else if inSkipRolesArray && strings.HasPrefix(trimmedLine, "-") {
-				// Comment out array items in skip-roles
-				shouldComment = true
-				commentReason = " # Skip-roles processed as role check in pre-activation job"
-			} else if strings.HasPrefix(trimmedLine, "skip-bots:") {
-				shouldComment = true
-				commentReason = " # Skip-bots processed as bot check in pre-activation job"
-			} else if inSkipBotsArray && strings.HasPrefix(trimmedLine, "-") {
-				// Comment out array items in skip-bots
-				shouldComment = true
-				commentReason = " # Skip-bots processed as bot check in pre-activation job"
-			} else if strings.HasPrefix(trimmedLine, "roles:") {
-				shouldComment = true
-				commentReason = " # Roles processed as role check in pre-activation job"
-			} else if inRolesArray && strings.HasPrefix(trimmedLine, "-") {
-				// Comment out array items in roles
-				shouldComment = true
-				commentReason = " # Roles processed as role check in pre-activation job"
-			} else if strings.HasPrefix(trimmedLine, "bots:") {
-				shouldComment = true
-				commentReason = " # Bots processed as bot check in pre-activation job"
-			} else if inBotsArray && strings.HasPrefix(trimmedLine, "-") {
-				// Comment out array items in bots
-				shouldComment = true
-				commentReason = " # Bots processed as bot check in pre-activation job"
-			} else if strings.HasPrefix(trimmedLine, "steps:") {
-				shouldComment = true
-				commentReason = " # Steps injected into pre-activation job"
-			} else if inOnSteps {
-				// Comment out all content of on.steps (both array items and their nested fields)
-				shouldComment = true
-				commentReason = ""
-			} else if strings.HasPrefix(trimmedLine, "permissions:") {
-				shouldComment = true
-				commentReason = " # Permissions applied to pre-activation job"
-			} else if inOnPermissions {
-				// Comment out all nested permission scope lines
-				shouldComment = true
-				commentReason = ""
-			} else if strings.HasPrefix(trimmedLine, "reaction:") {
-				shouldComment = true
-				commentReason = " # Reaction processed as activation job step"
-			} else if strings.HasPrefix(trimmedLine, "github-token:") {
-				shouldComment = true
-				commentReason = " # GitHub token used for reactions and status comments in activation"
-			} else if strings.HasPrefix(trimmedLine, "github-app:") {
-				shouldComment = true
-				commentReason = " # GitHub App used to mint token for reactions and status comments in activation"
-			} else if inGitHubApp && isGitHubAppNestedField(trimmedLine) {
-				// Comment out nested fields and array items in github-app object
-				shouldComment = true
-				commentReason = ""
-			} else if strings.HasPrefix(trimmedLine, "stale-check:") {
-				shouldComment = true
-				commentReason = " # Stale-check processed as frontmatter hash check step in activation job"
-			}
-		}
-
-		if !shouldComment && inPullRequest && strings.Contains(trimmedLine, "draft:") {
-			shouldComment = true
-			commentReason = " # Draft filtering applied via job conditions"
-		} else if inPullRequest && strings.HasPrefix(trimmedLine, "forks:") {
-			shouldComment = true
-			commentReason = " # Fork filtering applied via job conditions"
-		} else if inForksArray && strings.HasPrefix(trimmedLine, "-") {
-			shouldComment = true
-			commentReason = " # Fork filtering applied via job conditions"
-		} else if (inPullRequest || inIssues || inDiscussion || inIssueComment) && strings.HasPrefix(trimmedLine, "lock-for-agent:") {
-			shouldComment = true
-			commentReason = " # Lock-for-agent processed as issue locking in activation job"
-		} else if (inPullRequest || inIssues || inDiscussion || inIssueComment) && strings.HasPrefix(trimmedLine, "names:") {
-			// Only comment out names if NOT using native label filtering for this section
-			if !nativeLabelFilterSections[currentSection] {
-				shouldComment = true
-				commentReason = " # Label filtering applied via job conditions"
-			}
-		} else if (inPullRequest || inIssues || inDiscussion || inIssueComment) && line != "" {
-			// Check if we're in a names array (after "names:" line)
-			// Look back to see if the previous uncommented line was "names:"
-			// Only do this if NOT using native label filtering for this section
-			if !nativeLabelFilterSections[currentSection] {
-				if len(result) > 0 {
-					for i := len(result) - 1; i >= 0; i-- {
-						prevLine := result[i]
-						prevTrimmed := strings.TrimSpace(prevLine)
-
-						// Skip empty lines
-						if prevTrimmed == "" {
-							continue
-						}
-
-						// If we find "names:", and current line is an array item, comment it
-						if strings.Contains(prevTrimmed, "names:") && strings.Contains(prevTrimmed, "# Label filtering") {
-							if strings.HasPrefix(trimmedLine, "-") {
-								shouldComment = true
-								commentReason = " # Label filtering applied via job conditions"
-							}
-							break
-						}
-
-						// If we find a different field or commented names array item, break
-						if !strings.HasPrefix(prevTrimmed, "#") || !strings.Contains(prevTrimmed, "Label filtering") {
-							break
-						}
-
-						// If it's a commented names array item, continue
-						if strings.HasPrefix(prevTrimmed, "# -") && strings.Contains(prevTrimmed, "Label filtering") {
-							if strings.HasPrefix(trimmedLine, "-") {
-								shouldComment = true
-								commentReason = " # Label filtering applied via job conditions"
-							}
-							continue
-						}
-
-						break
-					}
-				}
-			} // Close native filter check
-		}
-
-		if shouldComment {
-			// Preserve the original indentation and comment out the line
-			indentation := ""
-			trimmed := strings.TrimLeft(line, " \t")
-			if len(line) > len(trimmed) {
-				indentation = line[:len(line)-len(trimmed)]
-			}
-
-			commentedLine := indentation + "# " + trimmed + commentReason
-			result = append(result, commentedLine)
-		} else {
-			result = append(result, line)
-		}
-	}
-
-	return strings.Join(result, "\n")
-}
-
-// addZizmorIgnoreForWorkflowRun adds a zizmor ignore comment for workflow_run triggers
-// The comment is added after the workflow_run: line to suppress dangerous-triggers warnings
-// since the compiler adds proper role and fork validation to secure these triggers
-func (c *Compiler) addZizmorIgnoreForWorkflowRun(yamlStr string) string {
-	// Check if the YAML contains workflow_run trigger
-	if !strings.Contains(yamlStr, "workflow_run:") {
-		return yamlStr
-	}
-	frontmatterLog.Print("Adding zizmor ignore annotation for workflow_run trigger")
-
-	lines := strings.Split(yamlStr, "\n")
-	var result []string
-	annotationAdded := false // Track if we've already added the annotation
-
-	for _, line := range lines {
-		result = append(result, line)
-
-		// Skip if we've already added the annotation (prevents duplicates)
-		if annotationAdded {
-			continue
-		}
-
-		// Check if this is a non-comment workflow_run: key at the correct YAML level
-		trimmedLine := strings.TrimSpace(line)
-
-		// Skip if the line is a comment
-		if strings.HasPrefix(trimmedLine, "#") {
-			continue
-		}
-
-		// Match lines that are only 'workflow_run:' (possibly with trailing whitespace or a comment)
-		// e.g., 'workflow_run:', 'workflow_run: # comment', '  workflow_run:'
-		// But not 'someworkflow_run:', 'workflow_run: value', etc.
-		if idx := strings.Index(trimmedLine, "workflow_run:"); idx == 0 {
-			after := strings.TrimSpace(trimmedLine[len("workflow_run:"):])
-			// Only allow if nothing or only a comment follows
-			if after == "" || strings.HasPrefix(after, "#") {
-				// Get the indentation of the workflow_run line
-				indentation := ""
-				if len(line) > len(trimmedLine) {
-					indentation = line[:len(line)-len(trimmedLine)]
-				}
-
-				// Add zizmor ignore comment with proper indentation
-				// The comment explains that the trigger is secured with role and fork validation
-				comment := indentation + "  # zizmor: ignore[dangerous-triggers] - workflow_run trigger is secured with role and fork validation"
-				result = append(result, comment)
-				annotationAdded = true
-			}
-		}
-	}
-
-	return strings.Join(result, "\n")
 }
 
 // extractPermissions extracts permissions from frontmatter using the permission parser
@@ -676,21 +163,47 @@ func (c *Compiler) extractPermissions(frontmatter map[string]any) string {
 }
 
 // extractIfCondition extracts the if condition from frontmatter, returning just the expression
-// without the "if: " prefix
-func (c *Compiler) extractIfCondition(frontmatter map[string]any) string {
-	value, exists := frontmatter["if"]
-	if !exists {
-		return ""
+// without the "if: " prefix. Also merges any condition derived from on.deployment_status.state
+// and on.workflow_run.conclusion.
+func (c *Compiler) extractIfCondition(frontmatter map[string]any) (string, error) {
+	var ifExpr string
+	if value, exists := frontmatter["if"]; exists {
+		if strValue, ok := value.(string); ok {
+			// Strip "if: " prefix and ${{ }} wrapper to get a bare expression for safe merging
+			ifExpr = stripExpressionWrapper(c.extractExpressionFromIfString(strValue))
+			frontmatterLog.Printf("Extracted if condition from frontmatter: %s", ifExpr)
+		}
 	}
 
-	// Convert the value to string - it should be just the expression
-	if strValue, ok := value.(string); ok {
-		expr := c.extractExpressionFromIfString(strValue)
-		frontmatterLog.Printf("Extracted if condition from frontmatter: %s", expr)
-		return expr
+	// Merge any condition generated from on.deployment_status.state
+	stateCondition, err := extractDeploymentStatusStateCondition(frontmatter)
+	if err != nil {
+		return "", err
+	}
+	if stateCondition != "" {
+		frontmatterLog.Printf("Merging deployment_status state condition: %s", stateCondition)
+		if ifExpr != "" {
+			ifExpr = "(" + ifExpr + ") && (" + stateCondition + ")"
+		} else {
+			ifExpr = stateCondition
+		}
 	}
 
-	return ""
+	// Merge any condition generated from on.workflow_run.conclusion
+	conclusionCondition, err := extractWorkflowRunConclusionCondition(frontmatter)
+	if err != nil {
+		return "", err
+	}
+	if conclusionCondition != "" {
+		frontmatterLog.Printf("Merging workflow_run conclusion condition: %s", conclusionCondition)
+		if ifExpr != "" {
+			ifExpr = "(" + ifExpr + ") && (" + conclusionCondition + ")"
+		} else {
+			ifExpr = conclusionCondition
+		}
+	}
+
+	return ifExpr, nil
 }
 
 // extractExpressionFromIfString extracts the expression part from a string that might
@@ -711,134 +224,105 @@ func (c *Compiler) extractExpressionFromIfString(ifString string) string {
 	return ifString
 }
 
-// extractCommandConfig extracts command configuration from frontmatter including name and events
-func (c *Compiler) extractCommandConfig(frontmatter map[string]any) (commandNames []string, commandEvents []string) {
+// extractCommandConfig extracts command configuration from frontmatter including name, events,
+// centralized routing strategy, and optional footer placeholder for slash_command.
+func (c *Compiler) extractCommandConfig(frontmatter map[string]any) (commandNames []string, commandEvents []string, commandCentralized bool, commandPlaceholder string) {
 	frontmatterLog.Print("Extracting command configuration from frontmatter")
 	// Check new format: on.slash_command or on.slash_command.name (preferred)
 	// Also check legacy format: on.command or on.command.name (deprecated)
-	if onValue, exists := frontmatter["on"]; exists {
-		if onMap, ok := onValue.(map[string]any); ok {
-			var commandValue any
-			var hasCommand bool
-			var isDeprecated bool
+	commandValue, hasCommand := extractOnTriggerValue(frontmatter, "slash_command")
+	isDeprecated := false
+	if !hasCommand {
+		commandValue, hasCommand = extractOnTriggerValue(frontmatter, "command")
+		isDeprecated = hasCommand
+	}
+	if hasCommand {
+		// Show deprecation warning if using old field name
+		if isDeprecated {
+			fmt.Fprintln(os.Stderr, console.FormatWarningMessage("The 'command:' trigger field is deprecated. Please use 'slash_command:' instead."))
+			c.IncrementWarningCount()
+		}
 
-			// Check for slash_command first (preferred)
-			if slashCommandValue, hasSlashCommand := onMap["slash_command"]; hasSlashCommand {
-				commandValue = slashCommandValue
-				hasCommand = true
-				isDeprecated = false
-			} else if legacyCommandValue, hasLegacyCommand := onMap["command"]; hasLegacyCommand {
-				// Fall back to command (deprecated)
-				commandValue = legacyCommandValue
-				hasCommand = true
-				isDeprecated = true
+		// Check if command is a string (shorthand format)
+		if commandStr, ok := commandValue.(string); ok {
+			frontmatterLog.Printf("Extracted command name (shorthand): %s", commandStr)
+			return []string{commandStr}, nil, false, "" // nil means default (all events)
+		}
+		// Check if command is a map with a name key (object format)
+		if commandMap, ok := commandValue.(map[string]any); ok {
+			var events []string
+			centralized := false
+			placeholder := ""
+			names := normalizeStringOrStringSlice(commandMap["name"])
+
+			// Extract events field
+			if eventsValue, hasEvents := commandMap["events"]; hasEvents {
+				events = ParseCommandEvents(eventsValue)
 			}
 
-			if hasCommand {
-				// Show deprecation warning if using old field name
-				if isDeprecated {
-					fmt.Fprintln(os.Stderr, console.FormatWarningMessage("The 'command:' trigger field is deprecated. Please use 'slash_command:' instead."))
-					c.IncrementWarningCount()
-				}
-
-				// Check if command is a string (shorthand format)
-				if commandStr, ok := commandValue.(string); ok {
-					frontmatterLog.Printf("Extracted command name (shorthand): %s", commandStr)
-					return []string{commandStr}, nil // nil means default (all events)
-				}
-				// Check if command is a map with a name key (object format)
-				if commandMap, ok := commandValue.(map[string]any); ok {
-					var names []string
-					var events []string
-
-					if nameValue, hasName := commandMap["name"]; hasName {
-						// Handle string or array of strings
-						if nameStr, ok := nameValue.(string); ok {
-							names = []string{nameStr}
-						} else if nameArray, ok := nameValue.([]any); ok {
-							for _, nameItem := range nameArray {
-								if nameItemStr, ok := nameItem.(string); ok {
-									names = append(names, nameItemStr)
-								}
-							}
-						}
-					}
-
-					// Extract events field
-					if eventsValue, hasEvents := commandMap["events"]; hasEvents {
-						events = ParseCommandEvents(eventsValue)
-					}
-
-					frontmatterLog.Printf("Extracted command config: names=%v, events=%v", names, events)
-					return names, events
+			if strategyRaw, hasStrategy := commandMap["strategy"]; hasStrategy {
+				if strategy, ok := strategyRaw.(string); ok && strings.EqualFold(strings.TrimSpace(strategy), "centralized") {
+					centralized = true
 				}
 			}
+
+			// Extract optional placeholder for footer hint text
+			if placeholderRaw, hasPlaceholder := commandMap["placeholder"]; hasPlaceholder {
+				if placeholderStr, ok := placeholderRaw.(string); ok {
+					if trimmed := strings.TrimSpace(placeholderStr); trimmed != "" {
+						placeholder = trimmed
+					}
+				}
+			}
+
+			frontmatterLog.Printf("Extracted command config: names=%v, events=%v, centralized=%v, placeholder=%q", names, events, centralized, placeholder)
+			return names, events, centralized, placeholder
 		}
 	}
 
-	return nil, nil
+	return nil, nil, false, ""
 }
 
 // extractLabelCommandConfig extracts the label-command configuration from frontmatter
-// including label name(s), the events field, and the remove_label flag.
+// including label name(s), the events field, strategy, and the remove_label flag.
 // It reads on.label_command which can be:
 //   - a string: label name directly (e.g. label_command: "deploy")
-//   - a map with "name" or "names", optional "events", and optional "remove_label" fields
+//   - a map with "name" or "names", optional "events", optional "strategy", and optional "remove_label" fields
 //
-// Returns (labelNames, labelEvents, removeLabel) where labelEvents is nil for default (all events)
+// Returns (labelNames, labelEvents, decentralized, removeLabel) where labelEvents is nil for default (all events)
 // and removeLabel defaults to true when not specified.
-func (c *Compiler) extractLabelCommandConfig(frontmatter map[string]any) (labelNames []string, labelEvents []string, removeLabel bool) {
+func (c *Compiler) extractLabelCommandConfig(frontmatter map[string]any) (labelNames []string, labelEvents []string, decentralized bool, removeLabel bool) {
 	frontmatterLog.Print("Extracting label-command configuration from frontmatter")
-	onValue, exists := frontmatter["on"]
-	if !exists {
-		return nil, nil, true
-	}
-	onMap, ok := onValue.(map[string]any)
-	if !ok {
-		return nil, nil, true
-	}
-	labelCommandValue, hasLabelCommand := onMap["label_command"]
+	labelCommandValue, hasLabelCommand := extractOnTriggerValue(frontmatter, "label_command")
 	if !hasLabelCommand {
-		return nil, nil, true
+		return nil, nil, false, true
 	}
 
 	// Simple string form: label_command: "my-label"
 	if nameStr, ok := labelCommandValue.(string); ok {
 		frontmatterLog.Printf("Extracted label-command name (shorthand): %s", nameStr)
-		return []string{nameStr}, nil, true
+		return []string{nameStr}, nil, false, true
 	}
 
 	// Map form: label_command: {name: "...", names: [...], events: [...], remove_label: bool}
 	if lcMap, ok := labelCommandValue.(map[string]any); ok {
-		var names []string
 		var events []string
+		decentralized := false
 		removeLabelVal := true // default to true
+		names := normalizeStringOrStringSlice(lcMap["name"])
 
-		if nameVal, hasName := lcMap["name"]; hasName {
-			if nameStr, ok := nameVal.(string); ok {
-				names = []string{nameStr}
-			} else if nameArray, ok := nameVal.([]any); ok {
-				for _, item := range nameArray {
-					if s, ok := item.(string); ok {
-						names = append(names, s)
-					}
-				}
-			}
-		}
 		if namesVal, hasNames := lcMap["names"]; hasNames {
-			if namesArray, ok := namesVal.([]any); ok {
-				for _, item := range namesArray {
-					if s, ok := item.(string); ok {
-						names = append(names, s)
-					}
-				}
-			} else if namesStr, ok := namesVal.(string); ok {
-				names = append(names, namesStr)
-			}
+			names = append(names, normalizeStringOrStringSlice(namesVal)...)
 		}
 
 		if eventsVal, hasEvents := lcMap["events"]; hasEvents {
 			events = ParseCommandEvents(eventsVal)
+		}
+
+		if strategyVal, hasStrategy := lcMap["strategy"]; hasStrategy {
+			if strategy, ok := strategyVal.(string); ok && strings.EqualFold(strings.TrimSpace(strategy), "decentralized") {
+				decentralized = true
+			}
 		}
 
 		if removeLabelField, hasRemoveLabel := lcMap["remove_label"]; hasRemoveLabel {
@@ -847,22 +331,9 @@ func (c *Compiler) extractLabelCommandConfig(frontmatter map[string]any) (labelN
 			}
 		}
 
-		frontmatterLog.Printf("Extracted label-command config: names=%v, events=%v, remove_label=%v", names, events, removeLabelVal)
-		return names, events, removeLabelVal
+		frontmatterLog.Printf("Extracted label-command config: names=%v, events=%v, decentralized=%v, remove_label=%v", names, events, decentralized, removeLabelVal)
+		return names, events, decentralized, removeLabelVal
 	}
 
-	return nil, nil, true
-}
-
-// isGitHubAppNestedField returns true if the trimmed YAML line represents a known
-// nested field or array item inside an on.github-app object.
-func isGitHubAppNestedField(trimmedLine string) bool {
-	githubAppFields := []string{"app-id:", "private-key:", "owner:", "repositories:"}
-	for _, field := range githubAppFields {
-		if strings.HasPrefix(trimmedLine, field) {
-			return true
-		}
-	}
-	// Array items (repositories list)
-	return strings.HasPrefix(trimmedLine, "-")
+	return nil, nil, false, true
 }

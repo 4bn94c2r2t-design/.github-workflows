@@ -3,9 +3,12 @@
 package console
 
 import (
+	"io"
 	"os"
 	"testing"
 	"time"
+
+	tea "charm.land/bubbletea/v2"
 )
 
 func TestNewSpinner(t *testing.T) {
@@ -138,6 +141,16 @@ func TestSpinnerBubbleTeaModel(t *testing.T) {
 		t.Error("Update should return spinnerModel")
 	}
 
+	// With tea.WithInput(nil) configured in NewSpinner, key messages are not expected
+	// in normal execution and should not trigger quit behavior in this model.
+	newModel, cmd = model.Update(tea.KeyPressMsg{})
+	if cmd != nil {
+		t.Error("Update should not return a command for keypress messages")
+	}
+	if _, ok := newModel.(spinnerModel); !ok {
+		t.Error("Update should return spinnerModel for keypress messages")
+	}
+
 	// Note: View() returns an empty View with WithoutRenderer() mode
 	// because rendering is done manually in Update() via render()
 	view := model.View()
@@ -200,6 +213,58 @@ func TestSpinnerStopWithoutStart(t *testing.T) {
 	spinner.StopWithMessage("Message")
 }
 
+type panicInitModel struct{}
+
+func (panicInitModel) Init() tea.Cmd {
+	panic("spinner test panic")
+}
+
+func (m panicInitModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	return m, nil
+}
+
+func (panicInitModel) View() tea.View { return tea.View{} }
+
+func TestSpinnerStartRecoversFromProgramPanic(t *testing.T) {
+	newPanicProgram := func() *tea.Program {
+		return tea.NewProgram(
+			panicInitModel{},
+			tea.WithOutput(io.Discard),
+			tea.WithoutRenderer(),
+			tea.WithInput(nil),
+		)
+	}
+
+	spinner := &SpinnerWrapper{
+		enabled: true,
+		program: newPanicProgram(),
+	}
+
+	spinner.Start()
+	waitForSpinnerStopped(t, spinner)
+
+	spinner.program = newPanicProgram()
+	spinner.Start()
+	waitForSpinnerStopped(t, spinner)
+}
+
+func waitForSpinnerStopped(t *testing.T, spinner *SpinnerWrapper) {
+	t.Helper()
+
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		spinner.mu.Lock()
+		if !spinner.running {
+			spinner.mu.Unlock()
+			return
+		}
+		spinner.mu.Unlock()
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	t.Fatal("spinner did not reset running state after panic")
+}
+
 // TestSpinnerStopBeforeStartRaceCondition tests that calling Stop immediately
 // after Start (before the goroutine initializes) does not cause a deadlock.
 // This reproduces the issue from https://github.com/github/gh-aw/issues/XXX
@@ -220,4 +285,52 @@ func TestSpinnerStopBeforeStartRaceCondition(t *testing.T) {
 		spinner.Start()
 		spinner.StopWithMessage("Done")
 	}
+}
+
+// TestSpinnerGlobalCoordinationSuppressesConcurrent verifies that only one spinner
+// renders at a time: when a second spinner Start()s while another is active, it is
+// suppressed (does not claim the terminal) to avoid concurrent-spinner flicker.
+func TestSpinnerGlobalCoordinationSuppressesConcurrent(t *testing.T) {
+	first := &SpinnerWrapper{enabled: true, out: io.Discard, program: newNoopSpinnerProgram()}
+	second := &SpinnerWrapper{enabled: true, out: io.Discard, program: newNoopSpinnerProgram()}
+
+	first.Start()
+	defer first.Stop()
+	second.Start()
+	defer second.Stop()
+
+	first.mu.Lock()
+	firstSuppressed := first.suppressed
+	first.mu.Unlock()
+	second.mu.Lock()
+	secondSuppressed := second.suppressed
+	second.mu.Unlock()
+
+	if firstSuppressed {
+		t.Error("first spinner should own the terminal, not be suppressed")
+	}
+	if !secondSuppressed {
+		t.Error("second concurrent spinner should be suppressed while the first is active")
+	}
+
+	// After the first stops, a newly started spinner should be able to claim the terminal.
+	first.Stop()
+	third := &SpinnerWrapper{enabled: true, out: io.Discard, program: newNoopSpinnerProgram()}
+	third.Start()
+	defer third.Stop()
+	third.mu.Lock()
+	thirdSuppressed := third.suppressed
+	third.mu.Unlock()
+	if thirdSuppressed {
+		t.Error("third spinner should claim the terminal once the first has released it")
+	}
+}
+
+func newNoopSpinnerProgram() *tea.Program {
+	return tea.NewProgram(
+		spinnerModel{message: "test", output: io.Discard},
+		tea.WithOutput(io.Discard),
+		tea.WithoutRenderer(),
+		tea.WithInput(nil),
+	)
 }

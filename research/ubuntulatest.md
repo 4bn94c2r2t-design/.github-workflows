@@ -1,95 +1,94 @@
 # Ubuntu Actions Runner Image Analysis
 
-**Last Updated**: 2026-03-26
-**Source**: [Ubuntu 24.04 Runner Image Documentation](https://github.com/actions/runner-images/blob/ubuntu24/20260309.50/images/ubuntu/Ubuntu2404-Readme.md)
-**Ubuntu Version**: 24.04.3 LTS
-**Image Version**: 20260309.50.1
-**Kernel Version**: 6.14.0-1017-azure
+**Last Updated**: 2026-07-30
+**Source**: [Ubuntu 24.04 Runner Image Documentation](https://github.com/actions/runner-images/blob/ubuntu24/20260720.247/images/ubuntu/Ubuntu2404-Readme.md)
+**Ubuntu Version**: 24.04 LTS
+**Image Version**: 20260720.247.2
+**Kernel Version**: 6.17.0-1020-azure
 
 ## Overview
 
-This document provides a comprehensive analysis of the default GitHub Actions Ubuntu runner image (ubuntu-latest) and guidance for creating Docker images that mimic its environment. The ubuntu-latest runner is currently based on Ubuntu 24.04.3 LTS and includes a wide range of development tools, language runtimes, build systems, databases, and CI/CD utilities.
+This document provides a comprehensive analysis of the default GitHub Actions Ubuntu runner image (ubuntu-latest) and guidance for creating Docker images that mimic its environment. The ubuntu-latest runner is currently based on Ubuntu 24.04.4 LTS and includes a wide range of development tools, language runtimes, build systems, databases, and CI/CD utilities.
 
 The runner image is maintained by GitHub in the [actions/runner-images](https://github.com/actions/runner-images) repository and is updated regularly with security patches and new tool versions.
 
 ## Recent Changes
 
-> **Docker Server and Client updated to version 28.0.4** (image 20260309.50.1)
+> **Image updated to version 20260720.247.2** (July 2026). Key updates include: Kernel updated to 6.17.0-1020-azure, Go cached versions updated to 1.24.13/1.25.12/1.26.5, Node.js cached versions updated to 22.23.1/24.18.0, Ruby cached versions updated to 3.2.11/3.3.12/3.4.10/4.0.6, Python cached versions updated to 3.10.20/3.11.15/3.12.13/3.13.14/3.14.6, GitHub CLI updated to 2.96.0, Selenium Server 4.46.0, Android NDK 29.0.14206865 added. Also refreshed: AWS CLI 2.36.2, Azure CLI 2.88.0, Google Cloud CLI 576.0.0, Rust 1.97.1, Kotlin 2.4.10, Gradle 9.6.1, Bazel 9.2.0, kubectl 1.36.2, helm 3.21.3, kind 0.32.0, PowerShell 7.6.3.
 
 ## Included Software Summary
 
 The Ubuntu 24.04 runner includes:
-- **Operating System**: Ubuntu 24.04.3 LTS with Linux kernel 6.14.0
+- **Operating System**: Ubuntu 24.04 LTS with Linux kernel 6.17.0
 - **Language Runtimes**: Node.js, Python, Ruby, Go, Java, PHP, Rust, Swift, Kotlin, Julia, and more
 - **Container Tools**: Docker 28.0.4, Docker Compose 2.38.2, Podman, Buildah, Skopeo
 - **Build Tools**: CMake, Make, Gradle, Maven, Ant, Bazel
-- **Databases**: PostgreSQL 16.13, MySQL 8.0.45, SQLite 3.45.1
+- **Databases**: PostgreSQL 16.14, MySQL 8.0.46, SQLite 3.45.1
 - **CI/CD Tools**: GitHub CLI, Azure CLI, AWS CLI, Google Cloud CLI
 - **Testing Tools**: Selenium, multiple browsers (Chrome, Firefox, Edge)
 - **Package Managers**: npm, pip, gem, cargo, composer, and more
 
 ## Operating System
 
-- **Distribution**: Ubuntu 24.04.3 LTS (Noble Numbat)
-- **Kernel**: Linux 6.14.0-1017-azure
+- **Distribution**: Ubuntu 24.04 LTS (Noble Numbat)
+- **Kernel**: Linux 6.17.0-1020-azure
 - **Architecture**: x86_64
-- **Systemd Version**: 255.4-1ubuntu8.12
+- **Systemd Version**: 255.4-1ubuntu8.16
 
 ## Language Runtimes
 
 ### Node.js
-- **Available Versions**: 20.20.1 (installed), 22.22.1, 24.14.0 (cached)
-- **Default Version**: 20.20.1
+- **Available Versions**: 22.23.1, 24.18.0 (managed via n)
+- **Default Version**: 24.x (system default in cached PATH)
 - **Package Managers**:
-  - npm: 10.8.2
+  - npm: 10.x
   - yarn: 1.22.22
   - pnpm (via npm install)
 - **Version Manager**: nvm 0.40.4
 
 ### Python
 - **Installed Version**: 3.12.3 (system default)
-- **Cached Versions**: 3.10.20, 3.11.15, 3.12.13, 3.13.12, 3.14.3
-- **PyPy Versions**: 3.9.19, 3.10.16, 3.11.13
-- **Package Managers**:
+- **Cached Versions**: 3.10.20, 3.11.15, 3.12.13, 3.13.14, 3.14.6
+- **PyPy Versions**: 3.9.19, 3.10.16, 3.11.15
   - pip: 24.0
   - pip3: 24.0
-  - pipx: 1.8.0
-- **Additional Tools**: Miniconda 26.1.1
+  - pipx: 1.16.0
+- **Additional Tools**: Miniconda 26.5.3
 
 ### Ruby
 - **Installed Version**: 3.2.3
-- **Cached Versions**: 3.2.10, 3.3.10, 3.4.8, 4.0.1
+- **Cached Versions**: 3.2.11, 3.3.12, 3.4.10, 4.0.6
 - **Package Manager**: RubyGems 3.4.20
 - **Additional Tools**: Bundler (included with RubyGems)
 
 ### Go
-- **Cached Versions**: 1.22.12, 1.23.12, 1.24.13, 1.25.8
+- **Cached Versions**: 1.24.13, 1.25.12, 1.26.5
 - **Installation**: Managed via setup-go action or manual installation
 
 ### Java
 Multiple Java versions are pre-installed:
-- **Java 8**: 8.0.482+8 (JAVA_HOME_8_X64)
-- **Java 11**: 11.0.30+7 (JAVA_HOME_11_X64)
-- **Java 17**: 17.0.18+8 (default) (JAVA_HOME_17_X64)
-- **Java 21**: 21.0.10+7 (JAVA_HOME_21_X64)
-- **Java 25**: 25.0.2+10 (JAVA_HOME_25_X64)
+- **Java 8**: 8.0.492+9 (JAVA_HOME_8_X64)
+- **Java 11**: 11.0.31+11 (JAVA_HOME_11_X64)
+- **Java 17**: 17.0.19+10 (default) (JAVA_HOME_17_X64)
+- **Java 21**: 21.0.11+10 (JAVA_HOME_21_X64)
+- **Java 25**: 25.0.3+9 (JAVA_HOME_25_X64)
 
 ### PHP
-- **Version**: 8.3.6
-- **Package Manager**: Composer 2.9.5
-- **Testing Tool**: PHPUnit 8.5.52
+- **PHP Version**: 8.3.6
+- **Package Manager**: Composer 2.10.2
+- **Testing Tool**: PHPUnit 8.5.53
 - **Extensions**: Xdebug and PCOV (Xdebug enabled by default)
 
 ### Rust
-- **Version**: 1.94.0
-- **Cargo**: 1.94.0
-- **Rustup**: 1.28.2
-- **Rustfmt**: 1.8.0
+- **Version**: 1.97.1
+- **Cargo**: 1.97.1
+- **Rustup**: 1.29.0
+- **Rustfmt**: 1.9.0
 
 ### Other Languages
-- **Kotlin**: 2.3.10-release-465
-- **Swift**: 6.2.4
-- **Julia**: 1.12.5
+- **Kotlin**: 2.4.10-release-377
+- **Swift**: 6.3.3
+- **Julia**: 1.12.6
 - **Perl**: 5.38.2
 - **Bash**: 5.2.21(1)-release
 
@@ -104,7 +103,7 @@ Multiple Java versions are pre-installed:
 - **Client Version**: 28.0.4
 - **Server Version**: 28.0.4
 - **Docker Compose**: 2.38.2
-- **Docker Buildx**: 0.32.1
+- **Docker Buildx**: 0.35.0
 - **Credential Helpers**: Amazon ECR Credential Helper 0.12.0
 
 ### Alternative Container Tools
@@ -113,10 +112,10 @@ Multiple Java versions are pre-installed:
 - **Skopeo**: 1.13.3
 
 ### Kubernetes Tools
-- **kubectl**: 1.35.2
-- **helm**: 3.20.0
+- **kubectl**: 1.36.2
+- **helm**: 3.21.3
 - **minikube**: 1.38.1
-- **kind**: 0.31.0
+- **kind**: 0.32.0
 - **kustomize**: 5.8.1
 
 ## Build Tools
@@ -127,15 +126,15 @@ Multiple Java versions are pre-installed:
 - **Autoconf**: 2.71-3
 - **Automake**: 1.16.5
 - **gcc/g++**: 13.2.0 (default), with 12.4.0 and 14.2.0 also available
-- **Bazel**: 9.0.0
+- **Bazel**: 9.2.0
 - **Bazelisk**: 1.28.1
 
 ## Project Management & Build Systems
 
-- **Maven**: 3.9.13
-- **Gradle**: 9.4.0
+- **Maven**: 3.9.16
+- **Gradle**: 9.6.1
 - **Ant**: 1.10.14
-- **Lerna**: 9.0.5
+- **Lerna**: 9.0.7
 
 ### Haskell Build Tools
 - **Cabal**: 3.16.1.0
@@ -146,13 +145,13 @@ Multiple Java versions are pre-installed:
 ## Databases & Services
 
 ### PostgreSQL
-- **Version**: 16.13
+- **Version**: 16.14
 - **Default User**: postgres
 - **Service Status**: Disabled by default
 - **Start Command**: `sudo systemctl start postgresql.service`
 
 ### MySQL
-- **Version**: 8.0.45-0ubuntu0.24.04.1
+- **Version**: 8.0.46-0ubuntu0.24.04.3
 - **Default User**: root
 - **Default Password**: root
 - **Service Status**: Disabled by default
@@ -178,41 +177,41 @@ Multiple Java versions are pre-installed:
 ## CI/CD Tools
 
 ### GitHub CLI
-- **Version**: 2.87.3
+- **Version**: 2.96.0
 - **Installed**: Pre-configured and ready to use
 
 ### Cloud Provider CLIs
-- **AWS CLI**: 2.34.5
-  - AWS SAM CLI: 1.155.2
-  - AWS CLI Session Manager Plugin: 1.2.779.0
-- **Azure CLI**: 2.84.0
-  - Azure DevOps Extension: 1.0.2
-- **Google Cloud CLI**: 559.0.0
+- **AWS CLI**: 2.36.2
+  - AWS SAM CLI: 1.163.0
+  - AWS CLI Session Manager Plugin: 1.2.835.0
+- **Azure CLI**: 2.88.0
+  - Azure DevOps Extension: 1.0.6
+- **Google Cloud CLI**: 576.0.0
 
 ### Infrastructure as Code
 - **Terraform**: Not pre-installed
-- **Pulumi**: 3.225.1
-- **Ansible**: 2.20.3
-- **Packer**: 1.15.0
-- **Bicep**: 0.41.2
+- **Pulumi**: 3.253.0
+- **Ansible**: 2.21.2
+- **Packer**: 1.15.4
+- **Bicep**: 0.45.15
 
 ### Other DevOps Tools
-- **Fastlane**: 2.232.2
-- **CodeQL Action Bundle**: 2.24.3
+- **Fastlane**: 2.237.0
+- **CodeQL Action Bundle**: 2.26.1
 
 ## Browsers and Testing Tools
 
 ### Browsers
-- **Google Chrome**: 145.0.7632.159
-- **Chromium**: 145.0.7632.0
-- **Microsoft Edge**: 145.0.3800.97
-- **Mozilla Firefox**: 148.0
+- **Google Chrome**: 150.x (stable)
+- **Chromium**: 150.x
+- **Microsoft Edge**: 150.x (stable)
+- **Mozilla Firefox**: 152.0.4
 
 ### Browser Drivers
-- **ChromeDriver**: 145.0.7632.117
-- **Microsoft Edge WebDriver**: 145.0.3800.97
-- **Geckodriver**: 0.36.0
-- **Selenium Server**: 4.41.0
+- **ChromeDriver**: 150.x
+- **Microsoft Edge WebDriver**: 150.x
+- **Geckodriver**: 0.37.0
+- **Selenium Server**: 4.46.0
 
 ### Environment Variables
 | Variable | Value |
@@ -224,27 +223,27 @@ Multiple Java versions are pre-installed:
 
 ## .NET Tools
 
-- **.NET SDK Versions**: 8.0.124, 8.0.206, 8.0.319, 8.0.418, 9.0.114, 9.0.205, 9.0.311, 10.0.102
-- **nbgv**: 3.9.50+6feeb89450
+- **.NET SDK Versions**: 8.0.129, 8.0.206, 8.0.319, 8.0.423, 9.0.119, 9.0.205, 9.0.316, 10.0.110, 10.0.204, 10.0.302 (confirmed via filesystem)
+- **nbgv**: 3.10.91+e05abbcae4
 
 ## PowerShell Tools
 
-- **PowerShell**: 7.4.13
+- **PowerShell**: 7.6.3
 - **PowerShell Modules**:
-  - Az: 14.6.0
-  - Microsoft.Graph: 2.35.1
-  - Pester: 5.7.1
-  - PSScriptAnalyzer: 1.24.0
+  - Az: 15.6.1
+  - Microsoft.Graph: 2.38.1
+  - Pester: 5.9.0
+  - PSScriptAnalyzer: 1.25.0
 
 ## Android Development
 
 ### Android SDK Components
 - **Command Line Tools**: 12.0
-- **Build-tools**: 36.0.0, 36.1.0, 35.0.0, 35.0.1, 34.0.0
+- **Build-tools**: 37.0.0, 36.0.0, 36.1.0, 35.0.0, 35.0.1, 34.0.0
 - **Platform-Tools**: 37.0.0
+- **SDK Platforms**: android-37.1, android-37.0, android-36.1, android-36, android-35, android-34 (and ext variants)
 - **CMake**: 3.31.5, 4.1.2
 - **NDK**: 27.3.13750724 (default), 28.2.13676358, 29.0.14206865
-
 ### Environment Variables
 | Variable | Value |
 |----------|-------|
@@ -258,12 +257,12 @@ Multiple Java versions are pre-installed:
 ## System Utilities
 
 ### Package Managers
-- **Homebrew**: 5.0.16 (installed at /home/linuxbrew, not in PATH by default)
-- **Vcpkg**: Installed from commit 751fdf7bbc
-- **Miniconda**: 26.1.1
+- **Homebrew**: 6.0.11 (installed at /home/linuxbrew, not in PATH by default)
+- **Vcpkg**: Installed from commit a51bb4d143
+- **Miniconda**: 26.5.3
 
 ### Version Control
-- **Git**: 2.53.0
+- **Git**: 2.54.0
 - **Git LFS**: 3.7.1
 - **Git-ftp**: 1.6.0
 - **Mercurial**: 6.7.2
@@ -281,13 +280,13 @@ Multiple Java versions are pre-installed:
 
 ### Utilities
 - **jq**: 1.7.1 (JSON processor)
-- **yq**: 4.52.4 (YAML processor)
+- **yq**: 4.53.3 (YAML processor)
 - **yamllint**: 1.38.0
-- **curl**: 8.5.0
+- **curl**: 8.5.0-2ubuntu10.10
 - **wget**: 1.21.4
 - **rsync**: 3.2.7
 - **aria2**: 1.37.0 (download utility)
-- **AzCopy**: 10.32.1
+- **AzCopy**: 10.32.4
 - **newman**: 6.2.2 (Postman CLI)
 - **shellcheck**: 0.9.0
 
@@ -485,7 +484,7 @@ Install Go:
 
 ```dockerfile
 # Install Go
-ARG GO_VERSION=1.23.12
+ARG GO_VERSION=1.25.12
 RUN wget https://go.dev/dl/go${GO_VERSION}.linux-amd64.tar.gz && \
     tar -C /usr/local -xzf go${GO_VERSION}.linux-amd64.tar.gz && \
     rm go${GO_VERSION}.linux-amd64.tar.gz
@@ -625,7 +624,7 @@ ENV JAVA_HOME=/usr/lib/jvm/temurin-17-jdk-amd64
 ENV PATH="${JAVA_HOME}/bin:${PATH}"
 
 # Install Go
-ARG GO_VERSION=1.23.12
+ARG GO_VERSION=1.25.12
 RUN wget https://go.dev/dl/go${GO_VERSION}.linux-amd64.tar.gz && \
     tar -C /usr/local -xzf go${GO_VERSION}.linux-amd64.tar.gz && \
     rm go${GO_VERSION}.linux-amd64.tar.gz
@@ -761,7 +760,7 @@ RUN curl -fsSL https://deb.nodesource.com/setup_20.x | bash - && \
     apt-get install -y nodejs=${NODE_VERSION}*
 
 # Pin Go version
-ARG GO_VERSION=1.23.12
+ARG GO_VERSION=1.25.12
 RUN wget https://go.dev/dl/go${GO_VERSION}.linux-amd64.tar.gz && \
     tar -C /usr/local -xzf go${GO_VERSION}.linux-amd64.tar.gz
 
@@ -782,7 +781,7 @@ RUN pip install \
 ## References
 
 - **Runner Image Repository**: https://github.com/actions/runner-images
-- **Ubuntu 24.04 Documentation**: https://github.com/actions/runner-images/blob/ubuntu24/20260309.50/images/ubuntu/Ubuntu2404-Readme.md
+- **Ubuntu 24.04 Documentation**: https://github.com/actions/runner-images/blob/ubuntu24/20260720.247/images/ubuntu/Ubuntu2404-Readme.md
 - **Ubuntu Server Documentation**: https://ubuntu.com/server/docs
 - **Docker Documentation**: https://docs.docker.com/
 - **GitHub Actions Documentation**: https://docs.github.com/en/actions

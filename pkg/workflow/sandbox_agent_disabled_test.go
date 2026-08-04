@@ -36,7 +36,7 @@ Test workflow with top-level sandbox: false (no longer supported).
 
 		err = compiler.CompileWorkflow(workflowPath)
 		require.Error(t, err, "Expected error when using sandbox: false (top-level boolean no longer supported)")
-		assert.Contains(t, err.Error(), "sandbox", "Error should mention sandbox field")
+		require.ErrorContains(t, err, "sandbox", "Error should mention sandbox field")
 	})
 
 	t.Run("sandbox: true is also rejected", func(t *testing.T) {
@@ -74,6 +74,8 @@ func TestSandboxAgentFalse(t *testing.T) {
 
 		markdown := `---
 engine: copilot
+features:
+  dangerously-disable-sandbox-agent: "controlled environment with no internet access"
 sandbox:
   agent: false
 strict: false
@@ -110,6 +112,14 @@ Test workflow with agent sandbox disabled.
 		// Should contain direct copilot command instead
 		assert.Contains(t, result, "copilot", "Workflow should contain direct copilot command")
 
+		// COPILOT_API_KEY (BYOK dummy key) must NOT be injected when sandbox is disabled
+		// — no api-proxy is running, so the key would break authentication
+		assert.NotContains(t, result, "COPILOT_API_KEY", "COPILOT_API_KEY must not be present when sandbox.agent: false")
+
+		// AWF_REFLECT_ENABLED must NOT be injected when sandbox is disabled
+		// — the /reflect endpoint is only available when the api-proxy sidecar is running
+		assert.NotContains(t, result, "AWF_REFLECT_ENABLED", "AWF_REFLECT_ENABLED must not be present when sandbox.agent: false")
+
 		// MCP gateway should still be present (always enabled)
 		assert.Contains(t, result, "Start MCP Gateway", "MCP gateway should be present even when agent sandbox is disabled")
 		assert.Contains(t, result, "MCP_GATEWAY_PORT", "Gateway port should be set")
@@ -140,8 +150,8 @@ Test workflow with agent sandbox disabled in strict mode.
 
 		err = compiler.CompileWorkflow(workflowPath)
 		require.Error(t, err, "Expected error when sandbox.agent: false in strict mode")
-		assert.Contains(t, err.Error(), "strict mode")
-		assert.Contains(t, err.Error(), "sandbox.agent: false")
+		require.ErrorContains(t, err, "strict mode")
+		require.ErrorContains(t, err, "sandbox.agent: false")
 	})
 
 	t.Run("sandbox.agent: false shows warning at compile time", func(t *testing.T) {
@@ -149,6 +159,8 @@ Test workflow with agent sandbox disabled in strict mode.
 
 		markdown := `---
 engine: copilot
+features:
+  dangerously-disable-sandbox-agent: "controlled environment with no internet access"
 sandbox:
   agent: false
 strict: false
@@ -184,6 +196,8 @@ func TestSandboxAgentFalseWithTools(t *testing.T) {
 
 	markdown := `---
 engine: copilot
+features:
+  dangerously-disable-sandbox-agent: "controlled environment with no internet access"
 sandbox:
   agent: false
 strict: false

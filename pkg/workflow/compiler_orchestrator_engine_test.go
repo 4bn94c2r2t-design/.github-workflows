@@ -9,9 +9,31 @@ import (
 
 	"github.com/github/gh-aw/pkg/parser"
 	"github.com/github/gh-aw/pkg/testutil"
+	"github.com/github/gh-aw/pkg/workflow/compilerenv"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func TestFrontmatterDeclaresImports(t *testing.T) {
+	tests := []struct {
+		name        string
+		frontmatter map[string]any
+		want        bool
+	}{
+		{name: "array", frontmatter: map[string]any{"imports": []any{"shared/engine.md"}}, want: true},
+		{name: "string array", frontmatter: map[string]any{"imports": []string{"shared/engine.md"}}, want: true},
+		{name: "object array", frontmatter: map[string]any{"imports": map[string]any{"aw": []any{"shared/engine.md"}}}, want: true},
+		{name: "object string array", frontmatter: map[string]any{"imports": map[string]any{"aw": []string{"shared/engine.md"}}}, want: true},
+		{name: "empty object array", frontmatter: map[string]any{"imports": map[string]any{"aw": []any{}}}, want: false},
+		{name: "missing imports", frontmatter: map[string]any{}, want: false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, frontmatterDeclaresImports(tt.frontmatter))
+		})
+	}
+}
 
 // TestSetupEngineAndImports_ValidSetup tests successful engine setup with imports
 func TestSetupEngineAndImports_ValidSetup(t *testing.T) {
@@ -81,6 +103,290 @@ on: push
 	assert.Equal(t, "copilot", result.engineSetting)
 }
 
+func TestSetupEngineAndImports_DefaultMaxTurnsFromEnv(t *testing.T) {
+	t.Setenv(compilerenv.DefaultMaxTurns, "9")
+
+	tmpDir := testutil.TempDir(t, "engine-default-max-turns")
+	testContent := `---
+on: push
+engine: claude
+---
+
+# Test Workflow
+`
+	testFile := filepath.Join(tmpDir, "test.md")
+	require.NoError(t, os.WriteFile(testFile, []byte(testContent), 0644))
+
+	compiler := NewCompiler()
+	content := []byte(testContent)
+	frontmatterResult, err := parser.ExtractFrontmatterFromContent(string(content))
+	require.NoError(t, err)
+
+	result, err := compiler.setupEngineAndImports(frontmatterResult, testFile, content, tmpDir)
+	require.NoError(t, err)
+	require.NotNil(t, result)
+	require.NotNil(t, result.engineConfig)
+	assert.Equal(t, "9", result.engineConfig.MaxTurns)
+}
+
+func TestSetupEngineAndImports_ExplicitMaxTurnsOverridesEnvDefault(t *testing.T) {
+	t.Setenv(compilerenv.DefaultMaxTurns, "9")
+
+	tmpDir := testutil.TempDir(t, "engine-explicit-max-turns")
+	testContent := `---
+on: push
+engine:
+  id: claude
+  max-turns: 4
+---
+
+# Test Workflow
+`
+	testFile := filepath.Join(tmpDir, "test.md")
+	require.NoError(t, os.WriteFile(testFile, []byte(testContent), 0644))
+
+	compiler := NewCompiler()
+	content := []byte(testContent)
+	frontmatterResult, err := parser.ExtractFrontmatterFromContent(string(content))
+	require.NoError(t, err)
+
+	result, err := compiler.setupEngineAndImports(frontmatterResult, testFile, content, tmpDir)
+	require.NoError(t, err)
+	require.NotNil(t, result)
+	require.NotNil(t, result.engineConfig)
+	assert.Equal(t, "4", result.engineConfig.MaxTurns)
+}
+
+func TestSetupEngineAndImports_TopLevelMaxTurnsOverridesEnvDefault(t *testing.T) {
+	t.Setenv(compilerenv.DefaultMaxTurns, "9")
+
+	tmpDir := testutil.TempDir(t, "engine-top-level-max-turns")
+	testContent := "---\n" +
+		"on: push\n" +
+		"engine: codex\n" +
+		`max-turns: "${{ inputs.max-turns }}"` + "\n" +
+		"---\n\n" +
+		"# Test Workflow\n"
+	testFile := filepath.Join(tmpDir, "test.md")
+	require.NoError(t, os.WriteFile(testFile, []byte(testContent), 0644))
+
+	compiler := NewCompiler()
+	content := []byte(testContent)
+	frontmatterResult, err := parser.ExtractFrontmatterFromContent(string(content))
+	require.NoError(t, err)
+
+	result, err := compiler.setupEngineAndImports(frontmatterResult, testFile, content, tmpDir)
+	require.NoError(t, err)
+	require.NotNil(t, result)
+	require.NotNil(t, result.engineConfig)
+	assert.Equal(t, "${{ inputs.max-turns }}", result.engineConfig.MaxTurns)
+}
+
+func TestSetupEngineAndImports_ImportedTopLevelMaxTurns(t *testing.T) {
+	tmpDir := testutil.TempDir(t, "engine-imported-max-turns")
+
+	sharedContent := `---
+engine:
+  id: claude
+max-turns: 4
+---
+
+# Shared Workflow
+`
+	sharedDir := filepath.Join(tmpDir, "shared")
+	require.NoError(t, os.MkdirAll(sharedDir, 0755))
+	require.NoError(t, os.WriteFile(filepath.Join(sharedDir, "common.md"), []byte(sharedContent), 0644))
+
+	testContent := `---
+on: push
+imports:
+  - shared/common.md
+---
+
+# Test Workflow
+`
+	testFile := filepath.Join(tmpDir, "test.md")
+	require.NoError(t, os.WriteFile(testFile, []byte(testContent), 0644))
+
+	compiler := NewCompiler()
+	content := []byte(testContent)
+	frontmatterResult, err := parser.ExtractFrontmatterFromContent(string(content))
+	require.NoError(t, err)
+
+	result, err := compiler.setupEngineAndImports(frontmatterResult, testFile, content, tmpDir)
+	require.NoError(t, err)
+	require.NotNil(t, result)
+	require.NotNil(t, result.engineConfig)
+	assert.Equal(t, "claude", result.engineSetting)
+	assert.Equal(t, "4", result.engineConfig.MaxTurns)
+}
+
+func TestSetupEngineAndImports_ImportedTopLevelMaxToolDenials(t *testing.T) {
+	tmpDir := testutil.TempDir(t, "engine-imported-max-tool-denials")
+
+	sharedContent := `---
+engine:
+  id: copilot
+  copilot-sdk: true
+max-tool-denials: 9
+---
+
+# Shared Workflow
+`
+	sharedDir := filepath.Join(tmpDir, "shared")
+	require.NoError(t, os.MkdirAll(sharedDir, 0755))
+	require.NoError(t, os.WriteFile(filepath.Join(sharedDir, "common.md"), []byte(sharedContent), 0644))
+
+	testContent := `---
+on: push
+imports:
+  - shared/common.md
+---
+
+# Test Workflow
+`
+	testFile := filepath.Join(tmpDir, "test.md")
+	require.NoError(t, os.WriteFile(testFile, []byte(testContent), 0644))
+
+	compiler := NewCompiler()
+	content := []byte(testContent)
+	frontmatterResult, err := parser.ExtractFrontmatterFromContent(string(content))
+	require.NoError(t, err)
+
+	result, err := compiler.setupEngineAndImports(frontmatterResult, testFile, content, tmpDir)
+	require.NoError(t, err)
+	require.NotNil(t, result)
+	require.NotNil(t, result.engineConfig)
+	assert.Equal(t, "copilot", result.engineSetting)
+	assert.Equal(t, "9", result.engineConfig.MaxToolDenials)
+}
+
+func TestSetupEngineAndImports_ImportedTopLevelMaxTurnCacheMisses(t *testing.T) {
+	tmpDir := testutil.TempDir(t, "engine-imported-max-turn-cache-misses")
+
+	sharedContent := `---
+engine: copilot
+max-turn-cache-misses: 7
+---
+
+# Shared Workflow
+`
+	sharedDir := filepath.Join(tmpDir, "shared")
+	require.NoError(t, os.MkdirAll(sharedDir, 0755))
+	require.NoError(t, os.WriteFile(filepath.Join(sharedDir, "common.md"), []byte(sharedContent), 0644))
+
+	testContent := `---
+on: push
+imports:
+  - shared/common.md
+---
+
+# Test Workflow
+`
+	testFile := filepath.Join(tmpDir, "test.md")
+	require.NoError(t, os.WriteFile(testFile, []byte(testContent), 0644))
+
+	compiler := NewCompiler()
+	content := []byte(testContent)
+	frontmatterResult, err := parser.ExtractFrontmatterFromContent(string(content))
+	require.NoError(t, err)
+
+	result, err := compiler.setupEngineAndImports(frontmatterResult, testFile, content, tmpDir)
+	require.NoError(t, err)
+	require.NotNil(t, result)
+	require.NotNil(t, result.engineConfig)
+	assert.Equal(t, "copilot", result.engineSetting)
+	assert.Equal(t, 7, result.engineConfig.MaxTurnCacheMisses)
+}
+
+// TestSetupEngineAndImports_MainMaxTurnCacheMissesTakesPrecedenceOverImport verifies that
+// a main workflow's max-turn-cache-misses frontmatter wins over the same field in an import.
+func TestSetupEngineAndImports_MainMaxTurnCacheMissesTakesPrecedenceOverImport(t *testing.T) {
+	tmpDir := testutil.TempDir(t, "engine-main-cache-misses-wins")
+
+	sharedContent := `---
+engine: copilot
+max-turn-cache-misses: 7
+---
+
+# Shared Workflow
+`
+	sharedDir := filepath.Join(tmpDir, "shared")
+	require.NoError(t, os.MkdirAll(sharedDir, 0755))
+	require.NoError(t, os.WriteFile(filepath.Join(sharedDir, "common.md"), []byte(sharedContent), 0644))
+
+	testContent := `---
+on: push
+max-turn-cache-misses: 3
+imports:
+  - shared/common.md
+---
+
+# Test Workflow
+`
+	testFile := filepath.Join(tmpDir, "test.md")
+	require.NoError(t, os.WriteFile(testFile, []byte(testContent), 0644))
+
+	compiler := NewCompiler()
+	content := []byte(testContent)
+	frontmatterResult, err := parser.ExtractFrontmatterFromContent(string(content))
+	require.NoError(t, err)
+
+	result, err := compiler.setupEngineAndImports(frontmatterResult, testFile, content, tmpDir)
+	require.NoError(t, err)
+	require.NotNil(t, result)
+	require.NotNil(t, result.engineConfig)
+	assert.Equal(t, 3, result.engineConfig.MaxTurnCacheMisses, "main workflow max-turn-cache-misses must win over import")
+}
+
+// TestSetupEngineAndImports_ImportedModelPreservedWithTopLevelMaxAICredits is a regression
+// test for the bug where an engine.model pin from an imported file was silently dropped
+// when the main workflow also set max-ai-credits.
+//
+// Root cause: top-level max-ai-credits causes ExtractEngineConfig to return a non-nil
+// engineConfig, which caused the model-extraction branch in resolveEngineFromIncludesAndImports
+// to be skipped (it was guarded by engineConfig == nil).
+func TestSetupEngineAndImports_ImportedModelPreservedWithTopLevelMaxAICredits(t *testing.T) {
+	tmpDir := testutil.TempDir(t, "engine-imported-model-max-ai-credits")
+
+	sharedContent := `---
+engine:
+  id: copilot
+  model: gpt-5.6-sol
+---
+
+# Shared Workflow
+`
+	sharedDir := filepath.Join(tmpDir, "shared")
+	require.NoError(t, os.MkdirAll(sharedDir, 0755))
+	require.NoError(t, os.WriteFile(filepath.Join(sharedDir, "model.md"), []byte(sharedContent), 0644))
+
+	testContent := `---
+on: push
+max-ai-credits: 1500
+imports:
+  - shared/model.md
+---
+
+# Test Workflow
+`
+	testFile := filepath.Join(tmpDir, "test.md")
+	require.NoError(t, os.WriteFile(testFile, []byte(testContent), 0644))
+
+	compiler := NewCompiler()
+	content := []byte(testContent)
+	frontmatterResult, err := parser.ExtractFrontmatterFromContent(string(content))
+	require.NoError(t, err)
+
+	result, err := compiler.setupEngineAndImports(frontmatterResult, testFile, content, tmpDir)
+	require.NoError(t, err)
+	require.NotNil(t, result)
+	require.NotNil(t, result.engineConfig)
+	assert.Equal(t, "copilot", result.engineSetting)
+	assert.Equal(t, "gpt-5.6-sol", result.model, "imported engine.model must not be dropped when main workflow sets max-ai-credits")
+	assert.Equal(t, int64(1500), result.engineConfig.MaxAICredits, "max-ai-credits from main workflow must be preserved")
+}
+
 // TestSetupEngineAndImports_EngineOverride tests command-line engine override
 func TestSetupEngineAndImports_EngineOverride(t *testing.T) {
 	tmpDir := testutil.TempDir(t, "engine-override")
@@ -135,7 +441,7 @@ engine: invalid-engine-name
 	result, err := compiler.setupEngineAndImports(frontmatterResult, testFile, content, tmpDir)
 	require.Error(t, err, "Invalid engine should cause error")
 	assert.Nil(t, result)
-	assert.Contains(t, err.Error(), "invalid-engine-name")
+	require.ErrorContains(t, err, "invalid-engine-name")
 }
 
 // TestSetupEngineAndImports_StrictModeHandling tests strict mode state management
@@ -214,6 +520,47 @@ strict: false
 			// (strict mode should not leak between workflows)
 			assert.Equal(t, tt.cliStrict, compiler.strictMode,
 				"Compiler strict mode should be restored to CLI setting")
+		})
+	}
+}
+
+func TestShouldScanImportedMarkdown(t *testing.T) {
+	tests := []struct {
+		name           string
+		importFilePath string
+		want           bool
+	}{
+		{
+			name:           "scans regular markdown imports",
+			importFilePath: "shared/workflow.md",
+			want:           true,
+		},
+		{
+			name:           "skips builtin markdown imports",
+			importFilePath: parser.BuiltinPathPrefix + "engines/claude.md",
+			want:           false,
+		},
+		{
+			name:           "skips non-markdown imports",
+			importFilePath: "shared/workflow.lock.yml",
+			want:           false,
+		},
+		{
+			name:           "skips uppercase markdown extension",
+			importFilePath: "shared/workflow.MD",
+			want:           false,
+		},
+		{
+			name:           "skips builtin non-markdown imports",
+			importFilePath: parser.BuiltinPathPrefix + "engines/claude.yml",
+			want:           false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := shouldScanImportedMarkdown(tt.importFilePath)
+			assert.Equal(t, tt.want, got, "shouldScanImportedMarkdown(%q)", tt.importFilePath)
 		})
 	}
 }
@@ -368,7 +715,7 @@ imports:
 	// Should error due to conflicting engines
 	require.Error(t, err, "Conflicting engines should cause error")
 	assert.Nil(t, result)
-	assert.Contains(t, err.Error(), "engine")
+	require.ErrorContains(t, err, "engine")
 }
 
 // TestSetupEngineAndImports_FirewallEnablement tests automatic firewall enablement

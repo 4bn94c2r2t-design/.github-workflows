@@ -14,7 +14,7 @@ var codexLogsLog = logger.New("workflow:codex_logs")
 
 // ParseLogMetrics implements engine-specific log parsing for Codex
 func (e *CodexEngine) ParseLogMetrics(logContent string, verbose bool) LogMetrics {
-	codexLogsLog.Printf("Parsing Codex log metrics: log_size=%d bytes, lines=%d", len(logContent), len(strings.Split(logContent, "\n")))
+	codexLogsLog.Printf("Parsing Codex log metrics: log_size=%d bytes, lines=%d", len(logContent), strings.Count(logContent, "\n")+1)
 
 	var metrics LogMetrics
 	var totalTokenUsage int
@@ -325,7 +325,7 @@ func (e *CodexEngine) extractOutputSizeFromJSONFallback(jsonStr string) int {
 	for i := 1; i < len(parts); i++ {
 		// Find the quoted string value
 		part := strings.TrimSpace(parts[i])
-		if len(part) == 0 || part[0] != '"' {
+		if part == "" || part[0] != '"' {
 			continue
 		}
 
@@ -380,4 +380,10 @@ func (e *CodexEngine) extractCodexTokenUsage(line string) int {
 // GetLogParserScriptId returns the JavaScript script name for parsing Codex logs
 func (e *CodexEngine) GetLogParserScriptId() string {
 	return "parse_codex_log"
+}
+
+// GetErrorDetectionScriptId returns the JavaScript script name for detecting
+// post-run agent errors from the host runner (including invalid/unsupported model names).
+func (e *CodexEngine) GetErrorDetectionScriptId() string {
+	return "detect_agent_errors"
 }

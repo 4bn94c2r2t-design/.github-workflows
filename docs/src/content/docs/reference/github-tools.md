@@ -40,69 +40,91 @@ Some key toolsets are:
 - `labels` (labels management)
 
 :::note
-`toolsets: [all]` does **not** include the `dependabot` toolset. Because `dependabot` requires the `vulnerability-alerts` GitHub App-only permission (not grantable via `GITHUB_TOKEN`), it must be opted into explicitly:
+`toolsets: [all]` does **not** include the `dependabot` toolset. The `dependabot` toolset must be opted into explicitly. See [Using the `dependabot` toolset](#using-the-dependabot-toolset) for authentication requirements.
+:::
+
+Some toolsets require [additional authentication](#additional-authentication-for-github-tools).
+
+## Restricting Tools (`tools.github.allowed`)
+
+Use `tools.github.allowed` to restrict which GitHub MCP tools the agent can call. Each entry is either a string tool name or an object with a per-tool call limit:
 
 ```yaml wrap
 tools:
   github:
-    toolsets: [all, dependabot]
+    allowed:
+      - name: issue_read
+        max-calls: 1
+      - list_labels
+      - pull_request_read
 ```
 
-See [Using the `dependabot` toolset](#using-the-dependabot-toolset) for authentication requirements.
-:::
+- **String entries** (`list_labels`) — allow unlimited calls to that tool within the run.
+- **Object entries** (`{ name: <tool>, max-calls: <n> }`) — cap how many times the tool can be invoked. `max-calls` must be a positive integer; the MCP gateway enforces the cap at runtime.
 
-Some toolsets require [additional authentication](#additional-authentication-for-github-tools).
+The shorthand form `"issue_read:1"` is **not** interpreted as a call limit — it is treated as a literal (and therefore unknown) tool name.
+
+This complements toolset selection: `toolsets` decides which API groups are loaded, while `allowed` further narrows which individual tools the agent may invoke and how many times.
 
 ## GitHub Integrity Filtering (`tools.github.min-integrity`)
 
 Sets the minimum integrity level required for content the agent can access. For public repositories, `min-integrity: approved` is applied automatically. See [Integrity Filtering](/gh-aw/reference/integrity/) for levels, examples, user blocking, and approval labels.
 
-## GitHub Repository Access Restrictions (`tools.github.allowed-repos`)
+## Guard Policy Frontmatter Examples
 
-You can configure the GitHub Tools to be restricted in which repositories can be accessed via the GitHub tools during AI engine execution.
+The GitHub tool supports guard-policy fields directly under `tools.github`:
 
-The setting `tools.github.allowed-repos` specifies which repositories the agent can access through GitHub tools:
+```yaml wrap
+tools:
+  github:
+    allowed-repos:
+      - "github/gh-aw"
+      - "github/*"
+    min-integrity: approved
+    blocked-users:
+      - "malicious-user"
+    trusted-users:
+      - "trusted-contributor"
+    approval-labels:
+      - "safe-for-agent"
+      - "human-reviewed"
+```
 
-- `"all"` — All repositories accessible by the configured token
-- `"public"` — Public repositories only
-- Array of patterns — Specific repositories and wildcards:
-  - `"owner/repo"` — Exact repository match
-  - `"owner/*"` — All repositories under an owner
-  - `"owner/prefix*"` — Repositories with a name prefix under an owner
+:::note
+`tools.github.repos` is a deprecated alias of `tools.github.allowed-repos`. Use `allowed-repos` for new workflows.
+:::
 
-This defaults to `"all"` when omitted. Patterns must be lowercase. Wildcards are only permitted at the end of the repository name component.
+## GitHub Cross-Repository Reading
 
-For example:
+By default, the GitHub Tools can read from the current repository and all public repositories (if permitted by the network firewall). To read from other private repositories, you must configure additional authentication. You can also configure the GitHub Tools to be restricted in which repositories can be accessed via the GitHub tools during AI engine execution by using the `tools.github.allowed-repos` setting. See [Cross-Repository Operations](/gh-aw/reference/cross-repository/) for details and examples.
+
+By default, the GitHub Tools can read from the current repository and all public repositories (if permitted by the network firewall). To read from other private repositories, you must configure additional authentication. See [Cross-Repository Operations](/gh-aw/reference/cross-repository/) for details and examples.
+
+## GitHub Tools Access Modes
+
+The `tools.github.mode` field controls how the agent accesses GitHub. Three values are supported:
+
+| Mode | Transport | Notes |
+|------|-----------|-------|
+| `local` (default) | Docker-based GitHub MCP Server inside the Actions VM | No extra authentication required |
+| `remote` | Hosted GitHub MCP Server managed by GitHub | Requires [additional authentication](#additional-authentication-for-github-tools) |
+| `gh-proxy` | Pre-authenticated `gh` CLI directly (no MCP server) | Preferred for performance; required for [integrity reactions](/gh-aw/reference/integrity/) |
+
+**`remote` mode** — uses a hosted MCP server managed by GitHub. Requires a GitHub token with appropriate permissions:
 
 ```yaml wrap
 tools:
   github:
     mode: remote
-    toolsets: [default]
-    allowed-repos:
-      - "myorg/*"
-      - "partner/shared-repo"
-      - "myorg/api-*"
-    min-integrity: approved
+    github-token: ${{ secrets.CUSTOM_PAT }}  # Required for remote mode
 ```
 
-:::note
-The `repos` field was renamed to `allowed-repos` to better reflect its purpose. If you have existing workflows using `repos`, run `gh aw fix` to automatically migrate them to `allowed-repos`.
-:::
-
-### GitHub Cross-Repository Reading
-
-By default, the GitHub Tools can read from the current repository and all public repositories (if permitted by the network firewall). To read from other private repositories, you must configure additional authentication. See [Cross-Repository Operations](/gh-aw/reference/cross-repository/) for details and examples.
-
-## GitHub Tools Remote Mode
-
-By default the GitHub Tools run in "local mode", where the GitHub MCP Server runs within the GitHub Actions VM hosting your agentic workflow. You can switch to "remote mode", which uses a hosted MCP server managed by GitHub. Remote mode requires [additional authentication](#additional-authentication-for-github-tools) and enables additional filtering and capabilities.
+**`gh-proxy` mode** — uses the pre-authenticated `gh` CLI directly instead of an MCP server. This offers lower latency because there is no MCP server startup overhead, and it is required for workflows that use [integrity reactions](/gh-aw/reference/integrity/). The legacy `features: {cli-proxy: true}` feature flag is equivalent and is still accepted for backward compatibility.
 
 ```yaml wrap
 tools:
   github:
-    mode: remote  # Default: "local" (Docker)
-    github-token: ${{ secrets.CUSTOM_PAT }}  # Required for remote mode
+    mode: gh-proxy
 ```
 
 ## Additional Authentication for GitHub Tools
@@ -116,7 +138,7 @@ This is required when your workflow requires any of the following:
 - Read access to GitHub org or user information
 - Read access to other private repos
 - Read access to projects
-- GitHub tools [Remote Mode](#github-tools-remote-mode)
+- GitHub tools [Remote Mode](#github-tools-access-modes)
 
 ### Using a Personal Access Token (PAT)
 
@@ -167,7 +189,62 @@ gh aw secrets set GH_AW_GITHUB_MCP_SERVER_TOKEN --value "<your-pat-token>"
 
 ### Using the `dependabot` toolset
 
-The `dependabot` toolset can only be used if authenticating with a PAT or GitHub App and also requires the `vulnerability-alerts` GitHub App permission. If you are using a GitHub App (rather than a PAT), add `vulnerability-alerts: read` to your workflow's `permissions:` field and ensure the GitHub App is configured with this permission. See [GitHub App-Only Permissions](/gh-aw/reference/permissions/#github-app-only-permissions).
+The `dependabot` toolset requires the `vulnerability-alerts: read` and `security-events: read` permissions. These are now supported natively by `GITHUB_TOKEN`. Add them to your workflow's `permissions:` field:
+
+```yaml
+permissions:
+  vulnerability-alerts: read
+  security-events: read
+```
+
+Alternatively, you can authenticate with a PAT or GitHub App. If using a GitHub App, add `vulnerability-alerts: read` to your workflow's `permissions:` field and ensure the GitHub App is configured with this permission.
+
+## Cross-Visibility Opt-Out (`private-to-public-flows`)
+
+By default, the MCP Gateway enforces _cross-visibility protections_ that prevent private repository data from flowing into public-repository sinks. These protections are active whenever the workflow runs in a public repository:
+
+- **`forcePublicRepos`** — restricts the GitHub MCP server to public repositories only at runtime, preventing private-data secrecy tags from accumulating in the agent's context.
+- **`sink-visibility` enforcement** — blocks any output to a sink whose visibility is `public` when the agent carries non-empty secrecy tags from private-repo reads.
+
+When you intentionally need private-to-public data flows, declare `private-to-public-flows` under `tools.github`.
+
+### Blanket opt-out (`allow`)
+
+```yaml
+tools:
+  github:
+    private-to-public-flows: allow
+```
+
+This disables both `forcePublicRepos` and the default `sink-visibility` enforcement for **all** MCP servers. The MCP Gateway emits `"forcePublicRepos": false` in its startup config.
+
+:::caution
+`private-to-public-flows: allow` is **not compatible with strict mode**. Strict mode workflows that require this opt-out must use the list form instead.
+:::
+
+### Selective exemption (list of server IDs)
+
+```yaml
+tools:
+  github:
+    private-to-public-flows:
+      - github
+      - my-custom-server
+mcp-servers:
+  my-custom-server:
+    type: http
+    url: "http://localhost:9000/mcp"
+```
+
+This exempts only the listed MCP server IDs from the default `sink-visibility` enforcement. `forcePublicRepos` is **not** disabled; private repo access still requires the allow-only policy to permit it. This form is compatible with strict mode.
+
+The compiler emits `"sinkVisibilityExemptServers": ["github", "my-custom-server"]` in the gateway config. The built-in GitHub MCP server ID is `github`. Custom server IDs match the key used in `mcp-servers`.
+
+### Security implications
+
+Opting out of cross-visibility protections means the agent may read from private repositories and write that data to public sinks (e.g., a public GitHub issue, a Slack channel). Only use this when your workflow explicitly requires it and you understand the data-flow implications.
+
+See [MCP Gateway Specification Section 10.9](/gh-aw/reference/mcp-gateway/#109-cross-visibility-opt-out-private-to-public-flows) for full protocol details.
 
 ## Related Documentation
 

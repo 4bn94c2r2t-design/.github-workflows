@@ -5,11 +5,14 @@ package workflow
 import (
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 
 	"github.com/github/gh-aw/pkg/stringutil"
 	"github.com/github/gh-aw/pkg/testutil"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // TestOnSteps tests that on.steps are injected into the pre-activation job and their
@@ -223,6 +226,160 @@ Test on.steps are appended after built-in checks
 			t.Error("Expected membership check step to appear before on.steps gate step in pre_activation job")
 		}
 	})
+
+	t.Run("on_steps_with_memory_stores_restored_in_pre_activation", func(t *testing.T) {
+		workflowContent := `---
+on:
+  workflow_dispatch: null
+  roles: all
+  restore-memory: true
+  steps:
+    - name: Gate check
+      id: gate
+      run: echo "checking..."
+tools:
+  cache-memory: true
+  repo-memory: true
+  comment-memory: true
+engine: copilot
+---
+
+Test on.steps with memory stores restored in pre-activation
+`
+		workflowFile := filepath.Join(tmpDir, "test-on-steps-memory-pre-activation.md")
+		if err := os.WriteFile(workflowFile, []byte(workflowContent), 0644); err != nil {
+			t.Fatal(err)
+		}
+
+		err := compiler.CompileWorkflow(workflowFile)
+		if err != nil {
+			t.Fatalf("CompileWorkflow() returned error: %v", err)
+		}
+
+		lockFile := stringutil.MarkdownToLockFile(workflowFile)
+		lockContent, err := os.ReadFile(lockFile)
+		if err != nil {
+			t.Fatalf("Failed to read lock file: %v", err)
+		}
+		lockContentStr := string(lockContent)
+		preActivationStart := strings.Index(lockContentStr, "\n  pre_activation:\n")
+		if preActivationStart == -1 {
+			preActivationStart = strings.Index(lockContentStr, "  pre_activation:\n")
+		}
+		if preActivationStart == -1 {
+			t.Fatalf("Expected pre_activation section in lock file. Lock file:\n%s", lockContentStr)
+		}
+
+		sectionBodyStart := preActivationStart
+		if strings.HasPrefix(lockContentStr[preActivationStart:], "\n") {
+			sectionBodyStart++
+		}
+		jobStartPattern := regexp.MustCompile(`\n  [A-Za-z0-9_-]+:\n`)
+		searchStart := sectionBodyStart + len("  pre_activation:\n")
+		nextJobLoc := jobStartPattern.FindStringIndex(lockContentStr[searchStart:])
+		var preActivationSection string
+		if nextJobLoc == nil {
+			preActivationSection = lockContentStr[sectionBodyStart:]
+		} else {
+			preActivationSection = lockContentStr[sectionBodyStart : searchStart+nextJobLoc[0]+1]
+		}
+		if preActivationSection == "" {
+			t.Fatalf("Expected pre_activation section in lock file. Lock file:\n%s", lockContentStr)
+		}
+
+		// Memory stores should be restored before on.steps run in pre-activation.
+		assert.Contains(t, lockContentStr, "# restore-memory: true # Restore-memory enables pre-activation memory restore")
+		assert.Contains(t, preActivationSection, "Restore cache-memory file share data")
+		assert.Contains(t, preActivationSection, "Clone repo-memory branch (default)")
+		assert.Contains(t, preActivationSection, "Write comment-memory configuration")
+		assert.Contains(t, preActivationSection, "Prepare comment memory files")
+		assert.Contains(t, preActivationSection, "        id: gate")
+
+		cacheRestoreIdx := strings.Index(preActivationSection, "Restore cache-memory file share data")
+		repoRestoreIdx := strings.Index(preActivationSection, "Clone repo-memory branch (default)")
+		commentMemoryConfigIdx := strings.Index(preActivationSection, "Write comment-memory configuration")
+		commentMemoryIdx := strings.Index(preActivationSection, "Prepare comment memory files")
+		gateStepIdx := strings.Index(preActivationSection, "        id: gate")
+		if cacheRestoreIdx == -1 || repoRestoreIdx == -1 || commentMemoryConfigIdx == -1 || commentMemoryIdx == -1 || gateStepIdx == -1 {
+			t.Fatalf("Expected memory restore steps and gate step in pre_activation section. Section:\n%s", preActivationSection)
+		}
+		assert.Less(t, cacheRestoreIdx, gateStepIdx, "cache-memory should be restored before on.steps")
+		assert.Less(t, repoRestoreIdx, gateStepIdx, "repo-memory should be restored before on.steps")
+		assert.Less(t, commentMemoryConfigIdx, commentMemoryIdx, "comment-memory config should be written before restoring comment-memory files")
+		assert.Less(t, commentMemoryIdx, gateStepIdx, "comment-memory should be restored before on.steps")
+
+		// Pre-activation must not include write-back/commit steps.
+		assert.NotContains(t, preActivationSection, "Commit cache-memory changes")
+		assert.NotContains(t, preActivationSection, "Push repo-memory changes")
+		assert.Contains(t, preActivationSection, "uses: "+getActionPin("actions/cache/restore"))
+		assert.NotContains(t, preActivationSection, "uses: actions/cache@")
+		assert.NotContains(t, preActivationSection, "uses: "+getActionPin("actions/cache"))
+	})
+
+	t.Run("on_steps_without_restore_memory_does_not_restore_stores_in_pre_activation", func(t *testing.T) {
+		workflowContent := `---
+on:
+  workflow_dispatch: null
+  roles: all
+  steps:
+    - name: Gate check
+      id: gate
+      run: echo "checking..."
+tools:
+  cache-memory: true
+  repo-memory: true
+  comment-memory: true
+engine: copilot
+---
+
+Test on.steps without on.restore-memory
+`
+		workflowFile := filepath.Join(tmpDir, "test-on-steps-memory-pre-activation-disabled.md")
+		if err := os.WriteFile(workflowFile, []byte(workflowContent), 0644); err != nil {
+			t.Fatal(err)
+		}
+
+		err := compiler.CompileWorkflow(workflowFile)
+		if err != nil {
+			t.Fatalf("CompileWorkflow() returned error: %v", err)
+		}
+
+		lockFile := stringutil.MarkdownToLockFile(workflowFile)
+		lockContent, err := os.ReadFile(lockFile)
+		if err != nil {
+			t.Fatalf("Failed to read lock file: %v", err)
+		}
+		lockContentStr := string(lockContent)
+		preActivationStart := strings.Index(lockContentStr, "\n  pre_activation:\n")
+		if preActivationStart == -1 {
+			preActivationStart = strings.Index(lockContentStr, "  pre_activation:\n")
+		}
+		if preActivationStart == -1 {
+			t.Fatalf("Expected pre_activation section in lock file. Lock file:\n%s", lockContentStr)
+		}
+
+		sectionBodyStart := preActivationStart
+		if strings.HasPrefix(lockContentStr[preActivationStart:], "\n") {
+			sectionBodyStart++
+		}
+		jobStartPattern := regexp.MustCompile(`\n  [A-Za-z0-9_-]+:\n`)
+		searchStart := sectionBodyStart + len("  pre_activation:\n")
+		nextJobLoc := jobStartPattern.FindStringIndex(lockContentStr[searchStart:])
+		var preActivationSection string
+		if nextJobLoc == nil {
+			preActivationSection = lockContentStr[sectionBodyStart:]
+		} else {
+			preActivationSection = lockContentStr[sectionBodyStart : searchStart+nextJobLoc[0]+1]
+		}
+		if preActivationSection == "" {
+			t.Fatalf("Expected pre_activation section in lock file. Lock file:\n%s", lockContentStr)
+		}
+
+		assert.Contains(t, preActivationSection, "        id: gate")
+		assert.NotContains(t, preActivationSection, "Restore cache-memory file share data")
+		assert.NotContains(t, preActivationSection, "Clone repo-memory branch (default)")
+		assert.NotContains(t, preActivationSection, "Prepare comment memory files")
+	})
 }
 
 // TestExtractOnSteps tests the extractOnSteps function directly
@@ -375,6 +532,19 @@ func TestExtractOnPermissions(t *testing.T) {
 			expectNil:    false,
 			expectScopes: map[string]string{"issues": "read", "pull-requests": "read"},
 		},
+		{
+			name: "on_permissions_vulnerability_alerts",
+			frontmatter: map[string]any{
+				"on": map[string]any{
+					"workflow_dispatch": nil,
+					"permissions": map[string]any{
+						"vulnerability-alerts": "read",
+					},
+				},
+			},
+			expectNil:    false,
+			expectScopes: map[string]string{"vulnerability-alerts": "read"},
+		},
 	}
 
 	for _, tt := range tests {
@@ -399,6 +569,147 @@ func TestExtractOnPermissions(t *testing.T) {
 					t.Errorf("Expected scope %s = %s, got %s", scope, wantLevel, gotLevel)
 				}
 			}
+		})
+	}
+}
+
+// TestExtractOnNeeds tests the extractOnNeeds function directly.
+func TestExtractOnNeeds(t *testing.T) {
+	tests := []struct {
+		name          string
+		frontmatter   map[string]any
+		expected      []string
+		expectError   bool
+		errorContains string
+	}{
+		{
+			name:        "no_on_section",
+			frontmatter: map[string]any{},
+			expected:    nil,
+		},
+		{
+			name: "on_section_string",
+			frontmatter: map[string]any{
+				"on": "push",
+			},
+			expected: nil,
+		},
+		{
+			name: "on_section_without_needs",
+			frontmatter: map[string]any{
+				"on": map[string]any{
+					"workflow_dispatch": nil,
+				},
+			},
+			expected: nil,
+		},
+		{
+			name: "on_needs_valid",
+			frontmatter: map[string]any{
+				"on": map[string]any{
+					"workflow_dispatch": nil,
+					"needs":             []any{"secrets_fetcher", "config_loader"},
+				},
+			},
+			expected: []string{"secrets_fetcher", "config_loader"},
+		},
+		{
+			name: "on_needs_wrong_type",
+			frontmatter: map[string]any{
+				"on": map[string]any{
+					"needs": "secrets_fetcher",
+				},
+			},
+			expectError:   true,
+			errorContains: "on.needs must be an array",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			needs, err := extractOnNeeds(tt.frontmatter)
+			if tt.expectError {
+				require.Error(t, err, "expected extraction error")
+				require.ErrorContains(t, err, tt.errorContains, "error should contain expected text")
+				return
+			}
+
+			require.NoError(t, err, "expected extraction to succeed")
+			assert.Equal(t, tt.expected, needs, "unexpected on.needs result")
+		})
+	}
+}
+
+func TestExtractOnRestoreMemory(t *testing.T) {
+	tests := []struct {
+		name          string
+		frontmatter   map[string]any
+		expected      bool
+		expectError   bool
+		errorContains string
+	}{
+		{
+			name:        "no_on_section",
+			frontmatter: map[string]any{},
+			expected:    false,
+		},
+		{
+			name: "on_section_string",
+			frontmatter: map[string]any{
+				"on": "push",
+			},
+			expected: false,
+		},
+		{
+			name: "on_without_restore_memory",
+			frontmatter: map[string]any{
+				"on": map[string]any{
+					"workflow_dispatch": nil,
+				},
+			},
+			expected: false,
+		},
+		{
+			name: "restore_memory_true",
+			frontmatter: map[string]any{
+				"on": map[string]any{
+					"restore-memory": true,
+				},
+			},
+			expected: true,
+		},
+		{
+			name: "restore_memory_false",
+			frontmatter: map[string]any{
+				"on": map[string]any{
+					"restore-memory": false,
+				},
+			},
+			expected: false,
+		},
+		{
+			name: "restore_memory_wrong_type",
+			frontmatter: map[string]any{
+				"on": map[string]any{
+					"restore-memory": "true",
+				},
+			},
+			expectError:   true,
+			errorContains: "on.restore-memory must be a boolean",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			restoreMemory, err := extractOnRestoreMemory(tt.frontmatter)
+			if tt.expectError {
+				require.Error(t, err, "expected extraction error")
+				require.ErrorContains(t, err, tt.errorContains, "error should contain expected text")
+				return
+			}
+
+			require.NoError(t, err, "expected extraction to succeed")
+			assert.Equal(t, tt.expected, restoreMemory, "unexpected on.restore-memory result")
 		})
 	}
 }

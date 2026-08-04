@@ -46,32 +46,33 @@
 package workflow
 
 import (
-	"errors"
 	"fmt"
 	"strings"
+
+	"github.com/github/gh-aw/pkg/logger"
 )
 
-var filterValidationLog = newValidationLogger("filter")
+var compilerFiltersValidationLog = logger.New("workflow:compiler_filters_validation")
 
 // ValidateEventFilters checks for GitHub Actions filter mutual exclusivity rules
 func ValidateEventFilters(frontmatter map[string]any) error {
-	filterValidationLog.Print("Validating event filter mutual exclusivity")
+	compilerFiltersValidationLog.Print("Validating event filter mutual exclusivity")
 
 	on, exists := frontmatter["on"]
 	if !exists {
-		filterValidationLog.Print("No 'on' section found, skipping filter validation")
+		compilerFiltersValidationLog.Print("No 'on' section found, skipping filter validation")
 		return nil
 	}
 
 	onMap, ok := on.(map[string]any)
 	if !ok {
-		filterValidationLog.Print("'on' section is not a map, skipping filter validation")
+		compilerFiltersValidationLog.Print("'on' section is not a map, skipping filter validation")
 		return nil
 	}
 
 	// Check push event
 	if pushVal, exists := onMap["push"]; exists {
-		filterValidationLog.Print("Validating push event filters")
+		compilerFiltersValidationLog.Print("Validating push event filters")
 		if err := validateFilterExclusivity(pushVal, "push"); err != nil {
 			return err
 		}
@@ -79,21 +80,79 @@ func ValidateEventFilters(frontmatter map[string]any) error {
 
 	// Check pull_request event
 	if prVal, exists := onMap["pull_request"]; exists {
-		filterValidationLog.Print("Validating pull_request event filters")
+		compilerFiltersValidationLog.Print("Validating pull_request event filters")
 		if err := validateFilterExclusivity(prVal, "pull_request"); err != nil {
 			return err
 		}
 	}
 
-	filterValidationLog.Print("Event filter validation completed successfully")
+	compilerFiltersValidationLog.Print("Event filter validation completed successfully")
 	return nil
+}
+
+// ValidatePushBranchScope ensures that any push event in the on: section specifies a
+// branch or tag ref filter. An unscoped push trigger fires on every push to every
+// branch and tag, which causes unintended workflow fan-out on feature branches (the workflows
+// activate immediately after new lock files are first pushed to the branch, producing
+// zero-turn failures for every agentic workflow in the repository).
+func ValidatePushBranchScope(frontmatter map[string]any) error {
+	compilerFiltersValidationLog.Print("Validating push event branch/tag scope")
+
+	on, exists := frontmatter["on"]
+	if !exists {
+		return nil
+	}
+
+	onMap, ok := on.(map[string]any)
+	if !ok {
+		return nil
+	}
+
+	pushVal, hasPush := onMap["push"]
+	if !hasPush {
+		return nil
+	}
+
+	// A nil push value (bare `push:` key with no sub-keys) is unscoped.
+	if pushVal == nil {
+		compilerFiltersValidationLog.Print("ERROR: push event has no branch/tag scope (nil push value)")
+		return newUnScopedPushError()
+	}
+
+	pushMap, ok := pushVal.(map[string]any)
+	if !ok {
+		// Non-map push value (unexpected type); skip.
+		return nil
+	}
+
+	_, hasBranches := pushMap["branches"]
+	_, hasBranchesIgnore := pushMap["branches-ignore"]
+	_, hasTags := pushMap["tags"]
+	_, hasTagsIgnore := pushMap["tags-ignore"]
+
+	if !hasBranches && !hasBranchesIgnore && !hasTags && !hasTagsIgnore {
+		compilerFiltersValidationLog.Print("ERROR: push event has no branches or tags scope")
+		return newUnScopedPushError()
+	}
+
+	compilerFiltersValidationLog.Print("Push event branches or tags scope is valid")
+	return nil
+}
+
+func newUnScopedPushError() *WorkflowValidationError {
+	return NewValidationError(
+		"on.push",
+		"push (no branch or tag filter)",
+		"push event must specify a 'branches', 'branches-ignore', 'tags', or 'tags-ignore' filter; an unscoped push trigger fires on every push to every branch and tag and causes unintended workflow fan-out on feature branches",
+		"Add a branch or tag filter to the push trigger:\n\non:\n  push:\n    branches:\n      - main\n\n# or for tag-based releases:\n\non:\n  push:\n    tags:\n      - 'v*.*.*'",
+	)
 }
 
 // validateFilterExclusivity validates that a single event doesn't use mutually exclusive filters
 func validateFilterExclusivity(eventVal any, eventName string) error {
 	eventMap, ok := eventVal.(map[string]any)
 	if !ok {
-		filterValidationLog.Printf("Event '%s' is not a map, skipping filter validation", eventName)
+		compilerFiltersValidationLog.Printf("Event '%s' is not a map, skipping filter validation", eventName)
 		return nil
 	}
 
@@ -102,8 +161,13 @@ func validateFilterExclusivity(eventVal any, eventName string) error {
 	_, hasBranchesIgnore := eventMap["branches-ignore"]
 
 	if hasBranches && hasBranchesIgnore {
-		filterValidationLog.Printf("ERROR: Event '%s' has both 'branches' and 'branches-ignore' filters", eventName)
-		return fmt.Errorf("%s event cannot specify both 'branches' and 'branches-ignore' - they are mutually exclusive per GitHub Actions requirements. Use either 'branches' to include specific branches, or 'branches-ignore' to exclude specific branches, but not both", eventName)
+		compilerFiltersValidationLog.Printf("ERROR: Event '%s' has both 'branches' and 'branches-ignore' filters", eventName)
+		return NewValidationError(
+			"on."+eventName,
+			"branches + branches-ignore",
+			eventName+" event cannot specify both 'branches' and 'branches-ignore'; expected exactly one branch filter because they are mutually exclusive in GitHub Actions",
+			fmt.Sprintf("Use one branch filter for on.%s:\n\non:\n  %s:\n    branches:\n      - main\n    # OR\n    # branches-ignore:\n    #   - release/**", eventName, eventName),
+		)
 	}
 
 	// Check paths/paths-ignore
@@ -111,11 +175,16 @@ func validateFilterExclusivity(eventVal any, eventName string) error {
 	_, hasPathsIgnore := eventMap["paths-ignore"]
 
 	if hasPaths && hasPathsIgnore {
-		filterValidationLog.Printf("ERROR: Event '%s' has both 'paths' and 'paths-ignore' filters", eventName)
-		return fmt.Errorf("%s event cannot specify both 'paths' and 'paths-ignore' - they are mutually exclusive per GitHub Actions requirements. Use either 'paths' to include specific paths, or 'paths-ignore' to exclude specific paths, but not both", eventName)
+		compilerFiltersValidationLog.Printf("ERROR: Event '%s' has both 'paths' and 'paths-ignore' filters", eventName)
+		return NewValidationError(
+			"on."+eventName,
+			"paths + paths-ignore",
+			eventName+" event cannot specify both 'paths' and 'paths-ignore'; expected exactly one path filter because they are mutually exclusive in GitHub Actions",
+			fmt.Sprintf("Use one path filter for on.%s:\n\non:\n  %s:\n    paths:\n      - src/**\n    # OR\n    # paths-ignore:\n    #   - docs/**", eventName, eventName),
+		)
 	}
 
-	filterValidationLog.Printf("Event '%s' filters are valid", eventName)
+	compilerFiltersValidationLog.Printf("Event '%s' filters are valid", eventName)
 	return nil
 }
 
@@ -131,7 +200,7 @@ var globValidationEvents = []string{"push", "pull_request", "pull_request_target
 // ValidateGlobPatterns validates branch, tag, and path glob patterns in the 'on' section
 // of a workflow's frontmatter. It returns the first validation error encountered, if any.
 func ValidateGlobPatterns(frontmatter map[string]any) error {
-	filterValidationLog.Print("Validating glob patterns in event filters")
+	compilerFiltersValidationLog.Print("Validating glob patterns in event filters")
 
 	on, exists := frontmatter["on"]
 	if !exists {
@@ -168,7 +237,7 @@ func ValidateGlobPatterns(frontmatter map[string]any) error {
 		}
 	}
 
-	filterValidationLog.Print("Glob pattern validation completed successfully")
+	compilerFiltersValidationLog.Print("Glob pattern validation completed successfully")
 	return nil
 }
 
@@ -180,49 +249,26 @@ func validateGlobList(eventMap map[string]any, eventName, filterKey string, isPa
 		return nil
 	}
 
-	patterns, err := toStringSlice(val)
-	if err != nil {
-		// Non-string-list values are skipped; schema validation handles type errors separately
+	patterns := parseStringSliceAny(val, nil)
+	if len(patterns) == 0 {
+		// Skip when the value is absent, empty, or a non-list type.
+		// parseStringSliceAny returns nil for unrecognised types (e.g., int, bool);
+		// those type errors are handled separately by schema validation.
 		return nil
 	}
 
-	for _, pat := range patterns {
-		var errs []invalidGlobPattern
-		if isPath {
-			errs = validatePathGlob(pat)
-		} else {
-			errs = validateRefGlob(pat)
-		}
-		if len(errs) > 0 {
-			msgs := make([]string, 0, len(errs))
-			for _, e := range errs {
-				msgs = append(msgs, e.Message)
-			}
-			filterValidationLog.Printf("ERROR: invalid glob pattern %q in %s.%s: %s", pat, eventName, filterKey, strings.Join(msgs, "; "))
-			return fmt.Errorf("invalid glob pattern %q in on.%s.%s: %s", pat, eventName, filterKey, strings.Join(msgs, "; "))
-		}
+	validate := validateRefGlob
+	if isPath {
+		validate = validatePathGlob
 	}
-	return nil
-}
 
-// toStringSlice converts an any value to a []string, supporting []string, []any, and string.
-func toStringSlice(val any) ([]string, error) {
-	switch v := val.(type) {
-	case []string:
-		return v, nil
-	case []any:
-		result := make([]string, 0, len(v))
-		for _, item := range v {
-			s, ok := item.(string)
-			if !ok {
-				return nil, errors.New("non-string item in list")
-			}
-			result = append(result, s)
-		}
-		return result, nil
-	case string:
-		return []string{v}, nil
-	default:
-		return nil, fmt.Errorf("unsupported type %T", val)
-	}
+	return validateGlobPatternList(patterns, validate, func(_ int, pat string, msgs []string) error {
+		compilerFiltersValidationLog.Printf("ERROR: invalid glob pattern %q in %s.%s: %s", pat, eventName, filterKey, strings.Join(msgs, "; "))
+		return NewValidationError(
+			fmt.Sprintf("on.%s.%s", eventName, filterKey),
+			pat,
+			"expected a valid GitHub Actions glob pattern: "+strings.Join(msgs, "; "),
+			fmt.Sprintf("Use valid glob syntax for on.%s.%s:\n\non:\n  %s:\n    %s:\n      - src/**", eventName, filterKey, eventName, filterKey),
+		)
+	})
 }

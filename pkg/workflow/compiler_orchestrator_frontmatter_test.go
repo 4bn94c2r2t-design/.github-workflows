@@ -5,6 +5,7 @@ package workflow
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/github/gh-aw/pkg/testutil"
@@ -97,8 +98,8 @@ Content here
 
 	require.Error(t, err, "Using 'triggers:' instead of 'on:' should cause error")
 	assert.Nil(t, result)
-	assert.Contains(t, err.Error(), "'triggers:'", "Error should mention the invalid key")
-	assert.Contains(t, err.Error(), "'on:'", "Error should mention the correct key")
+	require.ErrorContains(t, err, "'triggers:'", "Error should mention the invalid key")
+	require.ErrorContains(t, err, "'on:'", "Error should mention the correct key")
 }
 
 // TestParseFrontmatterSection_MissingFrontmatter tests error for no frontmatter
@@ -118,7 +119,7 @@ Just markdown content
 
 	require.Error(t, err, "Missing frontmatter should cause error")
 	assert.Nil(t, result)
-	assert.Contains(t, err.Error(), "frontmatter")
+	require.ErrorContains(t, err, "frontmatter")
 }
 
 // TestParseFrontmatterSection_InvalidYAML tests YAML parsing errors
@@ -162,7 +163,7 @@ engine: copilot
 
 	require.Error(t, err, "Main workflow needs markdown content")
 	assert.Nil(t, result)
-	assert.Contains(t, err.Error(), "markdown content")
+	require.ErrorContains(t, err, "markdown content")
 }
 
 // TestParseFrontmatterSection_PathTraversal tests path cleaning
@@ -263,6 +264,97 @@ engine: copilot
 			}
 		})
 	}
+}
+
+func TestParseFrontmatterSection_InvalidSkillsRef(t *testing.T) {
+	tmpDir := testutil.TempDir(t, "frontmatter-invalid-skills-ref")
+
+	testContent := `---
+on: workflow_dispatch
+engine: copilot
+skills:
+  - githubnext/skills@main
+---
+
+# Workflow
+`
+
+	testFile := filepath.Join(tmpDir, "invalid-skills.md")
+	require.NoError(t, os.WriteFile(testFile, []byte(testContent), 0644))
+
+	compiler := NewCompiler()
+	result, err := compiler.parseFrontmatterSection(testFile)
+
+	require.Error(t, err)
+	assert.Nil(t, result)
+	assert.True(t,
+		strings.Contains(err.Error(), "40-char-sha") || strings.Contains(err.Error(), "does not match pattern"),
+		"expected skills validation error, got: %v", err,
+	)
+}
+
+func TestParseFrontmatterSection_ExpressionSkillsRef(t *testing.T) {
+	tmpDir := testutil.TempDir(t, "frontmatter-expression-skills-ref")
+
+	testContent := `---
+on: workflow_dispatch
+engine: copilot
+skills:
+  - ${{ inputs.skill_ref }}
+  - githubnext/skills@${{ github.sha }}
+---
+
+# Workflow
+`
+
+	testFile := filepath.Join(tmpDir, "expression-skills.md")
+	require.NoError(t, os.WriteFile(testFile, []byte(testContent), 0644))
+
+	compiler := NewCompiler()
+	result, err := compiler.parseFrontmatterSection(testFile)
+
+	require.Error(t, err, "expected error: GitHub Actions expressions are not allowed in skills refs")
+	assert.Nil(t, result)
+	assert.True(t,
+		strings.Contains(err.Error(), "40-char-sha") || strings.Contains(err.Error(), "does not match pattern"),
+		"expected skills validation error, got: %v", err,
+	)
+}
+
+func TestParseFrontmatterSection_ObjectSkillsRef(t *testing.T) {
+	tmpDir := testutil.TempDir(t, "frontmatter-object-skills-ref")
+
+	testContent := `---
+on: workflow_dispatch
+engine: copilot
+skills:
+  - skill: githubnext/skills@1f181b37d3fe5862ab590648f25a292e345b5de6
+    github-token: ${{ secrets.SKILL_PAT }}
+  - skill: githubnext/skills/review/security@1f181b37d3fe5862ab590648f25a292e345b5de6
+    github-app:
+      client-id: ${{ vars.APP_ID }}
+      private-key: ${{ secrets.APP_PRIVATE_KEY }}
+---
+
+# Workflow
+`
+
+	testFile := filepath.Join(tmpDir, "object-skills.md")
+	require.NoError(t, os.WriteFile(testFile, []byte(testContent), 0644))
+
+	compiler := NewCompiler()
+	result, err := compiler.parseFrontmatterSection(testFile)
+
+	require.NoError(t, err)
+	require.NotNil(t, result)
+	require.NotNil(t, result.frontmatterResult)
+	skills, ok := result.frontmatterResult.Frontmatter["skills"].([]any)
+	require.True(t, ok)
+	require.Len(t, skills, 2)
+	first, ok := skills[0].(map[string]any)
+	require.True(t, ok)
+	assert.Equal(t, "githubnext/skills@1f181b37d3fe5862ab590648f25a292e345b5de6", first["skill"])
+	assert.Equal(t, "${{ secrets.SKILL_PAT }}", first["github-token"])
 }
 
 // TestParseFrontmatterSection_FileReadError tests file I/O error handling
@@ -448,6 +540,55 @@ func TestParseFrontmatterSection_EmptyFrontmatter(t *testing.T) {
 
 	require.Error(t, err, "Empty frontmatter should cause error")
 	assert.Nil(t, result)
+}
+
+// TestParseFrontmatterSection_CommentOnlyFrontmatter tests shared workflow detection
+// when frontmatter contains only YAML comments.
+func TestParseFrontmatterSection_CommentOnlyFrontmatter(t *testing.T) {
+	tmpDir := testutil.TempDir(t, "frontmatter-comment-only")
+
+	testContent := `---
+# Ollama Llama Guard 3 Threat Scanning
+# Instructions for adding Ollama-based threat scanning to agentic workflows
+---
+
+# Shared Workflow
+`
+
+	testFile := filepath.Join(tmpDir, "comment-only.md")
+	require.NoError(t, os.WriteFile(testFile, []byte(testContent), 0644))
+
+	compiler := NewCompiler()
+	result, err := compiler.parseFrontmatterSection(testFile)
+
+	require.NoError(t, err, "Comment-only frontmatter should be treated as present")
+	require.NotNil(t, result)
+	assert.True(t, result.isSharedWorkflow, "Should be detected as shared workflow")
+	assert.Empty(t, result.frontmatterForValidation, "Comment-only frontmatter should parse to an empty map")
+}
+
+// TestParseFrontmatterSection_WhitespaceOnlyFrontmatter ensures blank frontmatter
+// blocks remain rejected as missing frontmatter.
+func TestParseFrontmatterSection_WhitespaceOnlyFrontmatter(t *testing.T) {
+	tmpDir := testutil.TempDir(t, "frontmatter-whitespace-only")
+
+	testContent := `---
+   
+	
+---
+
+# Workflow
+`
+
+	testFile := filepath.Join(tmpDir, "whitespace-only.md")
+	require.NoError(t, os.WriteFile(testFile, []byte(testContent), 0644))
+
+	compiler := NewCompiler()
+	result, err := compiler.parseFrontmatterSection(testFile)
+
+	require.Error(t, err, "Whitespace-only frontmatter should cause error")
+	assert.Nil(t, result)
+	require.ErrorContains(t, err, "no frontmatter found")
 }
 
 // TestParseFrontmatterSection_MarkdownDirectory tests directory extraction

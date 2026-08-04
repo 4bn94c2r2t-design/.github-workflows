@@ -1,62 +1,77 @@
 ---
-description: Scans AI-generated discussions to extract actionable code quality improvement tasks
+private: true
 on:
   schedule:
-    # Every 6 hours (fuzzy time distribution)
-    - cron: every 6h
-  workflow_dispatch:
-
+  - cron: every 6h
+  workflow_dispatch: null
 permissions:
   contents: read
   discussions: read
   issues: read
   pull-requests: read
-
-tracker-id: discussion-task-miner
-timeout-minutes: 20
-engine: copilot
-strict: true
-
+  copilot-requests: write
 network:
   allowed:
-    - defaults
-
+  - defaults
+imports:
+- shared/github-guard-policy.md
+- uses: shared/repo-memory-standard.md
+  with:
+    branch-name: memory/discussion-task-miner
+    description: Track processed discussions and extracted tasks
+- ../skills/jqschema/SKILL.md
+- shared/reporting.md
+- shared/otlp.md
 safe-outputs:
-  create-issue:
-    title-prefix: "[Code Quality] "
-    labels: [code-quality, automation, task-mining]
-    max: 5
-    group: true
-    expires: 1d
   add-comment:
     max: 3
+  create-issue:
+    expires: 1d
+    group: true
+    deduplicate-by-title: 28
+    labels:
+    - code-quality
+    - automation
+    - task-mining
+    max: 5
+    title-prefix: "[Code Quality] "
   messages:
-    footer: "> 🔍 *Task mining by [{workflow_name}]({run_url})*{effective_tokens_suffix}{history_link}"
-    run-started: "🔍 Discussion Task Miner starting! [{workflow_name}]({run_url}) is scanning discussions for code quality improvements..."
-    run-success: "✅ Task mining complete! [{workflow_name}]({run_url}) has identified actionable code quality tasks. 📊"
-    run-failure: "⚠️ Task mining interrupted! [{workflow_name}]({run_url}) {status}. Please review the logs..."
-
+    footer: "> 🔍 *Task mining by [{workflow_name}]({run_url})*{ai_credits_suffix}{history_link}"
+    run-failure: ⚠️ Task mining interrupted! [{workflow_name}]({run_url}) {status}. Please review the logs...
+    run-started: 🔍 Discussion Task Miner starting! [{workflow_name}]({run_url}) is scanning discussions for code quality improvements...
+    run-success: ✅ Task mining complete! [{workflow_name}]({run_url}) has identified actionable code quality tasks. 📊
+description: Scans AI-generated discussions to extract actionable code quality improvement tasks
+emoji: ⛏️
+engine:
+  id: copilot
+  copilot-sdk: true
+max-tool-denials: 3
+strict: true
+timeout-minutes: 20
 tools:
+  bash:
+  - find .github -name "*.md"
+  - jq *
+  - cat *
+  - date *
+  cli-proxy: true
   github:
     min-integrity: approved
-    toolsets: [default, discussions]
-  bash:
-    - "find .github -name '*.md'"
-    - "jq *"
-    - "cat *"
-    - "date *"
-
-imports:
-  - shared/github-guard-policy.md
-  - uses: shared/repo-memory-standard.md
-    with:
-      branch-name: "memory/discussion-task-miner"
-      description: "Track processed discussions and extracted tasks"
-  - shared/jqschema.md
-  - shared/reporting.md
-
-features:
-  copilot-requests: true
+    mode: gh-proxy
+    toolsets:
+    - default
+    - discussions
+tracker-id: discussion-task-miner
+sandbox:
+  agent:
+    sudo: false
+evals:
+  - id: output-produced
+    question: Did the agent create at least one code quality issue or add a comment?
+  - id: tasks-extracted
+    question: Does the agent output show that actionable tasks were identified from the analyzed discussions?
+  - id: labels-applied
+    question: Does the agent output confirm that the created issues include the expected labels (code-quality, automation, task-mining)?
 ---
 
 # Discussion Task Miner - Code Quality Improvement Agent
@@ -169,6 +184,10 @@ From all identified tasks, select the **top 5 highest-value tasks** based on:
 - Check processed-discussions.json to avoid re-extracting from same discussion
 - Check extracted-tasks.json to avoid creating duplicate issues
 - Search existing GitHub issues to ensure task isn't already tracked
+- Before every create-issue call, run a title/topic similarity check against open issues:
+  - Compare candidate title against open issue titles for near matches.
+  - Compare component/file paths and fix intent to detect same-topic overlaps even when wording differs.
+  - If an open issue already covers the same fix topic, skip creating a duplicate and reference the canonical issue in your run summary.
 
 ### Step 5: Create GitHub Issues
 
@@ -324,9 +343,3 @@ Good examples of discussions to mine:
 ❌ Not linking back to source discussion
 ❌ Creating more than 5 issues per run
 ❌ Creating issues already tracked in processed-discussions.json or extracted-tasks.json
-
-**Important**: If no action is needed after completing your analysis, you **MUST** call the `noop` safe-output tool with a brief explanation. Failing to call any safe-output tool is the most common cause of safe-output workflow failures.
-
-```json
-{"noop": {"message": "No action needed: [brief explanation of what was analyzed and why]"}}
-```

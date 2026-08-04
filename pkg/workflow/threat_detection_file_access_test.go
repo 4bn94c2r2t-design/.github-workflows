@@ -160,6 +160,20 @@ func TestThreatDetectionTemplate_UsesFilePathPlaceholder(t *testing.T) {
 	}
 }
 
+func TestThreatDetectionTemplate_IncludesNpmValidationGuidance(t *testing.T) {
+	templatePath := "../../actions/setup/md/threat_detection.md"
+	data, err := os.ReadFile(templatePath)
+	require.NoError(t, err, "should read threat detection template file")
+
+	templateContent := string(data)
+	assert.Contains(t, templateContent, "npm Lockfile Validation", "template should include npm lockfile validation guidance")
+	assert.Contains(t, templateContent, "npm view <package>@<version> --json", "template should document how to fetch current npm metadata")
+	assert.Contains(t, templateContent, "Confirm the package version exists in the npm registry", "template should require verifying npm package existence")
+	assert.Contains(t, templateContent, "Confirm `resolved` matches npm's official tarball URL for that exact version", "template should require validating resolved tarball URL")
+	assert.Contains(t, templateContent, "Confirm `integrity` matches npm's official integrity hash for that exact version", "template should require validating integrity hash")
+	assert.Contains(t, templateContent, "Treat stale-version claims as false positives", "template should avoid stale metadata false positives")
+}
+
 // TestBuildThreatDetectionAnalysisStep_ConfiguresEnvironment tests threat analysis step generation
 func TestBuildThreatDetectionAnalysisStep_ConfiguresEnvironment(t *testing.T) {
 	tests := []struct {
@@ -199,6 +213,24 @@ func TestBuildThreatDetectionAnalysisStep_ConfiguresEnvironment(t *testing.T) {
 			data: createTestWorkflowData(t, &ThreatDetectionConfig{}),
 			checkStep: func(t *testing.T, stepsString string) {
 				assert.Contains(t, stepsString, "HAS_PATCH: ${{ needs.agent.outputs.has_patch }}", "should include HAS_PATCH env var from agent job output")
+			},
+		},
+		{
+			name: "includes GH_AW_DETECTION_CONTINUE_ON_ERROR env var with default (true)",
+			data: createTestWorkflowData(t, &ThreatDetectionConfig{}),
+			checkStep: func(t *testing.T, stepsString string) {
+				assert.Contains(t, stepsString, "GH_AW_DETECTION_CONTINUE_ON_ERROR:", "should include GH_AW_DETECTION_CONTINUE_ON_ERROR env var in setup step")
+				assert.Contains(t, stepsString, `GH_AW_DETECTION_CONTINUE_ON_ERROR: "true"`, "default should be true")
+			},
+		},
+		{
+			name: "includes GH_AW_DETECTION_CONTINUE_ON_ERROR env var when strict mode",
+			data: func() *WorkflowData {
+				f := false
+				return createTestWorkflowData(t, &ThreatDetectionConfig{ContinueOnError: &f})
+			}(),
+			checkStep: func(t *testing.T, stepsString string) {
+				assert.Contains(t, stepsString, `GH_AW_DETECTION_CONTINUE_ON_ERROR: "false"`, "strict mode should emit false")
 			},
 		},
 	}

@@ -24,7 +24,7 @@ require("./shim.cjs");
 
 const { randomUUID } = require("crypto");
 const { MCPServer, MCPHTTPTransport } = require("./mcp_http_transport.cjs");
-const { validateRequiredFields } = require("./mcp_scripts_validation.cjs");
+const { validateRequiredFields, validateStringInputLengths, buildStringLengthValidationError } = require("./mcp_scripts_validation.cjs");
 const { generateEnhancedErrorMessage } = require("./mcp_enhanced_errors.cjs");
 const { createLogger } = require("./mcp_logger.cjs");
 const { bootstrapMCPScriptsServer, cleanupConfigFile } = require("./mcp_scripts_bootstrap.cjs");
@@ -92,6 +92,12 @@ function createMCPServer(configPath, options = {}) {
       const missing = validateRequiredFields(args, tool.inputSchema);
       if (missing.length) {
         throw new Error(generateEnhancedErrorMessage(missing, tool.name, tool.inputSchema));
+      }
+
+      // SM-IS-01: Validate per-string input length limits (default 10 KB, or explicit schema maxLength when set).
+      const oversized = validateStringInputLengths(args, tool.inputSchema);
+      if (oversized.length) {
+        throw new Error(buildStringLengthValidationError(tool.name, oversized));
       }
 
       // Call the handler
@@ -176,6 +182,7 @@ async function startHttpServer(configPath, options = {}) {
       "Configuration file": configPath,
       Port: port,
     });
+    return undefined;
   }
 }
 

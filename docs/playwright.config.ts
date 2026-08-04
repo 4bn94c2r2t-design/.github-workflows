@@ -45,9 +45,9 @@ export default defineConfig({
     // Ensure the command always runs relative to the docs folder, regardless
     // of the caller's current working directory.
     cwd: configDir,
-    // Use the dev server for tests to avoid running `prebuild` steps (like
-    // slide generation) as part of webServer startup.
-    command: 'npm run dev --silent -- --host 127.0.0.1 --port 4321',
+    // Search is only available in production builds, so run tests against a
+    // built preview server.
+    command: 'npm run build && npm run preview -- --host 127.0.0.1 --port 4321',
     url: 'http://localhost:4321/gh-aw/',
     reuseExistingServer: !process.env.CI,
     timeout: 180 * 1000,

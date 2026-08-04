@@ -57,6 +57,11 @@ describe("generate_aw_info.cjs", () => {
     process.env.GH_AW_INFO_AWF_VERSION = "";
     process.env.GH_AW_INFO_AWMG_VERSION = "";
     process.env.GH_AW_INFO_FIREWALL_TYPE = "";
+    process.env.GH_AW_INFO_FRONTMATTER_SOURCE = "";
+    process.env.GH_AW_INFO_FRONTMATTER_EMOJI = "";
+    process.env.GH_AW_INFO_BODY_MODIFIED = "";
+    process.env.GH_AW_INFO_FEATURES = "";
+    process.env.GH_AW_INFO_SKILLS = "";
 
     // Dynamic import to get fresh module state
     const module = await import("./generate_aw_info.cjs");
@@ -94,7 +99,76 @@ describe("generate_aw_info.cjs", () => {
     expect(awInfo.event_name).toBe("push");
     expect(awInfo.staged).toBe(false);
     expect(awInfo.firewall_enabled).toBe(false);
+    expect(awInfo.features).toBeUndefined();
     expect(awInfo.created_at).toBeTruthy();
+  });
+
+  it("should include features from GH_AW_INFO_FEATURES and preserve value types", async () => {
+    process.env.GH_AW_INFO_FEATURES = JSON.stringify({
+      "gh-aw-detection": true,
+      "custom-mode": "strict",
+    });
+
+    await main(mockCore, mockContext);
+
+    const awInfo = JSON.parse(fs.readFileSync(awInfoPath, "utf8"));
+    expect(awInfo.features).toEqual({
+      "gh-aw-detection": true,
+      "custom-mode": "strict",
+    });
+  });
+
+  it("should include frontmatter skills and log them with core.info", async () => {
+    process.env.GH_AW_INFO_SKILLS = JSON.stringify(["githubnext/skills@1f181b37d3fe5862ab590648f25a292e345b5de6", "githubnext/skills/review/security@1f181b37d3fe5862ab590648f25a292e345b5de6"]);
+
+    await main(mockCore, mockContext);
+
+    const awInfo = JSON.parse(fs.readFileSync(awInfoPath, "utf8"));
+    expect(awInfo.skills).toEqual(["githubnext/skills@1f181b37d3fe5862ab590648f25a292e345b5de6", "githubnext/skills/review/security@1f181b37d3fe5862ab590648f25a292e345b5de6"]);
+    expect(mockCore.info).toHaveBeenCalledWith(expect.stringContaining("Configured frontmatter skills"));
+  });
+
+  it("should warn and ignore non-array GH_AW_INFO_SKILLS", async () => {
+    process.env.GH_AW_INFO_SKILLS = JSON.stringify("not-an-array");
+
+    await main(mockCore, mockContext);
+
+    const awInfo = JSON.parse(fs.readFileSync(awInfoPath, "utf8"));
+    expect(awInfo.skills).toBeUndefined();
+    expect(mockCore.warning).toHaveBeenCalledWith(expect.stringContaining("GH_AW_INFO_SKILLS must be a JSON array"));
+  });
+
+  it("should warn and skip non-string GH_AW_INFO_SKILLS entries", async () => {
+    process.env.GH_AW_INFO_SKILLS = JSON.stringify([42, "githubnext/skills@1f181b37d3fe5862ab590648f25a292e345b5de6"]);
+
+    await main(mockCore, mockContext);
+
+    const awInfo = JSON.parse(fs.readFileSync(awInfoPath, "utf8"));
+    expect(awInfo.skills).toEqual(["githubnext/skills@1f181b37d3fe5862ab590648f25a292e345b5de6"]);
+    expect(mockCore.warning).toHaveBeenCalledWith(expect.stringContaining("GH_AW_INFO_SKILLS[0]"));
+  });
+
+  it("should warn and ignore invalid GH_AW_INFO_SKILLS JSON", async () => {
+    process.env.GH_AW_INFO_SKILLS = "not-json";
+
+    await main(mockCore, mockContext);
+
+    const awInfo = JSON.parse(fs.readFileSync(awInfoPath, "utf8"));
+    expect(awInfo.skills).toBeUndefined();
+    expect(mockCore.warning).toHaveBeenCalledWith(expect.stringContaining("Failed to parse GH_AW_INFO_SKILLS"));
+  });
+
+  it("should include frontmatter source/emoji and body_modified when configured", async () => {
+    process.env.GH_AW_INFO_FRONTMATTER_SOURCE = "github/gh-aw/.github/workflows/example.md@main";
+    process.env.GH_AW_INFO_FRONTMATTER_EMOJI = "🧪";
+    process.env.GH_AW_INFO_BODY_MODIFIED = "true";
+
+    await main(mockCore, mockContext);
+
+    const awInfo = JSON.parse(fs.readFileSync(awInfoPath, "utf8"));
+    expect(awInfo.frontmatter_source).toBe("github/gh-aw/.github/workflows/example.md@main");
+    expect(awInfo.frontmatter_emoji).toBe("🧪");
+    expect(awInfo.body_modified).toBe(true);
   });
 
   it("should set model output", async () => {
@@ -154,6 +228,57 @@ describe("generate_aw_info.cjs", () => {
     expect(awInfo.firewall_enabled).toBe(true);
     expect(awInfo.awf_version).toBe("v0.23.0");
     expect(awInfo.steps.firewall).toBe("squid");
+  });
+
+  it("should fail when model name contains an unresolved GitHub Actions expression", async () => {
+    process.env.GH_AW_INFO_MODEL = "${{ vars.COPILOT_MODEL }}";
+
+    await expect(main(mockCore, mockContext)).rejects.toThrow("ERR_CONFIG");
+    expect(mockCore.setFailed).toHaveBeenCalledWith(expect.stringContaining("ERR_CONFIG"));
+    expect(mockCore.setFailed).toHaveBeenCalledWith(expect.stringContaining("unresolved GitHub Actions expression"));
+    expect(mockCore.setFailed).toHaveBeenCalledWith(expect.stringContaining(JSON.stringify("${{ vars.COPILOT_MODEL }}")));
+  });
+
+  it("should fail when model name contains a partial unresolved expression", async () => {
+    process.env.GH_AW_INFO_MODEL = "${{ vars.MODEL || 'gpt-4' }}";
+
+    await expect(main(mockCore, mockContext)).rejects.toThrow("ERR_CONFIG");
+    expect(mockCore.setFailed).toHaveBeenCalledWith(expect.stringContaining("ERR_CONFIG"));
+  });
+
+  it("should not fail when model name does not contain unresolved expressions", async () => {
+    const cases = [
+      { label: "plain string", model: "gpt-4o" },
+      { label: "empty string", model: "" },
+    ];
+
+    for (const { label, model } of cases) {
+      process.env.GH_AW_INFO_MODEL = model;
+
+      try {
+        await main(mockCore, mockContext);
+
+        expect(mockCore.setFailed).not.toHaveBeenCalled();
+        const awInfo = JSON.parse(fs.readFileSync(awInfoPath, "utf8"));
+        expect(awInfo.model).toBe(model);
+      } catch (error) {
+        throw new Error(`${label} case failed: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
+  });
+
+  it("should not fail when model is a resolved experiment variant string", async () => {
+    // Workflows using experiment variants set model to a GitHub Actions expression in frontmatter
+    // (e.g. model: "${{ needs.activation.outputs.model_size }}").  GitHub Actions evaluates
+    // that expression before passing the value as an environment variable, so by the time
+    // generate_aw_info.cjs runs, GH_AW_INFO_MODEL holds the resolved variant string.
+    process.env.GH_AW_INFO_MODEL = "claude-haiku-4.5";
+
+    await main(mockCore, mockContext);
+
+    expect(mockCore.setFailed).not.toHaveBeenCalled();
+    const awInfo = JSON.parse(fs.readFileSync(awInfoPath, "utf8"));
+    expect(awInfo.model).toBe("claude-haiku-4.5");
   });
 
   it("should fail when a numeric context field contains non-numeric data", async () => {
@@ -242,7 +367,15 @@ describe("generate_aw_info.cjs", () => {
     const validContext = {
       repo: "org/repo",
       run_id: "12345",
+      run_attempt: "2",
       workflow_id: "org/repo/.github/workflows/dispatcher.yml@refs/heads/main",
+      episode_id: "12345-1:org/repo/.github/workflows/root.yml@refs/heads/main",
+      hop_id: "12345-2:org/repo/.github/workflows/dispatcher.yml@refs/heads/main",
+      parent_hop_id: "12345-1:org/repo/.github/workflows/root.yml@refs/heads/main",
+      origin_event: "issues",
+      root_repo: "org/repo",
+      root_workflow_id: "org/repo/.github/workflows/root.yml@refs/heads/main",
+      root_run_id: "12345",
       workflow_call_id: "12345-1",
       time: new Date().toISOString(),
       actor: "octocat",
@@ -256,6 +389,39 @@ describe("generate_aw_info.cjs", () => {
       payload: { inputs: { aw_context: JSON.stringify(validContext) } },
     };
     await main(mockCore, contextWithValid);
+    const awInfo = JSON.parse(fs.readFileSync(awInfoPath, "utf8"));
+    expect(awInfo.context).toEqual(validContext);
+    expect(mockCore.warning).not.toHaveBeenCalledWith(expect.stringContaining("aw_context"));
+  });
+
+  it("should accept aw_context object from repository_dispatch client_payload", async () => {
+    const validContext = {
+      repo: "org/repo",
+      run_id: "12345",
+      workflow_id: "org/repo/.github/workflows/dispatcher.yml@refs/heads/main",
+      episode_id: "12345-1:org/repo/.github/workflows/root.yml@refs/heads/main",
+      hop_id: "12345-2:org/repo/.github/workflows/dispatcher.yml@refs/heads/main",
+      parent_hop_id: "12345-1:org/repo/.github/workflows/root.yml@refs/heads/main",
+      origin_event: "repository_dispatch",
+      root_repo: "org/repo",
+      root_workflow_id: "org/repo/.github/workflows/root.yml@refs/heads/main",
+      root_run_id: "12345",
+      workflow_call_id: "12345-2:org/repo/.github/workflows/dispatcher.yml@refs/heads/main",
+      time: new Date().toISOString(),
+      actor: "octocat",
+      event_type: "repository_dispatch",
+      item_type: "",
+      item_number: "",
+      comment_id: "",
+    };
+    const repoDispatchContext = {
+      ...mockContext,
+      eventName: "repository_dispatch",
+      payload: { client_payload: { aw_context: validContext } },
+    };
+
+    await main(mockCore, repoDispatchContext);
+
     const awInfo = JSON.parse(fs.readFileSync(awInfoPath, "utf8"));
     expect(awInfo.context).toEqual(validContext);
     expect(mockCore.warning).not.toHaveBeenCalledWith(expect.stringContaining("aw_context"));

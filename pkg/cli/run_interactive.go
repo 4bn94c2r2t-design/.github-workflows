@@ -13,7 +13,6 @@ import (
 	"github.com/github/gh-aw/pkg/constants"
 	"github.com/github/gh-aw/pkg/logger"
 	"github.com/github/gh-aw/pkg/sliceutil"
-	"github.com/github/gh-aw/pkg/styles"
 	"github.com/github/gh-aw/pkg/tty"
 	"github.com/github/gh-aw/pkg/workflow"
 )
@@ -29,7 +28,7 @@ type WorkflowOption struct {
 }
 
 // RunWorkflowInteractively runs a workflow in interactive mode
-func RunWorkflowInteractively(ctx context.Context, verbose bool, repoOverride string, refOverride string, autoMergePRs bool, push bool, engineOverride string, dryRun bool) error {
+func RunWorkflowInteractively(ctx context.Context, opts RunWorkflowOptions) error {
 	runInteractiveLog.Print("Starting interactive workflow run")
 
 	// Check if running in CI environment
@@ -37,12 +36,12 @@ func RunWorkflowInteractively(ctx context.Context, verbose bool, repoOverride st
 		return errors.New("interactive mode cannot be used in CI environments")
 	}
 
-	if verbose {
+	if opts.Verbose {
 		fmt.Fprintln(os.Stderr, console.FormatInfoMessage("Starting interactive workflow run..."))
 	}
 
 	// Step 1: Find workflows with workflow_dispatch trigger
-	workflows, err := findRunnableWorkflows(verbose)
+	workflows, err := findRunnableWorkflows(opts.Verbose)
 	if err != nil {
 		return fmt.Errorf("failed to find runnable workflows: %w", err)
 	}
@@ -75,7 +74,7 @@ func RunWorkflowInteractively(ctx context.Context, verbose bool, repoOverride st
 	}
 
 	// Step 6: Build command string for display
-	cmdStr := buildCommandString(selectedWorkflow.Name, inputValues, repoOverride, refOverride, autoMergePRs, push, engineOverride)
+	cmdStr := buildCommandString(selectedWorkflow.Name, inputValues, opts.RepoOverride, opts.RefOverride, opts.AutoMergePRs, opts.Push, opts.EngineOverride, opts.Approve)
 	fmt.Fprintln(os.Stderr, console.FormatInfoMessage("\nRunning workflow..."))
 	fmt.Fprintln(os.Stderr, console.FormatCommandMessage("Equivalent command: "+cmdStr))
 	fmt.Fprintln(os.Stderr, "")
@@ -83,14 +82,15 @@ func RunWorkflowInteractively(ctx context.Context, verbose bool, repoOverride st
 	// Step 7: Execute the workflow
 	err = RunWorkflowOnGitHub(ctx, selectedWorkflow.Name, RunOptions{
 		Enable:         false,
-		EngineOverride: engineOverride,
-		RepoOverride:   repoOverride,
-		RefOverride:    refOverride,
-		AutoMergePRs:   autoMergePRs,
-		Push:           push,
+		EngineOverride: opts.EngineOverride,
+		RepoOverride:   opts.RepoOverride,
+		RefOverride:    opts.RefOverride,
+		AutoMergePRs:   opts.AutoMergePRs,
+		Push:           opts.Push,
 		Inputs:         inputValues,
-		Verbose:        verbose,
-		DryRun:         dryRun,
+		Verbose:        opts.Verbose,
+		DryRun:         opts.DryRun,
+		Approve:        opts.Approve,
 	})
 	if err != nil {
 		return fmt.Errorf("failed to run workflow: %w", err)
@@ -180,17 +180,15 @@ func selectWorkflow(ctx context.Context, workflows []WorkflowOption) (*WorkflowO
 	options := sliceutil.Map(workflows, func(wf WorkflowOption) huh.Option[string] { return huh.NewOption(wf.Name, wf.Name) })
 
 	var selected string
-	form := huh.NewForm(
-		huh.NewGroup(
-			huh.NewSelect[string]().
-				Title("Select a workflow to run").
-				Description("↑/↓ to navigate, / to search, Enter to select").
-				Options(options...).
-				Filtering(true).
-				Height(15).
-				Value(&selected),
-		),
-	).WithTheme(styles.HuhTheme).WithAccessible(console.IsAccessibleMode())
+	form := console.NewSelectForm(
+		huh.NewSelect[string]().
+			Title("Select a workflow to run").
+			Description("↑/↓ to navigate, / to search, Enter to select").
+			Options(options...).
+			Filtering(true).
+			Height(15).
+			Value(&selected),
+	)
 
 	if err := form.RunWithContext(ctx); err != nil {
 		return nil, fmt.Errorf("workflow selection cancelled or failed: %w", err)
@@ -314,7 +312,7 @@ func collectInputsWithMap(ctx context.Context, inputs map[string]*workflow.Input
 	}
 
 	// Show the form
-	form := huh.NewForm(formGroups...).WithTheme(styles.HuhTheme).WithAccessible(console.IsAccessibleMode())
+	form := console.NewForm(formGroups...)
 	if err := form.RunWithContext(ctx); err != nil {
 		return nil, fmt.Errorf("input collection cancelled: %w", err)
 	}
@@ -343,18 +341,20 @@ func confirmExecution(ctx context.Context, wf *WorkflowOption, inputs []string) 
 		message = fmt.Sprintf("Run workflow '%s' with %d input(s)?", wf.Name, len(inputs))
 	}
 
-	form := huh.NewForm(
-		huh.NewGroup(
-			huh.NewConfirm().
-				Title(message).
-				Affirmative("Yes, run it").
-				Negative("No, cancel").
-				Value(&confirm),
-		),
-	).WithTheme(styles.HuhTheme).WithAccessible(console.IsAccessibleMode())
+	form := console.NewConfirmForm(
+		huh.NewConfirm().
+			Title(message).
+			Affirmative("Yes, run it").
+			Negative("No, cancel").
+			Value(&confirm),
+	)
 
 	if err := form.RunWithContext(ctx); err != nil {
-		runInteractiveLog.Printf("Confirmation failed: %v", err)
+		if console.IsCancelled(err) {
+			runInteractiveLog.Print("User aborted confirmation")
+		} else {
+			runInteractiveLog.Printf("Confirmation failed: %v", err)
+		}
 		return false
 	}
 
@@ -362,15 +362,28 @@ func confirmExecution(ctx context.Context, wf *WorkflowOption, inputs []string) 
 	return confirm
 }
 
+// RunWorkflowOptions holds parameters for RunSpecificWorkflowInteractively.
+type RunWorkflowOptions struct {
+	WorkflowName   string
+	Verbose        bool
+	EngineOverride string
+	RepoOverride   string
+	RefOverride    string
+	AutoMergePRs   bool
+	Push           bool
+	DryRun         bool
+	Approve        bool
+}
+
 // RunSpecificWorkflowInteractively runs a specific workflow in interactive mode
 // This is similar to RunWorkflowInteractively but skips the workflow selection step
 // since the workflow name is already known. It will still collect inputs if the workflow has them.
-func RunSpecificWorkflowInteractively(ctx context.Context, workflowName string, verbose bool, engineOverride string, repoOverride string, refOverride string, autoMergePRs bool, push bool, dryRun bool) error {
-	runInteractiveLog.Printf("Running specific workflow interactively: %s", workflowName)
+func RunSpecificWorkflowInteractively(ctx context.Context, opts RunWorkflowOptions) error {
+	runInteractiveLog.Printf("Running specific workflow interactively: %s", opts.WorkflowName)
 
 	// Find the workflow file
 	workflowsDir := constants.GetWorkflowDir()
-	mdFile := filepath.Join(workflowsDir, workflowName+".md")
+	mdFile := filepath.Join(workflowsDir, opts.WorkflowName+".md")
 
 	// Check if file exists
 	if _, err := os.Stat(mdFile); os.IsNotExist(err) {
@@ -380,14 +393,14 @@ func RunSpecificWorkflowInteractively(ctx context.Context, workflowName string, 
 	// Get workflow inputs
 	inputs, err := getWorkflowInputs(mdFile)
 	if err != nil {
-		runInteractiveLog.Printf("Failed to get inputs for workflow %s: %v", workflowName, err)
+		runInteractiveLog.Printf("Failed to get inputs for workflow %s: %v", opts.WorkflowName, err)
 		// Continue without inputs - they might not be required
 		inputs = nil
 	}
 
 	// Create workflow option for display
 	wf := &WorkflowOption{
-		Name:        workflowName,
+		Name:        opts.WorkflowName,
 		Description: buildWorkflowDescription(inputs),
 		FilePath:    mdFile,
 		Inputs:      inputs,
@@ -411,23 +424,24 @@ func RunSpecificWorkflowInteractively(ctx context.Context, workflowName string, 
 	}
 
 	// Build command string for display
-	cmdStr := buildCommandString(workflowName, inputValues, repoOverride, refOverride, autoMergePRs, push, engineOverride)
+	cmdStr := buildCommandString(opts.WorkflowName, inputValues, opts.RepoOverride, opts.RefOverride, opts.AutoMergePRs, opts.Push, opts.EngineOverride, opts.Approve)
 	fmt.Fprintln(os.Stderr, console.FormatInfoMessage("\nRunning workflow..."))
 	fmt.Fprintln(os.Stderr, console.FormatCommandMessage("Equivalent command: "+cmdStr))
 	fmt.Fprintln(os.Stderr, "")
 
 	// Execute the workflow
-	err = RunWorkflowOnGitHub(ctx, workflowName, RunOptions{
+	err = RunWorkflowOnGitHub(ctx, opts.WorkflowName, RunOptions{
 		Enable:            false,
-		EngineOverride:    engineOverride,
-		RepoOverride:      repoOverride,
-		RefOverride:       refOverride,
-		AutoMergePRs:      autoMergePRs,
-		Push:              push,
+		EngineOverride:    opts.EngineOverride,
+		RepoOverride:      opts.RepoOverride,
+		RefOverride:       opts.RefOverride,
+		AutoMergePRs:      opts.AutoMergePRs,
+		Push:              opts.Push,
 		WaitForCompletion: true,
 		Inputs:            inputValues,
-		Verbose:           verbose,
-		DryRun:            dryRun,
+		Verbose:           opts.Verbose,
+		DryRun:            opts.DryRun,
+		Approve:           opts.Approve,
 	})
 	if err != nil {
 		return fmt.Errorf("failed to run workflow: %w", err)
@@ -437,7 +451,7 @@ func RunSpecificWorkflowInteractively(ctx context.Context, workflowName string, 
 }
 
 // buildCommandString builds the equivalent command string for display
-func buildCommandString(workflowName string, inputs []string, repoOverride, refOverride string, autoMergePRs, push bool, engineOverride string) string {
+func buildCommandString(workflowName string, inputs []string, repoOverride, refOverride string, autoMergePRs, push bool, engineOverride string, approve bool) string {
 	parts := []string{string(constants.CLIExtensionPrefix), "run", workflowName}
 
 	// Add inputs
@@ -460,6 +474,9 @@ func buildCommandString(workflowName string, inputs []string, repoOverride, refO
 	}
 	if engineOverride != "" {
 		parts = append(parts, "--engine", engineOverride)
+	}
+	if approve {
+		parts = append(parts, "--approve")
 	}
 
 	return strings.Join(parts, " ")

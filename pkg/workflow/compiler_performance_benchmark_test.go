@@ -38,7 +38,9 @@ Analyze the issue: ${{ steps.sanitized.outputs.text }}
 		b.Fatal(err)
 	}
 
-	compiler := NewCompiler()
+	compiler := NewCompiler(WithNoEmit(true))
+	compiler.SetQuiet(true)
+	compiler.SetApprove(true)
 
 	// Warm up: run once before timing to prime one-time caches (schema compilation, etc.)
 	_ = compiler.CompileWorkflow(testFile)
@@ -127,15 +129,18 @@ permissions:
   contents: read
   pull-requests: read
   actions: read
+  issues: read
+  discussions: read
 engine: copilot
 tools:
   github:
     mode: remote
     toolsets: [default, actions, discussions]
   playwright:
+    mode: cli
     version: "v1.41.0"
   cache-memory:
-    key: pr-${{ github.run_id }}
+    key: pr-${{ env.GH_AW_WORKFLOW_ID_SANITIZED }}
   edit:
   bash: ["git status", "git diff"]
 timeout-minutes: 15
@@ -152,9 +157,13 @@ Review and test the pull request with multiple tools.
 	}
 
 	compiler := NewCompiler(WithNoEmit(true))
+	compiler.SetQuiet(true)
+	compiler.SetApprove(true)
 
 	// Warm up: run once before timing to prime one-time caches (schema compilation, etc.)
-	_ = compiler.CompileWorkflow(testFile)
+	if err := compiler.CompileWorkflow(testFile); err != nil {
+		b.Fatalf("warm-up compile failed: %v", err)
+	}
 
 	b.ResetTimer()
 	b.ReportAllocs()
@@ -178,6 +187,7 @@ on:
     types: [opened, synchronize]
 permissions:
   contents: read
+  issues: read
   pull-requests: read
 engine: copilot
 tools:
@@ -268,6 +278,7 @@ func BenchmarkValidation(b *testing.B) {
 on: pull_request
 permissions:
   contents: read
+  issues: read
   pull-requests: read
 engine: copilot
 tools:
@@ -291,14 +302,24 @@ Test validation performance.
 
 	compiler := NewCompiler(WithNoEmit(true))
 	compiler.SetStrictMode(true)
+	compiler.SetQuiet(true)
+
+	workflowData, err := compiler.ParseWorkflowFile(testFile)
+	if err != nil {
+		b.Fatal(err)
+	}
 
 	// Warm up: run once before timing to prime one-time caches (schema compilation, etc.)
-	_ = compiler.CompileWorkflow(testFile)
+	if err := compiler.validateWorkflowData(workflowData, testFile); err != nil {
+		b.Fatal(err)
+	}
 
 	b.ResetTimer()
 	b.ReportAllocs()
 	for b.Loop() {
-		_ = compiler.CompileWorkflow(testFile)
+		if err := compiler.validateWorkflowData(workflowData, testFile); err != nil {
+			b.Fatalf("validateWorkflowData failed: %v", err)
+		}
 	}
 }
 
@@ -329,8 +350,9 @@ Test YAML generation.
 		b.Fatal(err)
 	}
 
-	compiler := NewCompiler()
-	compiler.SetNoEmit(true)
+	compiler := NewCompiler(WithNoEmit(true))
+	compiler.SetQuiet(true)
+	compiler.SetApprove(true)
 
 	// Warm up: run once before timing to prime one-time caches (schema compilation, etc.)
 	_ = compiler.CompileWorkflow(testFile)

@@ -4,17 +4,34 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strconv"
 
 	"github.com/github/gh-aw/pkg/console"
 	"github.com/github/gh-aw/pkg/logger"
-	"github.com/github/gh-aw/pkg/styles"
-	"github.com/github/gh-aw/pkg/tty"
+	"github.com/github/gh-aw/pkg/stringutil"
+	"github.com/github/gh-aw/pkg/workflow"
 	"github.com/goccy/go-yaml"
 )
 
 var compileStatsLog = logger.New("cli:compile_stats")
+
+// WorkflowFailure represents a failed workflow with its error count
+type WorkflowFailure struct {
+	Path          string   // File path of the workflow
+	ErrorCount    int      // Number of errors in this workflow
+	ErrorMessages []string // Actual error messages to display to the user
+}
+
+// CompilationStats tracks the results of workflow compilation
+type CompilationStats struct {
+	Total           int
+	Succeeded       int // Explicitly-tracked count of workflows that compiled successfully
+	Errors          int
+	Warnings        int
+	FailedWorkflows []string          // Names of workflows that failed compilation (deprecated, use FailedWorkflowDetails)
+	FailureDetails  []WorkflowFailure // Detailed information about failed workflows (workflow-level failures only)
+}
 
 // WorkflowStats holds statistics about a compiled workflow
 type WorkflowStats struct {
@@ -26,6 +43,7 @@ type WorkflowStats struct {
 	ScriptSize  int
 	ShellCount  int
 	ShellSize   int
+	Schedules   []string // Cron expressions from on.schedule[*].cron
 }
 
 // collectWorkflowStats parses a lock file and collects statistics
@@ -86,9 +104,171 @@ func collectWorkflowStats(lockFilePath string) (*WorkflowStats, error) {
 		}
 	}
 
-	compileStatsLog.Printf("Stats collected: jobs=%d, steps=%d, scripts=%d, size=%d bytes",
-		stats.Jobs, stats.Steps, stats.ScriptCount, stats.FileSize)
+	// Extract cron expressions from on.schedule[*].cron
+	if onSection, ok := workflowYAML["on"].(map[string]any); ok {
+		if schedules, ok := onSection["schedule"].([]any); ok {
+			for _, entry := range schedules {
+				if schedMap, ok := entry.(map[string]any); ok {
+					if cron, ok := schedMap["cron"].(string); ok && cron != "" {
+						stats.Schedules = append(stats.Schedules, cron)
+					}
+				}
+			}
+		}
+	}
+
+	compileStatsLog.Printf("Stats collected: jobs=%d, steps=%d, scripts=%d, size=%d bytes, schedules=%d",
+		stats.Jobs, stats.Steps, stats.ScriptCount, stats.FileSize, len(stats.Schedules))
 	return stats, nil
+}
+
+// trackWorkflowFailure adds a workflow failure to the compilation statistics
+func trackWorkflowFailure(stats *CompilationStats, workflowPath string, errorCount int, errorMessages []string) {
+	// Add to FailedWorkflows for backward compatibility
+	stats.FailedWorkflows = append(stats.FailedWorkflows, filepath.Base(workflowPath))
+
+	// Add detailed failure information
+	stats.FailureDetails = append(stats.FailureDetails, WorkflowFailure{
+		Path:          workflowPath,
+		ErrorCount:    errorCount,
+		ErrorMessages: errorMessages,
+	})
+}
+
+// printCompilationSummary prints a summary of the compilation results
+func printCompilationSummary(stats *CompilationStats, showAllErrors bool) {
+	if stats.Total == 0 {
+		return
+	}
+
+	failedWorkflowCount := len(stats.FailureDetails)
+	if failedWorkflowCount == 0 {
+		failedWorkflowCount = len(stats.FailedWorkflows)
+	}
+	successCount := stats.Succeeded
+
+	summary := fmt.Sprintf("Compiled %s: %s, %s",
+		formatWorkflowCount(stats.Total),
+		formatSucceededCount(successCount),
+		formatWarningCount(stats.Warnings))
+	if failedWorkflowCount > 0 {
+		summary = fmt.Sprintf("Compiled %s: %s, %s, %s, %s",
+			formatWorkflowCount(stats.Total),
+			formatSucceededCount(successCount),
+			formatFailedCount(failedWorkflowCount),
+			formatErrorCount(stats.Errors),
+			formatWarningCount(stats.Warnings))
+	}
+
+	// Use different formatting based on whether there were errors
+	if stats.Errors > 0 {
+		fmt.Fprintln(os.Stderr, console.FormatErrorMessage(summary))
+
+		// Show agent-friendly list of failed workflow IDs first
+		if len(stats.FailureDetails) > 0 {
+			fmt.Fprintln(os.Stderr)
+			fmt.Fprintln(os.Stderr, console.FormatErrorMessage("Failed workflows:"))
+			for _, failure := range stats.FailureDetails {
+				fmt.Fprintln(os.Stderr, console.FormatErrorMessage(filepath.Base(failure.Path)))
+			}
+			fmt.Fprintln(os.Stderr)
+
+			// Display the actual error messages for each failed workflow
+			for _, failure := range stats.FailureDetails {
+				report := workflow.BuildPrioritizedErrorReportFromMessages(failure.ErrorMessages, showAllErrors)
+				if report.TotalCount == 0 {
+					continue
+				}
+
+				header := fmt.Sprintf("%s (%d error(s)", filepath.Base(failure.Path), report.TotalCount)
+				if !showAllErrors && report.HiddenCount > 0 {
+					header += fmt.Sprintf(", showing top %d", len(report.DisplayedErrors))
+				}
+				header += "):"
+				fmt.Fprintln(os.Stderr, console.FormatErrorMessage(header))
+
+				lastHeading := ""
+				for i, prioritized := range report.DisplayedErrors {
+					heading := prioritized.Severity.Heading()
+					if heading != lastHeading {
+						fmt.Fprintln(os.Stderr, console.FormatListItemStderr(fmt.Sprintf("%s %s:", prioritized.Severity.Icon(), heading)))
+						lastHeading = heading
+					}
+					fmt.Fprintln(os.Stderr, console.FormatListItemStderr(fmt.Sprintf("%d. %s", i+1, prioritized.Message)))
+					if prioritized.Suggestion != "" {
+						fmt.Fprintln(os.Stderr, console.FormatInfoMessageStderr("→ "+prioritized.Suggestion))
+					}
+				}
+
+				if report.RecoveryPlan != nil && len(report.RecoveryPlan.Steps) > 0 {
+					fmt.Fprintln(os.Stderr, console.FormatInfoMessageStderr("💡 Recovery plan:"))
+					for i, step := range report.RecoveryPlan.Steps {
+						fmt.Fprintln(os.Stderr, console.FormatListItemStderr(fmt.Sprintf("%d. %s", i+1, step)))
+					}
+				}
+
+				if report.SuppressedCount > 0 {
+					fmt.Fprintln(os.Stderr, console.FormatInfoMessageStderr(fmt.Sprintf("Suppressed %d cascading error(s) until the root cause is fixed.", report.SuppressedCount)))
+				}
+
+				if !showAllErrors && report.HiddenCount > 0 {
+					fmt.Fprintln(os.Stderr, console.FormatInfoMessageStderr(fmt.Sprintf("Run 'gh aw compile --show-all' to see all %d prioritized error(s).", report.TotalCount)))
+				}
+			}
+		} else if len(stats.FailedWorkflows) > 0 {
+			// Fallback for backward compatibility if FailureDetails is not populated
+			fmt.Fprintln(os.Stderr)
+			fmt.Fprintln(os.Stderr, console.FormatErrorMessage("Failed workflows:"))
+			for _, wf := range stats.FailedWorkflows {
+				fmt.Fprintln(os.Stderr, console.FormatErrorMessage(wf))
+			}
+			fmt.Fprintln(os.Stderr)
+		}
+	} else if stats.Warnings > 0 {
+		fmt.Fprintln(os.Stderr, console.FormatWarningMessageStderr(summary))
+	} else {
+		fmt.Fprintln(os.Stderr, console.FormatSuccessMessageStderr(summary))
+	}
+}
+
+func formatWorkflowCount(count int) string {
+	return fmt.Sprintf("%d %s", count, pluralize("workflow", count))
+}
+
+func formatSucceededCount(count int) string {
+	return fmt.Sprintf("%d succeeded", count)
+}
+
+func formatFailedCount(count int) string {
+	return fmt.Sprintf("%d failed", count)
+}
+
+func formatErrorCount(count int) string {
+	return fmt.Sprintf("%d %s", count, pluralize("error", count))
+}
+
+func formatWarningCount(count int) string {
+	return fmt.Sprintf("%d %s", count, pluralize("warning", count))
+}
+
+// collectWorkflowStatisticsWrapper collects and returns workflow statistics
+func collectWorkflowStatisticsWrapper(markdownFiles []string) []*WorkflowStats {
+	compileStatsLog.Printf("Collecting workflow statistics for %d files", len(markdownFiles))
+
+	var statsList []*WorkflowStats
+	for _, file := range markdownFiles {
+		resolvedFile, err := resolveWorkflowFile(file, false)
+		if err != nil {
+			continue // Skip files that couldn't be resolved
+		}
+		lockFile := stringutil.MarkdownToLockFile(resolvedFile)
+		if workflowStats, err := collectWorkflowStats(lockFile); err == nil {
+			statsList = append(statsList, workflowStats)
+		}
+	}
+
+	compileStatsLog.Printf("Collected statistics for %d workflows", len(statsList))
+	return statsList
 }
 
 // displayStatsTable displays workflow statistics in a sorted table
@@ -100,8 +280,14 @@ func displayStatsTable(statsList []*WorkflowStats) {
 	compileStatsLog.Printf("Displaying stats table: workflow_count=%d", len(statsList))
 
 	// Sort by file size (descending)
-	sort.Slice(statsList, func(i, j int) bool {
-		return statsList[i].FileSize > statsList[j].FileSize
+	slices.SortFunc(statsList, func(a, b *WorkflowStats) int {
+		if a.FileSize > b.FileSize {
+			return -1
+		}
+		if a.FileSize < b.FileSize {
+			return 1
+		}
+		return 0
 	})
 
 	// Calculate totals
@@ -138,14 +324,8 @@ func displayStatsTable(statsList []*WorkflowStats) {
 		fileSize := console.FormatFileSize(stats.FileSize)
 
 		if stats.FileSize > maxSize {
-			// Apply red color and error icon for large workflows
-			if tty.IsStderrTerminal() {
-				workflowName = styles.Error.Render("✗ ") + styles.Error.Render(stats.Workflow)
-				fileSize = styles.Error.Render(console.FormatFileSize(stats.FileSize))
-			} else {
-				// In non-TTY mode, just add the icon without color
-				workflowName = "✗ " + stats.Workflow
-			}
+			workflowName = console.FormatErrorTextStderr("✗ " + stats.Workflow)
+			fileSize = console.FormatErrorTextStderr(console.FormatFileSize(stats.FileSize))
 		}
 
 		rows = append(rows, []string{
@@ -168,13 +348,13 @@ func displayStatsTable(statsList []*WorkflowStats) {
 	fmt.Fprint(os.Stderr, console.RenderTable(tableConfig))
 
 	// Print summary
-	fmt.Fprintln(os.Stderr, console.FormatInfoMessage("Summary:"))
+	fmt.Fprintln(os.Stderr, console.FormatInfoMessageStderr("Summary:"))
 	if len(statsList) > maxDisplay {
-		fmt.Fprintf(os.Stderr, "  Showing top %d of %d workflows (sorted by size)\n", maxDisplay, len(statsList))
+		fmt.Fprintln(os.Stderr, console.FormatListItemStderr(fmt.Sprintf("Showing top %d of %d workflows (sorted by size)", maxDisplay, len(statsList))))
 	}
-	fmt.Fprintf(os.Stderr, "  Total workflows: %d\n", len(statsList))
-	fmt.Fprintf(os.Stderr, "  Total size:      %s\n", console.FormatFileSize(totalSize))
-	fmt.Fprintf(os.Stderr, "  Total jobs:      %d\n", totalJobs)
-	fmt.Fprintf(os.Stderr, "  Total steps:     %d\n", totalSteps)
-	fmt.Fprintf(os.Stderr, "  Total scripts:   %d (%s)\n", totalScripts, console.FormatFileSize(int64(totalScriptSize)))
+	fmt.Fprintln(os.Stderr, console.FormatListItemStderr(fmt.Sprintf("Total workflows: %d", len(statsList))))
+	fmt.Fprintln(os.Stderr, console.FormatListItemStderr("Total size:      "+console.FormatFileSize(totalSize)))
+	fmt.Fprintln(os.Stderr, console.FormatListItemStderr(fmt.Sprintf("Total jobs:      %d", totalJobs)))
+	fmt.Fprintln(os.Stderr, console.FormatListItemStderr(fmt.Sprintf("Total steps:     %d", totalSteps)))
+	fmt.Fprintln(os.Stderr, console.FormatListItemStderr(fmt.Sprintf("Total scripts:   %d (%s)", totalScripts, console.FormatFileSize(int64(totalScriptSize)))))
 }

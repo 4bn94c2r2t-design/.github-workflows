@@ -40,9 +40,8 @@ func TestSaveAndLoadRunSummary(t *testing.T) {
 			Conclusion:   "success",
 		},
 		Metrics: workflow.LogMetrics{
-			TokenUsage:    1000,
-			EstimatedCost: 0.05,
-			Turns:         5,
+			TokenUsage: 1000,
+			Turns:      5,
 		},
 		TaskDomain: &TaskDomainInfo{
 			Name:  "research",
@@ -259,54 +258,58 @@ func TestRunSummaryJSONStructure(t *testing.T) {
 		RunID:       12345,
 		ProcessedAt: time.Now(),
 		Run: WorkflowRun{
-			DatabaseID:    12345,
-			Number:        42,
-			URL:           "https://github.com/test/repo/actions/runs/12345",
-			Status:        "completed",
-			Conclusion:    "success",
-			WorkflowName:  "Test Workflow",
-			CreatedAt:     time.Now().Add(-1 * time.Hour),
-			StartedAt:     time.Now().Add(-50 * time.Minute),
-			UpdatedAt:     time.Now().Add(-10 * time.Minute),
-			Event:         "push",
-			HeadBranch:    "main",
-			HeadSha:       "abc123",
-			DisplayTitle:  "Test Run",
-			Duration:      40 * time.Minute,
-			TokenUsage:    1000,
-			EstimatedCost: 0.05,
-			Turns:         5,
-			ErrorCount:    0,
-			WarningCount:  1,
-			LogsPath:      "/tmp/run-12345",
+			DatabaseID:   12345,
+			Number:       42,
+			URL:          "https://github.com/test/repo/actions/runs/12345",
+			Status:       "completed",
+			Conclusion:   "success",
+			WorkflowName: "Test Workflow",
+			CreatedAt:    time.Now().Add(-1 * time.Hour),
+			StartedAt:    time.Now().Add(-50 * time.Minute),
+			UpdatedAt:    time.Now().Add(-10 * time.Minute),
+			Event:        "push",
+			HeadBranch:   "main",
+			HeadSha:      "abc123",
+			DisplayTitle: "Test Run",
+			Duration:     40 * time.Minute,
+			TokenUsage:   1000,
+			Turns:        5,
+			ErrorCount:   0,
+			WarningCount: 1,
+			LogsPath:     "/tmp/run-12345",
 		},
 		Metrics: workflow.LogMetrics{
-			TokenUsage:    1000,
-			EstimatedCost: 0.05,
-			Turns:         5,
+			TokenUsage: 1000,
+			Turns:      5,
 		},
 		AccessAnalysis: &DomainAnalysis{
-			DomainBuckets: DomainBuckets{
-				AllowedDomains: []string{"github.com", "api.github.com"},
-				BlockedDomains: []string{},
+			AnalysisBase: AnalysisBase{
+				DomainBuckets: DomainBuckets{
+					AllowedDomains: []string{"github.com", "api.github.com"},
+					BlockedDomains: []string{},
+				},
+				TotalRequests:   10,
+				AllowedRequests: 10,
+				BlockedRequests: 0,
 			},
-			TotalRequests: 10,
-			AllowedCount:  10,
-			BlockedCount:  0,
 		},
 		MissingTools: []MissingToolReport{
 			{
 				Tool:         "test_tool",
 				Reason:       "Tool not available",
 				Alternatives: "alternative_tool",
-				Timestamp:    time.Now().Format(time.RFC3339),
+				ReportProvenance: ReportProvenance{
+					Timestamp: time.Now().Format(time.RFC3339),
+				},
 			},
 		},
 		MCPFailures: []MCPFailureReport{
 			{
 				ServerName: "test-server",
 				Status:     "failed",
-				Timestamp:  time.Now().Format(time.RFC3339),
+				ReportProvenance: ReportProvenance{
+					Timestamp: time.Now().Format(time.RFC3339),
+				},
 			},
 		},
 		ArtifactsList: []string{
@@ -390,5 +393,31 @@ func TestSaveAndLoadRunSummary_SafeItemsCount(t *testing.T) {
 
 	if loaded.Run.SafeItemsCount != 4 {
 		t.Errorf("SafeItemsCount not persisted: got %d, want 4", loaded.Run.SafeItemsCount)
+	}
+}
+
+// TestSafeItemsCountJSONKey verifies that WorkflowRun.SafeItemsCount serializes to
+// "safe_items_count" (snake_case) in JSON so downstream audit tools (e.g. api-consumption-
+// report) can read it directly from run_summary.json without a fallback.
+func TestSafeItemsCountJSONKey(t *testing.T) {
+	run := WorkflowRun{SafeItemsCount: 7}
+	data, err := json.Marshal(run)
+	if err != nil {
+		t.Fatalf("json.Marshal failed: %v", err)
+	}
+	// The JSON must contain the snake_case key, not the Go field name.
+	var m map[string]any
+	if err := json.Unmarshal(data, &m); err != nil {
+		t.Fatalf("json.Unmarshal failed: %v", err)
+	}
+	val, ok := m["safe_items_count"]
+	if !ok {
+		t.Errorf("expected JSON key 'safe_items_count' not found in %s", string(data))
+	}
+	if v, _ := val.(float64); int(v) != 7 {
+		t.Errorf("safe_items_count = %v, want 7", val)
+	}
+	if _, hasPascal := m["SafeItemsCount"]; hasPascal {
+		t.Errorf("unexpected PascalCase key 'SafeItemsCount' found in %s; must use snake_case", string(data))
 	}
 }

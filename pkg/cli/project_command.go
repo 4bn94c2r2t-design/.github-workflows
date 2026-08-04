@@ -11,12 +11,14 @@ import (
 	"strings"
 
 	"github.com/github/gh-aw/pkg/console"
+	"github.com/github/gh-aw/pkg/errorutil"
 	"github.com/github/gh-aw/pkg/logger"
 	"github.com/github/gh-aw/pkg/workflow"
 	"github.com/spf13/cobra"
 )
 
 var projectLog = logger.New("cli:project")
+var projectCommandRunGH = workflow.RunGH
 
 // ProjectConfig holds configuration for creating a GitHub Project
 type ProjectConfig struct {
@@ -33,8 +35,8 @@ type ProjectConfig struct {
 func NewProjectCommand() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "project",
-		Short: "Manage GitHub Projects V2",
-		Long: `Manage GitHub Projects V2 boards linked to repositories.
+		Short: "Create and manage GitHub Projects V2 boards",
+		Long: `Create GitHub Projects V2 boards linked to repositories.
 
 GitHub Projects V2 provides kanban-style project boards for tracking issues,
 pull requests, and tasks across repositories.
@@ -42,13 +44,15 @@ pull requests, and tasks across repositories.
 This command allows you to create new projects owned by users or organizations
 and optionally link them to specific repositories.
 
-Examples:
-  gh aw project new "My Project" --owner @me                      # Create user project
+Available subcommands:
+  - new - Create a new GitHub Project V2 board`,
+		Example: `  gh aw project new "My Project" --owner @me                      # Create user project
   gh aw project new "Team Board" --owner myorg                    # Create org project
   gh aw project new "Bugs" --owner myorg --link myorg/myrepo     # Create and link to repo`,
 	}
 
 	// Add subcommands
+	cmd.AddCommand(newLegacyGHGuardSubcommand())
 	cmd.AddCommand(NewProjectNewCommand())
 
 	return cmd
@@ -58,24 +62,22 @@ Examples:
 func NewProjectNewCommand() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "new <title>",
-		Short: "Create a new GitHub Project V2",
+		Short: "Create a new GitHub Project V2 board",
 		Long: `Create a new GitHub Project V2 board owned by a user or organization.
 
 The project can optionally be linked to a specific repository.
 
 Authentication Requirements:
   The default GITHUB_TOKEN cannot create projects. You must use additional authentication.
-  See https://github.github.io/gh-aw/reference/auth-projects/.
+  See https://github.github.com/gh-aw/reference/auth-projects/.
 
 Project Setup:
   Use --with-project-setup to automatically create:
   - Standard views (Progress Board, Task Tracker, Roadmap)
   - Custom fields (Tracker Id, Worker Workflow, Target Repo, Priority, Size, dates)
-  - Enhanced Status field with "Review Required" option
-
-Examples:
-  gh aw project new "My Project" --owner @me                           # Create user project
-  gh aw project new "Team Board" --owner myorg                         # Create org project  
+  - Enhanced Status field with "Review Required" option`,
+		Example: `  gh aw project new "My Project" --owner @me                           # Create user project
+  gh aw project new "Team Board" --owner myorg                         # Create org project
   gh aw project new "Bugs" --owner myorg --link myorg/myrepo           # Create and link to repo
   gh aw project new "Project Q1" --owner myorg --with-project-setup     # With project setup`,
 		Args: cobra.ExactArgs(1),
@@ -101,7 +103,7 @@ Examples:
 		},
 	}
 
-	cmd.Flags().StringP("owner", "o", "", "Project owner: '@me' for current user or organization name (required)")
+	cmd.Flags().String("owner", "", "Project owner: '@me' for current user or organization name (required)")
 	cmd.Flags().StringP("link", "l", "", "Repository to link project to (format: owner/repo)")
 	cmd.Flags().Bool("with-project-setup", false, "Create standard project views and custom fields")
 	_ = cmd.MarkFlagRequired("owner")
@@ -149,10 +151,15 @@ func RunProjectNew(ctx context.Context, config ProjectConfig) error {
 		return fmt.Errorf("failed to create project: %w", err)
 	}
 
+	projectID, ok := project["id"].(string)
+	if !ok || projectID == "" {
+		return errors.New("failed to get project ID from response")
+	}
+
 	// Link to repository if specified
 	if config.Repo != "" {
 		fmt.Fprintln(os.Stderr, console.FormatInfoMessage(fmt.Sprintf("Linking project to repository %s...", config.Repo)))
-		if err := linkProjectToRepo(ctx, project["id"].(string), config.Repo, config.Verbose); err != nil {
+		if err := linkProjectToRepo(ctx, projectID, config.Repo, config.Verbose); err != nil {
 			fmt.Fprintln(os.Stderr, console.FormatWarningMessage(fmt.Sprintf("Warning: Failed to link project to repository: %v", err)))
 		} else {
 			fmt.Fprintln(os.Stderr, console.FormatSuccessMessage("✓ Project linked to repository"))
@@ -227,12 +234,12 @@ func validateOwner(ctx context.Context, ownerType, owner string, verbose bool) e
 
 	var query string
 	if ownerType == "org" {
-		query = fmt.Sprintf(`query { organization(login: "%s") { id login } }`, escapeGraphQLString(owner))
+		query = `query($login: String!) { organization(login: $login) { id login } }`
 	} else {
-		query = fmt.Sprintf(`query { user(login: "%s") { id login } }`, escapeGraphQLString(owner))
+		query = `query($login: String!) { user(login: $login) { id login } }`
 	}
 
-	_, err := workflow.RunGH("Validating owner...", "api", "graphql", "-f", "query="+query)
+	_, err := projectCommandRunGH("Validating owner...", "api", "graphql", "-f", "query="+query, "-f", "login="+owner)
 	if err != nil {
 		if ownerType == "org" {
 			return fmt.Errorf("organization '%s' not found or not accessible", owner)
@@ -246,7 +253,7 @@ func validateOwner(ctx context.Context, ownerType, owner string, verbose bool) e
 
 // capitalizeFirst capitalizes the first letter of a string
 func capitalizeFirst(s string) string {
-	if len(s) == 0 {
+	if s == "" {
 		return s
 	}
 	return strings.ToUpper(s[:1]) + s[1:]
@@ -260,14 +267,14 @@ func getOwnerNodeId(ctx context.Context, ownerType, owner string, verbose bool) 
 	var query string
 	var jqPath string
 	if ownerType == "org" {
-		query = fmt.Sprintf(`query { organization(login: "%s") { id } }`, escapeGraphQLString(owner))
+		query = `query($login: String!) { organization(login: $login) { id } }`
 		jqPath = ".data.organization.id"
 	} else {
-		query = fmt.Sprintf(`query { user(login: "%s") { id } }`, escapeGraphQLString(owner))
+		query = `query($login: String!) { user(login: $login) { id } }`
 		jqPath = ".data.user.id"
 	}
 
-	output, err := workflow.RunGH("Getting owner ID...", "api", "graphql", "-f", "query="+query, "--jq", jqPath)
+	output, err := projectCommandRunGH("Getting owner ID...", "api", "graphql", "-f", "query="+query, "-f", "login="+owner, "--jq", jqPath)
 	if err != nil {
 		return "", fmt.Errorf("failed to get owner node ID: %w", err)
 	}
@@ -286,8 +293,8 @@ func createProject(ctx context.Context, ownerId, title string, verbose bool) (ma
 	projectLog.Printf("Creating project: ownerId=%s, title=%s", ownerId, title)
 	console.LogVerbose(verbose, "Creating project with owner ID: "+ownerId)
 
-	mutation := fmt.Sprintf(`mutation {
-		createProjectV2(input: { ownerId: "%s", title: "%s" }) {
+	mutation := `mutation($ownerId: ID!, $title: String!) {
+		createProjectV2(input: { ownerId: $ownerId, title: $title }) {
 			projectV2 {
 				id
 				number
@@ -295,12 +302,25 @@ func createProject(ctx context.Context, ownerId, title string, verbose bool) (ma
 				url
 			}
 		}
-	}`, ownerId, escapeGraphQLString(title))
+	}`
 
-	output, err := workflow.RunGH("Creating project...", "api", "graphql", "-f", "query="+mutation)
+	requestBody := map[string]any{
+		"query": mutation,
+		"variables": map[string]any{
+			"ownerId": ownerId,
+			"title":   title,
+		},
+	}
+	requestJSON, err := json.Marshal(requestBody)
+	if err != nil {
+		return nil, fmt.Errorf("failed to marshal GraphQL request: %w", err)
+	}
+
+	output, err := workflow.RunGHInputContext(ctx, "Creating project...", bytes.NewReader(requestJSON), "api", "graphql", "--input", "-")
 	if err != nil {
 		// Check for permission errors
-		if strings.Contains(err.Error(), "INSUFFICIENT_SCOPES") || strings.Contains(err.Error(), "NOT_FOUND") {
+		//nolint:errstringmatch // gh CLI GraphQL surfaces missing Projects scope as INSUFFICIENT_SCOPES text.
+		if strings.Contains(err.Error(), "INSUFFICIENT_SCOPES") || errorutil.IsNotFoundError(err) {
 			return nil, errors.New("insufficient permissions. You need a PAT with Projects access (classic: 'project' scope, fine-grained: Organization → Projects: Read & Write). Set GH_AW_PROJECT_GITHUB_TOKEN or configure gh CLI with a suitable token")
 		}
 		return nil, fmt.Errorf("GraphQL mutation failed: %w", err)
@@ -346,8 +366,19 @@ func linkProjectToRepo(ctx context.Context, projectId, repoSlug string, verbose 
 	repoName := parts[1]
 
 	// Get repository ID
-	query := fmt.Sprintf(`query { repository(owner: "%s", name: "%s") { id } }`, escapeGraphQLString(repoOwner), escapeGraphQLString(repoName))
-	output, err := workflow.RunGH("Getting repository ID...", "api", "graphql", "-f", "query="+query, "--jq", ".data.repository.id")
+	repoIdQuery := `query($owner: String!, $name: String!) { repository(owner: $owner, name: $name) { id } }`
+	repoIdBody := map[string]any{
+		"query": repoIdQuery,
+		"variables": map[string]any{
+			"owner": repoOwner,
+			"name":  repoName,
+		},
+	}
+	repoIdJSON, err := json.Marshal(repoIdBody)
+	if err != nil {
+		return fmt.Errorf("failed to marshal repository ID GraphQL request: %w", err)
+	}
+	output, err := workflow.RunGHInputContext(ctx, "Getting repository ID...", bytes.NewReader(repoIdJSON), "api", "graphql", "--input", "-", "--jq", ".data.repository.id")
 	if err != nil {
 		return fmt.Errorf("repository '%s' not found: %w", repoSlug, err)
 	}
@@ -358,15 +389,27 @@ func linkProjectToRepo(ctx context.Context, projectId, repoSlug string, verbose 
 	}
 
 	// Link project to repository
-	mutation := fmt.Sprintf(`mutation {
-		linkProjectV2ToRepository(input: { projectId: "%s", repositoryId: "%s" }) {
+	mutation := `mutation($projectId: ID!, $repositoryId: ID!) {
+		linkProjectV2ToRepository(input: { projectId: $projectId, repositoryId: $repositoryId }) {
 			repository {
 				id
 			}
 		}
-	}`, projectId, repoId)
+	}`
 
-	_, err = workflow.RunGH("Linking project to repository...", "api", "graphql", "-f", "query="+mutation)
+	mutationBody := map[string]any{
+		"query": mutation,
+		"variables": map[string]any{
+			"projectId":    projectId,
+			"repositoryId": repoId,
+		},
+	}
+	mutationJSON, err := json.Marshal(mutationBody)
+	if err != nil {
+		return fmt.Errorf("failed to marshal GraphQL request: %w", err)
+	}
+
+	_, err = workflow.RunGHInputContext(ctx, "Linking project to repository...", bytes.NewReader(mutationJSON), "api", "graphql", "--input", "-")
 	if err != nil {
 		return fmt.Errorf("failed to link project to repository: %w", err)
 	}
@@ -601,10 +644,11 @@ func getStatusField(ctx context.Context, info projectURLInfo, verbose bool) (sta
 	var query string
 	var jqProjectID, jqFields string
 
+	projectNumberArg := "number=" + strconv.Itoa(info.projectNumber)
 	if info.scope == "orgs" {
-		query = fmt.Sprintf(`query {
-			organization(login: "%s") {
-				projectV2(number: %d) {
+		query = `query($login: String!, $number: Int!) {
+			organization(login: $login) {
+				projectV2(number: $number) {
 					id
 					fields(first: 100) {
 						nodes {
@@ -617,13 +661,13 @@ func getStatusField(ctx context.Context, info projectURLInfo, verbose bool) (sta
 					}
 				}
 			}
-		}`, escapeGraphQLString(info.ownerLogin), info.projectNumber)
+		}`
 		jqProjectID = ".data.organization.projectV2.id"
 		jqFields = ".data.organization.projectV2.fields.nodes"
 	} else {
-		query = fmt.Sprintf(`query {
-			user(login: "%s") {
-				projectV2(number: %d) {
+		query = `query($login: String!, $number: Int!) {
+			user(login: $login) {
+				projectV2(number: $number) {
 					id
 					fields(first: 100) {
 						nodes {
@@ -636,20 +680,20 @@ func getStatusField(ctx context.Context, info projectURLInfo, verbose bool) (sta
 					}
 				}
 			}
-		}`, escapeGraphQLString(info.ownerLogin), info.projectNumber)
+		}`
 		jqProjectID = ".data.user.projectV2.id"
 		jqFields = ".data.user.projectV2.fields.nodes"
 	}
 
 	// Get project ID
-	projectIDOutput, err := workflow.RunGH("Getting project info...", "api", "graphql", "-f", "query="+query, "--jq", jqProjectID)
+	projectIDOutput, err := projectCommandRunGH("Getting project info...", "api", "graphql", "-f", "query="+query, "-f", "login="+info.ownerLogin, "-F", projectNumberArg, "--jq", jqProjectID)
 	if err != nil {
 		return statusFieldInfo{}, fmt.Errorf("failed to get project ID: %w", err)
 	}
 	projectID := strings.TrimSpace(string(projectIDOutput))
 
 	// Get fields
-	fieldsOutput, err := workflow.RunGH("Getting project fields...", "api", "graphql", "-f", "query="+query, "--jq", jqFields)
+	fieldsOutput, err := projectCommandRunGH("Getting project fields...", "api", "graphql", "-f", "query="+query, "-f", "login="+info.ownerLogin, "-F", projectNumberArg, "--jq", jqFields)
 	if err != nil {
 		return statusFieldInfo{}, fmt.Errorf("failed to get project fields: %w", err)
 	}

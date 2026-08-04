@@ -8,7 +8,7 @@
 //
 // These helper functions are grouped here because they:
 //   - Are used by 3+ engine implementations (shared utilities)
-//   - Provide common patterns for agent installation and npm setup
+//   - Provide common patterns for agent installation and secret validation
 //   - Have a clear domain focus (engine workflow generation)
 //   - Are stable and change infrequently
 //
@@ -16,15 +16,13 @@
 //
 // # Key Functions
 //
-// Agent Installation:
-//   - GenerateAgentInstallSteps() - Generate agent installation workflow steps
-//
-// NPM Installation:
-//   - GenerateNpmInstallStep() - Generate npm package installation step
-//   - GenerateEngineDependenciesInstallStep() - Generate engine dependencies install step
+// Secret Validation:
+//   - GenerateMultiSecretValidationStep() - Validate at least one of multiple secrets
+//   - BuildDefaultSecretValidationStep() - Build secret validation step for an engine
 //
 // Configuration:
-//   - GetClaudeSystemPrompt() - Get system prompt for Claude engine
+//   - FormatStepWithCommandAndEnv() - Format a step with command and environment variables
+//   - FilterEnvForSecrets() - Filter environment variables to only include allowed secrets
 //
 // These functions encapsulate shared logic that would otherwise be duplicated across
 // engine files, maintaining DRY principles while keeping engine-specific code separate.
@@ -33,11 +31,15 @@ package workflow
 
 import (
 	"fmt"
+	"maps"
 	"regexp"
-	"sort"
 	"strings"
 
+	"github.com/github/gh-aw/pkg/workflow/compilerenv"
+
 	"github.com/github/gh-aw/pkg/logger"
+	"github.com/github/gh-aw/pkg/setutil"
+	"github.com/github/gh-aw/pkg/sliceutil"
 )
 
 var engineHelpersLog = logger.New("workflow:engine_helpers")
@@ -78,150 +80,164 @@ func getEngineEnvOverrides(workflowData *WorkflowData) map[string]string {
 	return workflowData.EngineConfig.Env
 }
 
-// GetBaseInstallationSteps returns the common installation steps for an engine.
-// This includes npm package installation steps shared across all engines.
-// Secret validation is now handled in the activation job via GetSecretValidationStep.
-//
-// Parameters:
-//   - config: Engine-specific configuration for installation
-//   - workflowData: The workflow data containing engine configuration
-//
-// Returns:
-//   - []GitHubActionStep: The base installation steps (npm install)
-func GetBaseInstallationSteps(config EngineInstallConfig, workflowData *WorkflowData) []GitHubActionStep {
-	engineHelpersLog.Printf("Generating base installation steps for %s engine: workflow=%s", config.Name, workflowData.Name)
-
-	var steps []GitHubActionStep
-
-	// Secret validation step is now generated in the activation job (GetSecretValidationStep).
-
-	// Determine step name - use InstallStepName if provided, otherwise default to "Install <Name>"
-	stepName := config.InstallStepName
-	if stepName == "" {
-		stepName = "Install " + config.Name
+// ResolveEngineID returns the workflow engine ID, preferring engine.id over the legacy AI field.
+// It returns an empty string when no engine ID is available.
+func ResolveEngineID(workflowData *WorkflowData) string {
+	if workflowData == nil {
+		return ""
 	}
-
-	// Add npm package installation steps
-	npmSteps := BuildStandardNpmEngineInstallSteps(
-		config.NpmPackage,
-		config.Version,
-		stepName,
-		config.CliName,
-		workflowData,
-	)
-	steps = append(steps, npmSteps...)
-
-	return steps
+	if workflowData.EngineConfig != nil && workflowData.EngineConfig.ID != "" {
+		return workflowData.EngineConfig.ID
+	}
+	return workflowData.AI
 }
 
-// ResolveAgentFilePath validates and returns the properly quoted agent file path with GITHUB_WORKSPACE prefix.
-// This helper extracts the common pattern shared by Copilot, Codex, and Claude engines.
-//
-// The agent file path is relative to the repository root, so we prefix it with ${GITHUB_WORKSPACE}
-// and wrap the entire expression in double quotes to handle paths with spaces while allowing
-// shell variable expansion.
-//
-// Parameters:
-//   - agentFile: The relative path to the agent file (e.g., ".github/agents/test-agent.md")
-//
-// Returns:
-//   - string: The double-quoted path with GITHUB_WORKSPACE prefix (e.g., "${GITHUB_WORKSPACE}/.github/agents/test-agent.md")
-//   - error: Non-nil if agentFile contains characters that could cause shell injection
-//
-// The path is validated against an allowlist of safe characters before returning. Only
-// alphanumeric characters, dots, underscores, hyphens, forward slashes, and spaces are
-// permitted. Shell metacharacters (", $, `, ;, |, \, etc.) are rejected to prevent injection.
-//
-// Example:
-//
-//	agentPath, err := ResolveAgentFilePath(".github/agents/my-agent.md")
-//	// Returns: "${GITHUB_WORKSPACE}/.github/agents/my-agent.md", nil
-func ResolveAgentFilePath(agentFile string) (string, error) {
-	if !agentFilePathRegex.MatchString(agentFile) {
-		return "", fmt.Errorf("agent file path contains invalid characters: %q (only alphanumeric characters, dots, underscores, hyphens, forward slashes, and spaces are allowed)", agentFile)
+// engineEnvHasNonEmptyValue reports whether the given env var key is present in
+// engine.env and has a non-empty (after trimming whitespace) value.
+func engineEnvHasNonEmptyValue(workflowData *WorkflowData, key string) bool {
+	if workflowData == nil || workflowData.EngineConfig == nil {
+		return false
 	}
-	return fmt.Sprintf("\"${GITHUB_WORKSPACE}/%s\"", agentFile), nil
+	value, ok := workflowData.EngineConfig.Env[key]
+	return ok && strings.TrimSpace(value) != ""
 }
 
-// BuildStandardNpmEngineInstallSteps creates standard npm installation steps for engines
-// This helper extracts the common pattern shared by Copilot, Codex, and Claude engines.
-//
-// Parameters:
-//   - packageName: The npm package name (e.g., "@github/copilot")
-//   - defaultVersion: The default version constant (e.g., constants.DefaultCopilotVersion)
-//   - stepName: The display name for the install step (e.g., "Install GitHub Copilot CLI")
-//   - cacheKeyPrefix: The cache key prefix (e.g., "copilot")
-//   - workflowData: The workflow data containing engine configuration
-//
-// Returns:
-//   - []GitHubActionStep: The installation steps including Node.js setup
-func BuildStandardNpmEngineInstallSteps(
-	packageName string,
-	defaultVersion string,
-	stepName string,
-	cacheKeyPrefix string,
-	workflowData *WorkflowData,
-) []GitHubActionStep {
-	engineHelpersLog.Printf("Building npm engine install steps: package=%s, version=%s", packageName, defaultVersion)
-
-	// Use version from engine config if provided, otherwise default to pinned version
-	version := defaultVersion
-	if workflowData.EngineConfig != nil && workflowData.EngineConfig.Version != "" {
-		version = workflowData.EngineConfig.Version
-		engineHelpersLog.Printf("Using engine config version: %s", version)
+// applyEngineCwdEnv sets the GH_AW_ENGINE_CWD environment variable in the given env map
+// when engine.cwd is configured. This variable is consumed by JS harness processes (via
+// process_runner.cjs) and by shell-based engine command prefixes so the engine spawns in
+// the user-specified working directory rather than the default GITHUB_WORKSPACE.
+func applyEngineCwdEnv(env map[string]string, workflowData *WorkflowData) {
+	if workflowData == nil || workflowData.EngineConfig == nil || workflowData.EngineConfig.Cwd == "" {
+		return
 	}
-
-	// Add npm package installation steps (includes Node.js setup)
-	return GenerateNpmInstallSteps(
-		packageName,
-		version,
-		stepName,
-		cacheKeyPrefix,
-		true, // Include Node.js setup
-	)
+	env["GH_AW_ENGINE_CWD"] = workflowData.EngineConfig.Cwd
 }
 
-// BuildNpmEngineInstallStepsWithAWF injects an AWF installation step between the Node.js
-// setup step and the CLI install steps when the firewall is enabled. This eliminates the
-// duplicated AWF-injection pattern shared by Claude, Gemini, and Copilot engines.
-//
-// The expected layout of npmSteps is:
-//   - npmSteps[0]  – Node.js setup step
-//   - npmSteps[1:] – CLI installation step(s)
-//
-// Parameters:
-//   - npmSteps: Pre-computed npm installation steps (from BuildStandardNpmEngineInstallSteps
-//     or GenerateCopilotInstallerSteps)
-//   - workflowData: The workflow data (used to determine firewall configuration)
-//
-// Returns:
-//   - []GitHubActionStep: Steps in order: Node.js setup, AWF (if enabled), CLI install
-func BuildNpmEngineInstallStepsWithAWF(npmSteps []GitHubActionStep, workflowData *WorkflowData) []GitHubActionStep {
-	var steps []GitHubActionStep
-
-	if len(npmSteps) > 0 {
-		steps = append(steps, npmSteps[0]) // Node.js setup step
+// applyOptionalEngineToolTimeouts adds optional tool timeout environment variables.
+func applyOptionalEngineToolTimeouts(env map[string]string, workflowData *WorkflowData) {
+	if workflowData == nil {
+		return
 	}
+	if workflowData.ToolsStartupTimeout != "" {
+		env["GH_AW_STARTUP_TIMEOUT"] = workflowData.ToolsStartupTimeout
+	}
+	if workflowData.ToolsTimeout != "" {
+		env["GH_AW_TOOL_TIMEOUT"] = workflowData.ToolsTimeout
+	}
+}
 
-	// Inject AWF installation after Node.js setup but before the CLI install steps
-	if isFirewallEnabled(workflowData) {
-		firewallConfig := getFirewallConfig(workflowData)
-		agentConfig := getAgentConfig(workflowData)
-		var awfVersion string
-		if firewallConfig != nil {
-			awfVersion = firewallConfig.Version
-		}
-		awfInstall := generateAWFInstallationStep(awfVersion, agentConfig)
-		if len(awfInstall) > 0 {
-			steps = append(steps, awfInstall)
+// applyEngineMaxTurnsEnv sets GH_AW_MAX_TURNS from engine.max-turns or the default expression.
+func applyEngineMaxTurnsEnv(env map[string]string, workflowData *WorkflowData) {
+	if workflowData != nil && workflowData.EngineConfig != nil && workflowData.EngineConfig.MaxTurns != "" {
+		env["GH_AW_MAX_TURNS"] = workflowData.EngineConfig.MaxTurns
+		return
+	}
+	env["GH_AW_MAX_TURNS"] = compilerenv.BuildDefaultMaxTurnsExpression()
+}
+
+// applyEngineHarnessRetryEnv injects GH_AW_HARNESS_* environment variables from
+// the engine frontmatter retry policy fields (engine.harness.max-retries, etc.).
+// Only fields that are explicitly set are injected; absent fields let the harness
+// fall back to its built-in defaults. Must be called before applyEngineAndAgentEnv
+// so that explicit engine.env overrides take precedence.
+func applyEngineHarnessRetryEnv(env map[string]string, workflowData *WorkflowData) {
+	if workflowData == nil || workflowData.EngineConfig == nil {
+		return
+	}
+	cfg := workflowData.EngineConfig
+	if cfg.HarnessMaxRetries != "" {
+		env["GH_AW_HARNESS_MAX_RETRIES"] = cfg.HarnessMaxRetries
+	}
+	if cfg.HarnessInitialDelayMs != "" {
+		env["GH_AW_HARNESS_INITIAL_DELAY_MS"] = cfg.HarnessInitialDelayMs
+	}
+	if cfg.HarnessBackoffMultiplier != "" {
+		env["GH_AW_HARNESS_BACKOFF_MULTIPLIER"] = cfg.HarnessBackoffMultiplier
+	}
+	if cfg.HarnessMaxDelayMs != "" {
+		env["GH_AW_HARNESS_MAX_DELAY_MS"] = cfg.HarnessMaxDelayMs
+	}
+}
+
+// applyEngineAndAgentEnv merges custom environment variables from engine and agent configs.
+func applyEngineAndAgentEnv(env map[string]string, workflowData *WorkflowData, log *logger.Logger) {
+	if workflowData == nil {
+		return
+	}
+	if workflowData.EngineConfig != nil && len(workflowData.EngineConfig.Env) > 0 {
+		maps.Copy(env, workflowData.EngineConfig.Env)
+	}
+	agentConfig := getAgentConfig(workflowData)
+	if agentConfig != nil && len(agentConfig.Env) > 0 {
+		maps.Copy(env, agentConfig.Env)
+		if log != nil {
+			log.Printf("Added %d custom env vars from agent config", len(agentConfig.Env))
 		}
 	}
+}
 
-	if len(npmSteps) > 1 {
-		steps = append(steps, npmSteps[1:]...) // CLI installation and subsequent steps
+// applyMCPScriptsSecretEnv appends mcp-scripts secrets unless already present.
+func applyMCPScriptsSecretEnv(env map[string]string, workflowData *WorkflowData) {
+	if workflowData == nil {
+		return
+	}
+	if !IsMCPScriptsEnabled(workflowData.MCPScripts) {
+		return
+	}
+	mcpScriptsSecrets := collectMCPScriptsSecrets(workflowData.MCPScripts)
+	for varName, secretExpr := range mcpScriptsSecrets {
+		if _, exists := env[varName]; !exists {
+			env[varName] = secretExpr
+		}
+	}
+}
+
+// GenerateMultiSecretValidationStep creates a GitHub Actions step that validates at least one
+// of multiple secrets is available.
+// secretNames: slice of secret names to validate (e.g., []string{"CODEX_API_KEY", "OPENAI_API_KEY"})
+// engineName: the display name of the engine (e.g., "Codex")
+// docsURL: URL to the documentation page for setting up the secret
+// envOverrides: optional map of env var key to expression override (from engine.env); when set,
+// the overridden expression is used instead of the default "${{ secrets.KEY }}" so the
+// validation step checks the user-provided secret reference rather than the default one.
+func GenerateMultiSecretValidationStep(secretNames []string, engineName, docsURL string, envOverrides map[string]string) GitHubActionStep {
+	if len(secretNames) == 0 {
+		// This is a programming error - engine configurations should always provide secrets
+		// Log the error and return empty step to avoid breaking compilation
+		engineHelpersLog.Printf("ERROR: GenerateMultiSecretValidationStep called with empty secretNames for engine %s", engineName)
+		return GitHubActionStep{}
 	}
 
-	return steps
+	// Build the step name
+	stepName := fmt.Sprintf("      - name: Validate %s secret", strings.Join(secretNames, " or "))
+
+	// Build the command to call the validation script
+	// The script expects: SECRET_NAME1 [SECRET_NAME2 ...] ENGINE_NAME DOCS_URL
+	// Use shellJoinArgs to properly escape multi-word engine names and special characters
+	scriptArgs := append(secretNames, engineName, docsURL)
+	scriptArgsStr := shellJoinArgs(scriptArgs)
+
+	stepLines := []string{
+		stepName,
+		"        id: validate-secret",
+		"        run: bash \"${RUNNER_TEMP}/gh-aw/actions/validate_multi_secret.sh\" " + scriptArgsStr,
+		"        env:",
+	}
+
+	// Add env section with all secrets. When engine.env provides an override for a key,
+	// use that expression (e.g. "${{ secrets.MY_ORG_TOKEN }}") so the validation step
+	// validates the user-supplied secret instead of the default one.
+	for _, secretName := range secretNames {
+		expr := fmt.Sprintf("${{ secrets.%s }}", secretName)
+		if envOverrides != nil {
+			if override, ok := envOverrides[secretName]; ok {
+				expr = override
+			}
+		}
+		stepLines = appendEnvVarLine(stepLines, secretName, expr)
+	}
+
+	return GitHubActionStep(stepLines)
 }
 
 // BuildDefaultSecretValidationStep returns a secret validation step for the given engine
@@ -238,8 +254,12 @@ func BuildNpmEngineInstallStepsWithAWF(npmSteps []GitHubActionStep, workflowData
 // Returns:
 //   - GitHubActionStep: The validation step, or an empty step if a custom command is set
 func BuildDefaultSecretValidationStep(workflowData *WorkflowData, secrets []string, name, docsURL string) GitHubActionStep {
-	if workflowData.EngineConfig != nil && workflowData.EngineConfig.Command != "" {
+	if workflowData != nil && workflowData.EngineConfig != nil && workflowData.EngineConfig.Command != "" {
 		engineHelpersLog.Printf("Skipping secret validation step: custom command specified (%s)", workflowData.EngineConfig.Command)
+		return GitHubActionStep{}
+	}
+	if workflowData != nil && strings.TrimSpace(workflowData.Environment) != "" {
+		engineHelpersLog.Print("Skipping secret validation step: top-level environment is configured")
 		return GitHubActionStep{}
 	}
 	return GenerateMultiSecretValidationStep(secrets, name, docsURL, getEngineEnvOverrides(workflowData))
@@ -261,7 +281,7 @@ func collectCommonMCPSecrets(workflowData *WorkflowData) []string {
 		secrets = append(secrets, "MCP_GATEWAY_API_KEY")
 	}
 
-	if IsMCPScriptsEnabled(workflowData.MCPScripts, workflowData) {
+	if IsMCPScriptsEnabled(workflowData.MCPScripts) {
 		mcpScriptsSecrets := collectMCPScriptsSecrets(workflowData.MCPScripts)
 		for varName := range mcpScriptsSecrets {
 			secrets = append(secrets, varName)
@@ -301,20 +321,38 @@ func FormatStepWithCommandAndEnv(stepLines []string, command string, env map[str
 	// Add environment variables
 	if len(env) > 0 {
 		stepLines = append(stepLines, "        env:")
-		// Sort environment keys for consistent output
-		envKeys := make([]string, 0, len(env))
-		for key := range env {
-			envKeys = append(envKeys, key)
-		}
-		sort.Strings(envKeys)
-
-		for _, key := range envKeys {
+		for _, key := range sliceutil.SortedKeys(env) {
 			value := env[key]
-			stepLines = append(stepLines, fmt.Sprintf("          %s: %s", key, yamlStringValue(value)))
+			stepLines = appendEnvVarLine(stepLines, key, value)
 		}
 	}
 
 	return stepLines
+}
+
+// appendEnvVarLine appends a YAML env var entry to lines.
+// If the value contains embedded newlines (e.g. from a multi-line YAML block scalar
+// like >- with extra-indented continuation lines), it is emitted as a YAML literal
+// block scalar (|) with proper indentation. At most one trailing newline (produced
+// by block scalars) is trimmed before processing; multiple intentional trailing
+// newlines are preserved.
+func appendEnvVarLine(lines []string, key, value string) []string {
+	// Trim at most one trailing newline added by YAML | or > block scalars.
+	// Using TrimSuffix (not TrimRight) to avoid stripping multiple trailing
+	// newlines that may be intentional in the value.
+	value = strings.TrimSuffix(value, "\n")
+
+	if !strings.Contains(value, "\n") {
+		// Single-line: emit inline with YAML-safe quoting
+		return append(lines, fmt.Sprintf("          %s: %s", key, yamlStringValue(value)))
+	}
+
+	// Multi-line: emit as a literal block scalar so embedded newlines are preserved
+	lines = append(lines, fmt.Sprintf("          %s: |", key))
+	for line := range strings.SplitSeq(value, "\n") {
+		lines = append(lines, "            "+line)
+	}
+	return lines
 }
 
 // yamlStringValue returns a YAML-safe representation of a string value.
@@ -322,8 +360,11 @@ func FormatStepWithCommandAndEnv(stepLines []string, command string, env map[str
 // that would cause it to be misinterpreted by YAML parsers, it wraps the value
 // in single quotes. Any embedded single quotes are escaped by doubling them (' becomes ”).
 func yamlStringValue(value string) string {
-	if len(value) == 0 {
+	if value == "" {
 		return value
+	}
+	if quoted := quoteYAMLValueContainingColonSpace(value); quoted != value {
+		return quoted
 	}
 	// Values starting with YAML flow indicators need quoting to be treated as strings.
 	// '{' would be parsed as a YAML flow mapping, '[' as a YAML flow sequence.
@@ -355,9 +396,11 @@ func FilterEnvForSecrets(env map[string]string, allowedNamesAndKeys []string) ma
 	engineHelpersLog.Printf("Filtering environment variables: total=%d, allowed=%d", len(env), len(allowedNamesAndKeys))
 
 	// Create a set for fast lookup — entries may be secret names or env var keys.
-	allowedSet := make(map[string]bool)
+	allowedSet := make(map[string]struct {
+	})
 	for _, entry := range allowedNamesAndKeys {
-		allowedSet[entry] = true
+		allowedSet[entry] = struct {
+		}{}
 	}
 
 	filtered := make(map[string]string)
@@ -370,7 +413,7 @@ func FilterEnvForSecrets(env map[string]string, allowedNamesAndKeys []string) ma
 			// Format: ${{ secrets.SECRET_NAME }} or ${{ secrets.SECRET_NAME || ... }}
 			secretName := ExtractSecretName(value)
 			// Allow the secret if the secret name OR the env var key is in the allowed set.
-			if secretName != "" && !allowedSet[secretName] && !allowedSet[key] {
+			if secretName != "" && !setutil.Contains(allowedSet, secretName) && !setutil.Contains(allowedSet, key) {
 				engineHelpersLog.Printf("Removing unauthorized secret from env: %s (secret: %s)", key, secretName)
 				secretsRemoved++
 				continue
@@ -383,68 +426,20 @@ func FilterEnvForSecrets(env map[string]string, allowedNamesAndKeys []string) ma
 	return filtered
 }
 
-// GetNpmBinPathSetup returns a simple shell command that adds hostedtoolcache bin directories
-// to PATH. This is specifically for npm-installed CLIs (like Claude and Codex) that need
-// to find their binaries installed via `npm install -g`.
+// normalizeBashCommand strips the trailing " *" wildcard suffix from a bash
+// tool command, converting patterns like "jq *" or "gh issue list *" to their
+// canonical prefix form ("jq", "gh issue list"). All agentic engines use the
+// canonical form so that their respective prefix-matching semantics permit any
+// invocation of the command (e.g. shell(jq), Bash(jq), run_shell_command(jq)).
 //
-// Unlike GetHostedToolcachePathSetup(), this does NOT use GH_AW_TOOL_BINS because AWF's
-// native chroot mode already handles tool-specific paths (GOROOT, JAVA_HOME, etc.) via
-// AWF_HOST_PATH and the entrypoint.sh script. This function only adds the generic
-// hostedtoolcache bin directories for npm packages.
+// The full-wildcard sentinels "*" and ":*" are handled separately by each
+// engine before reaching this function, so only per-command entries of the
+// form "<cmd> *" arrive here.
 //
-// Returns:
-//   - string: A shell command that exports PATH with hostedtoolcache bin directories prepended
-func GetNpmBinPathSetup() string {
-	// Find all bin directories in hostedtoolcache (Node.js, Python, etc.)
-	// This finds paths like /opt/hostedtoolcache/node/22.13.0/x64/bin
-	//
-	// After the find, re-prepend GOROOT/bin if set. The find returns directories
-	// alphabetically, so go/1.23.12 shadows go/1.25.0. Re-prepending GOROOT/bin
-	// ensures the Go version set by actions/setup-go takes precedence.
-	// AWF's entrypoint.sh exports GOROOT before the user command runs.
-	return `export PATH="$(find /opt/hostedtoolcache -maxdepth 4 -type d -name bin 2>/dev/null | tr '\n' ':')$PATH"; [ -n "$GOROOT" ] && export PATH="$GOROOT/bin:$PATH" || true`
-}
-
-// EngineHasValidateSecretStep checks if the engine provides a validate-secret step.
-// This is used to determine whether the secret_verification_result job output should be added.
-//
-// The validate-secret step is provided by engines that override GetSecretValidationStep():
-//   - Copilot engine: Adds step unless copilot-requests feature is enabled or custom command is set
-//   - Claude engine: Adds step unless custom command is set
-//   - Codex engine: Adds step unless custom command is set
-//   - Gemini engine: Adds step unless custom command is set
-//   - Custom engine: Never adds this step (uses BaseEngine default which returns empty)
-//
-// Parameters:
-//   - engine: The agentic engine to check
-//   - data: The workflow data (needed for GetSecretValidationStep)
-//
-// Returns:
-//   - bool: true if the engine provides a validate-secret step, false otherwise
-func EngineHasValidateSecretStep(engine CodingAgentEngine, data *WorkflowData) bool {
-	step := engine.GetSecretValidationStep(data)
-	return len(step) > 0
-}
-
-// BuildInvalidAgentPathStep returns a single-step slice that immediately exits non-zero
-// with a human-readable error message. Use this when ResolveAgentFilePath rejects an
-// agent file path at step-generation time so that the compiled workflow fails clearly
-// rather than silently skipping the engine execution step.
-//
-// Parameters:
-//   - stepName: The step name to display (e.g. "Execute Codex CLI")
-//   - agentFile: The invalid agent file path provided by the user
-//   - err: The validation error returned by ResolveAgentFilePath
-//
-// Returns:
-//   - []GitHubActionStep: A slice containing a single failing step
-func BuildInvalidAgentPathStep(stepName, agentFile string, err error) []GitHubActionStep {
-	errMsg := fmt.Sprintf("Invalid agent file path %q: %v", agentFile, err)
-	engineHelpersLog.Printf("Building invalid agent path step: %s", errMsg)
-	var stepLines []string
-	stepLines = append(stepLines, "      - name: "+stepName)
-	stepLines = append(stepLines, "        run: |")
-	stepLines = append(stepLines, fmt.Sprintf("          echo 'Error: %s' >&2", strings.ReplaceAll(errMsg, "'", "'\\''")))
-	stepLines = append(stepLines, "          exit 1")
-	return []GitHubActionStep{GitHubActionStep(stepLines)}
+// Returns the normalized command and whether normalization was applied.
+func normalizeBashCommand(cmdStr string) (string, bool) {
+	if after, found := strings.CutSuffix(cmdStr, " *"); found {
+		return after, true
+	}
+	return cmdStr, false
 }

@@ -11,15 +11,144 @@ import (
 	"regexp"
 	"strings"
 
+	"github.com/github/gh-aw/pkg/constants"
+	"github.com/github/gh-aw/pkg/fileutil"
+	"github.com/github/gh-aw/pkg/setutil"
+
 	"github.com/github/gh-aw/pkg/console"
 	"github.com/github/gh-aw/pkg/parser"
 )
+
+// includeDirectivePattern matches @include or @include? directives with their path argument
+var includeDirectivePattern = regexp.MustCompile(`^@include(\?)?\s+(.+)$`)
+var downloadRemoteImportFile = parser.DownloadFileFromGitHub
+var downloadRemoteRuntimeImportFile = parser.DownloadFileFromGitHubForHost
+
+// includesFetcher is the function type used by fetchAndSaveRemoteIncludes to retrieve
+// a single include file. Passing a non-nil value overrides the default FetchIncludeFromSource
+// implementation; this is used in tests to avoid real network calls.
+type includesFetcher func(ctx context.Context, includePath string, baseSpec *WorkflowSpec, verbose bool) ([]byte, string, error)
+
+type runtimeImportFetcher func(ctx context.Context, owner, repo, path, ref, host string) ([]byte, error)
+
+type runtimeImportOpts struct {
+	owner      string
+	repo       string
+	ref        string
+	host       string
+	repoRoot   string
+	verbose    bool
+	force      bool
+	tracker    *FileTracker
+	seen       map[string]struct{}
+	downloadFn runtimeImportFetcher
+}
+
+func fetchAndSaveRemoteRuntimeImports(ctx context.Context, content string, spec *WorkflowSpec, targetDir string, verbose bool, force bool, tracker *FileTracker) error {
+	if spec.RepoSlug == "" {
+		return nil
+	}
+
+	parts := strings.SplitN(spec.RepoSlug, "/", 2)
+	if len(parts) != 2 {
+		return nil
+	}
+
+	ref := spec.Version
+	if ref == "" {
+		defaultBranch, err := getRepoDefaultBranch(ctx, spec.RepoSlug)
+		if err != nil {
+			remoteWorkflowLog.Printf("Failed to resolve default branch for %s, falling back to 'main': %v", spec.RepoSlug, err)
+			ref = "main"
+		} else {
+			ref = defaultBranch
+		}
+		spec.Version = ref
+	}
+
+	opts := runtimeImportOpts{
+		owner:      parts[0],
+		repo:       parts[1],
+		ref:        ref,
+		host:       spec.Host,
+		repoRoot:   filepath.Dir(filepath.Dir(targetDir)),
+		verbose:    verbose,
+		force:      force,
+		tracker:    tracker,
+		seen:       make(map[string]struct{}),
+		downloadFn: downloadRemoteRuntimeImportFile,
+	}
+
+	return fetchRemoteRuntimeImportsRecursive(ctx, content, getParentDir(spec.WorkflowPath), opts)
+}
+
+func fetchRemoteRuntimeImportsRecursive(ctx context.Context, content, currentBaseDir string, opts runtimeImportOpts) error {
+	body := content
+	if parsed, err := parser.ExtractFrontmatterFromContent(content); err == nil {
+		body = parsed.Markdown
+	}
+
+	for _, imp := range parser.ExtractBodyLevelImportPaths(body, currentBaseDir) {
+		remoteFilePath := strings.TrimSpace(imp.Path)
+		if remoteFilePath == "" {
+			continue
+		}
+		if rest, ok := strings.CutPrefix(remoteFilePath, "/"); ok {
+			remoteFilePath = rest
+		}
+		remoteFilePath = path.Clean(remoteFilePath)
+		if remoteFilePath == "." || remoteFilePath == ".." || strings.HasPrefix(remoteFilePath, "../") {
+			return fmt.Errorf("runtime-import path %q escapes repository root", imp.Path)
+		}
+		if setutil.Contains(opts.seen, remoteFilePath) {
+			continue
+		}
+		opts.seen[remoteFilePath] = struct{}{}
+
+		targetPath := filepath.Join(opts.repoRoot, filepath.FromSlash(remoteFilePath))
+		if err := fileutil.ValidatePathWithinBase(opts.repoRoot, targetPath); err != nil {
+			return fmt.Errorf("refusing to write runtime import outside repository root: %w", err)
+		}
+
+		fileExists := false
+		if fileutil.FileExists(targetPath) {
+			fileExists = true
+			if !opts.force {
+				continue
+			}
+		}
+
+		importContent, err := opts.downloadFn(ctx, opts.owner, opts.repo, remoteFilePath, opts.ref, opts.host)
+		if err != nil {
+			return fmt.Errorf("failed to fetch runtime import %s: %w", remoteFilePath, err)
+		}
+		if err := os.MkdirAll(filepath.Dir(targetPath), constants.DirPermPublic); err != nil {
+			return fmt.Errorf("failed to create directory for runtime import %s: %w", remoteFilePath, err)
+		}
+		if err := os.WriteFile(targetPath, importContent, constants.FilePermSensitive); err != nil {
+			return fmt.Errorf("failed to write runtime import %s: %w", remoteFilePath, err)
+		}
+		if opts.tracker != nil {
+			if fileExists {
+				opts.tracker.TrackModified(targetPath)
+			} else {
+				opts.tracker.TrackCreated(targetPath)
+			}
+		}
+
+		if err := fetchRemoteRuntimeImportsRecursive(ctx, string(importContent), path.Dir(remoteFilePath), opts); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
 
 // FetchIncludeFromSource fetches an include file from GitHub directly using a workflowspec format path.
 // The includePath should be in the format: owner/repo/path/to/file.md[@ref]
 // If the includePath is a relative path, it's resolved relative to the baseSpec.
 // Returns: (content, section, error) where section is the #fragment from the path (e.g., "#section-name").
-func FetchIncludeFromSource(includePath string, baseSpec *WorkflowSpec, verbose bool) ([]byte, string, error) {
+func FetchIncludeFromSource(ctx context.Context, includePath string, baseSpec *WorkflowSpec, verbose bool) ([]byte, string, error) {
 	baseSpecStr := "<nil>"
 	if baseSpec != nil {
 		baseSpecStr = baseSpec.String()
@@ -58,7 +187,7 @@ func FetchIncludeFromSource(includePath string, baseSpec *WorkflowSpec, verbose 
 		filePath := strings.Join(slashParts[2:], "/")
 
 		// Download the file
-		content, err := parser.DownloadFileFromGitHub(owner, repo, filePath, ref)
+		content, err := parser.DownloadFileFromGitHub(ctx, owner, repo, filePath, ref)
 		if err != nil {
 			return nil, section, fmt.Errorf("failed to fetch include from %s: %w", includePath, err)
 		}
@@ -86,7 +215,7 @@ func FetchIncludeFromSource(includePath string, baseSpec *WorkflowSpec, verbose 
 			// If it's a relative path starting with shared/, it's relative to .github/
 			var fullPath string
 			if strings.HasPrefix(filePath, "shared/") {
-				fullPath = ".github/" + filePath
+				fullPath = constants.GithubDir + filePath
 			} else {
 				// Otherwise, resolve relative to the workflow path directory
 				baseDir := getParentDir(baseSpec.WorkflowPath)
@@ -97,7 +226,7 @@ func FetchIncludeFromSource(includePath string, baseSpec *WorkflowSpec, verbose 
 				}
 			}
 
-			content, err := parser.DownloadFileFromGitHub(owner, repo, fullPath, ref)
+			content, err := parser.DownloadFileFromGitHub(ctx, owner, repo, fullPath, ref)
 			if err != nil {
 				return nil, section, fmt.Errorf("failed to fetch include %s from %s/%s: %w", filePath, owner, repo, err)
 			}
@@ -115,7 +244,7 @@ func FetchIncludeFromSource(includePath string, baseSpec *WorkflowSpec, verbose 
 // This is analogous to fetchAndSaveRemoteIncludes, which handles @include directives in the
 // markdown body; this function handles the YAML frontmatter 'imports:' field.
 // Import failures are non-fatal (best-effort); the compiler will report any still-missing files.
-func fetchAndSaveRemoteFrontmatterImports(content string, spec *WorkflowSpec, targetDir string, verbose bool, force bool, tracker *FileTracker) error {
+func fetchAndSaveRemoteFrontmatterImports(ctx context.Context, content string, spec *WorkflowSpec, targetDir string, verbose bool, force bool, tracker *FileTracker) error {
 	if spec.RepoSlug == "" {
 		return nil
 	}
@@ -130,7 +259,7 @@ func fetchAndSaveRemoteFrontmatterImports(content string, spec *WorkflowSpec, ta
 	ref := spec.Version
 	if ref == "" {
 		// Resolve the actual default branch of the source repo rather than assuming "main"
-		defaultBranch, err := getRepoDefaultBranch(context.Background(), spec.RepoSlug)
+		defaultBranch, err := getRepoDefaultBranch(ctx, spec.RepoSlug)
 		if err != nil {
 			remoteWorkflowLog.Printf("Failed to resolve default branch for %s, falling back to 'main': %v", spec.RepoSlug, err)
 			ref = "main"
@@ -149,9 +278,38 @@ func fetchAndSaveRemoteFrontmatterImports(content string, spec *WorkflowSpec, ta
 	// seen is keyed by fully-resolved remote file path. It is shared across all recursion
 	// levels so that every import (at any depth) is downloaded at most once and import
 	// cycles (A imports B, B imports A) are broken without infinite recursion.
-	seen := make(map[string]bool)
-	fetchFrontmatterImportsRecursive(content, owner, repo, ref, workflowBaseDir, workflowBaseDir, targetDir, verbose, force, tracker, seen)
+	seen := make(map[string]struct {
+	})
+	fetchFrontmatterImportsRecursive(ctx, content, workflowBaseDir, frontmatterImportsOpts{
+		owner:           owner,
+		repo:            repo,
+		ref:             ref,
+		originalBaseDir: workflowBaseDir,
+		targetDir:       targetDir,
+		verbose:         verbose,
+		force:           force,
+		tracker:         tracker,
+		seen:            seen,
+	})
 	return nil
+}
+
+// frontmatterImportsOpts holds the constant parameters for fetchFrontmatterImportsRecursive.
+// Only `content` and `currentBaseDir` change per recursion level; everything else is constant.
+type frontmatterImportsOpts struct {
+	owner           string
+	repo            string
+	ref             string
+	originalBaseDir string
+	targetDir       string
+	verbose         bool
+	force           bool
+	tracker         *FileTracker
+	seen            map[string]struct{}
+	// downloadFn is the function used to fetch file content from the source repository.
+	// When nil, parser.DownloadFileFromGitHub is used. Tests may inject a stub to avoid
+	// network calls and observe which paths were requested.
+	downloadFn func(ctx context.Context, owner, repo, path, ref string) ([]byte, error)
 }
 
 // fetchFrontmatterImportsRecursive is the internal worker for fetchAndSaveRemoteFrontmatterImports.
@@ -160,12 +318,12 @@ func fetchAndSaveRemoteFrontmatterImports(content string, spec *WorkflowSpec, ta
 //   - content: the text of the file whose imports are being processed
 //   - currentBaseDir: directory of that file inside the source repo (used to resolve relative paths)
 //
-// Parameters that remain constant across all recursion levels:
+// Parameters that remain constant across all recursion levels (in opts):
 //   - owner, repo, ref: source repository coordinates
 //   - originalBaseDir: directory of the top-level workflow (used to map remote paths → local paths)
 //   - targetDir: the `.github/workflows` directory in the user's repo
 //   - seen: shared visited set (keyed by fully-resolved remote path) — prevents cycles & duplicates
-func fetchFrontmatterImportsRecursive(content, owner, repo, ref, currentBaseDir, originalBaseDir, targetDir string, verbose, force bool, tracker *FileTracker, seen map[string]bool) {
+func fetchFrontmatterImportsRecursive(ctx context.Context, content, currentBaseDir string, opts frontmatterImportsOpts) {
 	result, err := parser.ExtractFrontmatterFromContent(content)
 	if err != nil || result.Frontmatter == nil {
 		return
@@ -204,10 +362,10 @@ func fetchFrontmatterImportsRecursive(content, owner, repo, ref, currentBaseDir,
 		return
 	}
 
-	remoteWorkflowLog.Printf("Processing %d frontmatter imports recursively: owner=%s, repo=%s, ref=%s", len(importPaths), owner, repo, ref)
+	remoteWorkflowLog.Printf("Processing %d frontmatter imports recursively: owner=%s, repo=%s, ref=%s", len(importPaths), opts.owner, opts.repo, opts.ref)
 
 	// Pre-compute the absolute target directory once for path-traversal boundary checks.
-	absTargetDir, err := filepath.Abs(targetDir)
+	absTargetDir, err := filepath.Abs(opts.targetDir)
 	if err != nil {
 		return
 	}
@@ -227,32 +385,64 @@ func fetchFrontmatterImportsRecursive(content, owner, repo, ref, currentBaseDir,
 			continue
 		}
 
-		// Resolve the remote file path relative to the current file's directory.
+		// Resolve the remote file path to an absolute repo path.
 		// Use path (not filepath) because this is always a forward-slash URL/API path.
 		var remoteFilePath string
 		if rest, ok := strings.CutPrefix(filePath, "/"); ok {
 			// Absolute path from repo root (e.g. "/scripts/helper.md")
 			remoteFilePath = rest
-		} else if currentBaseDir != "" {
-			remoteFilePath = path.Join(currentBaseDir, filePath)
+		} else if strings.HasPrefix(filePath, "./") || strings.HasPrefix(filePath, "../") {
+			// Explicitly-relative path (e.g. "./serena.md"): resolve relative to the
+			// current importing file's directory so that sibling-file references work
+			// correctly regardless of nesting depth.
+			if currentBaseDir != "" {
+				remoteFilePath = path.Join(currentBaseDir, filePath)
+			} else {
+				remoteFilePath = filePath
+			}
 		} else {
-			remoteFilePath = filePath
+			// Non-explicit relative path: resolution strategy mirrors the compiler's
+			// determineNestedBaseDir logic — it depends on whether the path contains a
+			// "/" separator.
+			//
+			// Paths WITHOUT "/" (e.g. "helper.md"): the importing file treats them as
+			// siblings in its own directory, so resolve relative to currentBaseDir.
+			// Example: "control-precompute.md" from ".github/workflows/shared/control.md"
+			//          → ".github/workflows/shared/control-precompute.md"
+			//
+			// Paths WITH "/" (e.g. "shared/foo.md"): workflows in this repository write
+			// these paths relative to the workflow root (.github/workflows), not relative to
+			// the importing file's directory, so resolve against originalBaseDir.
+			// Example: "shared/reporting.md" from ".github/workflows/shared/daily-audit-base.md"
+			//          → ".github/workflows/shared/reporting.md"
+			var baseDir string
+			if !strings.Contains(filePath, "/") {
+				baseDir = currentBaseDir
+			} else {
+				baseDir = opts.originalBaseDir
+			}
+			if baseDir != "" {
+				remoteFilePath = path.Join(baseDir, filePath)
+			} else {
+				remoteFilePath = filePath
+			}
 		}
 		remoteFilePath = path.Clean(remoteFilePath)
 
 		// Reject paths that try to escape the repository root (e.g. "../../etc/passwd")
 		if remoteFilePath == ".." || strings.HasPrefix(remoteFilePath, "../") {
-			if verbose {
+			if opts.verbose {
 				fmt.Fprintln(os.Stderr, console.FormatWarningMessage(fmt.Sprintf("Skipping import with unsafe path: %q", importPath)))
 			}
 			continue
 		}
 
 		// Cycle/duplicate prevention: use the fully-resolved remote path as the key.
-		if seen[remoteFilePath] {
+		if setutil.Contains(opts.seen, remoteFilePath) {
+			remoteWorkflowLog.Printf("Skipping already-seen import: %s", remoteFilePath)
 			continue
 		}
-		seen[remoteFilePath] = true
+		opts.seen[remoteFilePath] = struct{}{}
 
 		// Derive the local path relative to targetDir by stripping the original base-dir
 		// prefix from the remote path. This ensures that imports in nested files resolve
@@ -262,8 +452,8 @@ func fetchFrontmatterImportsRecursive(content, owner, repo, ref, currentBaseDir,
 		//   remoteFilePath=".github/workflows/shared/analysis.md" → localRelPath="shared/analysis.md"
 		//   (nested) remoteFilePath=".github/workflows/other.md"  → localRelPath="other.md"
 		var localRelPath string
-		if originalBaseDir != "" && strings.HasPrefix(remoteFilePath, originalBaseDir+"/") {
-			localRelPath = remoteFilePath[len(originalBaseDir)+1:]
+		if opts.originalBaseDir != "" && strings.HasPrefix(remoteFilePath, opts.originalBaseDir+"/") {
+			localRelPath = remoteFilePath[len(opts.originalBaseDir)+1:]
 		} else {
 			// Workflow at repo root, or import outside the original base dir:
 			// use the full remote path relative to targetDir.
@@ -278,7 +468,7 @@ func fetchFrontmatterImportsRecursive(content, owner, repo, ref, currentBaseDir,
 		if localRelPath == "" || localRelPath == "." {
 			continue
 		}
-		targetPath := filepath.Join(targetDir, localRelPath)
+		targetPath := filepath.Join(opts.targetDir, localRelPath)
 
 		// Belt-and-suspenders: verify the resolved path is inside targetDir
 		absTargetPath, absErr := filepath.Abs(targetPath)
@@ -286,83 +476,102 @@ func fetchFrontmatterImportsRecursive(content, owner, repo, ref, currentBaseDir,
 			continue
 		}
 		if rel, relErr := filepath.Rel(absTargetDir, absTargetPath); relErr != nil || strings.HasPrefix(rel, "..") {
-			if verbose {
+			if opts.verbose {
 				fmt.Fprintln(os.Stderr, console.FormatWarningMessage(fmt.Sprintf("Refusing to write import outside target directory: %q", importPath)))
 			}
 			continue
 		}
 
 		// Check existence before downloading: if the file already exists and force=false,
-		// skip the download entirely (no unnecessary network round-trip).
+		// skip the download entirely (no unnecessary network round-trip). However, still
+		// recurse into the existing file's imports so that any transitive dependencies
+		// it references are fetched even when the parent file was already present.
 		fileExists := false
-		if _, statErr := os.Stat(targetPath); statErr == nil {
+		if fileutil.FileExists(targetPath) {
 			fileExists = true
-			if !force {
-				if verbose {
+			if !opts.force {
+				if opts.verbose {
 					fmt.Fprintln(os.Stderr, console.FormatInfoMessage("Import file already exists, skipping: "+targetPath))
+				}
+				// Read the existing file so we can recurse into its own imports.
+				// If the read fails, log it and skip — the compiler will report
+				// any missing transitive dependencies.
+				if existingContent, readErr := os.ReadFile(targetPath); readErr == nil {
+					importedBaseDir := path.Dir(remoteFilePath)
+					fetchFrontmatterImportsRecursive(ctx, string(existingContent), importedBaseDir, opts)
+				} else {
+					remoteWorkflowLog.Printf("Failed to read existing import %s for recursion: %v", targetPath, readErr)
 				}
 				continue
 			}
 		}
 
 		// Download from the source repository
-		importContent, err := parser.DownloadFileFromGitHub(owner, repo, remoteFilePath, ref)
+		downloadFn := opts.downloadFn
+		if downloadFn == nil {
+			downloadFn = downloadRemoteImportFile
+		}
+		importContent, err := downloadFn(ctx, opts.owner, opts.repo, remoteFilePath, opts.ref)
 		if err != nil {
-			if verbose {
+			remoteWorkflowLog.Printf("Failed to download import %s from %s/%s@%s: %v", remoteFilePath, opts.owner, opts.repo, opts.ref, err)
+			if opts.verbose {
 				fmt.Fprintln(os.Stderr, console.FormatWarningMessage(fmt.Sprintf("Failed to fetch import %s: %v", remoteFilePath, err)))
 			}
 			continue
 		}
 
 		// Create the parent directory if needed
-		if err := os.MkdirAll(filepath.Dir(targetPath), 0755); err != nil {
-			if verbose {
+		if err := os.MkdirAll(filepath.Dir(targetPath), constants.DirPermPublic); err != nil {
+			if opts.verbose {
 				fmt.Fprintln(os.Stderr, console.FormatWarningMessage(fmt.Sprintf("Failed to create directory for import %s: %v", remoteFilePath, err)))
 			}
 			continue
 		}
 
 		// Write the file
-		if err := os.WriteFile(targetPath, importContent, 0600); err != nil {
-			if verbose {
+		if err := os.WriteFile(targetPath, importContent, constants.FilePermSensitive); err != nil {
+			if opts.verbose {
 				fmt.Fprintln(os.Stderr, console.FormatWarningMessage(fmt.Sprintf("Failed to write import %s: %v", remoteFilePath, err)))
 			}
 			continue
 		}
 
-		if verbose {
+		if opts.verbose {
 			fmt.Fprintln(os.Stderr, console.FormatSuccessMessage("Fetched import: "+targetPath))
 		}
 
 		// Track the file for git staging and potential rollback
-		if tracker != nil {
+		if opts.tracker != nil {
 			if fileExists {
-				tracker.TrackModified(targetPath)
+				opts.tracker.TrackModified(targetPath)
 			} else {
-				tracker.TrackCreated(targetPath)
+				opts.tracker.TrackCreated(targetPath)
 			}
 		}
 
 		// Recurse into the imported file's imports. Use the imported file's directory as
 		// currentBaseDir so that relative paths inside it resolve correctly.
 		importedBaseDir := path.Dir(remoteFilePath)
-		fetchFrontmatterImportsRecursive(string(importContent), owner, repo, ref, importedBaseDir, originalBaseDir, targetDir, verbose, force, tracker, seen)
+		fetchFrontmatterImportsRecursive(ctx, string(importContent), importedBaseDir, opts)
 	}
 }
 
-// fetchAndSaveRemoteIncludes parses the workflow content for @include directives and fetches them from the remote source
-func fetchAndSaveRemoteIncludes(content string, spec *WorkflowSpec, targetDir string, verbose bool, force bool, tracker *FileTracker) error {
+// fetchAndSaveRemoteIncludes parses the workflow content for @include directives and fetches them from the remote source.
+// The optional fetchFn parameter overrides the default FetchIncludeFromSource implementation; pass nil to use the default.
+func fetchAndSaveRemoteIncludes(ctx context.Context, content string, spec *WorkflowSpec, targetDir string, verbose bool, force bool, tracker *FileTracker, fetchFn includesFetcher) error {
 	remoteWorkflowLog.Printf("Fetching remote includes for workflow: %s", spec.String())
+	if fetchFn == nil {
+		fetchFn = FetchIncludeFromSource
+	}
 
 	// Parse the workflow content to find @include directives
-	includePattern := regexp.MustCompile(`^@include(\?)?\s+(.+)$`)
-
 	scanner := bufio.NewScanner(strings.NewReader(content))
-	seen := make(map[string]bool)
+	seen := make(map[string]struct {
+	})
 
 	for scanner.Scan() {
 		line := scanner.Text()
-		matches := includePattern.FindStringSubmatch(line)
+		matches := includeDirectivePattern.FindStringSubmatch(line)
 		if matches == nil {
 			continue
 		}
@@ -376,14 +585,20 @@ func fetchAndSaveRemoteIncludes(content string, spec *WorkflowSpec, targetDir st
 			filePath = before
 		}
 
+		// Reject paths with traversal components before any further processing.
+		if strings.Contains(filePath, "..") {
+			return fmt.Errorf("include path %q contains illegal path traversal components", filePath)
+		}
+
 		// Skip if already processed
-		if seen[filePath] {
+		if setutil.Contains(seen, filePath) {
 			continue
 		}
-		seen[filePath] = true
+		seen[filePath] = struct {
+		}{}
 
 		// Fetch the include file
-		includeContent, _, err := FetchIncludeFromSource(includePath, spec, verbose)
+		includeContent, _, err := fetchFn(ctx, includePath, spec, verbose)
 		if err != nil {
 			if isOptional {
 				if verbose {
@@ -408,15 +623,22 @@ func fetchAndSaveRemoteIncludes(content string, spec *WorkflowSpec, targetDir st
 			// Relative includes go alongside the workflow
 			targetPath = filepath.Join(targetDir, filePath)
 		}
+		writeBase := targetDir
+		if strings.HasPrefix(filePath, "shared/") || isWorkflowSpecFormat(filePath) {
+			writeBase = filepath.Join(filepath.Dir(targetDir), "shared")
+		}
+		if err := fileutil.ValidatePathWithinBase(writeBase, targetPath); err != nil {
+			return fmt.Errorf("refusing to write include outside allowed directory %s: %w", writeBase, err)
+		}
 
 		// Create target directory if needed
-		if err := os.MkdirAll(filepath.Dir(targetPath), 0755); err != nil {
+		if err := os.MkdirAll(filepath.Dir(targetPath), constants.DirPermPublic); err != nil {
 			return fmt.Errorf("failed to create directory for %s: %w", targetPath, err)
 		}
 
 		// Check if file already exists
 		fileExists := false
-		if _, err := os.Stat(targetPath); err == nil {
+		if fileutil.FileExists(targetPath) {
 			fileExists = true
 			if !force {
 				if verbose {
@@ -427,7 +649,7 @@ func fetchAndSaveRemoteIncludes(content string, spec *WorkflowSpec, targetDir st
 		}
 
 		// Write the include file
-		if err := os.WriteFile(targetPath, includeContent, 0600); err != nil {
+		if err := os.WriteFile(targetPath, includeContent, constants.FilePermSensitive); err != nil {
 			return fmt.Errorf("failed to write include file %s: %w", targetPath, err)
 		}
 
@@ -445,7 +667,7 @@ func fetchAndSaveRemoteIncludes(content string, spec *WorkflowSpec, targetDir st
 		}
 
 		// Recursively fetch includes from the fetched file
-		if err := fetchAndSaveRemoteIncludes(string(includeContent), spec, targetDir, verbose, force, tracker); err != nil {
+		if err := fetchAndSaveRemoteIncludes(ctx, string(includeContent), spec, targetDir, verbose, force, tracker, fetchFn); err != nil {
 			if verbose {
 				fmt.Fprintln(os.Stderr, console.FormatWarningMessage(fmt.Sprintf("Failed to fetch nested includes from %s: %v", filePath, err)))
 			}
@@ -464,8 +686,9 @@ func fetchAndSaveRemoteIncludes(content string, spec *WorkflowSpec, targetDir st
 //     verbose is true but do not stop the overall operation.
 //   - Dispatch-workflow and resource errors are fatal and are returned to the caller.
 func fetchAllRemoteDependencies(ctx context.Context, content string, spec *WorkflowSpec, targetDir string, verbose bool, force bool, tracker *FileTracker) error {
+	remoteWorkflowLog.Printf("Fetching all remote dependencies: spec=%s, targetDir=%s, force=%v", spec.String(), targetDir, force)
 	// Fetch and save @include directive dependencies (best-effort: errors are not fatal).
-	if err := fetchAndSaveRemoteIncludes(content, spec, targetDir, verbose, force, tracker); err != nil {
+	if err := fetchAndSaveRemoteIncludes(ctx, content, spec, targetDir, verbose, force, tracker, nil); err != nil {
 		if verbose {
 			fmt.Fprintln(os.Stderr, console.FormatWarningMessage(fmt.Sprintf("Failed to fetch include dependencies: %v", err)))
 		}
@@ -474,9 +697,17 @@ func fetchAllRemoteDependencies(ctx context.Context, content string, spec *Workf
 	// locally during compilation. Keeping these as relative paths (not workflowspecs)
 	// ensures the compiler resolves them from disk rather than downloading from GitHub.
 	// Best-effort: errors are not fatal.
-	if err := fetchAndSaveRemoteFrontmatterImports(content, spec, targetDir, verbose, force, tracker); err != nil {
+	if err := fetchAndSaveRemoteFrontmatterImports(ctx, content, spec, targetDir, verbose, force, tracker); err != nil {
 		if verbose {
 			fmt.Fprintln(os.Stderr, console.FormatWarningMessage(fmt.Sprintf("Failed to fetch frontmatter import dependencies: %v", err)))
+		}
+	}
+	// Fetch and save required runtime-import dependencies so installs include the
+	// explicit runtime-import closure without copying unrelated .github contents.
+	if err := fetchAndSaveRemoteRuntimeImports(ctx, content, spec, targetDir, verbose, force, tracker); err != nil {
+		fmt.Fprintln(os.Stderr, console.FormatWarningMessage("Failed to fetch runtime-import dependencies; activation may fail"))
+		if verbose {
+			fmt.Fprintln(os.Stderr, console.FormatWarningMessage(err.Error()))
 		}
 	}
 	// Fetch and save workflows referenced in safe-outputs.dispatch-workflow so they are
@@ -487,9 +718,17 @@ func fetchAllRemoteDependencies(ctx context.Context, content string, spec *Workf
 		}
 		return fmt.Errorf("failed to fetch dispatch workflow dependencies: %w", err)
 	}
+	// Fetch and save worker workflows referenced in safe-outputs.call-workflow so they are
+	// available locally. Workflow names using GitHub Actions expression syntax are skipped.
+	if err := fetchAndSaveRemoteCallWorkflows(ctx, content, spec, targetDir, verbose, force, tracker); err != nil {
+		if verbose {
+			fmt.Fprintln(os.Stderr, console.FormatWarningMessage(fmt.Sprintf("Failed to fetch call-workflow worker dependencies: %v", err)))
+		}
+		return fmt.Errorf("failed to fetch call-workflow worker dependencies: %w", err)
+	}
 	// Fetch files listed in the 'resources:' frontmatter field (additional workflow or
 	// action files that should be present alongside this workflow).
-	if err := fetchAndSaveRemoteResources(content, spec, targetDir, verbose, force, tracker); err != nil {
+	if err := fetchAndSaveRemoteResources(ctx, content, spec, targetDir, verbose, force, tracker); err != nil {
 		if verbose {
 			fmt.Fprintln(os.Stderr, console.FormatWarningMessage(fmt.Sprintf("Failed to fetch resource dependencies: %v", err)))
 		}

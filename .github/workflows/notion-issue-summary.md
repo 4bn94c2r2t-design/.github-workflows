@@ -1,4 +1,6 @@
 ---
+private: true
+emoji: "📝"
 description: Creates issue summaries and syncs them to Notion for project management and tracking
 timeout-minutes: 5
 on:
@@ -12,18 +14,32 @@ permissions:
   contents: read
   issues: read
   pull-requests: read
+
+sandbox:
+  agent:
+    sudo: false
+
 tools:
+  cli-proxy: true
   github:
 imports:
   - shared/mcp/notion.md
+  - shared/otlp.md
 strict: true
+
+
 ---
 
-# Issue Summary to Notion
+### Issue Summary to Notion
+
+**Report Formatting**: Use h3 (###) or lower for all headers in your report
+to maintain proper document hierarchy. Wrap long sections in
+`<details><summary>View Full Details</summary>` tags to improve readability.
+
 
 Analyze the issue #${{ github.event.inputs.issue-number }} and create a brief summary, then add it as a comment to the Notion page.
 
-## Instructions
+#### Instructions
 
 1. Read and analyze the issue content
 2. Create a concise summary (2-3 sentences) of the issue

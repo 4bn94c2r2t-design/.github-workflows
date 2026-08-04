@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/github/gh-aw/pkg/stringutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -135,7 +136,7 @@ Line 3`,
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			result := normalizeLeadingWhitespace(tt.input)
+			result := stringutil.NormalizeLeadingWhitespace(tt.input)
 			assert.Equal(t, tt.expected, result)
 		})
 	}
@@ -373,4 +374,347 @@ func TestCollectPromptSections_GitHubMCPAndSafeOutputsConsistency(t *testing.T) 
 			}
 		}
 	})
+}
+
+// TestCollectPromptSections_CliProxy tests that when the cli-proxy feature flag is
+// enabled, the cli-proxy prompt is used instead of the GitHub MCP tools prompt,
+// and that the GitHub MCP server guidance is never injected.
+func TestCollectPromptSections_CliProxy(t *testing.T) {
+	t.Run("cli-proxy enabled without safe-outputs uses cli_proxy_prompt", func(t *testing.T) {
+		compiler := &Compiler{}
+
+		data := &WorkflowData{
+			ParsedTools: NewTools(map[string]any{"github": true}),
+			Features:    map[string]any{"cli-proxy": true},
+			SafeOutputs: nil,
+		}
+
+		sections := compiler.collectPromptSections(data)
+		require.NotEmpty(t, sections, "Should collect sections")
+
+		// Should include cli-proxy prompt
+		var cliProxySection *PromptSection
+		for i := range sections {
+			if sections[i].IsFile && sections[i].Content == cliProxyPromptFile {
+				cliProxySection = &sections[i]
+				break
+			}
+		}
+		require.NotNil(t, cliProxySection, "Should include cli_proxy_prompt.md when cli-proxy is enabled")
+
+		// Should NOT include GitHub MCP tools prompt
+		for _, section := range sections {
+			assert.NotEqual(t, githubMCPToolsPromptFile, section.Content,
+				"Should not include github_mcp_tools_prompt.md when cli-proxy is enabled")
+			assert.NotEqual(t, githubMCPToolsWithSafeOutputsPromptFile, section.Content,
+				"Should not include github_mcp_tools_with_safeoutputs_prompt.md when cli-proxy is enabled")
+		}
+	})
+
+	t.Run("tools.github.mode gh-proxy uses cli_proxy_prompt without legacy feature flag", func(t *testing.T) {
+		compiler := &Compiler{}
+
+		data := &WorkflowData{
+			Tools: map[string]any{
+				"github": map[string]any{"mode": "gh-proxy"},
+			},
+			ParsedTools: NewTools(map[string]any{"github": map[string]any{"mode": "gh-proxy"}}),
+			SafeOutputs: nil,
+		}
+
+		sections := compiler.collectPromptSections(data)
+		require.NotEmpty(t, sections, "Should collect sections")
+
+		var cliProxySection *PromptSection
+		for i := range sections {
+			if sections[i].IsFile && sections[i].Content == cliProxyPromptFile {
+				cliProxySection = &sections[i]
+				break
+			}
+		}
+		require.NotNil(t, cliProxySection, "Should include cli_proxy_prompt.md when tools.github.mode is gh-proxy")
+	})
+
+	t.Run("cli-proxy enabled with safe-outputs uses cli_proxy_with_safeoutputs_prompt", func(t *testing.T) {
+		compiler := &Compiler{}
+
+		data := &WorkflowData{
+			ParsedTools: NewTools(map[string]any{"github": true}),
+			Features:    map[string]any{"cli-proxy": true},
+			SafeOutputs: &SafeOutputsConfig{
+				MissingData: &MissingDataConfig{},
+				NoOp:        &NoOpConfig{},
+			},
+		}
+
+		sections := compiler.collectPromptSections(data)
+		require.NotEmpty(t, sections, "Should collect sections")
+
+		// Should include the with-safeoutputs cli-proxy prompt
+		var cliProxySection *PromptSection
+		for i := range sections {
+			if sections[i].IsFile && sections[i].Content == cliProxyWithSafeOutputsPromptFile {
+				cliProxySection = &sections[i]
+				break
+			}
+		}
+		require.NotNil(t, cliProxySection, "Should include cli_proxy_with_safeoutputs_prompt.md when cli-proxy and safe-outputs are both enabled")
+
+		// Should NOT include GitHub MCP tools prompt
+		for _, section := range sections {
+			assert.NotEqual(t, githubMCPToolsPromptFile, section.Content,
+				"Should not include github_mcp_tools_prompt.md when cli-proxy is enabled")
+			assert.NotEqual(t, githubMCPToolsWithSafeOutputsPromptFile, section.Content,
+				"Should not include github_mcp_tools_with_safeoutputs_prompt.md when cli-proxy is enabled")
+		}
+	})
+
+	t.Run("cli-proxy enabled without github tool still adds cli-proxy prompt", func(t *testing.T) {
+		compiler := &Compiler{}
+
+		data := &WorkflowData{
+			ParsedTools: NewTools(map[string]any{}),
+			Features:    map[string]any{"cli-proxy": true},
+			SafeOutputs: nil,
+		}
+
+		sections := compiler.collectPromptSections(data)
+
+		// Should include cli-proxy prompt even without github tool configured
+		var cliProxySection *PromptSection
+		for i := range sections {
+			if sections[i].IsFile && sections[i].Content == cliProxyPromptFile {
+				cliProxySection = &sections[i]
+				break
+			}
+		}
+		require.NotNil(t, cliProxySection, "Should include cli_proxy_prompt.md when cli-proxy is enabled regardless of tools.github")
+	})
+
+	t.Run("cli-proxy disabled uses GitHub MCP tools prompt when github tool is enabled", func(t *testing.T) {
+		compiler := &Compiler{}
+
+		data := &WorkflowData{
+			ParsedTools: NewTools(map[string]any{"github": true}),
+			Features:    nil,
+			SafeOutputs: nil,
+		}
+
+		sections := compiler.collectPromptSections(data)
+
+		// Should include the standard GitHub MCP tools prompt
+		var githubMCPSection *PromptSection
+		for i := range sections {
+			if sections[i].IsFile && strings.Contains(sections[i].Content, "github_mcp_tools") {
+				githubMCPSection = &sections[i]
+				break
+			}
+		}
+		require.NotNil(t, githubMCPSection, "Should include github_mcp_tools file when cli-proxy is not enabled")
+		assert.Equal(t, githubMCPToolsPromptFile, githubMCPSection.Content,
+			"Should use the standard github_mcp_tools_prompt when cli-proxy is not enabled")
+
+		// Should NOT include cli-proxy prompt
+		for _, section := range sections {
+			assert.NotEqual(t, cliProxyPromptFile, section.Content,
+				"Should not include cli_proxy_prompt.md when cli-proxy is not enabled")
+			assert.NotEqual(t, cliProxyWithSafeOutputsPromptFile, section.Content,
+				"Should not include cli_proxy_with_safeoutputs_prompt.md when cli-proxy is not enabled")
+		}
+	})
+}
+
+func TestCollectPromptSections_PRCommentPushToPRBranchGuidance(t *testing.T) {
+	compiler := &Compiler{}
+
+	t.Run("includes guidance when PR comment triggers and push-to-pr-branch is configured", func(t *testing.T) {
+		data := &WorkflowData{
+			On:          "issue_comment",
+			Permissions: "contents: read",
+			SafeOutputs: &SafeOutputsConfig{
+				PushToPullRequestBranch: &PushToPullRequestBranchConfig{},
+			},
+		}
+
+		sections := compiler.collectPromptSections(data)
+
+		var guidanceSection *PromptSection
+		for i := range sections {
+			if sections[i].IsFile && sections[i].Content == prContextPushToPRBranchGuidanceFile {
+				guidanceSection = &sections[i]
+				break
+			}
+		}
+
+		require.NotNil(t, guidanceSection, "Should include push-to-PR-branch guidance for PR comment workflows")
+		assert.NotEmpty(t, guidanceSection.ShellCondition, "Guidance should be conditionally injected for PR-comment events")
+		assert.Contains(t, guidanceSection.ShellCondition, "issue_comment")
+		assert.Equal(t, "${{ github.event.issue.pull_request && 'true' || '' }}", guidanceSection.EnvVars["GH_AW_IS_PR_COMMENT"])
+	})
+
+	t.Run("includes guidance when pull_request_review_comment triggers and push-to-pr-branch is configured", func(t *testing.T) {
+		data := &WorkflowData{
+			On:          "pull_request_review_comment",
+			Permissions: "contents: read",
+			SafeOutputs: &SafeOutputsConfig{
+				PushToPullRequestBranch: &PushToPullRequestBranchConfig{},
+			},
+		}
+
+		sections := compiler.collectPromptSections(data)
+
+		var guidanceSection *PromptSection
+		for i := range sections {
+			if sections[i].IsFile && sections[i].Content == prContextPushToPRBranchGuidanceFile {
+				guidanceSection = &sections[i]
+				break
+			}
+		}
+
+		require.NotNil(t, guidanceSection, "Should include push-to-PR-branch guidance for pull_request_review_comment workflows")
+		assert.NotEmpty(t, guidanceSection.ShellCondition, "Guidance should be conditionally injected for PR-comment events")
+		assert.Contains(t, guidanceSection.ShellCondition, "pull_request_review_comment")
+	})
+
+	t.Run("does not include guidance when push-to-pr-branch is not configured", func(t *testing.T) {
+		data := &WorkflowData{
+			On:          "issue_comment",
+			Permissions: "contents: read",
+			SafeOutputs: &SafeOutputsConfig{},
+		}
+
+		sections := compiler.collectPromptSections(data)
+
+		for _, section := range sections {
+			assert.NotEqual(t, prContextPushToPRBranchGuidanceFile, section.Content,
+				"Should not include push-to-PR-branch guidance unless tool is configured")
+		}
+	})
+
+	t.Run("does not include guidance when SafeOutputs is nil", func(t *testing.T) {
+		data := &WorkflowData{
+			On:          "issue_comment",
+			Permissions: "contents: read",
+			SafeOutputs: nil,
+		}
+
+		sections := compiler.collectPromptSections(data)
+
+		for _, section := range sections {
+			assert.NotEqual(t, prContextPushToPRBranchGuidanceFile, section.Content,
+				"Should not include push-to-PR-branch guidance when SafeOutputs is nil")
+		}
+	})
+}
+
+// TestGenerateUnifiedPromptCreationStep_TrailingWhitespace verifies that trailing
+// whitespace is stripped from every user-prompt content line.
+func TestGenerateUnifiedPromptCreationStep_TrailingWhitespace(t *testing.T) {
+	compiler := &Compiler{}
+	data := &WorkflowData{
+		ParsedTools: NewTools(map[string]any{}),
+	}
+	builtinSections := compiler.collectPromptSections(data)
+
+	// Chunk lines with assorted trailing whitespace
+	userPromptChunks := []string{"line one   \nline two\t\nline three  \t  "}
+
+	var sb strings.Builder
+	compiler.generateUnifiedPromptCreationStep(&sb, builtinSections, userPromptChunks, nil, data)
+	output := sb.String()
+
+	assert.NotContains(t, output, "line one   ", "trailing spaces should be stripped")
+	assert.NotContains(t, output, "line two\t", "trailing tab should be stripped")
+	assert.NotContains(t, output, "line three  \t  ", "mixed trailing whitespace should be stripped")
+	assert.Contains(t, output, "          line one\n", "content should be present with indentation")
+	assert.Contains(t, output, "          line two\n", "content should be present with indentation")
+	assert.Contains(t, output, "          line three\n", "content should be present with indentation")
+}
+
+// TestGenerateUnifiedPromptCreationStep_BlankRunCapWithinChunk verifies that a run of
+// more than maxConsecutiveBlankLines blank lines inside a single chunk is capped.
+func TestGenerateUnifiedPromptCreationStep_BlankRunCapWithinChunk(t *testing.T) {
+	compiler := &Compiler{}
+	data := &WorkflowData{
+		ParsedTools: NewTools(map[string]any{}),
+	}
+	builtinSections := compiler.collectPromptSections(data)
+
+	// Four consecutive blank lines between content lines – should be collapsed to two.
+	userPromptChunks := []string{"# Start\n\n\n\n\n# End"}
+
+	var sb strings.Builder
+	compiler.generateUnifiedPromptCreationStep(&sb, builtinSections, userPromptChunks, nil, data)
+	output := sb.String()
+
+	assert.Contains(t, output, "# Start", "start marker should be present")
+	assert.Contains(t, output, "# End", "end marker should be present")
+
+	// At most maxConsecutiveBlankLines (2) blank lines should appear between them.
+	startIdx := strings.Index(output, "# Start")
+	endIdx := strings.Index(output, "# End")
+	require.Less(t, startIdx, endIdx)
+	between := output[startIdx:endIdx]
+	// Three or more consecutive newlines would indicate a blank run of >2.
+	assert.NotContains(t, between, "\n\n\n\n", "blank run should be capped at 2")
+}
+
+// TestGenerateUnifiedPromptCreationStep_BlankRunCapAcrossChunks verifies that a blank
+// run straddling two adjacent chunks is still capped correctly.
+func TestGenerateUnifiedPromptCreationStep_BlankRunCapAcrossChunks(t *testing.T) {
+	compiler := &Compiler{}
+	data := &WorkflowData{
+		ParsedTools: NewTools(map[string]any{}),
+	}
+	builtinSections := compiler.collectPromptSections(data)
+
+	// chunk1 ends with two blank lines; chunk2 starts with two blank lines.
+	// Across the boundary that would be four consecutive blanks; they should be collapsed.
+	userPromptChunks := []string{
+		"# Chunk1\n\n\n",
+		"\n\n# Chunk2",
+	}
+
+	var sb strings.Builder
+	compiler.generateUnifiedPromptCreationStep(&sb, builtinSections, userPromptChunks, nil, data)
+	output := sb.String()
+
+	startIdx := strings.Index(output, "# Chunk1")
+	endIdx := strings.Index(output, "# Chunk2")
+	require.Less(t, startIdx, endIdx)
+	between := output[startIdx:endIdx]
+	assert.NotContains(t, between, "\n\n\n\n", "blank run across chunk boundary should be capped at 2")
+}
+
+// TestGenerateUnifiedPromptCreationStep_BlankRunCapAdjacentToRuntimeImport verifies
+// that blank-run tracking resets correctly around a runtime-import macro so blank lines
+// on both sides of the macro are handled independently.
+func TestGenerateUnifiedPromptCreationStep_BlankRunCapAdjacentToRuntimeImport(t *testing.T) {
+	compiler := &Compiler{}
+	data := &WorkflowData{
+		ParsedTools: NewTools(map[string]any{}),
+	}
+	builtinSections := compiler.collectPromptSections(data)
+
+	// chunk[0] ends with a long blank run, chunk[1] is a runtime-import macro,
+	// chunk[2] starts with a long blank run.
+	userPromptChunks := []string{
+		"# Before\n\n\n\n",
+		"{{#runtime-import docs/task.md}}",
+		"\n\n\n\n# After",
+	}
+
+	var sb strings.Builder
+	compiler.generateUnifiedPromptCreationStep(&sb, builtinSections, userPromptChunks, nil, data)
+	output := sb.String()
+
+	// Runtime-import macro must be present verbatim.
+	assert.Contains(t, output, "{{#runtime-import docs/task.md}}", "runtime-import macro must be emitted verbatim")
+
+	// Content markers must appear.
+	assert.Contains(t, output, "# Before", "before-marker should be present")
+	assert.Contains(t, output, "# After", "after-marker should be present")
+
+	// No run of four or more newlines (i.e., 3+ consecutive blank lines) anywhere.
+	assert.NotContains(t, output, "\n\n\n\n", "blank run should be capped throughout the output")
 }

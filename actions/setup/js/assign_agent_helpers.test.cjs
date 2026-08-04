@@ -1,4 +1,7 @@
-import { describe, it, expect, beforeEach, vi } from "vitest";
+import { describe, it, expect, beforeEach, beforeAll, afterAll, vi } from "vitest";
+import { syncRuntimePromptTemplates } from "./test_prompt_templates.js";
+
+const { runtimePromptsDir } = syncRuntimePromptTemplates(import.meta.url);
 
 // Mock the global objects that GitHub Actions provides
 const mockCore = {
@@ -10,25 +13,52 @@ const mockCore = {
 };
 
 const mockGithub = {
-  graphql: vi.fn(),
+  request: vi.fn(),
+  rest: {
+    issues: {
+      checkUserCanBeAssigned: vi.fn(),
+      get: vi.fn(),
+      listAssignees: vi.fn(),
+    },
+    users: {
+      getByUsername: vi.fn(),
+    },
+    pulls: {
+      get: vi.fn(),
+    },
+  },
 };
 
 // Set up global mocks before importing the module
 globalThis.core = mockCore;
 globalThis.github = mockGithub;
 
-const { AGENT_LOGIN_NAMES, getAgentName, getAvailableAgentLogins, findAgent, getIssueDetails, getPullRequestDetails, assignAgentToIssue, generatePermissionErrorSummary, assignAgentToIssueByName } =
+const { AGENT_LOGIN_NAMES, getAgentName, getAgentLogins, getAvailableAgentLogins, getAssignableBots, findAgent, getIssueDetails, getPullRequestDetails, assignAgentToIssue, generatePermissionErrorSummary, assignAgentToIssueByName } =
   await import("./assign_agent_helpers.cjs");
 
 describe("assign_agent_helpers.cjs", () => {
+  const originalPromptsDir = process.env.GH_AW_PROMPTS_DIR;
+
+  beforeAll(() => {
+    process.env.GH_AW_PROMPTS_DIR = runtimePromptsDir;
+  });
+
+  afterAll(() => {
+    if (originalPromptsDir === undefined) {
+      delete process.env.GH_AW_PROMPTS_DIR;
+      return;
+    }
+    process.env.GH_AW_PROMPTS_DIR = originalPromptsDir;
+  });
+
   beforeEach(() => {
     vi.clearAllMocks();
   });
 
   describe("AGENT_LOGIN_NAMES", () => {
-    it("should have copilot mapped to copilot-swe-agent", () => {
+    it("should have copilot mapped to known assignee aliases", () => {
       expect(AGENT_LOGIN_NAMES).toEqual({
-        copilot: "copilot-swe-agent",
+        copilot: ["copilot-swe-agent[bot]", "github-copilot-enterprise[bot]", "github-copilot[bot]", "copilot-swe-agent", "github-copilot-enterprise", "github-copilot"],
       });
     });
   });
@@ -47,6 +77,14 @@ describe("assign_agent_helpers.cjs", () => {
       expect(getAgentName("some-user")).toBeNull();
     });
 
+    it("should return copilot for known copilot assignee aliases", () => {
+      expect(getAgentName("copilot-swe-agent")).toBe("copilot");
+      expect(getAgentName("@github-copilot-enterprise")).toBe("copilot");
+      expect(getAgentName("github-copilot-enterprise[bot]")).toBe("copilot");
+      expect(getAgentName("github-copilot")).toBe("copilot");
+      expect(getAgentName("github-copilot[bot]")).toBe("copilot");
+    });
+
     it("should return null for empty string", () => {
       expect(getAgentName("")).toBeNull();
     });
@@ -57,154 +95,245 @@ describe("assign_agent_helpers.cjs", () => {
     });
   });
 
+  describe("getAgentLogins", () => {
+    it("should return all known copilot aliases", () => {
+      expect(getAgentLogins("copilot")).toEqual(["copilot-swe-agent[bot]", "github-copilot-enterprise[bot]", "github-copilot[bot]", "copilot-swe-agent", "github-copilot-enterprise", "github-copilot"]);
+    });
+
+    it("should return empty array for unknown agents", () => {
+      expect(getAgentLogins("unknown")).toEqual([]);
+    });
+  });
+
   describe("getAvailableAgentLogins", () => {
-    it("should return available agent logins using github.graphql when no token provided", async () => {
-      mockGithub.graphql.mockResolvedValueOnce({
-        repository: {
-          suggestedActors: {
-            nodes: [
-              { login: "copilot-swe-agent", __typename: "Bot" },
-              { login: "some-other-bot", __typename: "Bot" },
-            ],
-          },
-        },
+    it("should return available agent logins when an alias is assignable", async () => {
+      const err404 = Object.assign(new Error("Not Found"), { status: 404 });
+      mockGithub.request.mockRejectedValueOnce(err404).mockResolvedValueOnce({ status: 204 }).mockRejectedValue(err404);
+
+      const result = await getAvailableAgentLogins("owner", "repo", 123);
+
+      expect(result).toEqual(["github-copilot-enterprise[bot]"]);
+      expect(mockGithub.request).toHaveBeenCalledWith("GET /repos/{owner}/{repo}/issues/{issue_number}/assignees/{assignee}", {
+        owner: "owner",
+        repo: "repo",
+        issue_number: 123,
+        assignee: "copilot-swe-agent[bot]",
       });
-
-      const result = await getAvailableAgentLogins("owner", "repo");
-
-      expect(result).toEqual(["copilot-swe-agent"]);
-      expect(mockGithub.graphql).toHaveBeenCalledTimes(1);
+      expect(mockGithub.request).toHaveBeenCalledTimes(6);
     });
 
-    it("should return empty array when no agents are available", async () => {
-      mockGithub.graphql.mockResolvedValueOnce({
-        repository: {
-          suggestedActors: {
-            nodes: [{ login: "some-random-bot", __typename: "Bot" }],
-          },
-        },
-      });
+    it("should return empty array when no alias is assignable (404)", async () => {
+      const err404 = Object.assign(new Error("Not Found"), { status: 404 });
+      mockGithub.request.mockRejectedValue(err404);
 
-      const result = await getAvailableAgentLogins("owner", "repo");
+      const result = await getAvailableAgentLogins("owner", "repo", 123);
 
       expect(result).toEqual([]);
+      expect(mockGithub.request).toHaveBeenCalledTimes(6);
     });
 
-    it("should handle GraphQL errors gracefully", async () => {
-      mockGithub.graphql.mockRejectedValueOnce(new Error("GraphQL error"));
+    it("should handle non-404 errors gracefully and return empty array", async () => {
+      const err500 = Object.assign(new Error("Server error"), { status: 500 });
+      mockGithub.request.mockRejectedValue(err500);
 
-      const result = await getAvailableAgentLogins("owner", "repo");
+      const result = await getAvailableAgentLogins("owner", "repo", 123);
 
       expect(result).toEqual([]);
-      expect(mockCore.debug).toHaveBeenCalledWith(expect.stringContaining("Failed to list available agent logins"));
+      expect(mockCore.info).toHaveBeenCalledWith(expect.stringContaining("Failed to check assignability for copilot-swe-agent"));
+      expect(mockGithub.request).toHaveBeenCalledTimes(6);
     });
 
-    it("should handle null suggestedActors", async () => {
-      mockGithub.graphql.mockResolvedValueOnce({
-        repository: {
-          suggestedActors: null,
-        },
+    it("should use issue-scoped assignee checks when issue number is provided", async () => {
+      const err404 = Object.assign(new Error("Not Found"), { status: 404 });
+      mockGithub.request.mockRejectedValueOnce(err404).mockResolvedValueOnce({ status: 204 }).mockRejectedValue(err404);
+
+      const result = await getAvailableAgentLogins("owner", "repo", 123);
+
+      expect(result).toEqual(["github-copilot-enterprise[bot]"]);
+      expect(mockGithub.request).toHaveBeenCalledWith("GET /repos/{owner}/{repo}/issues/{issue_number}/assignees/{assignee}", {
+        owner: "owner",
+        repo: "repo",
+        issue_number: 123,
+        assignee: "copilot-swe-agent[bot]",
+      });
+      expect(mockGithub.request).toHaveBeenCalledTimes(6);
+    });
+
+    it("should return empty array when issue number is invalid", async () => {
+      const result = await getAvailableAgentLogins("owner", "repo", "not-a-number");
+      expect(result).toEqual([]);
+      expect(mockGithub.request).not.toHaveBeenCalled();
+    });
+  });
+
+  describe("getAssignableBots", () => {
+    it("should return assignable bot logins from repository assignees", async () => {
+      mockGithub.rest.issues.listAssignees.mockResolvedValue({
+        data: [
+          { login: "github-actions[bot]", type: "Bot" },
+          { login: "octocat", type: "User" },
+        ],
       });
 
-      const result = await getAvailableAgentLogins("owner", "repo");
+      const result = await getAssignableBots("owner", "repo");
+
+      expect(result).toEqual(["github-actions[bot]"]);
+      expect(mockGithub.rest.issues.listAssignees).toHaveBeenCalledWith({ owner: "owner", repo: "repo", per_page: 100, page: 1 });
+    });
+
+    it("should filter bots by [bot] login suffix when type is not set", async () => {
+      mockGithub.rest.issues.listAssignees.mockResolvedValue({
+        data: [{ login: "dependabot[bot]" }],
+      });
+
+      const result = await getAssignableBots("owner", "repo");
+
+      expect(result).toEqual(["dependabot[bot]"]);
+    });
+
+    it("should return [] and debug-log when listAssignees throws", async () => {
+      mockGithub.rest.issues.listAssignees.mockRejectedValue(new Error("API down"));
+
+      const result = await getAssignableBots("owner", "repo");
 
       expect(result).toEqual([]);
+      expect(mockCore.debug).toHaveBeenCalledWith(expect.stringContaining("Failed to list assignable bots"));
     });
   });
 
   describe("findAgent", () => {
-    it("should find copilot agent and return its ID using github.graphql", async () => {
-      mockGithub.graphql.mockResolvedValueOnce({
-        repository: {
-          suggestedActors: {
-            nodes: [
-              { id: "BOT_12345", login: "copilot-swe-agent", __typename: "Bot" },
-              { id: "BOT_67890", login: "other-bot", __typename: "Bot" },
-            ],
-          },
-        },
+    it("should find copilot agent via a fallback alias and return login via REST", async () => {
+      const err404 = Object.assign(new Error("Not Found"), { status: 404 });
+      mockGithub.request.mockRejectedValueOnce(err404).mockResolvedValueOnce({ status: 204 });
+
+      const result = await findAgent("owner", "repo", "copilot", 123);
+
+      expect(result).toBe("github-copilot-enterprise[bot]");
+      expect(mockGithub.request).toHaveBeenCalledWith("GET /repos/{owner}/{repo}/issues/{issue_number}/assignees/{assignee}", {
+        owner: "owner",
+        repo: "repo",
+        issue_number: 123,
+        assignee: "copilot-swe-agent[bot]",
       });
-
-      const result = await findAgent("owner", "repo", "copilot");
-
-      expect(result).toBe("BOT_12345");
-      expect(mockGithub.graphql).toHaveBeenCalledTimes(1);
+      expect(mockGithub.request).toHaveBeenCalledTimes(2);
     });
 
     it("should return null for unknown agent name", async () => {
-      // Need to mock GraphQL because the function calls it before checking agent name
-      mockGithub.graphql.mockResolvedValueOnce({
-        repository: {
-          suggestedActors: {
-            nodes: [],
-          },
-        },
-      });
-
       const result = await findAgent("owner", "repo", "unknown-agent");
 
       expect(result).toBeNull();
       expect(mockCore.error).toHaveBeenCalledWith(expect.stringContaining("Unknown agent: unknown-agent"));
     });
 
-    it("should return null when copilot is not available", async () => {
-      mockGithub.graphql.mockResolvedValueOnce({
-        repository: {
-          suggestedActors: {
-            nodes: [{ id: "BOT_67890", login: "other-bot", __typename: "Bot" }],
-          },
-        },
-      });
+    it("should return null and log bots when no copilot alias is available (404)", async () => {
+      const err404 = Object.assign(new Error("Not Found"), { status: 404 });
+      mockGithub.request.mockRejectedValue(err404);
+      mockGithub.rest.issues.listAssignees.mockResolvedValue({ data: [{ login: "github-actions[bot]", type: "Bot" }] });
 
-      const result = await findAgent("owner", "repo", "copilot");
+      const result = await findAgent("owner", "repo", "copilot", 123);
 
       expect(result).toBeNull();
-      expect(mockCore.warning).toHaveBeenCalledWith(expect.stringContaining("copilot coding agent (copilot-swe-agent) is not available"));
+      expect(mockCore.warning).toHaveBeenCalledWith(expect.stringContaining("copilot coding agent aliases are not available"));
+      expect(mockCore.info).toHaveBeenCalledWith(expect.stringContaining("Assignable bots in this repository: github-actions[bot]"));
     });
 
-    it("should handle GraphQL errors", async () => {
-      mockGithub.graphql.mockRejectedValueOnce(new Error("GraphQL error"));
+    it("should handle REST errors and re-throw auth errors", async () => {
+      const authError = new Error("Bad credentials");
+      mockGithub.request.mockRejectedValueOnce(authError);
 
-      const result = await findAgent("owner", "repo", "copilot");
+      await expect(findAgent("owner", "repo", "copilot", 123)).rejects.toThrow("Bad credentials");
+    });
+
+    it("should return null for non-auth errors", async () => {
+      const err = new Error("Something unexpected");
+      mockGithub.request.mockRejectedValueOnce(err);
+      mockGithub.request.mockRejectedValue(Object.assign(new Error("Not Found"), { status: 404 }));
+      mockGithub.rest.issues.listAssignees.mockResolvedValue({ data: [] });
+
+      const result = await findAgent("owner", "repo", "copilot", 123);
 
       expect(result).toBeNull();
-      expect(mockCore.error).toHaveBeenCalledWith(expect.stringContaining("Failed to find copilot agent"));
+      expect(mockCore.info).toHaveBeenCalledWith(expect.stringContaining("Assignee alias copilot-swe-agent was not assignable"));
+    });
+
+    it("should prefer issue-scoped assignee checks when issue number is provided", async () => {
+      const err404 = Object.assign(new Error("Not Found"), { status: 404 });
+      mockGithub.request.mockRejectedValueOnce(err404).mockResolvedValueOnce({ status: 204 });
+
+      const result = await findAgent("owner", "repo", "copilot", 321);
+
+      expect(result).toBe("github-copilot-enterprise[bot]");
+      expect(mockGithub.request).toHaveBeenCalledWith("GET /repos/{owner}/{repo}/issues/{issue_number}/assignees/{assignee}", {
+        owner: "owner",
+        repo: "repo",
+        issue_number: 321,
+        assignee: "copilot-swe-agent[bot]",
+      });
+      expect(mockGithub.request).toHaveBeenCalledWith("GET /repos/{owner}/{repo}/issues/{issue_number}/assignees/{assignee}", {
+        owner: "owner",
+        repo: "repo",
+        issue_number: 321,
+        assignee: "github-copilot-enterprise[bot]",
+      });
+      expect(mockGithub.request).toHaveBeenCalledTimes(2);
+    });
+
+    it("should return null when issue number is invalid", async () => {
+      const result = await findAgent("owner", "repo", "copilot", "not-a-number");
+
+      expect(result).toBeNull();
+      expect(mockGithub.request).not.toHaveBeenCalled();
+    });
+
+    it("should return null when github client has no request method", async () => {
+      const clientWithoutRequest = {
+        rest: {
+          issues: {
+            listAssignees: vi.fn().mockResolvedValue({ data: [] }),
+          },
+        },
+      };
+
+      const result = await findAgent("owner", "repo", "copilot", 123, clientWithoutRequest);
+
+      expect(result).toBeNull();
+      expect(clientWithoutRequest.rest.issues.listAssignees).toHaveBeenCalled();
     });
   });
 
   describe("getIssueDetails", () => {
-    it("should return issue ID and current assignees", async () => {
-      mockGithub.graphql.mockResolvedValueOnce({
-        repository: {
-          issue: {
-            id: "ISSUE_123",
-            assignees: {
-              nodes: [
-                { id: "USER_1", login: "user1" },
-                { id: "USER_2", login: "user2" },
-              ],
-            },
-          },
+    it("should return issue ID, current assignees, and task context", async () => {
+      mockGithub.rest.issues.get.mockResolvedValueOnce({
+        data: {
+          id: 67890,
+          number: 123,
+          assignees: [
+            { id: 1, login: "user1" },
+            { id: 2, login: "user2" },
+          ],
+          html_url: "https://github.com/owner/repo/issues/123",
+          title: "Test issue",
+          body: "Test body",
         },
       });
 
       const result = await getIssueDetails("owner", "repo", 123);
 
       expect(result).toEqual({
-        issueId: "ISSUE_123",
+        issueId: "67890",
         currentAssignees: [
-          { id: "USER_1", login: "user1" },
-          { id: "USER_2", login: "user2" },
+          { id: "1", login: "user1" },
+          { id: "2", login: "user2" },
         ],
+        htmlUrl: "https://github.com/owner/repo/issues/123",
+        title: "Test issue",
+        body: "Test body",
+        taskContext: { owner: "owner", repo: "repo", type: "issue", number: 123 },
       });
     });
 
     it("should return null when issue is not found", async () => {
-      mockGithub.graphql.mockResolvedValueOnce({
-        repository: {
-          issue: null,
-        },
-      });
+      mockGithub.rest.issues.get.mockResolvedValueOnce({ data: null });
 
       const result = await getIssueDetails("owner", "repo", 999);
 
@@ -212,284 +341,210 @@ describe("assign_agent_helpers.cjs", () => {
       expect(mockCore.error).toHaveBeenCalledWith("Could not get issue data");
     });
 
-    it("should handle GraphQL errors", async () => {
-      mockGithub.graphql.mockRejectedValueOnce(new Error("GraphQL error"));
+    it("should re-throw REST errors", async () => {
+      mockGithub.rest.issues.get.mockRejectedValueOnce(new Error("API error"));
 
-      await expect(getIssueDetails("owner", "repo", 123)).rejects.toThrow("GraphQL error");
+      await expect(getIssueDetails("owner", "repo", 123)).rejects.toThrow("API error");
       expect(mockCore.error).toHaveBeenCalledWith(expect.stringContaining("Failed to get issue details"));
     });
 
     it("should return empty assignees when none exist", async () => {
-      mockGithub.graphql.mockResolvedValueOnce({
-        repository: {
-          issue: {
-            id: "ISSUE_123",
-            assignees: {
-              nodes: [],
-            },
-          },
+      mockGithub.rest.issues.get.mockResolvedValueOnce({
+        data: {
+          id: 67890,
+          number: 123,
+          assignees: [],
+          html_url: "https://github.com/owner/repo/issues/123",
+          title: "Test issue",
+          body: "",
         },
       });
 
       const result = await getIssueDetails("owner", "repo", 123);
 
       expect(result).toEqual({
-        issueId: "ISSUE_123",
+        issueId: "67890",
         currentAssignees: [],
+        htmlUrl: "https://github.com/owner/repo/issues/123",
+        title: "Test issue",
+        body: "",
+        taskContext: { owner: "owner", repo: "repo", type: "issue", number: 123 },
       });
     });
   });
 
   describe("assignAgentToIssue", () => {
-    it("should successfully assign agent using mutation", async () => {
-      // Mock the global github.graphql
-      mockGithub.graphql.mockResolvedValueOnce({
-        replaceActorsForAssignable: {
-          __typename: "ReplaceActorsForAssignablePayload",
-        },
-      });
+    const taskContext = { owner: "myorg", repo: "myrepo", type: "issue", number: 42 };
 
-      const result = await assignAgentToIssue("ISSUE_123", "AGENT_456", [{ id: "USER_1", login: "user1" }], "copilot", null);
+    it("should assign via issues assignees REST endpoint", async () => {
+      const mockRequest = vi.fn().mockResolvedValue({ status: 201 });
+      const restClient = { request: mockRequest };
+
+      const result = await assignAgentToIssue("ignored-id", "copilot-swe-agent[bot]", [], "copilot", null, null, null, null, null, restClient, taskContext);
 
       expect(result).toBe(true);
-      expect(mockGithub.graphql).toHaveBeenCalledWith(
-        expect.stringContaining("replaceActorsForAssignable"),
-        expect.objectContaining({
-          assignableId: "ISSUE_123",
-          actorIds: ["AGENT_456", "USER_1"],
-        })
-      );
-
-      // Should only include issues_copilot_assignment_api_support when model is not provided
-      const calledArgs = mockGithub.graphql.mock.calls[0];
-      const variables = calledArgs[1];
-      expect(variables.headers["GraphQL-Features"]).toBe("issues_copilot_assignment_api_support");
+      expect(mockRequest).toHaveBeenCalledWith("POST /repos/{owner}/{repo}/issues/{issue_number}/assignees", {
+        owner: "myorg",
+        repo: "myrepo",
+        issue_number: 42,
+        assignees: ["copilot-swe-agent[bot]"],
+      });
     });
 
-    it("should preserve existing assignees when adding agent", async () => {
-      mockGithub.graphql.mockResolvedValueOnce({
-        replaceActorsForAssignable: {
-          __typename: "ReplaceActorsForAssignablePayload",
-        },
-      });
+    it("should use taskContext repository even when pullRequestRepoSlug is provided", async () => {
+      const mockRequest = vi.fn().mockResolvedValue({ status: 201 });
+      const restClient = { request: mockRequest };
 
-      await assignAgentToIssue(
-        "ISSUE_123",
-        "AGENT_456",
-        [
-          { id: "USER_1", login: "user1" },
-          { id: "USER_2", login: "user2" },
-        ],
-        "copilot",
-        null
-      );
+      await assignAgentToIssue("id", "copilot-swe-agent[bot]", [], "copilot", null, null, null, null, null, restClient, taskContext, "otherorg/otherrepo");
 
-      expect(mockGithub.graphql).toHaveBeenCalledWith(
-        expect.stringContaining("replaceActorsForAssignable"),
-        expect.objectContaining({
-          assignableId: "ISSUE_123",
-          actorIds: expect.arrayContaining(["AGENT_456", "USER_1", "USER_2"]),
-        })
-      );
+      expect(mockRequest).toHaveBeenCalledWith("POST /repos/{owner}/{repo}/issues/{issue_number}/assignees", expect.objectContaining({ owner: "myorg", repo: "myrepo", issue_number: 42 }));
     });
 
-    it("should not duplicate agent if already in assignees", async () => {
-      mockGithub.graphql.mockResolvedValueOnce({
-        replaceActorsForAssignable: {
-          __typename: "ReplaceActorsForAssignablePayload",
-        },
+    it("should include issue-intent metadata when enabled", async () => {
+      const mockRequest = vi.fn().mockResolvedValue({ status: 201 });
+      const restClient = { request: mockRequest };
+
+      await assignAgentToIssue("id", "copilot-swe-agent[bot]", [], "copilot", null, null, null, null, null, restClient, taskContext, null, { rationale: "Agent owns the code path", confidence: "HIGH" }, true);
+
+      expect(mockRequest).toHaveBeenCalledWith("POST /repos/{owner}/{repo}/issues/{issue_number}/assignees", {
+        owner: "myorg",
+        repo: "myrepo",
+        issue_number: 42,
+        assignees: [{ login: "copilot-swe-agent[bot]", rationale: "Agent owns the code path", confidence: "HIGH" }],
       });
-
-      await assignAgentToIssue(
-        "ISSUE_123",
-        "AGENT_456",
-        ["AGENT_456", "USER_1"], // Agent already in list
-        "copilot"
-      );
-
-      const calledArgs = mockGithub.graphql.mock.calls[0][1];
-      // Agent should only appear once in the actorIds array
-      const agentMatches = calledArgs.actorIds.filter(id => id === "AGENT_456");
-      expect(agentMatches.length).toBe(1);
     });
 
-    it("should include model in agentAssignment when provided", async () => {
-      mockGithub.graphql.mockResolvedValueOnce({
-        replaceActorsForAssignable: {
-          __typename: "ReplaceActorsForAssignablePayload",
-        },
-      });
+    it("should return false and not call request when taskContext is missing", async () => {
+      const mockRequest = vi.fn();
+      const restClient = { request: mockRequest };
 
-      await assignAgentToIssue("ISSUE_123", "AGENT_456", [{ id: "USER_1", login: "user1" }], "copilot", null, null, "claude-opus-4.6");
+      const result = await assignAgentToIssue("id", "agent", [], "copilot", null, null, null, null, null, restClient, null);
 
-      const calledArgs = mockGithub.graphql.mock.calls[0];
-      const mutation = calledArgs[0];
-      const variables = calledArgs[1];
-
-      // Mutation should include agentAssignment with model
-      expect(mutation).toContain("agentAssignment");
-      expect(mutation).toContain("model: $model");
-      expect(variables.model).toBe("claude-opus-4.6");
-      // Should include coding_agent_model_selection feature flag when model is provided
-      expect(variables.headers["GraphQL-Features"]).toBe("issues_copilot_assignment_api_support,coding_agent_model_selection");
+      expect(result).toBe(false);
+      expect(mockRequest).not.toHaveBeenCalled();
+      expect(mockCore.error).toHaveBeenCalledWith(expect.stringContaining("Invalid assignment context"));
     });
 
-    it("should include customAgent in agentAssignment when provided", async () => {
-      mockGithub.graphql.mockResolvedValueOnce({
-        replaceActorsForAssignable: {
-          __typename: "ReplaceActorsForAssignablePayload",
-        },
-      });
+    it("should return false when client has neither request nor graphql", async () => {
+      const emptyClient = {};
 
-      await assignAgentToIssue("ISSUE_123", "AGENT_456", [{ id: "USER_1", login: "user1" }], "copilot", null, null, null, "custom-agent-123");
+      const result = await assignAgentToIssue("id", "agent", [], "copilot", null, null, null, null, null, emptyClient, taskContext);
 
-      const calledArgs = mockGithub.graphql.mock.calls[0];
-      const mutation = calledArgs[0];
-      const variables = calledArgs[1];
-
-      // Mutation should include agentAssignment with customAgent
-      expect(mutation).toContain("agentAssignment");
-      expect(mutation).toContain("customAgent: $customAgent");
-      expect(variables.customAgent).toBe("custom-agent-123");
+      expect(result).toBe(false);
+      expect(mockCore.error).toHaveBeenCalledWith(expect.stringContaining("does not support REST requests"));
     });
 
-    it("should include customInstructions in agentAssignment when provided", async () => {
-      mockGithub.graphql.mockResolvedValueOnce({
-        replaceActorsForAssignable: {
-          __typename: "ReplaceActorsForAssignablePayload",
-        },
-      });
+    it("should return false on REST errors", async () => {
+      const err502 = Object.assign(new Error("502 Bad Gateway"), { response: { status: 502 } });
+      const mockRequest = vi.fn().mockRejectedValue(err502);
+      const restClient = { request: mockRequest };
 
-      await assignAgentToIssue("ISSUE_123", "AGENT_456", [{ id: "USER_1", login: "user1" }], "copilot", null, null, null, null, "Focus on performance optimization");
+      const result = await assignAgentToIssue("id", "agent", [], "copilot", null, null, null, null, null, restClient, taskContext);
 
-      const calledArgs = mockGithub.graphql.mock.calls[0];
-      const mutation = calledArgs[0];
-      const variables = calledArgs[1];
-
-      // Mutation should include agentAssignment with customInstructions
-      expect(mutation).toContain("agentAssignment");
-      expect(mutation).toContain("customInstructions: $customInstructions");
-      expect(variables.customInstructions).toBe("Focus on performance optimization");
+      expect(result).toBe(false);
     });
 
-    it("should include multiple agentAssignment parameters when provided", async () => {
-      mockGithub.graphql.mockResolvedValueOnce({
-        replaceActorsForAssignable: {
-          __typename: "ReplaceActorsForAssignablePayload",
-        },
-      });
+    it("should call logPermissionError for Bad credentials on REST path", async () => {
+      const errAuth = new Error("Bad credentials");
+      const mockRequest = vi.fn().mockRejectedValue(errAuth);
+      const restClient = { request: mockRequest };
 
-      await assignAgentToIssue("ISSUE_123", "AGENT_456", [{ id: "USER_1", login: "user1" }], "copilot", null, "REPO_ID_789", "claude-opus-4.6", "custom-agent-123", "Focus on performance");
+      const result = await assignAgentToIssue("id", "agent", [], "copilot", null, null, null, null, null, restClient, taskContext);
 
-      const calledArgs = mockGithub.graphql.mock.calls[0];
-      const mutation = calledArgs[0];
-      const variables = calledArgs[1];
-
-      // Mutation should include agentAssignment with all parameters
-      expect(mutation).toContain("agentAssignment");
-      expect(mutation).toContain("targetRepositoryId: $targetRepoId");
-      expect(mutation).toContain("model: $model");
-      expect(mutation).toContain("customAgent: $customAgent");
-      expect(mutation).toContain("customInstructions: $customInstructions");
-
-      expect(variables.targetRepoId).toBe("REPO_ID_789");
-      expect(variables.model).toBe("claude-opus-4.6");
-      expect(variables.customAgent).toBe("custom-agent-123");
-      expect(variables.customInstructions).toBe("Focus on performance");
+      expect(result).toBe(false);
+      expect(mockCore.error).toHaveBeenCalledWith(expect.stringContaining("Copilot assignment permission requirements not met"));
+      expect(mockCore.error).toHaveBeenCalledWith(expect.stringContaining("GH_AW_AGENT_TOKEN"));
+      expect(mockCore.info).toHaveBeenCalledWith(expect.stringContaining("github.github.com/gh-aw/reference/copilot-cloud-agent/#authentication"));
     });
 
-    it("should include baseBranch as baseRef in agentAssignment when provided", async () => {
-      mockGithub.graphql.mockResolvedValueOnce({
-        replaceActorsForAssignable: {
-          __typename: "ReplaceActorsForAssignablePayload",
-        },
+    it("should not include agent_assignment when all optional fields are null", async () => {
+      const mockRequest = vi.fn().mockResolvedValue({ status: 201 });
+      const restClient = { request: mockRequest };
+
+      await assignAgentToIssue("id", "copilot-swe-agent[bot]", [], "copilot", null, null, null, null, null, restClient, taskContext);
+
+      expect(mockRequest).toHaveBeenCalledWith("POST /repos/{owner}/{repo}/issues/{issue_number}/assignees", {
+        owner: "myorg",
+        repo: "myrepo",
+        issue_number: 42,
+        assignees: ["copilot-swe-agent[bot]"],
       });
-
-      await assignAgentToIssue("ISSUE_123", "AGENT_456", [{ id: "USER_1", login: "user1" }], "copilot", null, null, null, null, null, "develop");
-
-      const calledArgs = mockGithub.graphql.mock.calls[0];
-      const mutation = calledArgs[0];
-      const variables = calledArgs[1];
-
-      // Mutation should include agentAssignment with baseRef
-      expect(mutation).toContain("agentAssignment");
-      expect(mutation).toContain("baseRef: $baseRef");
-      expect(variables.baseRef).toBe("develop");
     });
 
-    it("should not include baseRef in mutation when baseBranch is not provided", async () => {
-      mockGithub.graphql.mockResolvedValueOnce({
-        replaceActorsForAssignable: {
-          __typename: "ReplaceActorsForAssignablePayload",
+    it("should include agent_assignment with all fields when all are provided", async () => {
+      const mockRequest = vi.fn().mockResolvedValue({ status: 201 });
+      const restClient = { request: mockRequest };
+
+      await assignAgentToIssue("id", "copilot-swe-agent[bot]", [], "copilot", null, "claude-opus-4.6", "my-agent", "Follow the coding guidelines.", "feature-branch", restClient, taskContext, "otherorg/otherrepo");
+
+      expect(mockRequest).toHaveBeenCalledWith("POST /repos/{owner}/{repo}/issues/{issue_number}/assignees", {
+        owner: "myorg",
+        repo: "myrepo",
+        issue_number: 42,
+        assignees: ["copilot-swe-agent[bot]"],
+        agent_assignment: {
+          target_repo: "otherorg/otherrepo",
+          base_branch: "feature-branch",
+          custom_instructions: "Follow the coding guidelines.",
+          custom_agent: "my-agent",
+          model: "claude-opus-4.6",
         },
       });
-
-      await assignAgentToIssue("ISSUE_123", "AGENT_456", [{ id: "USER_1", login: "user1" }], "copilot", null, null, null, null, null, null);
-
-      const calledArgs = mockGithub.graphql.mock.calls[0];
-      const mutation = calledArgs[0];
-      const variables = calledArgs[1];
-
-      expect(mutation).not.toContain("baseRef");
-      expect(variables.baseRef).toBeUndefined();
     });
 
-    it("should include baseRef alongside other agentAssignment parameters", async () => {
-      mockGithub.graphql.mockResolvedValueOnce({
-        replaceActorsForAssignable: {
-          __typename: "ReplaceActorsForAssignablePayload",
+    it("should include agent_assignment with only the provided fields", async () => {
+      const mockRequest = vi.fn().mockResolvedValue({ status: 201 });
+      const restClient = { request: mockRequest };
+
+      await assignAgentToIssue("id", "copilot-swe-agent[bot]", [], "copilot", null, null, null, "Always write tests.", null, restClient, taskContext);
+
+      expect(mockRequest).toHaveBeenCalledWith("POST /repos/{owner}/{repo}/issues/{issue_number}/assignees", {
+        owner: "myorg",
+        repo: "myrepo",
+        issue_number: 42,
+        assignees: ["copilot-swe-agent[bot]"],
+        agent_assignment: {
+          custom_instructions: "Always write tests.",
         },
       });
-
-      await assignAgentToIssue("ISSUE_123", "AGENT_456", [{ id: "USER_1", login: "user1" }], "copilot", null, "REPO_ID_789", "claude-opus-4.6", null, "Fix the bug", "develop");
-
-      const calledArgs = mockGithub.graphql.mock.calls[0];
-      const mutation = calledArgs[0];
-      const variables = calledArgs[1];
-
-      expect(mutation).toContain("targetRepositoryId: $targetRepoId");
-      expect(mutation).toContain("model: $model");
-      expect(mutation).toContain("customInstructions: $customInstructions");
-      expect(mutation).toContain("baseRef: $baseRef");
-      expect(variables.targetRepoId).toBe("REPO_ID_789");
-      expect(variables.model).toBe("claude-opus-4.6");
-      expect(variables.customInstructions).toBe("Fix the bug");
-      expect(variables.baseRef).toBe("develop");
     });
 
-    it("should omit agentAssignment when no agent-specific parameters provided", async () => {
-      mockGithub.graphql.mockResolvedValueOnce({
-        replaceActorsForAssignable: {
-          __typename: "ReplaceActorsForAssignablePayload",
+    it("should include agent_assignment with target_repo when pullRequestRepoSlug is provided", async () => {
+      const mockRequest = vi.fn().mockResolvedValue({ status: 201 });
+      const restClient = { request: mockRequest };
+
+      await assignAgentToIssue("id", "copilot-swe-agent[bot]", [], "copilot", null, null, null, null, null, restClient, taskContext, "otherorg/otherrepo");
+
+      expect(mockRequest).toHaveBeenCalledWith("POST /repos/{owner}/{repo}/issues/{issue_number}/assignees", {
+        owner: "myorg",
+        repo: "myrepo",
+        issue_number: 42,
+        assignees: ["copilot-swe-agent[bot]"],
+        agent_assignment: {
+          target_repo: "otherorg/otherrepo",
         },
       });
-
-      await assignAgentToIssue("ISSUE_123", "AGENT_456", [{ id: "USER_1", login: "user1" }], "copilot", null, null, null, null, null);
-
-      const calledArgs = mockGithub.graphql.mock.calls[0];
-      const mutation = calledArgs[0];
-
-      // Mutation should NOT include agentAssignment when no parameters provided
-      expect(mutation).not.toContain("agentAssignment");
     });
 
-    it("should include only provided agentAssignment fields", async () => {
-      mockGithub.graphql.mockResolvedValueOnce({
-        replaceActorsForAssignable: {
-          __typename: "ReplaceActorsForAssignablePayload",
+    it("should include empty-string agent_assignment fields when explicitly provided", async () => {
+      const mockRequest = vi.fn().mockResolvedValue({ status: 201 });
+      const restClient = { request: mockRequest };
+
+      await assignAgentToIssue("id", "copilot-swe-agent[bot]", [], "copilot", null, "", "", "", "", restClient, taskContext, "");
+
+      expect(mockRequest).toHaveBeenCalledWith("POST /repos/{owner}/{repo}/issues/{issue_number}/assignees", {
+        owner: "myorg",
+        repo: "myrepo",
+        issue_number: 42,
+        assignees: ["copilot-swe-agent[bot]"],
+        agent_assignment: {
+          target_repo: "",
+          base_branch: "",
+          custom_instructions: "",
+          custom_agent: "",
+          model: "",
         },
       });
-
-      // Only provide model, not customAgent or customInstructions
-      await assignAgentToIssue("ISSUE_123", "AGENT_456", [{ id: "USER_1", login: "user1" }], "copilot", null, null, "claude-opus-4.6", null, null);
-
-      const calledArgs = mockGithub.graphql.mock.calls[0];
-      const variables = calledArgs[1];
-
-      // Only model should be in variables
-      expect(variables.model).toBe("claude-opus-4.6");
-      expect(variables.customAgent).toBeUndefined();
-      expect(variables.customInstructions).toBeUndefined();
     });
   });
 
@@ -497,50 +552,32 @@ describe("assign_agent_helpers.cjs", () => {
     it("should return markdown content with permission requirements", () => {
       const summary = generatePermissionErrorSummary();
 
-      expect(summary).toContain("### ⚠️ Permission Requirements");
-      expect(summary).toContain("actions: write");
-      expect(summary).toContain("contents: write");
-      expect(summary).toContain("issues: write");
-      expect(summary).toContain("pull-requests: write");
-      expect(summary).toContain("replaceActorsForAssignable");
+      expect(summary).toContain("### ⚠️ Copilot Assignment Permission Requirements");
+      expect(summary).toContain("GH_AW_AGENT_TOKEN");
+      expect(summary).toContain("GitHub App installation token");
+      expect(summary).toContain("actions**, **contents**, **issues**");
+      expect(summary).toContain("POST /repos/{owner}/{repo}/issues/{issue_number}/assignees");
+      expect(summary).toContain("https://github.github.com/gh-aw/reference/copilot-cloud-agent/#authentication");
+      expect(summary).toContain("https://docs.github.com/en/copilot/how-tos/use-copilot-agents/cloud-agent/use-cloud-agent-via-the-api#using-the-issues-api");
     });
   });
 
   describe("assignAgentToIssueByName", () => {
     it("should successfully assign copilot agent", async () => {
-      // Mock findAgent (uses github.graphql)
-      mockGithub.graphql.mockResolvedValueOnce({
-        repository: {
-          suggestedActors: {
-            nodes: [{ id: "AGENT_456", login: "copilot-swe-agent", __typename: "Bot" }],
-          },
-        },
+      // findAgent: issue-scoped assignee check
+      mockGithub.request.mockResolvedValueOnce({ status: 204 });
+      // getIssueDetails
+      mockGithub.rest.issues.get.mockResolvedValueOnce({
+        data: { id: 1111, number: 123, assignees: [], html_url: "", title: "", body: "" },
       });
-
-      // Mock getIssueDetails (uses github.graphql)
-      mockGithub.graphql.mockResolvedValueOnce({
-        repository: {
-          issue: {
-            id: "ISSUE_123",
-            assignees: {
-              nodes: [],
-            },
-          },
-        },
-      });
-
-      // Mock assignAgentToIssue mutation (uses github.graphql)
-      mockGithub.graphql.mockResolvedValueOnce({
-        replaceActorsForAssignable: {
-          __typename: "ReplaceActorsForAssignablePayload",
-        },
-      });
+      // assignAgentToIssue (REST assignees)
+      mockGithub.request.mockResolvedValueOnce({ status: 201 });
 
       const result = await assignAgentToIssueByName("owner", "repo", 123, "copilot");
 
       expect(result.success).toBe(true);
       expect(mockCore.info).toHaveBeenCalledWith("Looking for copilot coding agent...");
-      expect(mockCore.info).toHaveBeenCalledWith("Found copilot coding agent (ID: AGENT_456)");
+      expect(mockCore.info).toHaveBeenCalledWith("Found copilot coding agent (login: copilot-swe-agent[bot])");
     });
 
     it("should return error for unsupported agent", async () => {
@@ -552,15 +589,9 @@ describe("assign_agent_helpers.cjs", () => {
     });
 
     it("should return error when agent is not available", async () => {
-      // Mock findAgent and getAvailableAgentLogins (both use github.graphql)
-      // Both calls return empty nodes
-      mockGithub.graphql.mockResolvedValue({
-        repository: {
-          suggestedActors: {
-            nodes: [], // No agents
-          },
-        },
-      });
+      const err404 = Object.assign(new Error("Not Found"), { status: 404 });
+      mockGithub.request.mockRejectedValue(err404);
+      mockGithub.rest.issues.listAssignees.mockResolvedValue({ data: [] });
 
       const result = await assignAgentToIssueByName("owner", "repo", 123, "copilot");
 
@@ -569,26 +600,17 @@ describe("assign_agent_helpers.cjs", () => {
     });
 
     it("should report already assigned when agent is in assignees", async () => {
-      const agentId = "AGENT_456";
-
-      // Mock findAgent (uses github.graphql)
-      mockGithub.graphql.mockResolvedValueOnce({
-        repository: {
-          suggestedActors: {
-            nodes: [{ id: agentId, login: "copilot-swe-agent", __typename: "Bot" }],
-          },
-        },
-      });
-
-      // Mock getIssueDetails (uses github.graphql)
-      mockGithub.graphql.mockResolvedValueOnce({
-        repository: {
-          issue: {
-            id: "ISSUE_123",
-            assignees: {
-              nodes: [{ id: agentId }], // Already assigned
-            },
-          },
+      // findAgent
+      mockGithub.request.mockResolvedValueOnce({ status: 204 });
+      // getIssueDetails - agent already assigned
+      mockGithub.rest.issues.get.mockResolvedValueOnce({
+        data: {
+          id: 1111,
+          number: 123,
+          assignees: [{ id: 999, login: "copilot-swe-agent" }],
+          html_url: "",
+          title: "",
+          body: "",
         },
       });
 
@@ -597,41 +619,63 @@ describe("assign_agent_helpers.cjs", () => {
       expect(result.success).toBe(true);
       expect(mockCore.info).toHaveBeenCalledWith("copilot is already assigned to issue #123");
     });
+
+    it("should skip assignment when a secondary copilot alias is already assigned", async () => {
+      // findAgent resolves via primary alias
+      mockGithub.request.mockResolvedValueOnce({ status: 204 });
+      // getIssueDetails - a secondary alias is the current assignee (different id, same agent)
+      mockGithub.rest.issues.get.mockResolvedValueOnce({
+        data: {
+          id: 1111,
+          number: 123,
+          assignees: [{ id: 888, login: "github-copilot-enterprise" }],
+          html_url: "",
+          title: "",
+          body: "",
+        },
+      });
+
+      const result = await assignAgentToIssueByName("owner", "repo", 123, "copilot");
+
+      expect(result.success).toBe(true);
+      expect(mockGithub.request).toHaveBeenCalledTimes(1);
+      expect(mockCore.info).toHaveBeenCalledWith("copilot is already assigned to issue #123");
+    });
   });
 
   describe("getPullRequestDetails", () => {
-    it("should return pull request ID and current assignees", async () => {
-      mockGithub.graphql.mockResolvedValueOnce({
-        repository: {
-          pullRequest: {
-            id: "PR_123",
-            assignees: {
-              nodes: [
-                { id: "USER_1", login: "user1" },
-                { id: "USER_2", login: "user2" },
-              ],
-            },
-          },
+    it("should return pull request ID, current assignees, and task context", async () => {
+      mockGithub.rest.pulls.get.mockResolvedValueOnce({
+        data: {
+          id: 67890,
+          number: 42,
+          assignees: [
+            { id: 1, login: "user1" },
+            { id: 2, login: "user2" },
+          ],
+          html_url: "https://github.com/owner/repo/pull/42",
+          title: "Test PR",
+          body: "Test body",
         },
       });
 
       const result = await getPullRequestDetails("owner", "repo", 42);
 
       expect(result).toEqual({
-        pullRequestId: "PR_123",
+        pullRequestId: "67890",
         currentAssignees: [
-          { id: "USER_1", login: "user1" },
-          { id: "USER_2", login: "user2" },
+          { id: "1", login: "user1" },
+          { id: "2", login: "user2" },
         ],
+        htmlUrl: "https://github.com/owner/repo/pull/42",
+        title: "Test PR",
+        body: "Test body",
+        taskContext: { owner: "owner", repo: "repo", type: "pull", number: 42 },
       });
     });
 
     it("should return null when pull request is not found", async () => {
-      mockGithub.graphql.mockResolvedValueOnce({
-        repository: {
-          pullRequest: null,
-        },
-      });
+      mockGithub.rest.pulls.get.mockResolvedValueOnce({ data: null });
 
       const result = await getPullRequestDetails("owner", "repo", 999);
 
@@ -640,45 +684,34 @@ describe("assign_agent_helpers.cjs", () => {
     });
 
     it("should return empty assignees when none exist", async () => {
-      mockGithub.graphql.mockResolvedValueOnce({
-        repository: {
-          pullRequest: {
-            id: "PR_456",
-            assignees: {
-              nodes: [],
-            },
-          },
+      mockGithub.rest.pulls.get.mockResolvedValueOnce({
+        data: {
+          id: 67890,
+          number: 42,
+          assignees: [],
+          html_url: "https://github.com/owner/repo/pull/42",
+          title: "Test PR",
+          body: "",
         },
       });
 
       const result = await getPullRequestDetails("owner", "repo", 42);
 
       expect(result).toEqual({
-        pullRequestId: "PR_456",
+        pullRequestId: "67890",
         currentAssignees: [],
+        htmlUrl: "https://github.com/owner/repo/pull/42",
+        title: "Test PR",
+        body: "",
+        taskContext: { owner: "owner", repo: "repo", type: "pull", number: 42 },
       });
     });
 
-    it("should handle GraphQL errors by re-throwing", async () => {
-      mockGithub.graphql.mockRejectedValueOnce(new Error("GraphQL error"));
+    it("should re-throw REST errors", async () => {
+      mockGithub.rest.pulls.get.mockRejectedValueOnce(new Error("API error"));
 
-      await expect(getPullRequestDetails("owner", "repo", 42)).rejects.toThrow("GraphQL error");
+      await expect(getPullRequestDetails("owner", "repo", 42)).rejects.toThrow("API error");
       expect(mockCore.error).toHaveBeenCalledWith(expect.stringContaining("Failed to get pull request details"));
-    });
-
-    it("should call GraphQL with correct variables", async () => {
-      mockGithub.graphql.mockResolvedValueOnce({
-        repository: {
-          pullRequest: {
-            id: "PR_789",
-            assignees: { nodes: [] },
-          },
-        },
-      });
-
-      await getPullRequestDetails("myorg", "myrepo", 77);
-
-      expect(mockGithub.graphql).toHaveBeenCalledWith(expect.stringContaining("pullRequest(number: $pullNumber)"), expect.objectContaining({ owner: "myorg", repo: "myrepo", pullNumber: 77 }));
     });
   });
 });

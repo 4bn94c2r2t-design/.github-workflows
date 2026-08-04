@@ -43,7 +43,8 @@ jobs:
 		},
 	}
 
-	result := generateSafeOutputsConfig(data)
+	result, err := generateSafeOutputsConfig(data)
+	require.NoError(t, err, "generateSafeOutputsConfig should not return an error")
 	require.NotEmpty(t, result, "Expected non-empty config")
 
 	var parsed map[string]any
@@ -59,21 +60,89 @@ jobs:
 	assert.Equal(t, ".lock.yml", workflowFiles["ci"], "ci should map to .lock.yml")
 }
 
+// TestGenerateSafeOutputsConfigActions tests that generateSafeOutputsConfig includes custom
+// action tool names as enabled keys so both MCP server implementations register them.
+func TestGenerateSafeOutputsConfigActions(t *testing.T) {
+	data := &WorkflowData{
+		SafeOutputs: &SafeOutputsConfig{
+			Actions: map[string]*SafeOutputActionConfig{
+				"upload_report": {
+					Uses:        "actions/upload-artifact@v4",
+					Description: "Upload the report",
+				},
+				"publish-results": {
+					Uses:        "owner/action@v1",
+					Description: "Publish results",
+				},
+			},
+		},
+	}
+
+	result, err := generateSafeOutputsConfig(data)
+	require.NoError(t, err, "generateSafeOutputsConfig should not return an error")
+	require.NotEmpty(t, result, "Expected non-empty config")
+
+	var parsed map[string]any
+	require.NoError(t, json.Unmarshal([]byte(result), &parsed), "Result must be valid JSON")
+
+	// Each action tool should appear as a truthy key in config.json so the MCP server
+	// registers it. Names are normalized (hyphens converted to underscores).
+	uploadVal, hasUploadReport := parsed["upload_report"]
+	assert.True(t, hasUploadReport, "Expected upload_report key in config")
+	assert.True(t, uploadVal.(bool), "upload_report value should be true")
+
+	publishVal, hasPublishResults := parsed["publish_results"]
+	assert.True(t, hasPublishResults, "Expected publish_results key in config (hyphen normalized to underscore)")
+	assert.True(t, publishVal.(bool), "publish_results value should be true")
+}
+
+// TestGenerateSafeOutputsConfigActionsCollisionReturnsError tests that a custom action
+// whose normalized name collides with an existing built-in handler key returns an error.
+func TestGenerateSafeOutputsConfigActionsCollisionReturnsError(t *testing.T) {
+	trueVal := "true"
+	data := &WorkflowData{
+		SafeOutputs: &SafeOutputsConfig{
+			// add_labels is a built-in handler that produces a real config object.
+			AddLabels: &AddLabelsConfig{
+				SafeOutputAllowBlockConfig: SafeOutputAllowBlockConfig{
+					Allowed: []string{"bug"},
+				},
+			},
+			// A custom action whose normalized name matches the built-in "add_labels" key.
+			Actions: map[string]*SafeOutputActionConfig{
+				"add-labels": {
+					Uses:        "owner/some-action@v1",
+					Description: "Should trigger a collision error",
+				},
+			},
+			// Ensure at least one handler is set to make config non-empty.
+			NoOp: &NoOpConfig{BaseSafeOutputConfig: BaseSafeOutputConfig{Max: &trueVal}},
+		},
+	}
+
+	_, err := generateSafeOutputsConfig(data)
+	require.Error(t, err, "Expected an error when a custom action name collides with a built-in handler key")
+	require.ErrorContains(t, err, "add-labels", "Error should mention the conflicting action name")
+	require.ErrorContains(t, err, "add_labels", "Error should mention the conflicting normalized name")
+}
+
 // TestGenerateSafeOutputsConfigMissingToolWithIssue tests the missing_tool config.
 // The legacy create_missing_tool_issue sub-key is no longer generated; only missing_tool is present.
 func TestGenerateSafeOutputsConfigMissingToolWithIssue(t *testing.T) {
+	trueVal := "true"
 	data := &WorkflowData{
 		SafeOutputs: &SafeOutputsConfig{
 			MissingTool: &MissingToolConfig{
 				BaseSafeOutputConfig: BaseSafeOutputConfig{Max: strPtr("3")},
-				CreateIssue:          true,
+				CreateIssue:          &trueVal,
 				TitlePrefix:          "[Missing Tool] ",
 				Labels:               []string{"bug"},
 			},
 		},
 	}
 
-	result := generateSafeOutputsConfig(data)
+	result, err := generateSafeOutputsConfig(data)
+	require.NoError(t, err, "generateSafeOutputsConfig should not return an error")
 	require.NotEmpty(t, result, "Expected non-empty config")
 
 	var parsed map[string]any
@@ -91,21 +160,22 @@ func TestGenerateSafeOutputsConfigMissingToolWithIssue(t *testing.T) {
 // TestGenerateSafeOutputsConfigMentions tests the mentions configuration generation.
 func TestGenerateSafeOutputsConfigMentions(t *testing.T) {
 	enabled := true
-	allowTeamMembers := false
+	allowedCollaborators := false
 	max := 5
 
 	data := &WorkflowData{
 		SafeOutputs: &SafeOutputsConfig{
 			Mentions: &MentionsConfig{
-				Enabled:          &enabled,
-				AllowTeamMembers: &allowTeamMembers,
-				Max:              &max,
-				Allowed:          []string{"user1", "user2"},
+				Enabled:              &enabled,
+				AllowedCollaborators: &allowedCollaborators,
+				Max:                  &max,
+				Allowed:              []string{"user1", "user2"},
 			},
 		},
 	}
 
-	result := generateSafeOutputsConfig(data)
+	result, err := generateSafeOutputsConfig(data)
+	require.NoError(t, err, "generateSafeOutputsConfig should not return an error")
 	require.NotEmpty(t, result, "Expected non-empty config")
 
 	var parsed map[string]any
@@ -113,9 +183,34 @@ func TestGenerateSafeOutputsConfigMentions(t *testing.T) {
 
 	mentions, ok := parsed["mentions"].(map[string]any)
 	require.True(t, ok, "Expected mentions key in config")
-	assert.Equal(t, true, mentions["enabled"], "enabled should be true")
-	assert.Equal(t, false, mentions["allowTeamMembers"], "allowTeamMembers should be false")
+	assert.True(t, mentions["enabled"].(bool), "enabled should be true")
+	assert.False(t, mentions["allowedCollaborators"].(bool), "allowedCollaborators should be false")
 	assert.InDelta(t, float64(5), mentions["max"], 0.0001, "max should be 5")
+}
+
+func TestGenerateSafeOutputsConfigNormalizeClosingKeywordsPerType(t *testing.T) {
+	enabled := true
+	data := &WorkflowData{
+		SafeOutputs: &SafeOutputsConfig{
+			CreatePullRequests: &CreatePullRequestsConfig{
+				BaseSafeOutputConfig: BaseSafeOutputConfig{
+					NormalizeClosingKeywords: &enabled,
+				},
+			},
+		},
+	}
+
+	result, err := generateSafeOutputsConfig(data)
+	require.NoError(t, err, "generateSafeOutputsConfig should not return an error")
+	require.NotEmpty(t, result, "Expected non-empty config")
+
+	var parsed map[string]any
+	require.NoError(t, json.Unmarshal([]byte(result), &parsed), "Result must be valid JSON")
+	createPR, ok := parsed["create_pull_request"].(map[string]any)
+	require.True(t, ok, "create_pull_request config should be present")
+	assert.Equal(t, true, createPR["normalize_closing_keywords"], "create_pull_request.normalize_closing_keywords should be true")
+	_, hasTopLevel := parsed["normalize_closing_keywords"]
+	assert.False(t, hasTopLevel, "top-level normalize_closing_keywords should not be emitted")
 }
 
 // TestPopulateDispatchWorkflowFilesNoSafeOutputs tests that the function handles nil SafeOutputs gracefully.
@@ -123,6 +218,43 @@ func TestPopulateDispatchWorkflowFilesNoSafeOutputs(t *testing.T) {
 	data := &WorkflowData{SafeOutputs: nil}
 	// Should not panic
 	populateDispatchWorkflowFiles(data, "/some/path")
+}
+
+func TestGenerateSafeOutputsConfigAddsDataFlagsForBodyHandlers(t *testing.T) {
+	cfg := &SafeOutputsConfig{
+		DataEnabled: true,
+		AddComments: &AddCommentsConfig{
+			BaseSafeOutputConfig: BaseSafeOutputConfig{Max: strPtr("1")},
+		},
+	}
+	data := &WorkflowData{SafeOutputs: cfg}
+	result, err := generateSafeOutputsConfig(data)
+	require.NoError(t, err)
+
+	var parsed map[string]any
+	require.NoError(t, json.Unmarshal([]byte(result), &parsed))
+	addComment, ok := parsed["add_comment"].(map[string]any)
+	require.True(t, ok)
+	assert.Equal(t, true, addComment["data_enabled"])
+}
+
+func TestGenerateSafeOutputsConfigAddsRuntimeDataSchemaExpression(t *testing.T) {
+	cfg := &SafeOutputsConfig{
+		DataEnabled:          true,
+		DataSchemaExpression: "${{ fromJSON(needs.schema.outputs.data_schema) }}",
+		AddComments: &AddCommentsConfig{
+			BaseSafeOutputConfig: BaseSafeOutputConfig{Max: strPtr("1")},
+		},
+	}
+	data := &WorkflowData{SafeOutputs: cfg}
+	result, err := generateSafeOutputsConfig(data)
+	require.NoError(t, err)
+
+	var parsed map[string]any
+	require.NoError(t, json.Unmarshal([]byte(result), &parsed))
+	addComment, ok := parsed["add_comment"].(map[string]any)
+	require.True(t, ok)
+	assert.Equal(t, "${{ fromJSON(needs.schema.outputs.data_schema) }}", addComment["data_schema"])
 }
 
 // TestPopulateDispatchWorkflowFilesNoWorkflows tests that the function handles empty Workflows list gracefully.
@@ -195,7 +327,7 @@ func TestGenerateCustomJobToolDefinition(t *testing.T) {
 				schema, ok := result["inputSchema"].(map[string]any)
 				require.True(t, ok, "inputSchema should be a map")
 				assert.Equal(t, "object", schema["type"], "schema type should be object")
-				assert.Equal(t, false, schema["additionalProperties"], "additionalProperties should be false")
+				assert.False(t, schema["additionalProperties"].(bool), "additionalProperties should be false")
 				props, ok := schema["properties"].(map[string]any)
 				require.True(t, ok, "properties should be a map")
 				titleProp, ok := props["title"].(map[string]any)
@@ -341,13 +473,16 @@ func TestGenerateSafeOutputsConfigAddLabelsBlocked(t *testing.T) {
 					Target:         "*",
 					TargetRepoSlug: "microsoft/vscode",
 				},
-				Allowed: []string{"bug", "enhancement"},
-				Blocked: []string{"[*]*", "~spam", "stale", "triage-needed"},
+				SafeOutputAllowBlockConfig: SafeOutputAllowBlockConfig{
+					Allowed: []string{"bug", "enhancement"},
+					Blocked: []string{"[*]*", "~spam", "stale", "triage-needed"},
+				},
 			},
 		},
 	}
 
-	result := generateSafeOutputsConfig(data)
+	result, err := generateSafeOutputsConfig(data)
+	require.NoError(t, err, "generateSafeOutputsConfig should not return an error")
 	require.NotEmpty(t, result, "Expected non-empty config")
 
 	var parsed map[string]any
@@ -367,6 +502,46 @@ func TestGenerateSafeOutputsConfigAddLabelsBlocked(t *testing.T) {
 	assert.Equal(t, "triage-needed", blockedSlice[3], "Fourth blocked pattern should match")
 }
 
+// TestGenerateSafeOutputsConfigSafeJobMax tests that the max field is emitted in config.json
+// for custom safe-jobs so the output collector can enforce it.
+func TestGenerateSafeOutputsConfigSafeJobMax(t *testing.T) {
+	data := &WorkflowData{
+		SafeOutputs: &SafeOutputsConfig{
+			Jobs: map[string]*SafeJobConfig{
+				"emit-finding": {
+					Description: "Emit a quality finding",
+					Max:         25,
+					Inputs: map[string]*InputDefinition{
+						"message": {Type: "string", Required: true},
+					},
+				},
+				"single-output": {
+					Description: "Max not set — should be omitted from config",
+					Inputs: map[string]*InputDefinition{
+						"body": {Type: "string"},
+					},
+				},
+			},
+		},
+	}
+
+	result, err := generateSafeOutputsConfig(data)
+	require.NoError(t, err)
+	require.NotEmpty(t, result)
+
+	var parsed map[string]any
+	require.NoError(t, json.Unmarshal([]byte(result), &parsed))
+
+	findingCfg, ok := parsed["emit-finding"].(map[string]any)
+	require.True(t, ok, "emit-finding should be present in config")
+	assert.InDelta(t, float64(25), findingCfg["max"], 0.0001, "max should be 25")
+
+	singleCfg, ok := parsed["single-output"].(map[string]any)
+	require.True(t, ok, "single-output should be present in config")
+	_, hasMax := singleCfg["max"]
+	assert.False(t, hasMax, "max should be absent when not configured (lets runtime default to 1)")
+}
+
 // TestGenerateSafeOutputsConfigCreatePullRequestTargetRepo tests that target-repo
 // and related cross-repo fields are included in config.json for create_pull_request.
 func TestGenerateSafeOutputsConfigCreatePullRequestTargetRepo(t *testing.T) {
@@ -380,13 +555,15 @@ func TestGenerateSafeOutputsConfigCreatePullRequestTargetRepo(t *testing.T) {
 				BaseBranch:           "dev",
 				Draft:                strPtr("true"),
 				Reviewers:            []string{"corb3nik"},
+				TeamReviewers:        []string{"platform-reviewers"},
 				TitlePrefix:          "[refactor] ",
 				FallbackAsIssue:      &falseVal,
 			},
 		},
 	}
 
-	result := generateSafeOutputsConfig(data)
+	result, err := generateSafeOutputsConfig(data)
+	require.NoError(t, err, "generateSafeOutputsConfig should not return an error")
 	require.NotEmpty(t, result, "Expected non-empty config")
 
 	var parsed map[string]any
@@ -403,15 +580,20 @@ func TestGenerateSafeOutputsConfigCreatePullRequestTargetRepo(t *testing.T) {
 	assert.Equal(t, "caido/other-repo", allowedRepos[0], "allowed_repos should match")
 
 	assert.Equal(t, "dev", prConfig["base_branch"], "base_branch should be set")
-	assert.Equal(t, true, prConfig["draft"], "draft should be true")
+	assert.True(t, prConfig["draft"].(bool), "draft should be true")
 
 	reviewers, ok := prConfig["reviewers"].([]any)
 	require.True(t, ok, "reviewers should be an array")
 	assert.Len(t, reviewers, 1, "Should have 1 reviewer")
 	assert.Equal(t, "corb3nik", reviewers[0], "reviewer should match")
 
+	teamReviewers, ok := prConfig["team_reviewers"].([]any)
+	require.True(t, ok, "team_reviewers should be an array")
+	assert.Len(t, teamReviewers, 1, "Should have 1 team reviewer")
+	assert.Equal(t, "platform-reviewers", teamReviewers[0], "team reviewer should match")
+
 	assert.Equal(t, "[refactor] ", prConfig["title_prefix"], "title_prefix should be set")
-	assert.Equal(t, false, prConfig["fallback_as_issue"], "fallback_as_issue should be false")
+	assert.False(t, prConfig["fallback_as_issue"].(bool), "fallback_as_issue should be false")
 }
 
 // TestGenerateSafeOutputsConfigCreatePullRequestBackwardCompat tests that config without
@@ -429,7 +611,8 @@ func TestGenerateSafeOutputsConfigCreatePullRequestBackwardCompat(t *testing.T) 
 		},
 	}
 
-	result := generateSafeOutputsConfig(data)
+	result, err := generateSafeOutputsConfig(data)
+	require.NoError(t, err, "generateSafeOutputsConfig should not return an error")
 	require.NotEmpty(t, result, "Expected non-empty config")
 
 	var parsed map[string]any
@@ -439,8 +622,8 @@ func TestGenerateSafeOutputsConfigCreatePullRequestBackwardCompat(t *testing.T) 
 	require.True(t, ok, "Expected create_pull_request key in config")
 
 	assert.InDelta(t, float64(2), prConfig["max"], 0.0001, "max should be 2")
-	assert.Equal(t, true, prConfig["allow_empty"], "allow_empty should be true")
-	assert.Equal(t, true, prConfig["auto_merge"], "auto_merge should be true")
+	assert.True(t, prConfig["allow_empty"].(bool), "allow_empty should be true")
+	assert.True(t, prConfig["auto_merge"].(bool), "auto_merge should be true")
 	assert.InDelta(t, float64(24), prConfig["expires"], 0.0001, "expires should be 24")
 
 	// target-repo and allowed_repos should not be present when not configured
@@ -448,6 +631,164 @@ func TestGenerateSafeOutputsConfigCreatePullRequestBackwardCompat(t *testing.T) 
 	assert.False(t, hasTargetRepo, "target-repo should not be present when not configured")
 	_, hasAllowedRepos := prConfig["allowed_repos"]
 	assert.False(t, hasAllowedRepos, "allowed_repos should not be present when not configured")
+}
+
+func TestGenerateSafeOutputsConfigCreatePullRequestAutoMergeMethod(t *testing.T) {
+	data := &WorkflowData{
+		SafeOutputs: &SafeOutputsConfig{
+			CreatePullRequests: &CreatePullRequestsConfig{
+				BaseSafeOutputConfig: BaseSafeOutputConfig{Max: strPtr("1")},
+				AutoMerge:            strPtr("rebase"),
+			},
+		},
+	}
+
+	result, err := generateSafeOutputsConfig(data)
+	require.NoError(t, err, "generateSafeOutputsConfig should not return an error")
+
+	var parsed map[string]any
+	require.NoError(t, json.Unmarshal([]byte(result), &parsed), "Result must be valid JSON")
+
+	prConfig, ok := parsed["create_pull_request"].(map[string]any)
+	require.True(t, ok, "Expected create_pull_request key in config")
+	assert.Equal(t, "rebase", prConfig["auto_merge"], "auto_merge should preserve explicit merge method")
+}
+
+func TestGenerateSafeOutputsConfigInjectsCurrentCheckoutPatchWorkspacePath(t *testing.T) {
+	data := &WorkflowData{
+		CheckoutConfigs: []*CheckoutConfig{
+			{
+				Repository: "caido/proxy-frontend",
+				Path:       "./proxy-frontend",
+				Current:    true,
+			},
+		},
+		SafeOutputs: &SafeOutputsConfig{
+			CreatePullRequests: &CreatePullRequestsConfig{
+				BaseSafeOutputConfig: BaseSafeOutputConfig{Max: strPtr("1")},
+				TargetRepoSlug:       "caido/proxy-frontend",
+			},
+			PushToPullRequestBranch: &PushToPullRequestBranchConfig{
+				TargetRepoSlug: "caido/proxy-frontend",
+			},
+		},
+	}
+
+	result, err := generateSafeOutputsConfig(data)
+	require.NoError(t, err)
+	require.NotEmpty(t, result)
+
+	var parsed map[string]any
+	require.NoError(t, json.Unmarshal([]byte(result), &parsed))
+
+	prConfig, ok := parsed["create_pull_request"].(map[string]any)
+	require.True(t, ok, "Expected create_pull_request key in config")
+	assert.Equal(t, "proxy-frontend", prConfig["patch_workspace_path"])
+	assert.Equal(t, "caido/proxy-frontend", prConfig["current_checkout_repo"])
+
+	pushConfig, ok := parsed["push_to_pull_request_branch"].(map[string]any)
+	require.True(t, ok, "Expected push_to_pull_request_branch key in config")
+	assert.Equal(t, "proxy-frontend", pushConfig["patch_workspace_path"])
+	assert.Equal(t, "caido/proxy-frontend", pushConfig["current_checkout_repo"])
+}
+
+func TestGenerateSafeOutputsConfigSkipsPatchWorkspacePathForExplicitTargetRepoWhenCurrentRepoIsWorkflowRepo(t *testing.T) {
+	data := &WorkflowData{
+		CheckoutConfigs: []*CheckoutConfig{
+			{
+				Path:    "./proxy-frontend",
+				Current: true,
+			},
+		},
+		SafeOutputs: &SafeOutputsConfig{
+			CreatePullRequests: &CreatePullRequestsConfig{
+				BaseSafeOutputConfig: BaseSafeOutputConfig{Max: strPtr("1")},
+				TargetRepoSlug:       "caido/proxy-frontend",
+			},
+			PushToPullRequestBranch: &PushToPullRequestBranchConfig{
+				TargetRepoSlug: "caido/proxy-frontend",
+			},
+		},
+	}
+
+	result, err := generateSafeOutputsConfig(data)
+	require.NoError(t, err)
+	require.NotEmpty(t, result)
+
+	var parsed map[string]any
+	require.NoError(t, json.Unmarshal([]byte(result), &parsed))
+
+	prConfig, ok := parsed["create_pull_request"].(map[string]any)
+	require.True(t, ok, "Expected create_pull_request key in config")
+	assert.NotContains(t, prConfig, "patch_workspace_path")
+	assert.NotContains(t, prConfig, "current_checkout_repo")
+
+	pushConfig, ok := parsed["push_to_pull_request_branch"].(map[string]any)
+	require.True(t, ok, "Expected push_to_pull_request_branch key in config")
+	assert.NotContains(t, pushConfig, "patch_workspace_path")
+	assert.NotContains(t, pushConfig, "current_checkout_repo")
+}
+
+func TestGenerateSafeOutputsConfigCreatePullRequestIncludesEngineManifests(t *testing.T) {
+	data := &WorkflowData{
+		EngineConfig: &EngineConfig{ID: "claude"},
+		SafeOutputs: &SafeOutputsConfig{
+			CreatePullRequests: &CreatePullRequestsConfig{
+				BaseSafeOutputConfig: BaseSafeOutputConfig{Max: strPtr("1")},
+			},
+		},
+	}
+
+	result, err := generateSafeOutputsConfig(data)
+	require.NoError(t, err, "generateSafeOutputsConfig should not return an error")
+	require.NotEmpty(t, result, "Expected non-empty config")
+
+	var parsed map[string]any
+	require.NoError(t, json.Unmarshal([]byte(result), &parsed), "Result must be valid JSON")
+
+	prConfig, ok := parsed["create_pull_request"].(map[string]any)
+	require.True(t, ok, "Expected create_pull_request key in config")
+
+	protectedFiles := parseStringSliceAny(prConfig["protected_files"], nil)
+	assert.Contains(t, protectedFiles, "CLAUDE.md", "CLAUDE.md should be protected for Claude engine workflows")
+	assert.Contains(t, protectedFiles, "AGENTS.md", "AGENTS.md should be protected for Claude engine workflows")
+	assert.Contains(t, protectedFiles, "DESIGN.md", "DESIGN.md should be protected by default")
+
+	protectedPathPrefixes := parseStringSliceAny(prConfig["protected_path_prefixes"], nil)
+	assert.NotContains(t, protectedPathPrefixes, ".claude/", ".claude/ is covered by the general dot-folder rule, not explicit prefix list")
+	assert.NotContains(t, protectedPathPrefixes, ".githooks/", ".githooks/ is covered by the general dot-folder rule, not explicit prefix list")
+	assert.NotContains(t, protectedPathPrefixes, ".husky/", ".husky/ is covered by the general dot-folder rule, not explicit prefix list")
+}
+
+func TestGenerateSafeOutputsConfigCreatePullRequestAppliesProtectedFilesExclude(t *testing.T) {
+	data := &WorkflowData{
+		EngineConfig: &EngineConfig{ID: "claude"},
+		SafeOutputs: &SafeOutputsConfig{
+			CreatePullRequests: &CreatePullRequestsConfig{
+				BaseSafeOutputConfig:  BaseSafeOutputConfig{Max: strPtr("1")},
+				ProtectedFilesExclude: []string{"CLAUDE.md", ".claude/"},
+			},
+		},
+	}
+
+	result, err := generateSafeOutputsConfig(data)
+	require.NoError(t, err, "generateSafeOutputsConfig should not return an error")
+	require.NotEmpty(t, result, "Expected non-empty config")
+
+	var parsed map[string]any
+	require.NoError(t, json.Unmarshal([]byte(result), &parsed), "Result must be valid JSON")
+
+	prConfig, ok := parsed["create_pull_request"].(map[string]any)
+	require.True(t, ok, "Expected create_pull_request key in config")
+
+	protectedFiles := parseStringSliceAny(prConfig["protected_files"], nil)
+	assert.NotContains(t, protectedFiles, "CLAUDE.md", "CLAUDE.md should be excluded from protected_files")
+	assert.Contains(t, protectedFiles, "AGENTS.md", "AGENTS.md should remain in protected_files")
+
+	protectedPathPrefixes := parseStringSliceAny(prConfig["protected_path_prefixes"], nil)
+	assert.NotContains(t, protectedPathPrefixes, ".claude/", ".claude/ should be absent from protected_path_prefixes (covered by general dot-folder rule)")
+	// .github/ is also covered by the general dot-folder rule, not the explicit prefix list
+	assert.NotContains(t, protectedPathPrefixes, ".github/", ".github/ should be absent from protected_path_prefixes (covered by general dot-folder rule)")
 }
 
 // TestGenerateSafeOutputsConfigCreatePullRequestAutoCloseIssue tests that auto_close_issue
@@ -462,7 +803,8 @@ func TestGenerateSafeOutputsConfigCreatePullRequestAutoCloseIssue(t *testing.T) 
 		},
 	}
 
-	result := generateSafeOutputsConfig(data)
+	result, err := generateSafeOutputsConfig(data)
+	require.NoError(t, err, "generateSafeOutputsConfig should not return an error")
 	require.NotEmpty(t, result, "Expected non-empty config")
 
 	var parsed map[string]any
@@ -471,7 +813,7 @@ func TestGenerateSafeOutputsConfigCreatePullRequestAutoCloseIssue(t *testing.T) 
 	prConfig, ok := parsed["create_pull_request"].(map[string]any)
 	require.True(t, ok, "Expected create_pull_request key in config")
 
-	assert.Equal(t, false, prConfig["auto_close_issue"], "auto_close_issue should be false")
+	assert.False(t, prConfig["auto_close_issue"].(bool), "auto_close_issue should be false")
 }
 
 // TestGenerateSafeOutputsConfigCreatePullRequestAutoCloseIssueExpression tests that
@@ -487,7 +829,8 @@ func TestGenerateSafeOutputsConfigCreatePullRequestAutoCloseIssueExpression(t *t
 		},
 	}
 
-	result := generateSafeOutputsConfig(data)
+	result, err := generateSafeOutputsConfig(data)
+	require.NoError(t, err, "generateSafeOutputsConfig should not return an error")
 	require.NotEmpty(t, result, "Expected non-empty config")
 
 	var parsed map[string]any
@@ -510,7 +853,8 @@ func TestGenerateSafeOutputsConfigCreatePullRequestAutoCloseIssueOmittedByDefaul
 		},
 	}
 
-	result := generateSafeOutputsConfig(data)
+	result, err := generateSafeOutputsConfig(data)
+	require.NoError(t, err, "generateSafeOutputsConfig should not return an error")
 	require.NotEmpty(t, result, "Expected non-empty config")
 
 	var parsed map[string]any
@@ -546,7 +890,8 @@ func TestGenerateSafeOutputsConfigRepoMemory(t *testing.T) {
 		},
 	}
 
-	result := generateSafeOutputsConfig(data)
+	result, err := generateSafeOutputsConfig(data)
+	require.NoError(t, err, "generateSafeOutputsConfig should not return an error")
 	require.NotEmpty(t, result, "Expected non-empty config")
 
 	var parsed map[string]any
@@ -586,7 +931,8 @@ func TestGenerateSafeOutputsConfigNoRepoMemory(t *testing.T) {
 		RepoMemoryConfig: nil,
 	}
 
-	result := generateSafeOutputsConfig(data)
+	result, err := generateSafeOutputsConfig(data)
+	require.NoError(t, err, "generateSafeOutputsConfig should not return an error")
 	require.NotEmpty(t, result, "Expected non-empty config")
 
 	var parsed map[string]any
@@ -609,7 +955,8 @@ func TestGenerateSafeOutputsConfigEmptyRepoMemory(t *testing.T) {
 		},
 	}
 
-	result := generateSafeOutputsConfig(data)
+	result, err := generateSafeOutputsConfig(data)
+	require.NoError(t, err, "generateSafeOutputsConfig should not return an error")
 	require.NotEmpty(t, result, "Expected non-empty config")
 
 	var parsed map[string]any
@@ -632,7 +979,8 @@ func TestGenerateSafeOutputsConfigReplyToPullRequestReviewComment(t *testing.T) 
 		},
 	}
 
-	result := generateSafeOutputsConfig(data)
+	result, err := generateSafeOutputsConfig(data)
+	require.NoError(t, err, "generateSafeOutputsConfig should not return an error")
 	require.NotEmpty(t, result, "Expected non-empty config")
 
 	var parsed map[string]any
@@ -661,7 +1009,8 @@ func TestGenerateSafeOutputsConfigReplyToPullRequestReviewCommentWithTarget(t *t
 		},
 	}
 
-	result := generateSafeOutputsConfig(data)
+	result, err := generateSafeOutputsConfig(data)
+	require.NoError(t, err, "generateSafeOutputsConfig should not return an error")
 	require.NotEmpty(t, result, "Expected non-empty config")
 
 	var parsed map[string]any
@@ -678,7 +1027,7 @@ func TestGenerateSafeOutputsConfigReplyToPullRequestReviewCommentWithTarget(t *t
 	assert.Len(t, allowedRepos, 1, "Should have 1 allowed repo")
 	assert.Equal(t, "org/other-repo", allowedRepos[0], "allowed_repos entry should match")
 
-	assert.Equal(t, true, replyConfig["footer"], "footer should be true")
+	assert.True(t, replyConfig["footer"].(bool), "footer should be true")
 }
 
 // TestGenerateSafeOutputsConfigClosePullRequest tests that generateSafeOutputsConfig correctly
@@ -705,7 +1054,8 @@ func TestGenerateSafeOutputsConfigClosePullRequest(t *testing.T) {
 		},
 	}
 
-	result := generateSafeOutputsConfig(data)
+	result, err := generateSafeOutputsConfig(data)
+	require.NoError(t, err, "generateSafeOutputsConfig should not return an error")
 	require.NotEmpty(t, result, "Expected non-empty config")
 
 	var parsed map[string]any
@@ -737,13 +1087,14 @@ func TestGenerateSafeOutputsConfigClosePullRequestStaged(t *testing.T) {
 		SafeOutputs: &SafeOutputsConfig{
 			ClosePullRequests: &ClosePullRequestsConfig{
 				BaseSafeOutputConfig: BaseSafeOutputConfig{
-					Staged: true,
+					Staged: templatableBoolPtr("true"),
 				},
 			},
 		},
 	}
 
-	result := generateSafeOutputsConfig(data)
+	result, err := generateSafeOutputsConfig(data)
+	require.NoError(t, err, "generateSafeOutputsConfig should not return an error")
 	require.NotEmpty(t, result, "Expected non-empty config")
 
 	var parsed map[string]any
@@ -752,6 +1103,184 @@ func TestGenerateSafeOutputsConfigClosePullRequestStaged(t *testing.T) {
 	closePRConfig, ok := parsed["close_pull_request"].(map[string]any)
 	require.True(t, ok, "Expected close_pull_request key in config.json")
 
-	assert.Equal(t, true, closePRConfig["staged"], "staged should be true")
+	assert.True(t, closePRConfig["staged"].(bool), "staged should be true")
 	assert.Nil(t, closePRConfig["github-token"], "github-token should not be set when empty")
+}
+
+// TestGenerateSafeOutputsConfigDeduplicateByTitleBool tests that deduplicate_by_title
+// with a boolean value is correctly serialized into config.json for create_issue.
+func TestGenerateSafeOutputsConfigDeduplicateByTitleBool(t *testing.T) {
+	trueVal := TemplatableBoolOrInt("true")
+	data := &WorkflowData{
+		SafeOutputs: &SafeOutputsConfig{
+			CreateIssues: &CreateIssuesConfig{
+				BaseSafeOutputConfig: BaseSafeOutputConfig{Max: strPtr("1")},
+				DeduplicateByTitle:   &trueVal,
+			},
+		},
+	}
+
+	result, err := generateSafeOutputsConfig(data)
+	require.NoError(t, err, "generateSafeOutputsConfig should not return an error")
+	require.NotEmpty(t, result, "Expected non-empty config")
+
+	var parsed map[string]any
+	require.NoError(t, json.Unmarshal([]byte(result), &parsed), "Result must be valid JSON")
+
+	ciConfig, ok := parsed["create_issue"].(map[string]any)
+	require.True(t, ok, "Expected create_issue key in config")
+
+	assert.Equal(t, true, ciConfig["deduplicate_by_title"], "deduplicate_by_title should be true (JSON boolean)")
+}
+
+// TestGenerateSafeOutputsConfigDeduplicateByTitleFalse tests that deduplicate_by_title
+// with an explicit false value is correctly serialized into config.json for create_issue.
+func TestGenerateSafeOutputsConfigDeduplicateByTitleFalse(t *testing.T) {
+	falseVal := TemplatableBoolOrInt("false")
+	data := &WorkflowData{
+		SafeOutputs: &SafeOutputsConfig{
+			CreateIssues: &CreateIssuesConfig{
+				BaseSafeOutputConfig: BaseSafeOutputConfig{Max: strPtr("1")},
+				DeduplicateByTitle:   &falseVal,
+			},
+		},
+	}
+
+	result, err := generateSafeOutputsConfig(data)
+	require.NoError(t, err, "generateSafeOutputsConfig should not return an error")
+	require.NotEmpty(t, result, "Expected non-empty config")
+
+	var parsed map[string]any
+	require.NoError(t, json.Unmarshal([]byte(result), &parsed), "Result must be valid JSON")
+
+	ciConfig, ok := parsed["create_issue"].(map[string]any)
+	require.True(t, ok, "Expected create_issue key in config")
+
+	assert.Equal(t, false, ciConfig["deduplicate_by_title"], "deduplicate_by_title should be false (JSON boolean)")
+}
+
+// TestGenerateSafeOutputsConfigDeduplicateByTitleInt tests that deduplicate_by_title
+// with an integer value is correctly serialized into config.json for create_issue.
+func TestGenerateSafeOutputsConfigDeduplicateByTitleInt(t *testing.T) {
+	intVal := TemplatableBoolOrInt("2")
+	data := &WorkflowData{
+		SafeOutputs: &SafeOutputsConfig{
+			CreateIssues: &CreateIssuesConfig{
+				BaseSafeOutputConfig: BaseSafeOutputConfig{Max: strPtr("1")},
+				DeduplicateByTitle:   &intVal,
+			},
+		},
+	}
+
+	result, err := generateSafeOutputsConfig(data)
+	require.NoError(t, err, "generateSafeOutputsConfig should not return an error")
+	require.NotEmpty(t, result, "Expected non-empty config")
+
+	var parsed map[string]any
+	require.NoError(t, json.Unmarshal([]byte(result), &parsed), "Result must be valid JSON")
+
+	ciConfig, ok := parsed["create_issue"].(map[string]any)
+	require.True(t, ok, "Expected create_issue key in config")
+
+	// JSON numbers unmarshal as float64 in map[string]any
+	assert.InDelta(t, float64(2), ciConfig["deduplicate_by_title"], 0.0001, "deduplicate_by_title should be 2 (JSON number)")
+}
+
+// TestGenerateSafeOutputsConfigDeduplicateByTitleExpression tests that deduplicate_by_title
+// with a GitHub Actions expression is correctly serialized as a JSON string into config.json.
+func TestGenerateSafeOutputsConfigDeduplicateByTitleExpression(t *testing.T) {
+	expr := TemplatableBoolOrInt("${{ inputs.dedup }}")
+	data := &WorkflowData{
+		SafeOutputs: &SafeOutputsConfig{
+			CreateIssues: &CreateIssuesConfig{
+				BaseSafeOutputConfig: BaseSafeOutputConfig{Max: strPtr("1")},
+				DeduplicateByTitle:   &expr,
+			},
+		},
+	}
+
+	result, err := generateSafeOutputsConfig(data)
+	require.NoError(t, err, "generateSafeOutputsConfig should not return an error")
+	require.NotEmpty(t, result, "Expected non-empty config")
+
+	var parsed map[string]any
+	require.NoError(t, json.Unmarshal([]byte(result), &parsed), "Result must be valid JSON")
+
+	ciConfig, ok := parsed["create_issue"].(map[string]any)
+	require.True(t, ok, "Expected create_issue key in config")
+
+	assert.Equal(t, "${{ inputs.dedup }}", ciConfig["deduplicate_by_title"], "deduplicate_by_title should be the expression string")
+}
+
+// TestGenerateSafeOutputsConfigDeduplicateByTitleNil tests that deduplicate_by_title
+// is omitted from config.json when not set.
+func TestGenerateSafeOutputsConfigDeduplicateByTitleNil(t *testing.T) {
+	data := &WorkflowData{
+		SafeOutputs: &SafeOutputsConfig{
+			CreateIssues: &CreateIssuesConfig{
+				BaseSafeOutputConfig: BaseSafeOutputConfig{Max: strPtr("1")},
+				DeduplicateByTitle:   nil,
+			},
+		},
+	}
+
+	result, err := generateSafeOutputsConfig(data)
+	require.NoError(t, err, "generateSafeOutputsConfig should not return an error")
+	require.NotEmpty(t, result, "Expected non-empty config")
+
+	var parsed map[string]any
+	require.NoError(t, json.Unmarshal([]byte(result), &parsed), "Result must be valid JSON")
+
+	ciConfig, ok := parsed["create_issue"].(map[string]any)
+	require.True(t, ok, "Expected create_issue key in config")
+
+	_, hasDedup := ciConfig["deduplicate_by_title"]
+	assert.False(t, hasDedup, "deduplicate_by_title should not be present when nil")
+}
+
+// TestGenerateSafeOutputsConfigMaxBotMentions tests that max-bot-mentions is correctly
+// propagated as "max_bot_mentions" into config.json for the MCP server.
+func TestGenerateSafeOutputsConfigMaxBotMentions(t *testing.T) {
+	maxBotMentions := "5"
+	data := &WorkflowData{
+		SafeOutputs: &SafeOutputsConfig{
+			AddComments: &AddCommentsConfig{
+				BaseSafeOutputConfig: BaseSafeOutputConfig{Max: strPtr("1")},
+			},
+			MaxBotMentions: &maxBotMentions,
+		},
+	}
+
+	result, err := generateSafeOutputsConfig(data)
+	require.NoError(t, err, "generateSafeOutputsConfig should not return an error")
+	require.NotEmpty(t, result, "Expected non-empty config")
+
+	var parsed map[string]any
+	require.NoError(t, json.Unmarshal([]byte(result), &parsed), "Result must be valid JSON")
+
+	maxBotMentionsVal, ok := parsed["max_bot_mentions"]
+	require.True(t, ok, "Expected max_bot_mentions key in config")
+	assert.EqualValues(t, 5, maxBotMentionsVal, "max_bot_mentions should be 5")
+}
+
+// TestGenerateSafeOutputsConfigMaxBotMentionsAbsent tests that max_bot_mentions is
+// omitted from config.json when not configured.
+func TestGenerateSafeOutputsConfigMaxBotMentionsAbsent(t *testing.T) {
+	data := &WorkflowData{
+		SafeOutputs: &SafeOutputsConfig{
+			AddComments: &AddCommentsConfig{
+				BaseSafeOutputConfig: BaseSafeOutputConfig{Max: strPtr("1")},
+			},
+		},
+	}
+
+	result, err := generateSafeOutputsConfig(data)
+	require.NoError(t, err, "generateSafeOutputsConfig should not return an error")
+	require.NotEmpty(t, result, "Expected non-empty config")
+
+	var parsed map[string]any
+	require.NoError(t, json.Unmarshal([]byte(result), &parsed), "Result must be valid JSON")
+
+	_, hasMaxBotMentions := parsed["max_bot_mentions"]
+	assert.False(t, hasMaxBotMentions, "max_bot_mentions should not be present when not configured")
 }

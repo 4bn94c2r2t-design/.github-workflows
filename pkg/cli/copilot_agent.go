@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -8,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/github/gh-aw/pkg/console"
+	"github.com/github/gh-aw/pkg/fileutil"
 	"github.com/github/gh-aw/pkg/logger"
 )
 
@@ -53,7 +55,7 @@ func (d *CopilotCodingAgentDetector) IsGitHubCopilotCodingAgent() bool {
 
 	// If aw_info.json exists, this is an agentic workflow, NOT a GitHub Copilot coding agent run
 	awInfoPath := filepath.Join(d.runDir, "aw_info.json")
-	if _, err := os.Stat(awInfoPath); err == nil {
+	if fileutil.FileExists(awInfoPath) {
 		copilotCodingAgentLog.Print("Found aw_info.json - this is an agentic workflow, not a GitHub Copilot coding agent")
 		return false
 	}
@@ -108,8 +110,12 @@ func (d *CopilotCodingAgentDetector) hasAgentWorkflowPath() bool {
 func (d *CopilotCodingAgentDetector) hasAgentLogPatterns() bool {
 	found := false
 	// Check log files for agent-specific patterns
-	_ = filepath.Walk(d.runDir, func(path string, info os.FileInfo, err error) error {
-		if err != nil || info == nil || info.IsDir() {
+	if walkErr := filepath.Walk(d.runDir, func(path string, info os.FileInfo, err error) error {
+		if err != nil {
+			copilotCodingAgentLog.Printf("walk error at %s: %v", path, err)
+			return nil
+		}
+		if info == nil || info.IsDir() {
 			return nil
 		}
 
@@ -134,7 +140,9 @@ func (d *CopilotCodingAgentDetector) hasAgentLogPatterns() bool {
 		}
 
 		return nil
-	})
+	}); walkErr != nil && !errors.Is(walkErr, filepath.SkipAll) {
+		fmt.Fprintln(os.Stderr, console.FormatWarningMessage(fmt.Sprintf("filesystem error walking %s: %v", d.runDir, walkErr)))
+	}
 
 	return found
 }

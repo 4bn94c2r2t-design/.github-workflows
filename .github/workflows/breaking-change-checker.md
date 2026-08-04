@@ -1,16 +1,44 @@
 ---
+emoji: "⚠️"
 description: Daily analysis of recent commits and merged PRs for breaking CLI changes
 on:
   schedule: "daily around 14:00 on weekdays"  # ~2 PM UTC, weekdays only
   workflow_dispatch:
-  skip-if-match: 'is:issue is:open in:title "[breaking-change]"'
+max-daily-ai-credits: 10000
 permissions:
   contents: read
   actions: read
-engine: copilot
+  copilot-requests: write
+engine:
+  id: copilot
+  copilot-sdk: true
+max-tool-denials: 3
+experiments:
+  tone_variant:
+    variants: [neutral, urgent]
+    description: "Measure whether a more urgent compatibility-reporting tone improves issue triage engagement versus a neutral engineering tone."
+    hypothesis: "H0: no change in issue_engagement_rate. H1: urgent increases issue_engagement_rate by >=7 percentage points without degrading run_success_rate."
+    metric: issue_engagement_rate
+    secondary_metrics: [issue_comment_count_72h, time_to_first_assignee_action_hours]
+    guardrail_metrics:
+      - name: run_success_rate
+        direction: min
+        threshold: 0.9
+      - name: empty_output_rate
+        direction: min
+        threshold: 0.0
+    min_samples: 194
+    weight: [50, 50]
+    start_date: "2026-06-30"
+    issue: 42467
 tracker-id: breaking-change-checker
+sandbox:
+  agent:
+    sudo: false
 tools:
+  cli-proxy: true
   github:
+    mode: gh-proxy
     toolsets: [repos]
   bash:
     - "git diff:*"
@@ -19,25 +47,32 @@ tools:
     - "cat:*"
     - "grep:*"
   edit:
+imports:
+  - uses: shared/skip-if-issue-open.md
+    with:
+      title-prefix: "[breaking-change]"
+  - uses: shared/daily-issue-base.md
+    with:
+      title-prefix: "[breaking-change] "
+      expires: "2d"
+      labels: [breaking-change, automated-analysis, cookie]
+      assignees: [copilot]
+  - shared/otlp.md
 safe-outputs:
-  create-issue:
-    expires: 2d
-    title-prefix: "[breaking-change] "
-    labels: [breaking-change, automated-analysis, cookie]
-    assignees: copilot
-    max: 1
   messages:
-    footer: "> ⚠️ *Compatibility report by [{workflow_name}]({run_url})*{effective_tokens_suffix}{history_link}"
+    footer: "> ⚠️ *Compatibility report by [{workflow_name}]({run_url})*{ai_credits_suffix}{history_link}"
     footer-workflow-recompile: "> 🛠️ *Workflow maintenance by [{workflow_name}]({run_url}) for {repository}*"
     run-started: "🔬 Breaking Change Checker online! [{workflow_name}]({run_url}) is analyzing API compatibility on this {event_type}..."
     run-success: "✅ Analysis complete! [{workflow_name}]({run_url}) has reviewed all changes. Compatibility verdict delivered! 📋"
     run-failure: "🔬 Analysis interrupted! [{workflow_name}]({run_url}) {status}. Compatibility status unknown..."
 timeout-minutes: 10
-imports:
-  - shared/activation-app.md
-  - shared/reporting.md
 features:
-  copilot-requests: true
+  gh-aw-detection: true
+evals:
+  - id: analysis-completed
+    question: Did the agent complete an analysis of recent commits and merged PRs for breaking CLI changes?
+  - id: issue-created-or-noop
+    question: Was a breaking change issue created when breaking changes were found, or was noop correctly called when no breaking changes were detected?
 ---
 
 # Breaking Change Checker
@@ -151,7 +186,13 @@ Do NOT create an issue if there are no breaking changes.
 
 ### If Breaking Changes Found
 
-Create an issue with the following structure:
+Create an issue with the following structure.
+
+{{#if experiments.tone_variant == 'urgent' }}
+Use an urgent but evidence-based tone. Use phrases like "high compatibility risk", "immediate maintainer action recommended", and "user-facing impact likely" when supported by evidence. Emphasize user impact, compatibility risk, and the need for immediate maintainer review while keeping all claims tied to observed code changes.
+{{else}}
+Use a neutral engineering tone. Prefer phrasing like "potential compatibility concern", "review recommended", and "migration guidance provided". Emphasize factual compatibility analysis, concrete evidence, and migration guidance without urgency-heavy wording.
+{{/if}}
 
 **Title**: Daily Breaking Change Analysis - [DATE]
 
@@ -163,7 +204,11 @@ Create an issue with the following structure:
 - **Total Breaking Changes**: [NUMBER]
 - **Severity**: [CRITICAL/HIGH/MEDIUM]
 - **Commits Analyzed**: [NUMBER]
+{{#if experiments.tone_variant == 'urgent' }}
 - **Status**: ⚠️ Requires Immediate Review
+{{else}}
+- **Status**: Review Recommended
+{{/if}}
 
 ### Critical Breaking Changes
 
@@ -205,7 +250,11 @@ Complete the following items to address these breaking changes:
 
 ### Recommendations
 
+{{#if experiments.tone_variant == 'urgent' }}
+[Prioritized migration steps, version bump guidance, explicit owner action items, and a short statement of end-user risk.]
+{{else}}
 [Migration steps, version bump guidance, and action items - always visible]
+{{/if}}
 
 ### Reference
 

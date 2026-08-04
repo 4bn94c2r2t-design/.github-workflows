@@ -63,15 +63,17 @@ describe("log_parser_bootstrap.cjs", () => {
             fs.unlinkSync(logFile),
             fs.rmdirSync(tmpDir));
         }),
-        it("should fail Claude runs when no structured log entries are parsed", () => {
+        it("should fail Claude runs when no structured log entries are parsed", async () => {
           const tmpDir = fs.mkdtempSync(path.join(__dirname, "test-"));
           const logFile = path.join(tmpDir, "test.log");
           try {
             fs.writeFileSync(logFile, "unstructured log output");
             process.env.GH_AW_AGENT_OUTPUT = logFile;
             const mockParseLog = vi.fn().mockReturnValue({ markdown: "## Result\n", mcpFailures: [], maxTurnsHit: false, logEntries: [] });
-            runLogParser({ parseLog: mockParseLog, parserName: "Claude" });
-            expect(mockCore.setFailed).toHaveBeenCalledWith(`${ERR_CONFIG}: Claude execution failed: no structured log entries were produced. This usually indicates a startup or configuration error before tool execution.`);
+            await runLogParser({ parseLog: mockParseLog, parserName: "Claude" });
+            expect(mockCore.setFailed).toHaveBeenCalledWith(
+              `${ERR_CONFIG}: Claude execution failed: no structured log entries were produced. Claude startup failed before structured logging (exitCode=unknown). startup/configuration failure detected.`
+            );
           } finally {
             fs.unlinkSync(logFile);
             fs.rmdirSync(tmpDir);
@@ -105,19 +107,304 @@ describe("log_parser_bootstrap.cjs", () => {
             fs.unlinkSync(logFile),
             fs.rmdirSync(tmpDir));
         }),
-        it("should handle MCP failures", () => {
+        it("should handle MCP failures", async () => {
           const tmpDir = fs.mkdtempSync(path.join(__dirname, "test-")),
             logFile = path.join(tmpDir, "test.log");
           (fs.writeFileSync(logFile, "content"), (process.env.GH_AW_AGENT_OUTPUT = logFile));
           const mockParseLog = vi.fn().mockReturnValue({ markdown: "## Result\n", mcpFailures: ["server1", "server2"], maxTurnsHit: !1 });
-          (runLogParser({ parseLog: mockParseLog, parserName: "TestParser" }), expect(mockCore.setFailed).toHaveBeenCalledWith(`${ERR_API}: MCP server(s) failed to launch: server1, server2`), fs.unlinkSync(logFile), fs.rmdirSync(tmpDir));
+          (await runLogParser({ parseLog: mockParseLog, parserName: "TestParser" }),
+            expect(mockCore.setFailed).toHaveBeenCalledWith(`${ERR_API}: MCP server(s) failed to launch: server1, server2`),
+            fs.unlinkSync(logFile),
+            fs.rmdirSync(tmpDir));
         }),
-        it("should handle max-turns limit reached", () => {
+        it("should warn instead of failing MCP failures when safe outputs exist", async () => {
+          const tmpDir = fs.mkdtempSync(path.join(__dirname, "test-"));
+          const logFile = path.join(tmpDir, "test.log");
+          const safeOutputsFile = path.join(tmpDir, "safe-outputs.jsonl");
+
+          fs.writeFileSync(logFile, "content");
+          fs.writeFileSync(safeOutputsFile, `  ${JSON.stringify({ type: "create_issue", title: "Test", body: "Test body" })}\r\n`);
+          process.env.GH_AW_AGENT_OUTPUT = logFile;
+          process.env.GH_AW_SAFE_OUTPUTS = safeOutputsFile;
+
+          const mockParseLog = vi.fn().mockReturnValue({ markdown: "## Result\n", mcpFailures: ["server1"], maxTurnsHit: !1 });
+
+          (await runLogParser({ parseLog: mockParseLog, parserName: "TestParser" }),
+            expect(mockCore.warning).toHaveBeenCalledWith("MCP server(s) failed to launch (server1), but agent completed with 1 safe output entry"),
+            expect(mockCore.setFailed).not.toHaveBeenCalled(),
+            fs.unlinkSync(logFile),
+            fs.unlinkSync(safeOutputsFile),
+            fs.rmdirSync(tmpDir));
+        }),
+        it("should warn (non-fatal) when MCP fails but agent ran turns (legacy result entry)", async () => {
+          const tmpDir = fs.mkdtempSync(path.join(__dirname, "test-"));
+          const logFile = path.join(tmpDir, "test.log");
+          try {
+            fs.writeFileSync(logFile, "content");
+            process.env.GH_AW_AGENT_OUTPUT = logFile;
+            // No safe outputs — simulates a workflow that uses GitHub MCP directly (e.g. creates a
+            // discussion) without writing safe-output file entries.
+            const mockParseLog = vi.fn().mockReturnValue({
+              markdown: "## Result\n",
+              mcpFailures: ["github"],
+              maxTurnsHit: false,
+              logEntries: [
+                { type: "system", subtype: "init", model: "claude-3-7-sonnet" },
+                { type: "assistant", message: { content: [{ type: "text", text: "Analysis complete" }] } },
+                { type: "result", num_turns: 34, duration_ms: 60000 },
+              ],
+            });
+            await runLogParser({ parseLog: mockParseLog, parserName: "TestParser" });
+            expect(mockCore.warning).toHaveBeenCalledWith("MCP server(s) failed to launch (github), but agent completed turns — treating as non-fatal post-completion relaunch");
+            expect(mockCore.setFailed).not.toHaveBeenCalled();
+          } finally {
+            fs.unlinkSync(logFile);
+            fs.rmdirSync(tmpDir);
+          }
+        }),
+        it("should warn (non-fatal) when MCP fails but agent ran turns (Copilot event session.result)", async () => {
+          const tmpDir = fs.mkdtempSync(path.join(__dirname, "test-"));
+          const logFile = path.join(tmpDir, "test.log");
+          try {
+            fs.writeFileSync(logFile, "content");
+            process.env.GH_AW_AGENT_OUTPUT = logFile;
+            // Copilot event format entries (as returned by parse_claude_log.cjs via
+            // convertLegacyLogEntriesToCopilotEvents): session.result with data.numTurns.
+            const mockParseLog = vi.fn().mockReturnValue({
+              markdown: "## Result\n",
+              mcpFailures: ["github"],
+              maxTurnsHit: false,
+              logEntries: [
+                { type: "session.init", data: { model: "claude-opus-4-5" } },
+                { type: "assistant.message", data: { content: "Done" } },
+                { type: "session.result", data: { numTurns: 34, durationMs: 60000 } },
+              ],
+            });
+            await runLogParser({ parseLog: mockParseLog, parserName: "Claude" });
+            expect(mockCore.warning).toHaveBeenCalledWith("MCP server(s) failed to launch (github), but agent completed turns — treating as non-fatal post-completion relaunch");
+            expect(mockCore.setFailed).not.toHaveBeenCalled();
+          } finally {
+            fs.unlinkSync(logFile);
+            fs.rmdirSync(tmpDir);
+          }
+        }),
+        it("should still fail when MCP fails and agent ran no turns", async () => {
+          const tmpDir = fs.mkdtempSync(path.join(__dirname, "test-"));
+          const logFile = path.join(tmpDir, "test.log");
+          try {
+            fs.writeFileSync(logFile, "content");
+            process.env.GH_AW_AGENT_OUTPUT = logFile;
+            // logEntries has no result entry — agent never ran any turns (startup failure).
+            const mockParseLog = vi.fn().mockReturnValue({
+              markdown: "## Result\n",
+              mcpFailures: ["github"],
+              maxTurnsHit: false,
+              logEntries: [{ type: "system", subtype: "init" }],
+            });
+            await runLogParser({ parseLog: mockParseLog, parserName: "TestParser" });
+            expect(mockCore.setFailed).toHaveBeenCalledWith(`${ERR_API}: MCP server(s) failed to launch: github`);
+          } finally {
+            fs.unlinkSync(logFile);
+            fs.rmdirSync(tmpDir);
+          }
+        }),
+        it("should warn (non-fatal) when Claude has empty logEntries but safe outputs exist", async () => {
+          const tmpDir = fs.mkdtempSync(path.join(__dirname, "test-"));
+          const logFile = path.join(tmpDir, "test.log");
+          const safeOutputsFile = path.join(tmpDir, "safe-outputs.jsonl");
+          try {
+            fs.writeFileSync(logFile, "some raw content");
+            fs.writeFileSync(safeOutputsFile, JSON.stringify({ type: "create_issue", title: "Test", body: "Test body" }));
+            process.env.GH_AW_AGENT_OUTPUT = logFile;
+            process.env.GH_AW_SAFE_OUTPUTS = safeOutputsFile;
+            // Parser returns markdown but no structured logEntries — simulates sandbox teardown
+            // race leaving agent-stdio.log unreadable after the agent completed successfully.
+            const mockParseLog = vi.fn().mockReturnValue({ markdown: "## Result\n", mcpFailures: [], maxTurnsHit: false, logEntries: [] });
+            await runLogParser({ parseLog: mockParseLog, parserName: "Claude" });
+            expect(mockCore.setFailed).not.toHaveBeenCalled();
+            expect(mockCore.warning).toHaveBeenCalledWith("Claude produced no structured log entries, but agent completed with 1 safe output entry — treating as non-fatal post-completion infrastructure failure");
+          } finally {
+            fs.unlinkSync(logFile);
+            fs.unlinkSync(safeOutputsFile);
+            delete process.env.GH_AW_SAFE_OUTPUTS;
+            fs.rmdirSync(tmpDir);
+          }
+        }),
+        it("should fail when Claude has empty logEntries and no safe outputs (startup failure)", async () => {
+          const tmpDir = fs.mkdtempSync(path.join(__dirname, "test-"));
+          const logFile = path.join(tmpDir, "test.log");
+          try {
+            fs.writeFileSync(logFile, "some raw content");
+            process.env.GH_AW_AGENT_OUTPUT = logFile;
+            delete process.env.GH_AW_SAFE_OUTPUTS;
+            const mockParseLog = vi.fn().mockReturnValue({ markdown: "## Result\n", mcpFailures: [], maxTurnsHit: false, logEntries: [] });
+            await runLogParser({ parseLog: mockParseLog, parserName: "Claude" });
+            expect(mockCore.setFailed).toHaveBeenCalledWith(
+              `${ERR_CONFIG}: Claude execution failed: no structured log entries were produced. Claude startup failed before structured logging (exitCode=unknown). startup/configuration failure detected.`
+            );
+          } finally {
+            fs.unlinkSync(logFile);
+            fs.rmdirSync(tmpDir);
+          }
+        }),
+        it("should omit Claude startup diagnostics tail when no startup lines are matched", async () => {
+          const tmpDir = fs.mkdtempSync(path.join(__dirname, "test-"));
+          const logFile = path.join(tmpDir, "test.log");
+          try {
+            fs.writeFileSync(logFile, "secret-token-value\nplain stdout line");
+            process.env.GH_AW_AGENT_OUTPUT = logFile;
+            delete process.env.GH_AW_SAFE_OUTPUTS;
+            const mockParseLog = vi.fn().mockReturnValue({ markdown: "## Result\n", mcpFailures: [], maxTurnsHit: false, logEntries: [] });
+            await runLogParser({ parseLog: mockParseLog, parserName: "Claude" });
+            expect(mockCore.summary.addRaw).toHaveBeenCalledTimes(1);
+            expect(mockCore.summary.addRaw.mock.calls.flat().join("\n")).not.toContain("secret-token-value");
+          } finally {
+            fs.unlinkSync(logFile);
+            delete process.env.GH_AW_AGENT_OUTPUT;
+            fs.rmdirSync(tmpDir);
+          }
+        }),
+        it("should escape Claude startup diagnostics summary content", async () => {
+          const tmpDir = fs.mkdtempSync(path.join(__dirname, "test-"));
+          const logFile = path.join(tmpDir, "test.log");
+          const logContentWithHtmlChars = "[claude-harness] attempt 1 failed: exitCode=1 hasOutput=false\n[claude-harness] stderr: <pre>&```</pre>\n[claude-harness] done: exitCode=1";
+          try {
+            fs.writeFileSync(logFile, logContentWithHtmlChars);
+            process.env.GH_AW_AGENT_OUTPUT = logFile;
+            delete process.env.GH_AW_SAFE_OUTPUTS;
+            const mockParseLog = vi.fn().mockReturnValue({ markdown: "## Result\n", mcpFailures: [], maxTurnsHit: false, logEntries: [] });
+            await runLogParser({ parseLog: mockParseLog, parserName: "Claude" });
+            const diagnosticsSummary = mockCore.summary.addRaw.mock.calls[1][0];
+            expect(diagnosticsSummary).toContain("<pre><code>");
+            expect(diagnosticsSummary).toContain("&lt;pre&gt;&amp;```&lt;/pre&gt;");
+          } finally {
+            fs.unlinkSync(logFile);
+            delete process.env.GH_AW_AGENT_OUTPUT;
+            fs.rmdirSync(tmpDir);
+          }
+        }),
+        it("should not print 'parsed successfully' for Claude when logEntries is empty", async () => {
+          const tmpDir = fs.mkdtempSync(path.join(__dirname, "test-"));
+          const logFile = path.join(tmpDir, "test.log");
+          const safeOutputsFile = path.join(tmpDir, "safe-outputs.jsonl");
+          try {
+            fs.writeFileSync(logFile, "some raw content");
+            fs.writeFileSync(safeOutputsFile, JSON.stringify({ type: "add_comment", body: "Done" }));
+            process.env.GH_AW_AGENT_OUTPUT = logFile;
+            process.env.GH_AW_SAFE_OUTPUTS = safeOutputsFile;
+            const mockParseLog = vi.fn().mockReturnValue({ markdown: "## Result\n", mcpFailures: [], maxTurnsHit: false, logEntries: [] });
+            await runLogParser({ parseLog: mockParseLog, parserName: "Claude" });
+            const infoCalls = mockCore.info.mock.calls.map(c => c[0]);
+            expect(infoCalls.some(msg => msg.includes("Claude log parsed successfully"))).toBe(false);
+            expect(mockCore.setFailed).not.toHaveBeenCalled();
+            expect(mockCore.warning).toHaveBeenCalledWith("Claude produced no structured log entries, but agent completed with 1 safe output entry — treating as non-fatal post-completion infrastructure failure");
+          } finally {
+            fs.unlinkSync(logFile);
+            fs.unlinkSync(safeOutputsFile);
+            delete process.env.GH_AW_SAFE_OUTPUTS;
+            fs.rmdirSync(tmpDir);
+          }
+        }),
+        it("should treat logEntries: null as missing entries for Claude guardrail (no safe outputs → setFailed)", async () => {
+          const tmpDir = fs.mkdtempSync(path.join(__dirname, "test-"));
+          const logFile = path.join(tmpDir, "test.log");
+          try {
+            fs.writeFileSync(logFile, "some raw content");
+            process.env.GH_AW_AGENT_OUTPUT = logFile;
+            delete process.env.GH_AW_SAFE_OUTPUTS;
+            const mockParseLog = vi.fn().mockReturnValue({ markdown: "## Result\n", mcpFailures: [], maxTurnsHit: false, logEntries: null });
+            await runLogParser({ parseLog: mockParseLog, parserName: "Claude" });
+            expect(mockCore.setFailed).toHaveBeenCalledWith(
+              `${ERR_CONFIG}: Claude execution failed: no structured log entries were produced. Claude startup failed before structured logging (exitCode=unknown). startup/configuration failure detected.`
+            );
+          } finally {
+            fs.unlinkSync(logFile);
+            delete process.env.GH_AW_AGENT_OUTPUT;
+            fs.rmdirSync(tmpDir);
+          }
+        }),
+        it("should classify Claude empty-log startup rate-limit signatures as transient inference availability", async () => {
+          const tmpDir = fs.mkdtempSync(path.join(__dirname, "test-"));
+          const logFile = path.join(tmpDir, "test.log");
+          try {
+            fs.writeFileSync(logFile, `[claude-harness] attempt 1 failed: exitCode=1 hasOutput=false\n[claude-harness] done: exitCode=1\nAPI Error: Request rejected (429)`);
+            process.env.GH_AW_AGENT_OUTPUT = logFile;
+            delete process.env.GH_AW_SAFE_OUTPUTS;
+            const mockParseLog = vi.fn().mockReturnValue({ markdown: "## Result\n", mcpFailures: [], maxTurnsHit: false, logEntries: [] });
+            await runLogParser({ parseLog: mockParseLog, parserName: "Claude" });
+            expect(mockCore.setFailed).toHaveBeenCalledWith(
+              `${ERR_API}: Claude execution failed: no structured log entries were produced. Claude startup failed before structured logging (exitCode=1). transient inference availability signal detected.`
+            );
+            expect(mockCore.setOutput).toHaveBeenCalledWith("ai_credits_rate_limit_error", "true");
+          } finally {
+            fs.unlinkSync(logFile);
+            delete process.env.GH_AW_AGENT_OUTPUT;
+            fs.rmdirSync(tmpDir);
+          }
+        }),
+        it("should classify Claude empty-log startup inference-access denials separately", async () => {
+          const tmpDir = fs.mkdtempSync(path.join(__dirname, "test-"));
+          const logFile = path.join(tmpDir, "test.log");
+          try {
+            fs.writeFileSync(logFile, `[claude-harness] attempt 1 failed: exitCode=1 hasOutput=false\nAccess denied by policy settings\n[claude-harness] done: exitCode=1`);
+            process.env.GH_AW_AGENT_OUTPUT = logFile;
+            delete process.env.GH_AW_SAFE_OUTPUTS;
+            const mockParseLog = vi.fn().mockReturnValue({ markdown: "## Result\n", mcpFailures: [], maxTurnsHit: false, logEntries: [] });
+            await runLogParser({ parseLog: mockParseLog, parserName: "Claude" });
+            expect(mockCore.setFailed).toHaveBeenCalledWith(`${ERR_API}: Claude execution failed: no structured log entries were produced. Claude startup failed before structured logging (exitCode=1). inference access denied by policy.`);
+            expect(mockCore.setOutput).toHaveBeenCalledWith("inference_access_error", "true");
+            expect(mockCore.setOutput).not.toHaveBeenCalledWith("ai_credits_rate_limit_error", "true");
+          } finally {
+            fs.unlinkSync(logFile);
+            delete process.env.GH_AW_AGENT_OUTPUT;
+            fs.rmdirSync(tmpDir);
+          }
+        }),
+        it("should not classify non-HTTP 500 text as transient inference availability", async () => {
+          const tmpDir = fs.mkdtempSync(path.join(__dirname, "test-"));
+          const logFile = path.join(tmpDir, "test.log");
+          try {
+            fs.writeFileSync(logFile, `[claude-harness] attempt 1 failed: exitCode=1 hasOutput=false\nerror code 500\n[claude-harness] done: exitCode=1`);
+            process.env.GH_AW_AGENT_OUTPUT = logFile;
+            delete process.env.GH_AW_SAFE_OUTPUTS;
+            const mockParseLog = vi.fn().mockReturnValue({ markdown: "## Result\n", mcpFailures: [], maxTurnsHit: false, logEntries: [] });
+            await runLogParser({ parseLog: mockParseLog, parserName: "Claude" });
+            expect(mockCore.setFailed).toHaveBeenCalledWith(
+              `${ERR_CONFIG}: Claude execution failed: no structured log entries were produced. Claude startup failed before structured logging (exitCode=1). startup/configuration failure detected.`
+            );
+          } finally {
+            fs.unlinkSync(logFile);
+            delete process.env.GH_AW_AGENT_OUTPUT;
+            fs.rmdirSync(tmpDir);
+          }
+        }),
+        it("should treat logEntries: null as missing entries for Claude guardrail (safe outputs → warning)", async () => {
+          const tmpDir = fs.mkdtempSync(path.join(__dirname, "test-"));
+          const logFile = path.join(tmpDir, "test.log");
+          const safeOutputsFile = path.join(tmpDir, "safe-outputs.jsonl");
+          try {
+            fs.writeFileSync(logFile, "some raw content");
+            fs.writeFileSync(safeOutputsFile, JSON.stringify({ type: "create_issue", title: "Test", body: "Test body" }));
+            process.env.GH_AW_AGENT_OUTPUT = logFile;
+            process.env.GH_AW_SAFE_OUTPUTS = safeOutputsFile;
+            const mockParseLog = vi.fn().mockReturnValue({ markdown: "## Result\n", mcpFailures: [], maxTurnsHit: false, logEntries: null });
+            await runLogParser({ parseLog: mockParseLog, parserName: "Claude" });
+            expect(mockCore.setFailed).not.toHaveBeenCalled();
+            expect(mockCore.warning).toHaveBeenCalledWith("Claude produced no structured log entries, but agent completed with 1 safe output entry — treating as non-fatal post-completion infrastructure failure");
+          } finally {
+            fs.unlinkSync(logFile);
+            fs.unlinkSync(safeOutputsFile);
+            delete process.env.GH_AW_AGENT_OUTPUT;
+            delete process.env.GH_AW_SAFE_OUTPUTS;
+            fs.rmdirSync(tmpDir);
+          }
+        }),
+        it("should handle max-turns limit reached", async () => {
           const tmpDir = fs.mkdtempSync(path.join(__dirname, "test-")),
             logFile = path.join(tmpDir, "test.log");
           (fs.writeFileSync(logFile, "content"), (process.env.GH_AW_AGENT_OUTPUT = logFile));
           const mockParseLog = vi.fn().mockReturnValue({ markdown: "## Result\n", mcpFailures: [], maxTurnsHit: !0 });
-          (runLogParser({ parseLog: mockParseLog, parserName: "TestParser" }),
+          (await runLogParser({ parseLog: mockParseLog, parserName: "TestParser" }),
             expect(mockCore.setFailed).toHaveBeenCalledWith(`${ERR_VALIDATION}: Agent execution stopped: max-turns limit reached. The agent did not complete its task successfully.`),
             fs.unlinkSync(logFile),
             fs.rmdirSync(tmpDir));
@@ -218,6 +505,89 @@ describe("log_parser_bootstrap.cjs", () => {
           (fs.writeFileSync(logFile, "content"), (process.env.GH_AW_AGENT_OUTPUT = logFile), (process.env.GH_AW_SAFE_OUTPUTS = "/non/existent/file.jsonl"));
           const mockParseLog = vi.fn().mockReturnValue({ markdown: "## Result\n", mcpFailures: [], maxTurnsHit: false });
           (runLogParser({ parseLog: mockParseLog, parserName: "TestParser" }), expect(mockCore.warning).not.toHaveBeenCalled(), fs.unlinkSync(logFile), fs.rmdirSync(tmpDir));
+        }),
+        it("should write result entry to agent-stdio.log when logEntries has a result entry", () => {
+          const tmpDir = fs.mkdtempSync(path.join(__dirname, "test-"));
+          const logFile = path.join(tmpDir, "test.log");
+          const stdioLogPath = "/tmp/gh-aw/agent-stdio.log";
+          try {
+            fs.writeFileSync(logFile, "content");
+            process.env.GH_AW_AGENT_OUTPUT = logFile;
+            fs.mkdirSync(path.dirname(stdioLogPath), { recursive: true });
+            if (fs.existsSync(stdioLogPath)) fs.unlinkSync(stdioLogPath);
+            const mockParseLog = vi.fn().mockReturnValue({
+              markdown: "## Result\n",
+              mcpFailures: [],
+              maxTurnsHit: false,
+              logEntries: [{ type: "result", num_turns: 5, usage: { input_tokens: 100, output_tokens: 50 } }],
+            });
+            runLogParser({ parseLog: mockParseLog, parserName: "Copilot" });
+            expect(fs.existsSync(stdioLogPath)).toBe(true);
+            const parsed = JSON.parse(fs.readFileSync(stdioLogPath, "utf8").trim());
+            expect(parsed).toEqual({
+              type: "result",
+              num_turns: 5,
+              usage: { input_tokens: 100, output_tokens: 50 },
+            });
+            expect(mockCore.info).toHaveBeenCalledWith("[log-parser] Wrote Copilot result entry to agent-stdio.log: num_turns=5");
+          } finally {
+            fs.unlinkSync(logFile);
+            fs.rmdirSync(tmpDir);
+            if (fs.existsSync(stdioLogPath)) fs.unlinkSync(stdioLogPath);
+          }
+        }),
+        it("should not overwrite result entry when agent-stdio.log already has one in JSON array line", () => {
+          const tmpDir = fs.mkdtempSync(path.join(__dirname, "test-"));
+          const logFile = path.join(tmpDir, "test.log");
+          const stdioLogPath = "/tmp/gh-aw/agent-stdio.log";
+          try {
+            fs.writeFileSync(logFile, "content");
+            process.env.GH_AW_AGENT_OUTPUT = logFile;
+            fs.mkdirSync(path.dirname(stdioLogPath), { recursive: true });
+            fs.writeFileSync(stdioLogPath, `[ {"type":"result","num_turns":3} ]\n`);
+            const mockParseLog = vi.fn().mockReturnValue({
+              markdown: "## Result\n",
+              mcpFailures: [],
+              maxTurnsHit: false,
+              logEntries: [{ type: "result", num_turns: 5, usage: { input_tokens: 100, output_tokens: 50 } }],
+            });
+            runLogParser({ parseLog: mockParseLog, parserName: "Copilot" });
+            const written = fs.readFileSync(stdioLogPath, "utf8");
+            expect(written.trim().split("\n")).toHaveLength(1);
+            expect(JSON.parse(written.trim())[0].num_turns).toBe(3);
+            expect(mockCore.info).not.toHaveBeenCalledWith(expect.stringContaining("[log-parser] Wrote"));
+          } finally {
+            fs.unlinkSync(logFile);
+            fs.rmdirSync(tmpDir);
+            if (fs.existsSync(stdioLogPath)) fs.unlinkSync(stdioLogPath);
+          }
+        }),
+        it("should warn (non-fatal) when writing to agent-stdio.log fails", () => {
+          const tmpDir = fs.mkdtempSync(path.join(__dirname, "test-"));
+          const logFile = path.join(tmpDir, "test.log");
+          const stdioLogPath = "/tmp/gh-aw/agent-stdio.log";
+          try {
+            fs.writeFileSync(logFile, "content");
+            process.env.GH_AW_AGENT_OUTPUT = logFile;
+            fs.mkdirSync(path.dirname(stdioLogPath), { recursive: true });
+            if (fs.existsSync(stdioLogPath)) fs.unlinkSync(stdioLogPath);
+            vi.spyOn(fs, "appendFileSync").mockImplementationOnce(() => {
+              throw new Error("Permission denied");
+            });
+            const mockParseLog = vi.fn().mockReturnValue({
+              markdown: "## Result\n",
+              mcpFailures: [],
+              maxTurnsHit: false,
+              logEntries: [{ type: "result", num_turns: 5, usage: { input_tokens: 100, output_tokens: 50 } }],
+            });
+            runLogParser({ parseLog: mockParseLog, parserName: "Copilot" });
+            expect(mockCore.warning).toHaveBeenCalledWith("[log-parser] Failed to enrich agent-stdio.log with result entry: Permission denied");
+            expect(mockCore.setFailed).not.toHaveBeenCalled();
+          } finally {
+            fs.unlinkSync(logFile);
+            fs.rmdirSync(tmpDir);
+            if (fs.existsSync(stdioLogPath)) fs.unlinkSync(stdioLogPath);
+          }
         }));
     }));
 });

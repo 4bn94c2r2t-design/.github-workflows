@@ -121,18 +121,20 @@ steps:
 
 	t.Logf("Found %d steps: %v", len(stepNames), stepNames)
 
-	if len(stepNames) < 6 {
-		t.Fatalf("Expected at least 6 steps, got %d: %v", len(stepNames), stepNames)
+	if len(stepNames) < 9 {
+		t.Fatalf("Expected at least 9 steps, got %d: %v", len(stepNames), stepNames)
 	}
 
 	// Verify the order in dev mode (when local actions are used):
 	// 1. First step should be "Checkout actions folder" (checkout local actions)
 	// 2. Second step should be "Setup Scripts" (use the checked out action)
-	// 3. Third step should be "Create gh-aw temp directory" (before custom steps)
-	// 4. Fourth step should be "Configure gh CLI for GitHub Enterprise" (GHE host setup)
-	// 5. Fifth step should be "Checkout code" (from custom steps - full checkout, no separate .github checkout needed)
-	// 6. Sixth step should be "Setup Node.js" (runtime setup, inserted after checkout)
-	// 7. Seventh step should be "Use Node" (from custom steps)
+	// 3. Third step should be "Set runtime paths" (safe-outputs port, always injected)
+	// 4. Fourth step should be "Create gh-aw temp directory" (before custom steps)
+	// 5. Fifth step should be "Configure gh CLI for GitHub Enterprise" (GHE host setup)
+	// 6. Sixth step should be "Download activation artifact" (moved before custom steps)
+	// 7. Seventh step should be "Checkout code" (from custom steps - full checkout, no separate .github checkout needed)
+	// 8. Eighth step should be "Setup Node.js" (runtime setup, inserted after checkout)
+	// 9. Ninth step should be "Use Node" (from custom steps)
 	// NOTE: The .github sparse checkout is skipped because custom steps contain a full checkout
 
 	if stepNames[0] != "Checkout actions folder" {
@@ -143,24 +145,32 @@ steps:
 		t.Errorf("Second step should be 'Setup Scripts', got '%s'", stepNames[1])
 	}
 
-	if stepNames[2] != "Create gh-aw temp directory" {
-		t.Errorf("Third step should be 'Create gh-aw temp directory', got '%s'", stepNames[2])
+	if stepNames[2] != "Set runtime paths" {
+		t.Errorf("Third step should be 'Set runtime paths', got '%s'", stepNames[2])
 	}
 
-	if stepNames[3] != "Configure gh CLI for GitHub Enterprise" {
-		t.Errorf("Fourth step should be 'Configure gh CLI for GitHub Enterprise', got '%s'", stepNames[3])
+	if stepNames[3] != "Create gh-aw temp directory" {
+		t.Errorf("Fourth step should be 'Create gh-aw temp directory', got '%s'", stepNames[3])
 	}
 
-	if stepNames[4] != "Checkout code" {
-		t.Errorf("Fifth step should be 'Checkout code', got '%s'", stepNames[4])
+	if stepNames[4] != "Configure gh CLI for GitHub Enterprise" {
+		t.Errorf("Fifth step should be 'Configure gh CLI for GitHub Enterprise', got '%s'", stepNames[4])
 	}
 
-	if stepNames[5] != "Setup Node.js" {
-		t.Errorf("Sixth step should be 'Setup Node.js' (runtime setup after checkout), got '%s'", stepNames[5])
+	if stepNames[5] != "Download activation artifact" {
+		t.Errorf("Sixth step should be 'Download activation artifact', got '%s'", stepNames[5])
 	}
 
-	if stepNames[6] != "Use Node" {
-		t.Errorf("Seventh step should be 'Use Node', got '%s'", stepNames[6])
+	if stepNames[6] != "Checkout code" {
+		t.Errorf("Seventh step should be 'Checkout code', got '%s'", stepNames[6])
+	}
+
+	if stepNames[7] != "Setup Node.js" {
+		t.Errorf("Eighth step should be 'Setup Node.js' (runtime setup after checkout), got '%s'", stepNames[7])
+	}
+
+	if stepNames[8] != "Use Node" {
+		t.Errorf("Ninth step should be 'Use Node', got '%s'", stepNames[8])
 	}
 
 	// Verify that .github checkout is NOT present (redundant with full checkout in custom steps)
@@ -205,8 +215,128 @@ steps:
 	}
 
 	t.Logf("Step order is correct:")
-	for i, name := range stepNames[:7] {
+	for i, name := range stepNames[:9] {
 		t.Logf("  %d. %s", i+1, name)
+	}
+}
+
+func TestCheckoutRuntimeOrderInCustomStepVariants(t *testing.T) {
+	tests := []struct {
+		name                 string
+		customSteps          string
+		orderedMarkers       []string
+		wantSetupNodeNames   int
+		wantSetupNodeActions int
+	}{
+		{
+			name: "unnamed checkout with options as first custom step",
+			customSteps: `  - uses: actions/checkout@v5
+    with:
+      fetch-depth: 0
+      persist-credentials: false
+  - name: Prepare context
+    run: echo ready`,
+			orderedMarkers: []string{
+				"uses: actions/checkout@",
+				"- name: Setup Node.js",
+				"- name: Prepare context",
+			},
+			wantSetupNodeNames:   1,
+			wantSetupNodeActions: 1,
+		},
+		{
+			name: "named checkout with options as first custom step",
+			customSteps: `  - name: Checkout repository
+    uses: actions/checkout@v5
+    with:
+      fetch-depth: 0
+      persist-credentials: false
+  - name: Prepare context
+    run: echo ready`,
+			orderedMarkers: []string{
+				"uses: actions/checkout@",
+				"- name: Setup Node.js",
+				"- name: Prepare context",
+			},
+			wantSetupNodeNames:   1,
+			wantSetupNodeActions: 1,
+		},
+		{
+			name: "checkout after deterministic step",
+			customSteps: `  - name: Prepare context
+    run: echo before
+  - uses: actions/checkout@v5
+    with:
+      persist-credentials: false
+  - name: After checkout
+    run: echo after`,
+			orderedMarkers: []string{
+				"- name: Prepare context",
+				"uses: actions/checkout@",
+				"- name: Setup Node.js",
+				"- name: After checkout",
+			},
+			wantSetupNodeNames:   1,
+			wantSetupNodeActions: 1,
+		},
+		{
+			name: "multiple checkout steps insert runtime once after first checkout",
+			customSteps: `  - name: Prepare context
+    run: echo before
+  - uses: actions/checkout@v5
+    with:
+      persist-credentials: false
+  - name: After first checkout
+    run: echo middle
+  - uses: actions/checkout@v5
+    with:
+      persist-credentials: false
+  - name: After second checkout
+    run: echo done`,
+			orderedMarkers: []string{
+				"- name: Prepare context",
+				"uses: actions/checkout@",
+				"- name: Setup Node.js",
+				"- name: After first checkout",
+				"uses: actions/checkout@",
+				"- name: After second checkout",
+			},
+			wantSetupNodeNames:   1,
+			wantSetupNodeActions: 1,
+		},
+		{
+			name: "customized runtime setup action is preserved without duplication",
+			customSteps: `  - uses: actions/checkout@v5
+    with:
+      persist-credentials: false
+  - name: Setup Node from file
+    uses: actions/setup-node@v5
+    with:
+      node-version-file: .nvmrc
+  - name: Prepare context
+    run: echo ready`,
+			orderedMarkers: []string{
+				"uses: actions/checkout@",
+				"- name: Setup Node from file",
+				"- name: Prepare context",
+			},
+			wantSetupNodeNames:   0,
+			wantSetupNodeActions: 1,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			agentJobSection := compileWorkflowAndGetAgentJobSection(t, tt.customSteps)
+			assertOrderedMarkers(t, agentJobSection, tt.orderedMarkers)
+
+			if got := strings.Count(agentJobSection, "- name: Setup Node.js"); got != tt.wantSetupNodeNames {
+				t.Fatalf("expected %d generated Setup Node.js steps, got %d\n%s", tt.wantSetupNodeNames, got, agentJobSection)
+			}
+			if got := strings.Count(agentJobSection, "uses: actions/setup-node@"); got != tt.wantSetupNodeActions {
+				t.Fatalf("expected %d setup-node actions, got %d\n%s", tt.wantSetupNodeActions, got, agentJobSection)
+			}
+		})
 	}
 }
 
@@ -306,14 +436,15 @@ Run node --version to check the Node.js version.
 		}
 	}
 
-	if len(stepNames) < 3 {
-		t.Fatalf("Expected at least 3 steps, got %d: %v", len(stepNames), stepNames)
+	if len(stepNames) < 4 {
+		t.Fatalf("Expected at least 4 steps, got %d: %v", len(stepNames), stepNames)
 	}
 
 	// Verify the order in dev mode:
 	// 1. First step should be "Checkout actions folder" (checkout local actions)
 	// 2. Second step should be "Setup Scripts" (use the checked out action)
-	// 3. Third step should be "Checkout repository" (automatic full checkout - no separate .github checkout needed)
+	// 3. Third step should be "Set runtime paths" (safe-outputs port, always injected)
+	// 4. Fourth step should be "Checkout repository" (automatic full checkout - no separate .github checkout needed)
 	// NOTE: The .github sparse checkout is skipped when full repository checkout is performed
 
 	if stepNames[0] != "Checkout actions folder" {
@@ -324,8 +455,12 @@ Run node --version to check the Node.js version.
 		t.Errorf("Second step should be 'Setup Scripts', got '%s'", stepNames[1])
 	}
 
-	if stepNames[2] != "Checkout repository" {
-		t.Errorf("Third step should be 'Checkout repository', got '%s'", stepNames[2])
+	if stepNames[2] != "Set runtime paths" {
+		t.Errorf("Third step should be 'Set runtime paths', got '%s'", stepNames[2])
+	}
+
+	if stepNames[3] != "Checkout repository" {
+		t.Errorf("Fourth step should be 'Checkout repository', got '%s'", stepNames[3])
 	}
 
 	// Verify that .github checkout is NOT present (redundant with full checkout)
@@ -339,4 +474,95 @@ Run node --version to check the Node.js version.
 	t.Logf("  1. %s", stepNames[0])
 	t.Logf("  2. %s", stepNames[1])
 	t.Logf("  3. %s", stepNames[2])
+	t.Logf("  4. %s", stepNames[3])
+}
+
+func compileWorkflowAndGetAgentJobSection(t *testing.T, customSteps string) string {
+	t.Helper()
+
+	workflowContent := `---
+on: workflow_dispatch
+engine: copilot
+runs-on: self-hosted
+permissions:
+  contents: read
+  issues: read
+  pull-requests: read
+steps:
+` + customSteps + `
+---
+
+# Test workflow with custom checkout steps
+`
+
+	tempDir, err := os.MkdirTemp("", "checkout-runtime-order-variant")
+	if err != nil {
+		t.Fatalf("Failed to create temp dir: %v", err)
+	}
+	defer os.RemoveAll(tempDir)
+
+	workflowsDir := filepath.Join(tempDir, constants.GetWorkflowDir())
+	if err := os.MkdirAll(workflowsDir, 0755); err != nil {
+		t.Fatalf("Failed to create workflows directory: %v", err)
+	}
+
+	workflowPath := filepath.Join(workflowsDir, "test-workflow.md")
+	if err := os.WriteFile(workflowPath, []byte(workflowContent), 0644); err != nil {
+		t.Fatalf("Failed to write workflow file: %v", err)
+	}
+
+	compiler := NewCompiler()
+	compiler.SetActionMode(ActionModeDev)
+	if err := compiler.CompileWorkflow(workflowPath); err != nil {
+		t.Fatalf("Failed to compile workflow: %v", err)
+	}
+
+	lockPath := filepath.Join(workflowsDir, "test-workflow.lock.yml")
+	lockContent, err := os.ReadFile(lockPath)
+	if err != nil {
+		t.Fatalf("Failed to read lock file: %v", err)
+	}
+
+	return extractAgentJobSection(t, string(lockContent))
+}
+
+func extractAgentJobSection(t *testing.T, lockStr string) string {
+	t.Helper()
+
+	agentJobStart := strings.Index(lockStr, "  agent:")
+	if agentJobStart == -1 {
+		t.Fatal("Could not find agent job in compiled workflow")
+	}
+
+	remainingContent := lockStr[agentJobStart+10:]
+	nextJobStart := -1
+	lines := strings.Split(remainingContent, "\n")
+	for i, line := range lines {
+		if len(line) > 2 && line[0] == ' ' && line[1] == ' ' && line[2] != ' ' && line[2] != '\t' {
+			nextJobStart = 0
+			for j := range i {
+				nextJobStart += len(lines[j]) + 1
+			}
+			break
+		}
+	}
+
+	if nextJobStart == -1 {
+		return lockStr[agentJobStart:]
+	}
+
+	return lockStr[agentJobStart : agentJobStart+10+nextJobStart]
+}
+
+func assertOrderedMarkers(t *testing.T, content string, markers []string) {
+	t.Helper()
+
+	cursor := 0
+	for _, marker := range markers {
+		idx := strings.Index(content[cursor:], marker)
+		if idx == -1 {
+			t.Fatalf("marker %q not found after offset %d\n%s", marker, cursor, content)
+		}
+		cursor += idx + len(marker)
+	}
 }

@@ -125,7 +125,7 @@ func TestCLIVersionInAwInfo(t *testing.T) {
 			// Set the release flag for this test
 			SetIsRelease(tt.isRelease)
 
-			compiler := NewCompilerWithVersion(tt.cliVersion)
+			compiler := NewCompiler(WithVersion(tt.cliVersion))
 			registry := GetGlobalEngineRegistry()
 			engine, err := registry.GetEngine(tt.engineID)
 			if err != nil {
@@ -164,6 +164,7 @@ func TestAwfVersionInAwInfo(t *testing.T) {
 		name               string
 		firewallEnabled    bool
 		firewallVersion    string
+		agentVersion       string
 		expectedAwfVersion string
 		description        string
 	}{
@@ -185,14 +186,23 @@ func TestAwfVersionInAwInfo(t *testing.T) {
 			name:               "Firewall disabled",
 			firewallEnabled:    false,
 			firewallVersion:    "",
+			agentVersion:       "",
 			expectedAwfVersion: "",
 			description:        "Should have empty awf_version when firewall is disabled",
+		},
+		{
+			name:               "sandbox.agent.version overrides firewall version",
+			firewallEnabled:    true,
+			firewallVersion:    "",
+			agentVersion:       "v0.30.1",
+			expectedAwfVersion: "v0.30.1",
+			description:        "Should prefer sandbox.agent.version override",
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			compiler := NewCompilerWithVersion("1.0.0")
+			compiler := NewCompiler(WithVersion("1.0.0"))
 			registry := GetGlobalEngineRegistry()
 			engine, err := registry.GetEngine("copilot")
 			if err != nil {
@@ -208,6 +218,14 @@ func TestAwfVersionInAwInfo(t *testing.T) {
 					Firewall: &FirewallConfig{
 						Enabled: true,
 						Version: tt.firewallVersion,
+					},
+				}
+			}
+			if tt.agentVersion != "" {
+				workflowData.SandboxConfig = &SandboxConfig{
+					Agent: &AgentSandboxConfig{
+						Type:    SandboxTypeAWF,
+						Version: tt.agentVersion,
 					},
 				}
 			}
@@ -234,7 +252,7 @@ func TestBothVersionsInAwInfo(t *testing.T) {
 	SetIsRelease(true)
 
 	// Test that both CLI version and AWF version are present simultaneously
-	compiler := NewCompilerWithVersion("2.0.0-beta.5")
+	compiler := NewCompiler(WithVersion("2.0.0-beta.5"))
 	registry := GetGlobalEngineRegistry()
 	engine, err := registry.GetEngine("copilot")
 	if err != nil {
@@ -297,7 +315,7 @@ func TestAwmgVersionInAwInfo(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			compiler := NewCompilerWithVersion("1.0.0")
+			compiler := NewCompiler(WithVersion("1.0.0"))
 			registry := GetGlobalEngineRegistry()
 			engine, err := registry.GetEngine("copilot")
 			if err != nil {
@@ -338,7 +356,7 @@ func TestAllVersionsInAwInfo(t *testing.T) {
 	SetIsRelease(true)
 
 	// Test that CLI version, AWF version, and AWMG version are present simultaneously
-	compiler := NewCompilerWithVersion("2.0.0-beta.5")
+	compiler := NewCompiler(WithVersion("2.0.0-beta.5"))
 	registry := GetGlobalEngineRegistry()
 	engine, err := registry.GetEngine("copilot")
 	if err != nil {
@@ -380,5 +398,63 @@ func TestAllVersionsInAwInfo(t *testing.T) {
 	expectedAwmgLine := `GH_AW_INFO_AWMG_VERSION: "v0.0.12"`
 	if !strings.Contains(output, expectedAwmgLine) {
 		t.Errorf("Expected output to contain awmg_version '%s', got:\n%s", expectedAwmgLine, output)
+	}
+}
+
+func TestFeaturesInAwInfo(t *testing.T) {
+	tests := []struct {
+		name          string
+		features      map[string]any
+		shouldInclude bool
+	}{
+		{
+			name:          "features included when configured",
+			features:      map[string]any{"gh-aw-detection": true, "mode": "strict"},
+			shouldInclude: true,
+		},
+		{
+			name:          "features omitted when empty",
+			features:      map[string]any{},
+			shouldInclude: false,
+		},
+		{
+			name:          "features omitted when nil",
+			features:      nil,
+			shouldInclude: false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			compiler := NewCompiler(WithVersion("1.0.0"))
+			registry := GetGlobalEngineRegistry()
+			engine, err := registry.GetEngine("copilot")
+			if err != nil {
+				t.Fatalf("Failed to get copilot engine: %v", err)
+			}
+
+			workflowData := &WorkflowData{
+				Name:     "Test Workflow",
+				Features: tt.features,
+			}
+
+			var yaml strings.Builder
+			compiler.generateCreateAwInfo(&yaml, workflowData, engine)
+			output := yaml.String()
+
+			if tt.shouldInclude {
+				if !strings.Contains(output, "GH_AW_INFO_FEATURES:") {
+					t.Fatalf("Expected output to contain GH_AW_INFO_FEATURES, got:\n%s", output)
+				}
+				if !strings.Contains(output, `"gh-aw-detection":true`) {
+					t.Errorf("Expected output to include boolean feature value, got:\n%s", output)
+				}
+				if !strings.Contains(output, `"mode":"strict"`) {
+					t.Errorf("Expected output to include string feature value, got:\n%s", output)
+				}
+			} else if strings.Contains(output, "GH_AW_INFO_FEATURES:") {
+				t.Errorf("Expected output to omit GH_AW_INFO_FEATURES, got:\n%s", output)
+			}
+		})
 	}
 }

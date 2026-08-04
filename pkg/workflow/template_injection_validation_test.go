@@ -6,9 +6,23 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/goccy/go-yaml"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+// validateNoTemplateInjection is a test helper that parses YAML and validates
+// it for template injection vulnerabilities using validateNoTemplateInjectionFromParsed.
+func validateNoTemplateInjection(yamlContent string) error {
+	if !UnsafeContextPattern.MatchString(yamlContent) {
+		return nil
+	}
+	var workflow map[string]any
+	if err := yaml.Unmarshal([]byte(yamlContent), &workflow); err != nil {
+		return nil
+	}
+	return validateNoTemplateInjectionFromParsed(workflow)
+}
 
 func TestValidateNoTemplateInjection(t *testing.T) {
 	tests := []struct {
@@ -204,13 +218,13 @@ func TestValidateNoTemplateInjection(t *testing.T) {
 			if tt.shouldError {
 				require.Error(t, err, "Expected validation to fail but it passed")
 				if tt.errorString != "" {
-					assert.Contains(t, err.Error(), tt.errorString,
+					require.ErrorContains(t, err, tt.errorString,
 						"Error message should contain expected string")
 				}
 				// Verify error message quality
-				assert.Contains(t, err.Error(), "template injection",
+				require.ErrorContains(t, err, "template injection",
 					"Error should mention template injection")
-				assert.Contains(t, err.Error(), "Safe Pattern",
+				assert.ErrorContains(t, err, "Safe Pattern",
 					"Error should provide safe pattern example")
 			} else {
 				assert.NoError(t, err, "Expected validation to pass but got error: %v", err)
@@ -372,9 +386,9 @@ func TestTemplateInjectionRealWorldPatterns(t *testing.T) {
 
 		err := validateNoTemplateInjection(yaml)
 		require.Error(t, err, "Should detect unsafe gateway-pid usage in run command")
-		assert.Contains(t, err.Error(), "steps.*.outputs",
+		require.ErrorContains(t, err, "steps.*.outputs",
 			"Should identify as steps.outputs context")
-		assert.Contains(t, err.Error(), "gateway-pid",
+		require.ErrorContains(t, err, "gateway-pid",
 			"Error should mention the specific expression")
 	})
 
@@ -799,6 +813,47 @@ GH_AW_MCP_CONFIG_EOF`,
 	}
 }
 
+func TestStripShellLineComments(t *testing.T) {
+	tests := []struct {
+		name     string
+		input    string
+		expected string
+	}{
+		{
+			name: "full line comment stripped",
+			input: strings.Join([]string{
+				`# docs: ${{ secrets.* }}`,
+				`echo "ok"`,
+			}, "\n"),
+			expected: strings.Join([]string{
+				``,
+				`echo "ok"`,
+			}, "\n"),
+		},
+		{
+			name:     "trailing comment stripped",
+			input:    `echo "ok" # docs: ${{ github.token }}`,
+			expected: `echo "ok" `,
+		},
+		{
+			name:     "hash in double quotes is preserved",
+			input:    `echo "# docs: ${{ github.token }}"`,
+			expected: `echo "# docs: ${{ github.token }}"`,
+		},
+		{
+			name:     "escaped hash is preserved",
+			input:    `echo \# ${{ github.token }}`,
+			expected: `echo \# ${{ github.token }}`,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.expected, stripShellLineComments(tt.input))
+		})
+	}
+}
+
 // TestTemplateInjectionYAMLKeyOrdering tests that validation correctly handles
 // different YAML key orderings, particularly when env: appears after run:
 func TestTemplateInjectionYAMLKeyOrdering(t *testing.T) {
@@ -951,7 +1006,7 @@ func TestTemplateInjectionYAMLKeyOrdering(t *testing.T) {
 
 			if tt.shouldError {
 				require.Error(t, err, tt.description)
-				assert.Contains(t, err.Error(), "template injection",
+				require.ErrorContains(t, err, "template injection",
 					"Error should mention template injection")
 			} else {
 				assert.NoError(t, err, tt.description)
@@ -1084,7 +1139,7 @@ jobs:
 
 			if tt.shouldError {
 				require.Error(t, err, tt.description)
-				assert.Contains(t, err.Error(), "template injection",
+				require.ErrorContains(t, err, "template injection",
 					"Error should mention template injection")
 			} else {
 				assert.NoError(t, err, tt.description)
@@ -1276,10 +1331,330 @@ func TestTemplateInjectionYAMLParsingEdgeCases(t *testing.T) {
 
 			if tt.shouldError {
 				require.Error(t, err, tt.description)
-				assert.Contains(t, err.Error(), "template injection",
+				require.ErrorContains(t, err, "template injection",
 					"Error should mention template injection")
 			} else {
 				assert.NoError(t, err, tt.description)
+			}
+		})
+	}
+}
+
+func TestScanRunContentExpressions(t *testing.T) {
+	tests := []struct {
+		name              string
+		yaml              string
+		wantHasUnsafe     bool
+		wantHasDisallowed bool
+	}{
+		{
+			name: "no expressions",
+			yaml: `jobs:
+  test:
+    steps:
+      - run: echo hello`,
+			wantHasUnsafe:     false,
+			wantHasDisallowed: false,
+		},
+		{
+			name: "allowed run expression only",
+			yaml: `jobs:
+  test:
+    steps:
+      - run: node ${{ runner.temp }}/actions/foo.cjs`,
+			wantHasUnsafe:     false,
+			wantHasDisallowed: false,
+		},
+		{
+			name: "unsafe run expression",
+			yaml: `jobs:
+  test:
+    steps:
+      - run: echo "${{ github.event.issue.title }}"`,
+			wantHasUnsafe:     true,
+			wantHasDisallowed: true,
+		},
+		{
+			name: "safe env expression outside run block",
+			yaml: `jobs:
+  test:
+    steps:
+      - env:
+          TITLE: ${{ github.event.issue.title }}
+        run: echo "$TITLE"`,
+			wantHasUnsafe:     false,
+			wantHasDisallowed: false,
+		},
+		{
+			name: "disallowed expression in flow-style run block",
+			yaml: `jobs:
+  test:
+    steps:
+      - { run: "echo ${{ github.actor }}" }`,
+			wantHasUnsafe:     false,
+			wantHasDisallowed: true,
+		},
+		{
+			name: "unsafe expression in double-quoted run key",
+			yaml: `jobs:
+  test:
+    steps:
+      - "run": echo "${{ github.event.issue.title }}"`,
+			wantHasUnsafe:     true,
+			wantHasDisallowed: true,
+		},
+		{
+			name: "unsafe expression in single-quoted run key",
+			yaml: `jobs:
+  test:
+    steps:
+      - 'run': echo "${{ github.event.issue.title }}"`,
+			wantHasUnsafe:     true,
+			wantHasDisallowed: true,
+		},
+		{
+			name: "allowed expression in double-quoted run key",
+			yaml: `jobs:
+  test:
+    steps:
+      - "run": node ${{ runner.temp }}/actions/foo.cjs`,
+			wantHasUnsafe:     false,
+			wantHasDisallowed: false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := scanRunContentExpressions(tt.yaml)
+
+			assert.Equal(t, tt.wantHasUnsafe, got.hasUnsafe)
+			assert.Equal(t, tt.wantHasDisallowed, got.hasDisallowed)
+		})
+	}
+}
+
+// TestScanRunContentExpressionsHeredoc verifies that expressions inside heredocs
+// are not flagged as disallowed – this ensures that ${{ }} expressions inside
+// unquoted heredocs (e.g. heredoc config blocks) are exempt from template-injection
+// checks by our internal validator.
+func TestScanRunContentExpressionsHeredoc(t *testing.T) {
+	tests := []struct {
+		name              string
+		yaml              string
+		wantHasUnsafe     bool
+		wantHasDisallowed bool
+	}{
+		{
+			name: "shell env var in unquoted heredoc is not flagged",
+			yaml: `jobs:
+  test:
+    steps:
+      - run: |
+          cat << GH_AW_MCP_CONFIG_EOF | node start_mcp.cjs
+          {
+            "sink-visibility": "${GH_AW_SINK_VISIBILITY}"
+          }
+          GH_AW_MCP_CONFIG_EOF`,
+			wantHasUnsafe:     false,
+			wantHasDisallowed: false,
+		},
+		{
+			name: "unsafe expression inside unquoted heredoc is not flagged",
+			yaml: `jobs:
+  test:
+    steps:
+      - run: |
+          cat << EOF
+          title: ${{ github.event.issue.title }}
+          EOF`,
+			wantHasUnsafe:     false,
+			wantHasDisallowed: false,
+		},
+		{
+			name: "disallowed expression OUTSIDE heredoc is still flagged",
+			yaml: `jobs:
+  test:
+    steps:
+      - run: |
+          echo ${{ github.actor }}
+          cat << EOF
+          safe: content
+          EOF`,
+			wantHasUnsafe:     false,
+			wantHasDisallowed: true,
+		},
+		{
+			name: "unsafe expression OUTSIDE heredoc is still flagged",
+			yaml: `jobs:
+  test:
+    steps:
+      - run: |
+          echo "${{ github.event.issue.title }}"
+          cat << EOF
+          safe
+          EOF`,
+			wantHasUnsafe:     true,
+			wantHasDisallowed: true,
+		},
+		{
+			name: "allowed expression after heredoc close is not flagged",
+			yaml: `jobs:
+  test:
+    steps:
+      - run: |
+          cat << EOF
+          safe
+          EOF
+          node ${{ runner.temp }}/actions/foo.cjs`,
+			wantHasUnsafe:     false,
+			wantHasDisallowed: false,
+		},
+		{
+			name: "quoted heredoc delimiter (single-quoted) skips content",
+			yaml: `jobs:
+  test:
+    steps:
+      - run: |
+          cat << 'EOF'
+          literal: ${{ github.event.issue.title }}
+          EOF`,
+			wantHasUnsafe:     false,
+			wantHasDisallowed: false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := scanRunContentExpressions(tt.yaml)
+
+			assert.Equal(t, tt.wantHasUnsafe, got.hasUnsafe, "hasUnsafe mismatch")
+			assert.Equal(t, tt.wantHasDisallowed, got.hasDisallowed, "hasDisallowed mismatch")
+		})
+	}
+}
+
+// TestDetectHeredocDelimiter verifies the heredoc delimiter extraction function.
+func TestDetectHeredocDelimiter(t *testing.T) {
+	tests := []struct {
+		name      string
+		line      string
+		wantDelim string
+		wantOK    bool
+	}{
+		{
+			name:      "unquoted delimiter",
+			line:      `cat << EOF | node script.cjs`,
+			wantDelim: "EOF",
+			wantOK:    true,
+		},
+		{
+			name:      "compiler-style delimiter with prefix",
+			line:      `cat << GH_AW_MCP_CONFIG_01641c1bd0fd81fa_EOF | "$GH_AW_NODE" "${RUNNER_TEMP}/actions/start.cjs"`,
+			wantDelim: "GH_AW_MCP_CONFIG_01641c1bd0fd81fa_EOF",
+			wantOK:    true,
+		},
+		{
+			name:      "single-quoted delimiter",
+			line:      `cat << 'EOF'`,
+			wantDelim: "EOF",
+			wantOK:    true,
+		},
+		{
+			name:      "double-quoted delimiter",
+			line:      `cat << "MY_DELIM"`,
+			wantDelim: "MY_DELIM",
+			wantOK:    true,
+		},
+		{
+			name:      "strip-tab variant",
+			line:      `cat <<- EOF`,
+			wantDelim: "EOF",
+			wantOK:    true,
+		},
+		{
+			name:      "no heredoc",
+			line:      `echo hello`,
+			wantDelim: "",
+			wantOK:    false,
+		},
+		{
+			name:      "less-than operator is not a heredoc",
+			line:      `if [ $x < 5 ]; then`,
+			wantDelim: "",
+			wantOK:    false,
+		},
+		{
+			name:      "bash here-string is not a heredoc",
+			line:      `cat <<< "hello world"`,
+			wantDelim: "",
+			wantOK:    false,
+		},
+		{
+			name:      "arithmetic bitshift is not a heredoc",
+			line:      `echo $((1 << 2))`,
+			wantDelim: "",
+			wantOK:    false,
+		},
+		{
+			name:      "arithmetic bitshift no spaces is not a heredoc",
+			line:      `result=$((flags<<4))`,
+			wantDelim: "",
+			wantOK:    false,
+		},
+		{
+			name:      "delimiter starting with dash is not a heredoc",
+			line:      `cat << -EOF`,
+			wantDelim: "",
+			wantOK:    false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			trimmed := strings.TrimLeft(tt.line, " \t")
+			gotDelim, gotOK := detectHeredocDelimiter(trimmed)
+			assert.Equal(t, tt.wantOK, gotOK)
+			if tt.wantOK {
+				assert.Equal(t, tt.wantDelim, gotDelim)
+			}
+		})
+	}
+}
+
+func TestFindRunValueFastPath(t *testing.T) {
+	cases := []struct {
+		input   string
+		wantOk  bool
+		wantVal string
+	}{
+		// Unquoted key forms
+		{`run: echo hello`, true, "echo hello"},
+		{`  run: echo hello`, true, "echo hello"},
+		// Flow-style YAML: the trailing "}" is part of the raw value returned by
+		// findRunValue (everything after "run:"). Template-injection callers scan
+		// that raw string for ${{...}} expressions, so the brace does no harm.
+		{`{run: echo hello}`, true, "echo hello}"},
+		// Double-quoted key
+		{`"run": echo hello`, true, "echo hello"},
+		// Single-quoted key
+		{`'run': echo hello`, true, "echo hello"},
+		// Mixed-quote forms
+		{`"run': echo hello`, true, "echo hello"},
+		{`'run": echo hello`, true, "echo hello"},
+		// Non-matching cases
+		{`step: build`, false, ""},
+		{`runner: ubuntu`, false, ""},
+		{`runner:`, false, ""},
+		{`name: run something`, false, ""},
+	}
+	for _, c := range cases {
+		t.Run(c.input, func(t *testing.T) {
+			val, ok := findRunValue(c.input)
+			if ok != c.wantOk {
+				t.Errorf("findRunValue(%q) ok=%v, want %v", c.input, ok, c.wantOk)
+			}
+			if ok && val != c.wantVal {
+				t.Errorf("findRunValue(%q) val=%q, want %q", c.input, val, c.wantVal)
 			}
 		})
 	}

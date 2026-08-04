@@ -640,19 +640,19 @@ func TestParseSchedule(t *testing.T) {
 		{
 			name:         "every 10 minutes",
 			input:        "every 10 minutes",
-			expectedCron: "*/10 * * * *",
+			expectedCron: "FUZZY:EVERY_MINUTE/10 * * * *",
 			expectedOrig: "every 10 minutes",
 		},
 		{
 			name:         "every 5 minutes",
 			input:        "every 5 minutes",
-			expectedCron: "*/5 * * * *",
+			expectedCron: "FUZZY:EVERY_MINUTE/5 * * * *",
 			expectedOrig: "every 5 minutes",
 		},
 		{
 			name:         "every 30 minutes",
 			input:        "every 30 minutes",
-			expectedCron: "*/30 * * * *",
+			expectedCron: "FUZZY:EVERY_MINUTE/30 * * * *",
 			expectedOrig: "every 30 minutes",
 		},
 		{
@@ -684,7 +684,7 @@ func TestParseSchedule(t *testing.T) {
 		{
 			name:         "every 30m",
 			input:        "every 30m",
-			expectedCron: "*/30 * * * *",
+			expectedCron: "FUZZY:EVERY_MINUTE/30 * * * *",
 			expectedOrig: "every 30m",
 		},
 		{
@@ -831,6 +831,74 @@ func TestParseSchedule(t *testing.T) {
 			expectedCron: "0 0 * * *",
 			expectedOrig: "every 1 day",
 		},
+
+		// "every day [at TIME]" — natural-language daily alias
+		{
+			name:         "every day (fuzzy)",
+			input:        "every day",
+			expectedCron: "FUZZY:DAILY * * *",
+			expectedOrig: "every day",
+		},
+		{
+			name:         "every days (plural, fuzzy)",
+			input:        "every days",
+			expectedCron: "FUZZY:DAILY * * *",
+			expectedOrig: "every days",
+		},
+		{
+			name:         "every day on weekdays",
+			input:        "every day on weekdays",
+			expectedCron: "FUZZY:DAILY_WEEKDAYS * * *",
+			expectedOrig: "every day on weekdays",
+		},
+		{
+			name:         "every day at 9am",
+			input:        "every day at 9am",
+			expectedCron: "0 9 * * *",
+			expectedOrig: "every day at 9am",
+		},
+		{
+			name:         "every day at 09:00",
+			input:        "every day at 09:00",
+			expectedCron: "0 9 * * *",
+			expectedOrig: "every day at 09:00",
+		},
+		{
+			name:         "every day at 14:30",
+			input:        "every day at 14:30",
+			expectedCron: "30 14 * * *",
+			expectedOrig: "every day at 14:30",
+		},
+		{
+			name:         "every day at midnight",
+			input:        "every day at midnight",
+			expectedCron: "0 0 * * *",
+			expectedOrig: "every day at midnight",
+		},
+		{
+			name:         "every day at noon",
+			input:        "every day at noon",
+			expectedCron: "0 12 * * *",
+			expectedOrig: "every day at noon",
+		},
+		{
+			name:         "every day at 6pm",
+			input:        "every day at 6pm",
+			expectedCron: "0 18 * * *",
+			expectedOrig: "every day at 6pm",
+		},
+		{
+			name:         "every day at 9am on weekdays",
+			input:        "every day at 9am on weekdays",
+			expectedCron: "0 9 * * 1-5",
+			expectedOrig: "every day at 9am on weekdays",
+		},
+		{
+			name:           "every day with unrecognised extra token",
+			input:          "every day around 9am",
+			shouldError:    true,
+			errorSubstring: "invalid 'every day' format",
+		},
 		{
 			name:           "weekly without on",
 			input:          "weekly monday",
@@ -860,6 +928,12 @@ func TestParseSchedule(t *testing.T) {
 			input:          "monthly on 0",
 			shouldError:    true,
 			errorSubstring: "invalid day of month",
+		},
+		{
+			name:           "unsupported schedule type mentions hourly",
+			input:          "yearly",
+			shouldError:    true,
+			errorSubstring: "use 'daily', 'hourly', 'weekly', 'bi-weekly', 'tri-weekly', or 'monthly'",
 		},
 		{
 			name:           "negative interval",
@@ -895,13 +969,13 @@ func TestParseSchedule(t *testing.T) {
 		{
 			name:         "interval at minimum - 5m",
 			input:        "every 5m",
-			expectedCron: "*/5 * * * *",
+			expectedCron: "FUZZY:EVERY_MINUTE/5 * * * *",
 			expectedOrig: "every 5m",
 		},
 		{
 			name:         "interval at minimum - 5 minutes",
 			input:        "every 5 minutes",
-			expectedCron: "*/5 * * * *",
+			expectedCron: "FUZZY:EVERY_MINUTE/5 * * * *",
 			expectedOrig: "every 5 minutes",
 		},
 
@@ -1007,7 +1081,7 @@ func TestParseSchedule(t *testing.T) {
 			if tt.shouldError {
 				require.Error(t, err, "ParseSchedule(%q) should return an error", tt.input)
 				if tt.errorSubstring != "" {
-					assert.Contains(t, err.Error(), tt.errorSubstring,
+					require.ErrorContains(t, err, tt.errorSubstring,
 						"error for %q should contain %q", tt.input, tt.errorSubstring)
 				}
 				return
@@ -1018,6 +1092,42 @@ func TestParseSchedule(t *testing.T) {
 				"ParseSchedule(%q) cron expression mismatch", tt.input)
 			assert.Equal(t, tt.expectedOrig, orig,
 				"ParseSchedule(%q) original string mismatch", tt.input)
+		})
+	}
+}
+
+// TestErrUnsupportedSyntaxIs verifies that all four "explicitly unsupported
+// syntax" branches wrap ErrUnsupportedSyntax so that errors.Is works, and
+// that an ordinary parse error (unrecognised keyword) does not.
+func TestErrUnsupportedSyntaxIs(t *testing.T) {
+	tests := []struct {
+		name            string
+		input           string
+		wantUnsupported bool
+	}{
+		// daily at <time> — first unsupported-syntax branch
+		{name: "daily at time", input: "daily at 2pm", wantUnsupported: true},
+		// weekly on <weekday> at <time> — second unsupported-syntax branch
+		{name: "weekly on weekday at time", input: "weekly on friday at 5pm", wantUnsupported: true},
+		// monthly on <day> — third unsupported-syntax branch
+		{name: "monthly on day", input: "monthly on 15", wantUnsupported: true},
+		// monthly on <day> at <time> — fourth unsupported-syntax branch
+		{name: "monthly on day at time", input: "monthly on 15 at 9am", wantUnsupported: true},
+		// ordinary parse error: unrecognised schedule keyword
+		{name: "ordinary parse error (yearly)", input: "yearly", wantUnsupported: false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, _, err := ParseSchedule(tt.input)
+			require.Error(t, err)
+			if tt.wantUnsupported {
+				assert.ErrorIs(t, err, ErrUnsupportedSyntax,
+					"expected errors.Is(err, ErrUnsupportedSyntax) for input %q; got: %v", tt.input, err)
+			} else {
+				assert.NotErrorIs(t, err, ErrUnsupportedSyntax,
+					"expected errors.Is(err, ErrUnsupportedSyntax)==false for input %q; got: %v", tt.input, err)
+			}
 		})
 	}
 }

@@ -4,6 +4,7 @@ package workflow
 
 import (
 	"testing"
+	"time"
 
 	"github.com/github/gh-aw/pkg/constants"
 	"github.com/stretchr/testify/assert"
@@ -33,7 +34,7 @@ func TestEnsureDefaultMCPGatewayConfig(t *testing.T) {
 				assert.Equal(t, string(constants.DefaultMCPGatewayVersion), wd.SandboxConfig.MCP.Version, "Version should be default")
 				assert.Equal(t, int(DefaultMCPGatewayPort), wd.SandboxConfig.MCP.Port, "Port should be default")
 				assert.Equal(t, constants.DefaultMCPGatewayPayloadDir, wd.SandboxConfig.MCP.PayloadDir, "PayloadDir should be default")
-				assert.Len(t, wd.SandboxConfig.MCP.Mounts, 3, "Should have 3 default mounts")
+				assert.Len(t, wd.SandboxConfig.MCP.Mounts, 4, "Should have 4 default mounts")
 			},
 		},
 		{
@@ -111,10 +112,11 @@ func TestEnsureDefaultMCPGatewayConfig(t *testing.T) {
 				},
 			},
 			validate: func(t *testing.T, wd *WorkflowData) {
-				assert.Len(t, wd.SandboxConfig.MCP.Mounts, 3, "Should have 3 default mounts")
+				assert.Len(t, wd.SandboxConfig.MCP.Mounts, 4, "Should have 4 default mounts")
 				assert.Contains(t, wd.SandboxConfig.MCP.Mounts, "/opt:/opt:ro", "Should have /opt mount")
 				assert.Contains(t, wd.SandboxConfig.MCP.Mounts, "/tmp:/tmp:rw", "Should have /tmp mount")
 				assert.Contains(t, wd.SandboxConfig.MCP.Mounts, "${GITHUB_WORKSPACE}:${GITHUB_WORKSPACE}:rw", "Should have GITHUB_WORKSPACE mount")
+				assert.Contains(t, wd.SandboxConfig.MCP.Mounts, "${RUNNER_TEMP}/gh-aw/safeoutputs:${RUNNER_TEMP}/gh-aw/safeoutputs:rw", "Should have safeoutputs mount")
 			},
 		},
 		{
@@ -132,6 +134,27 @@ func TestEnsureDefaultMCPGatewayConfig(t *testing.T) {
 			validate: func(t *testing.T, wd *WorkflowData) {
 				assert.Len(t, wd.SandboxConfig.MCP.Mounts, 1, "Should preserve custom mounts")
 				assert.Equal(t, "/custom:/mount:ro", wd.SandboxConfig.MCP.Mounts[0], "Custom mount should be preserved")
+			},
+		},
+		{
+			name: "adds safeoutputs mount to custom mounts when upload assets enabled",
+			workflowData: &WorkflowData{
+				SandboxConfig: &SandboxConfig{
+					MCP: &MCPGatewayRuntimeConfig{
+						Container: "custom-container",
+						Version:   "v1.0.0",
+						Port:      8080,
+						Mounts:    []string{"/custom:/mount:ro"},
+					},
+				},
+				SafeOutputs: &SafeOutputsConfig{
+					UploadAssets: &UploadAssetsConfig{},
+				},
+			},
+			validate: func(t *testing.T, wd *WorkflowData) {
+				assert.Len(t, wd.SandboxConfig.MCP.Mounts, 2, "Should preserve custom mount and add safeoutputs mount")
+				assert.Contains(t, wd.SandboxConfig.MCP.Mounts, "/custom:/mount:ro", "Custom mount should be preserved")
+				assert.Contains(t, wd.SandboxConfig.MCP.Mounts, safeOutputsMount, "Safeoutputs mount should be present")
 			},
 		},
 		{
@@ -233,6 +256,7 @@ func TestBuildMCPGatewayConfig(t *testing.T) {
 				APIKey:               "${MCP_GATEWAY_API_KEY}",
 				PayloadDir:           "${MCP_GATEWAY_PAYLOAD_DIR}",
 				PayloadSizeThreshold: constants.DefaultMCPGatewayPayloadSizeThreshold,
+				StartupTimeout:       int(constants.DefaultMCPStartupTimeout / time.Second),
 			},
 		},
 		{
@@ -244,6 +268,7 @@ func TestBuildMCPGatewayConfig(t *testing.T) {
 				APIKey:               "${MCP_GATEWAY_API_KEY}",
 				PayloadDir:           "${MCP_GATEWAY_PAYLOAD_DIR}",
 				PayloadSizeThreshold: constants.DefaultMCPGatewayPayloadSizeThreshold,
+				StartupTimeout:       int(constants.DefaultMCPStartupTimeout / time.Second),
 			},
 		},
 		{
@@ -261,6 +286,7 @@ func TestBuildMCPGatewayConfig(t *testing.T) {
 				APIKey:               "${MCP_GATEWAY_API_KEY}",
 				PayloadDir:           "${MCP_GATEWAY_PAYLOAD_DIR}",
 				PayloadSizeThreshold: constants.DefaultMCPGatewayPayloadSizeThreshold,
+				StartupTimeout:       int(constants.DefaultMCPStartupTimeout / time.Second),
 			},
 		},
 		{
@@ -279,6 +305,7 @@ func TestBuildMCPGatewayConfig(t *testing.T) {
 				PayloadDir:           "${MCP_GATEWAY_PAYLOAD_DIR}",
 				PayloadPathPrefix:    "/workspace/payloads",
 				PayloadSizeThreshold: constants.DefaultMCPGatewayPayloadSizeThreshold,
+				StartupTimeout:       int(constants.DefaultMCPStartupTimeout / time.Second),
 			},
 		},
 		{
@@ -296,6 +323,7 @@ func TestBuildMCPGatewayConfig(t *testing.T) {
 				APIKey:               "${MCP_GATEWAY_API_KEY}",
 				PayloadDir:           "${MCP_GATEWAY_PAYLOAD_DIR}",
 				PayloadSizeThreshold: 1048576,
+				StartupTimeout:       int(constants.DefaultMCPStartupTimeout / time.Second),
 			},
 		},
 		{
@@ -313,6 +341,7 @@ func TestBuildMCPGatewayConfig(t *testing.T) {
 				APIKey:               "${MCP_GATEWAY_API_KEY}",
 				PayloadDir:           "${MCP_GATEWAY_PAYLOAD_DIR}",
 				PayloadSizeThreshold: constants.DefaultMCPGatewayPayloadSizeThreshold,
+				StartupTimeout:       int(constants.DefaultMCPStartupTimeout / time.Second),
 			},
 		},
 		{
@@ -331,6 +360,7 @@ func TestBuildMCPGatewayConfig(t *testing.T) {
 				PayloadDir:           "${MCP_GATEWAY_PAYLOAD_DIR}",
 				PayloadSizeThreshold: constants.DefaultMCPGatewayPayloadSizeThreshold,
 				TrustedBots:          []string{"github-actions[bot]", "copilot-swe-agent[bot]"},
+				StartupTimeout:       int(constants.DefaultMCPStartupTimeout / time.Second),
 			},
 		},
 		{
@@ -349,6 +379,7 @@ func TestBuildMCPGatewayConfig(t *testing.T) {
 				PayloadDir:           "${MCP_GATEWAY_PAYLOAD_DIR}",
 				PayloadSizeThreshold: constants.DefaultMCPGatewayPayloadSizeThreshold,
 				KeepaliveInterval:    300,
+				StartupTimeout:       int(constants.DefaultMCPStartupTimeout / time.Second),
 			},
 		},
 		{
@@ -367,6 +398,111 @@ func TestBuildMCPGatewayConfig(t *testing.T) {
 				PayloadDir:           "${MCP_GATEWAY_PAYLOAD_DIR}",
 				PayloadSizeThreshold: constants.DefaultMCPGatewayPayloadSizeThreshold,
 				KeepaliveInterval:    -1,
+				StartupTimeout:       int(constants.DefaultMCPStartupTimeout / time.Second),
+			},
+		},
+		{
+			name: "propagates session-timeout from engine config",
+			workflowData: &WorkflowData{
+				EngineConfig: &EngineConfig{
+					ID:                "copilot",
+					MCPSessionTimeout: "4h",
+				},
+				SandboxConfig: &SandboxConfig{},
+			},
+			expected: &MCPGatewayRuntimeConfig{
+				Port:                 int(DefaultMCPGatewayPort),
+				Domain:               "${MCP_GATEWAY_DOMAIN}",
+				APIKey:               "${MCP_GATEWAY_API_KEY}",
+				PayloadDir:           "${MCP_GATEWAY_PAYLOAD_DIR}",
+				PayloadSizeThreshold: constants.DefaultMCPGatewayPayloadSizeThreshold,
+				SessionTimeout:       "4h",
+				StartupTimeout:       int(constants.DefaultMCPStartupTimeout / time.Second),
+			},
+		},
+		{
+			name: "empty session-timeout when engine config is nil",
+			workflowData: &WorkflowData{
+				SandboxConfig: &SandboxConfig{},
+			},
+			expected: &MCPGatewayRuntimeConfig{
+				Port:                 int(DefaultMCPGatewayPort),
+				Domain:               "${MCP_GATEWAY_DOMAIN}",
+				APIKey:               "${MCP_GATEWAY_API_KEY}",
+				PayloadDir:           "${MCP_GATEWAY_PAYLOAD_DIR}",
+				PayloadSizeThreshold: constants.DefaultMCPGatewayPayloadSizeThreshold,
+				SessionTimeout:       "",
+				StartupTimeout:       int(constants.DefaultMCPStartupTimeout / time.Second),
+			},
+		},
+		{
+			name: "propagates tool-timeout from engine config",
+			workflowData: &WorkflowData{
+				EngineConfig: &EngineConfig{
+					ID:             "copilot",
+					MCPToolTimeout: "2m",
+				},
+				SandboxConfig: &SandboxConfig{},
+			},
+			expected: &MCPGatewayRuntimeConfig{
+				Port:                 int(DefaultMCPGatewayPort),
+				Domain:               "${MCP_GATEWAY_DOMAIN}",
+				APIKey:               "${MCP_GATEWAY_API_KEY}",
+				PayloadDir:           "${MCP_GATEWAY_PAYLOAD_DIR}",
+				PayloadSizeThreshold: constants.DefaultMCPGatewayPayloadSizeThreshold,
+				ToolTimeout:          "2m",
+				StartupTimeout:       int(constants.DefaultMCPStartupTimeout / time.Second),
+			},
+		},
+		{
+			name: "propagates both session-timeout and tool-timeout from engine config",
+			workflowData: &WorkflowData{
+				EngineConfig: &EngineConfig{
+					ID:                "copilot",
+					MCPSessionTimeout: "4h",
+					MCPToolTimeout:    "5m",
+				},
+				SandboxConfig: &SandboxConfig{},
+			},
+			expected: &MCPGatewayRuntimeConfig{
+				Port:                 int(DefaultMCPGatewayPort),
+				Domain:               "${MCP_GATEWAY_DOMAIN}",
+				APIKey:               "${MCP_GATEWAY_API_KEY}",
+				PayloadDir:           "${MCP_GATEWAY_PAYLOAD_DIR}",
+				PayloadSizeThreshold: constants.DefaultMCPGatewayPayloadSizeThreshold,
+				SessionTimeout:       "4h",
+				ToolTimeout:          "5m",
+				StartupTimeout:       int(constants.DefaultMCPStartupTimeout / time.Second),
+			},
+		},
+		{
+			name: "uses tools.startup-timeout when specified as integer",
+			workflowData: &WorkflowData{
+				ToolsStartupTimeout: "180",
+				SandboxConfig:       &SandboxConfig{},
+			},
+			expected: &MCPGatewayRuntimeConfig{
+				Port:                 int(DefaultMCPGatewayPort),
+				Domain:               "${MCP_GATEWAY_DOMAIN}",
+				APIKey:               "${MCP_GATEWAY_API_KEY}",
+				PayloadDir:           "${MCP_GATEWAY_PAYLOAD_DIR}",
+				PayloadSizeThreshold: constants.DefaultMCPGatewayPayloadSizeThreshold,
+				StartupTimeout:       180,
+			},
+		},
+		{
+			name: "falls back to default startupTimeout for GitHub Actions expression",
+			workflowData: &WorkflowData{
+				ToolsStartupTimeout: "${{ inputs.startup-timeout }}",
+				SandboxConfig:       &SandboxConfig{},
+			},
+			expected: &MCPGatewayRuntimeConfig{
+				Port:                 int(DefaultMCPGatewayPort),
+				Domain:               "${MCP_GATEWAY_DOMAIN}",
+				APIKey:               "${MCP_GATEWAY_API_KEY}",
+				PayloadDir:           "${MCP_GATEWAY_PAYLOAD_DIR}",
+				PayloadSizeThreshold: constants.DefaultMCPGatewayPayloadSizeThreshold,
+				StartupTimeout:       int(constants.DefaultMCPStartupTimeout / time.Second),
 			},
 		},
 	}
@@ -386,6 +522,9 @@ func TestBuildMCPGatewayConfig(t *testing.T) {
 				assert.Equal(t, tt.expected.PayloadSizeThreshold, result.PayloadSizeThreshold, "PayloadSizeThreshold should match")
 				assert.Equal(t, tt.expected.TrustedBots, result.TrustedBots, "TrustedBots should match")
 				assert.Equal(t, tt.expected.KeepaliveInterval, result.KeepaliveInterval, "KeepaliveInterval should match")
+				assert.Equal(t, tt.expected.SessionTimeout, result.SessionTimeout, "SessionTimeout should match")
+				assert.Equal(t, tt.expected.ToolTimeout, result.ToolTimeout, "ToolTimeout should match")
+				assert.Equal(t, tt.expected.StartupTimeout, result.StartupTimeout, "StartupTimeout should match")
 			}
 		})
 	}

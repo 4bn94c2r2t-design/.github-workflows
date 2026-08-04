@@ -22,8 +22,8 @@ func TestValidateNetworkFirewallConfig_AllowURLsRequiresSSLBump(t *testing.T) {
 		err := validateNetworkFirewallConfig(networkPermissions)
 
 		require.Error(t, err, "Expected validation error when allow-urls is specified without ssl-bump")
-		assert.Contains(t, err.Error(), "allow-urls requires ssl-bump: true", "Error should mention the ssl-bump requirement")
-		assert.Contains(t, err.Error(), "network.firewall.allow-urls", "Error should identify the field")
+		require.ErrorContains(t, err, "allow-urls requires ssl-bump: true", "Error should mention the ssl-bump requirement")
+		require.ErrorContains(t, err, "network.firewall.allow-urls", "Error should identify the field")
 	})
 
 	t.Run("allow-urls with ssl-bump passes validation", func(t *testing.T) {
@@ -56,7 +56,7 @@ func TestValidateNetworkFirewallConfig_AllowURLsRequiresSSLBump(t *testing.T) {
 		err := validateNetworkFirewallConfig(networkPermissions)
 
 		require.Error(t, err, "Expected validation error when multiple allow-urls are specified without ssl-bump")
-		assert.Contains(t, err.Error(), "allow-urls requires ssl-bump: true", "Error should mention the ssl-bump requirement")
+		require.ErrorContains(t, err, "allow-urls requires ssl-bump: true", "Error should mention the ssl-bump requirement")
 	})
 
 	t.Run("multiple allow-urls with ssl-bump passes validation", func(t *testing.T) {
@@ -147,7 +147,64 @@ func TestValidateNetworkFirewallConfig_AllowURLsRequiresSSLBump(t *testing.T) {
 		err := validateNetworkFirewallConfig(networkPermissions)
 
 		require.Error(t, err, "Expected validation error even when firewall is disabled")
-		assert.Contains(t, err.Error(), "allow-urls requires ssl-bump: true", "Error should mention the ssl-bump requirement")
+		require.ErrorContains(t, err, "allow-urls requires ssl-bump: true", "Error should mention the ssl-bump requirement")
+	})
+}
+
+func TestValidateNetworkAllowedDomains_EcosystemIdentifiers(t *testing.T) {
+	compiler := NewCompiler()
+
+	t.Run("known ecosystem identifiers pass validation", func(t *testing.T) {
+		// Use getValidEcosystemIdentifiers() to stay in sync with production code
+		for _, ecosystem := range getValidEcosystemIdentifiers() {
+			t.Run(ecosystem, func(t *testing.T) {
+				network := &NetworkPermissions{Allowed: []string{ecosystem}}
+				err := compiler.validateNetworkAllowedDomains(network)
+				assert.NoError(t, err, "Known ecosystem identifier '%s' should pass validation", ecosystem)
+			})
+		}
+	})
+
+	t.Run("unknown single-word identifiers fail validation", func(t *testing.T) {
+		invalidEcosystems := []string{
+			"rustxxxx",
+			"defaults2",
+			"githubx",
+			"nodexyz",
+			"unknown",
+			"fakeecosystem",
+			"notarealecosystem",
+			"invalidname123",
+		}
+		for _, ecosystem := range invalidEcosystems {
+			t.Run(ecosystem, func(t *testing.T) {
+				network := &NetworkPermissions{Allowed: []string{ecosystem}}
+				err := compiler.validateNetworkAllowedDomains(network)
+				require.Error(t, err, "Unknown ecosystem identifier '%s' should fail validation", ecosystem)
+				require.ErrorContains(t, err, "not a valid ecosystem identifier", "Error should indicate invalid ecosystem identifier")
+			})
+		}
+	})
+
+	t.Run("domain names with dots still pass validation", func(t *testing.T) {
+		validDomains := []string{"github.com", "api.example.com", "*.example.org"}
+		for _, domain := range validDomains {
+			t.Run(domain, func(t *testing.T) {
+				network := &NetworkPermissions{Allowed: []string{domain}}
+				err := compiler.validateNetworkAllowedDomains(network)
+				assert.NoError(t, err, "Valid domain '%s' should pass validation", domain)
+			})
+		}
+	})
+
+	t.Run("mixed valid and invalid entries collects all errors", func(t *testing.T) {
+		network := &NetworkPermissions{
+			Allowed: []string{"defaults", "rustxxxx", "github.com", "fakeecosystem"},
+		}
+		err := compiler.validateNetworkAllowedDomains(network)
+		require.Error(t, err, "Should fail when invalid ecosystem identifiers are present")
+		require.ErrorContains(t, err, "rustxxxx", "Error should mention the invalid identifier")
+		require.ErrorContains(t, err, "fakeecosystem", "Error should mention the other invalid identifier")
 	})
 }
 
@@ -174,7 +231,7 @@ func TestValidateNetworkFirewallConfig_Integration(t *testing.T) {
 		err := validateNetworkFirewallConfig(workflowData.NetworkPermissions)
 
 		require.Error(t, err, "Compiler should reject workflow with allow-urls but no ssl-bump")
-		assert.Contains(t, err.Error(), "allow-urls requires ssl-bump: true", "Error should explain the requirement")
+		require.ErrorContains(t, err, "allow-urls requires ssl-bump: true", "Error should explain the requirement")
 	})
 
 	t.Run("compiler accepts workflow with allow-urls and ssl-bump", func(t *testing.T) {

@@ -10,6 +10,8 @@ import (
 	"github.com/charmbracelet/x/exp/golden"
 )
 
+// Keep subtest names path-safe (no "/") since golden.RequireEqual maps them to testdata paths.
+
 // TestGolden_TableRendering tests table rendering with different configurations
 func TestGolden_TableRendering(t *testing.T) {
 	tests := []struct {
@@ -128,8 +130,6 @@ func TestGolden_BoxRendering(t *testing.T) {
 		})
 	}
 }
-
-// TestGolden_LayoutBoxRendering tests layout box rendering (returns string)
 
 // TestGolden_ErrorFormatting tests error formatting with context
 func TestGolden_ErrorFormatting(t *testing.T) {
@@ -317,9 +317,39 @@ func TestGolden_MessageFormatting(t *testing.T) {
 	}
 }
 
-// TestGolden_LayoutComposition tests composing multiple layout elements
+// nonTTYProgressBar returns a ProgressBar that always reports non-TTY mode,
+// so golden tests run unconditionally regardless of the developer's terminal.
+func nonTTYProgressBar(total int64) *ProgressBar {
+	bar := NewProgressBar(total)
+	bar.ttyCheck = func() bool { return false }
+	return bar
+}
 
-// TestGolden_LayoutEmphasisBox tests emphasis boxes with different colors
+// TestGolden_ProgressBarNonTTY tests the deterministic non-TTY outputs of ProgressBar.Update.
+// These cases are pure and side-effect-free, making them ideal for golden coverage.
+// ttyCheck is overridden to always return false so the tests run unconditionally,
+// even when a developer executes them in an interactive terminal.
+func TestGolden_ProgressBarNonTTY(t *testing.T) {
+	t.Run("determinate_0pct", func(t *testing.T) {
+		bar := nonTTYProgressBar(1024)
+		golden.RequireEqual(t, []byte(bar.Update(0)))
+	})
+
+	t.Run("determinate_50pct", func(t *testing.T) {
+		bar := nonTTYProgressBar(1024 * 1024 * 1024) // 1 GB total
+		golden.RequireEqual(t, []byte(bar.Update(512*1024*1024)))
+	})
+
+	t.Run("determinate_100pct", func(t *testing.T) {
+		bar := nonTTYProgressBar(1024)
+		golden.RequireEqual(t, []byte(bar.Update(1024)))
+	})
+
+	t.Run("determinate_zero_total", func(t *testing.T) {
+		bar := nonTTYProgressBar(0)
+		golden.RequireEqual(t, []byte(bar.Update(0)))
+	})
+}
 
 // TestGolden_InfoSection tests info section rendering
 func TestGolden_InfoSection(t *testing.T) {

@@ -3,6 +3,7 @@
 package cli
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
@@ -81,6 +82,33 @@ This is the base content.`
 	}
 }
 
+func TestNewUpdateCommand_CoolDownFlagUsage(t *testing.T) {
+	cmd := NewUpdateCommand(func(string) error { return nil })
+	require.NotNil(t, cmd)
+
+	coolDownFlag := cmd.Flags().Lookup("cool-down")
+	require.NotNil(t, coolDownFlag, "update command should register --cool-down")
+	assert.Equal(t, coolDownFlagUsage, coolDownFlag.Usage, "cool-down usage should stay consistent across commands")
+}
+
+func TestNewUpdateCommand_MentionsEnterpriseSourceResolution(t *testing.T) {
+	cmd := NewUpdateCommand(func(string) error { return nil })
+	require.NotNil(t, cmd)
+
+	assert.Contains(t, cmd.Long, "Note: In GitHub Enterprise repos, shorthand source specs resolve on your enterprise host by default.")
+	assert.Contains(t, cmd.Long, "For github/*, githubnext/*, and microsoft/* sources, shorthand resolves on github.com.")
+	assert.Contains(t, cmd.Long, "Use full https://github.com/... source URLs for other public github.com workflows.")
+}
+
+func TestNewUpdateCommand_HasApproveFlag(t *testing.T) {
+	cmd := NewUpdateCommand(func(string) error { return nil })
+	require.NotNil(t, cmd, "update command should be created")
+
+	flag := cmd.Flags().Lookup("approve")
+	require.NotNil(t, flag, "update command should register --approve flag")
+	assert.Contains(t, flag.Usage, "When strict mode is active", "--approve description should match compile/upgrade semantics")
+}
+
 // TestMergeWorkflowContent_WithConflicts tests a merge with conflicts
 func TestMergeWorkflowContent_WithConflicts(t *testing.T) {
 	base := `---
@@ -95,6 +123,7 @@ This is the original content.`
 	current := `---
 on: push
 engine: claude
+source: test/repo/workflow.md@v1.0.0
 ---
 
 # Original Workflow
@@ -125,6 +154,10 @@ This is the upstream modified content.`
 	// Check for conflict markers
 	if !strings.Contains(merged, "<<<<<<<") || !strings.Contains(merged, ">>>>>>>") {
 		t.Error("Expected conflict markers in merged content")
+	}
+
+	if !strings.Contains(merged, "source: test/repo/workflow.md@v1.1.0") {
+		t.Errorf("Expected source field to be restored in conflict output, got:\n%s", merged)
 	}
 
 	// The merged content should contain both versions
@@ -267,6 +300,42 @@ Content remains the same.`
 	}
 }
 
+func TestMergeWorkflowContent_NormalizesCurrentManifestSource(t *testing.T) {
+	base := `---
+on: push
+---
+
+# Workflow
+`
+
+	current := `---
+on: push
+source: owner/repo@v1.0.0
+---
+
+# Workflow
+`
+
+	new := `---
+on: push
+---
+
+# Workflow
+`
+
+	sourceSpec := "owner/repo/workflows/workflow.md@v1.0.0"
+	merged, hasConflicts, err := MergeWorkflowContent(base, current, new, sourceSpec, sourceSpec, "", false)
+	if err != nil {
+		t.Fatalf("Expected no error, got: %v", err)
+	}
+	if hasConflicts {
+		t.Fatalf("Expected no conflicts for source-format-only difference, got:\n%s", merged)
+	}
+	if !strings.Contains(merged, "source: owner/repo/workflows/workflow.md@v1.0.0") {
+		t.Fatalf("expected updated source field, got:\n%s", merged)
+	}
+}
+
 // TestUpdateSourceFieldInContent tests the source field update function
 func TestUpdateSourceFieldInContent(t *testing.T) {
 	content := `---
@@ -293,6 +362,139 @@ source: old/repo/workflow.md@v1.0.0
 	if !strings.Contains(updated, "# Test Workflow") {
 		t.Error("Expected markdown content to be preserved")
 	}
+}
+
+// TestMergeWorkflowContent_SourceInMiddle tests that source field position in current
+// (in the middle of frontmatter, before other fields) does not cause merge conflicts.
+// This replicates the ci-doctor.md scenario where source was committed before features/evals.
+func TestMergeWorkflowContent_SourceInMiddle(t *testing.T) {
+	// Upstream base: no source field, has features and evals at end of frontmatter
+	base := `---
+on: push
+engine: claude
+features:
+  gh-aw-detection: true
+evals:
+  - id: ci_failure_investigated
+    question: Did the agent investigate failed CI workflows?
+---
+
+# CI Doctor
+
+Test content.`
+
+	// Local current: source field is in the MIDDLE (before features/evals), as it was
+	// committed in a file where source was placed before other trailing fields.
+	current := `---
+on: push
+engine: claude
+source: test/repo/ci-doctor.md@v1.0.0
+features:
+  gh-aw-detection: true
+evals:
+  - id: ci_failure_investigated
+    question: Did the agent investigate failed CI workflows?
+---
+
+# CI Doctor
+
+Test content.`
+
+	// Upstream new: no source field, same structure but updated description
+	new := `---
+on: push
+engine: claude
+features:
+  gh-aw-detection: true
+evals:
+  - id: ci_failure_investigated
+    question: Did the agent investigate failed CI workflows?
+---
+
+# CI Doctor
+
+Test content updated upstream.`
+
+	oldSourceSpec := "test/repo/ci-doctor.md@v1.0.0"
+	newRef := "v1.1.0"
+
+	merged, hasConflicts, err := MergeWorkflowContent(base, current, new, oldSourceSpec, newRef, "", false)
+	if err != nil {
+		t.Fatalf("Expected no error, got: %v", err)
+	}
+
+	if hasConflicts {
+		t.Errorf("Expected no conflicts when source field is in a different position but content is otherwise unchanged, merged content:\n%s", merged)
+	}
+
+	// Source field should be updated to the new version
+	if !strings.Contains(merged, "source: test/repo/ci-doctor.md@v1.1.0") {
+		t.Errorf("Expected source field to be updated to v1.1.0, got:\n%s", merged)
+	}
+
+	// Upstream markdown change should be present
+	if !strings.Contains(merged, "Test content updated upstream.") {
+		t.Errorf("Expected upstream markdown change to be present, got:\n%s", merged)
+	}
+}
+
+// TestMergeWorkflowContent_SourceRefDoesNotConflictWithLocalFrontmatterExpansion
+// covers a managed source ref update next to a large local frontmatter extension.
+func TestMergeWorkflowContent_SourceRefDoesNotConflictWithLocalFrontmatterExpansion(t *testing.T) {
+	base := `---
+tools:
+  cache-memory: true
+  web-fetch:
+
+timeout-minutes: 10
+---
+
+# Workflow
+`
+
+	current := `---
+tools:
+  cache-memory: true
+  web-fetch:
+  web-search:
+  github:
+    mode: gh-proxy
+
+timeout-minutes: 20
+
+steps:
+  - name: Local pre-analysis
+    with:
+      source: local-input
+    env:
+      source: local-env
+    run: echo ready
+
+features:
+  gh-aw-detection: true
+evals:
+  - id: investigated
+    question: Was the failure investigated?
+source: test/repo/ci-doctor.md@v1.0.0
+---
+
+# Workflow
+`
+
+	newContent := base
+	oldSourceSpec := "test/repo/ci-doctor.md@v1.0.0"
+	newRef := "v1.1.0"
+
+	merged, hasConflicts, err := MergeWorkflowContent(base, current, newContent, oldSourceSpec, newRef, "", false)
+	require.NoError(t, err)
+	require.False(t, hasConflicts, "managed source ref changes must not conflict with local frontmatter additions:\n%s", merged)
+	assert.Contains(t, merged, "web-search:")
+	assert.Contains(t, merged, "timeout-minutes: 20")
+	assert.Contains(t, merged, "source: local-input")
+	assert.Contains(t, merged, "source: local-env")
+	assert.Contains(t, merged, "source: test/repo/ci-doctor.md@v1.1.0")
+	assert.NotContains(t, merged, "source: test/repo/ci-doctor.md@v1.0.0")
+	assert.NotContains(t, merged, "<<<<<<<")
 }
 
 // TestMergeWorkflowContent_Integration tests the merge with temporary files
@@ -514,9 +716,22 @@ func TestShowUpdateSummary(t *testing.T) {
 			// This test just verifies the function doesn't panic and can be called
 			// We don't check the exact output format since it uses console helpers
 			// and the exact formatting may change
-			showUpdateSummary(tt.successfulUpdates, tt.failedUpdates)
+			showUpdateSummary(tt.successfulUpdates, tt.failedUpdates, false)
 		})
 	}
+}
+
+func TestGroupUpdateFailuresCollapsesSAMLRateLimitErrors(t *testing.T) {
+	t.Parallel()
+	failures := []updateFailure{
+		{Name: "workflow-b", Error: "SAML enforcement: API rate limit exceeded"},
+		{Name: "workflow-a", Error: "forbidden by SAML enforcement; rate limit exceeded"},
+	}
+
+	groups := groupUpdateFailures(failures)
+	require.Len(t, groups, 1)
+	assert.Equal(t, "workflow-a, workflow-b", groups[0].Workflows)
+	assert.Equal(t, "SAML-restricted authenticated access; anonymous GitHub API fallback is rate-limited", groups[0].Reason)
 }
 
 // TestHasLocalModifications tests the local modifications detection
@@ -641,6 +856,39 @@ source: test/repo/workflow.md@v1.0.0
 			expectModified: false,
 			description:    "Both files minimal but identical",
 		},
+		{
+			name: "source field in different position - not a modification",
+			sourceContent: `---
+on: push
+engine: claude
+features:
+  gh-aw-detection: true
+evals:
+  - id: check_one
+    question: Did the agent do the thing?
+---
+
+# Test Workflow
+
+Test content.`,
+			localContent: `---
+on: push
+engine: claude
+source: test/repo/workflow.md@v1.0.0
+features:
+  gh-aw-detection: true
+evals:
+  - id: check_one
+    question: Did the agent do the thing?
+---
+
+# Test Workflow
+
+Test content.`,
+			sourceSpec:     "test/repo/workflow.md@v1.0.0",
+			expectModified: false,
+			description:    "Source field in a different position (before features/evals instead of at end) should not be treated as local modification",
+		},
 	}
 
 	for _, tt := range tests {
@@ -682,7 +930,7 @@ This is a test workflow.
 
 	// Test with refreshStopTime=false (should preserve existing stop time if lock exists)
 	t.Run("compileWorkflowWithRefresh false", func(t *testing.T) {
-		err := compileWorkflowWithRefresh(workflowFile, false, false, "", false)
+		err := compileWorkflowWithRefresh(context.Background(), workflowFile, false, false, "", false, false)
 		if err != nil {
 			t.Logf("Compilation failed (expected in test environment): %v", err)
 			// In a test environment without full setup, compilation may fail,
@@ -692,7 +940,7 @@ This is a test workflow.
 
 	// Test with refreshStopTime=true (should regenerate stop time)
 	t.Run("compileWorkflowWithRefresh true", func(t *testing.T) {
-		err := compileWorkflowWithRefresh(workflowFile, false, false, "", true)
+		err := compileWorkflowWithRefresh(context.Background(), workflowFile, false, false, "", true, false)
 		if err != nil {
 			t.Logf("Compilation failed (expected in test environment): %v", err)
 			// In a test environment without full setup, compilation may fail,
@@ -784,7 +1032,7 @@ func TestGetActionSHAForTag(t *testing.T) {
 	}
 
 	// Test with a known action and version
-	sha, err := getActionSHAForTag("actions/checkout", "v4")
+	sha, err := getActionSHAForTag(context.Background(), "actions/checkout", "v4")
 	if err != nil {
 		t.Skipf("Could not resolve action SHA (network or auth issue): %v", err)
 	}
@@ -812,7 +1060,7 @@ func TestUpdateActions_NoFile(t *testing.T) {
 	os.Chdir(tmpDir)
 
 	// Should not error when file doesn't exist
-	err := UpdateActions(false, false, false)
+	err := UpdateActions(context.Background(), false, false, false, 0)
 	if err != nil {
 		t.Errorf("Expected no error when actions-lock.json doesn't exist, got: %v", err)
 	}
@@ -843,7 +1091,7 @@ func TestUpdateActions_EmptyFile(t *testing.T) {
 	os.Chdir(tmpDir)
 
 	// Should not error with empty file
-	err := UpdateActions(false, false, false)
+	err := UpdateActions(context.Background(), false, false, false, 0)
 	if err != nil {
 		t.Errorf("Expected no error with empty actions-lock.json, got: %v", err)
 	}
@@ -872,7 +1120,7 @@ func TestUpdateActions_InvalidJSON(t *testing.T) {
 	os.Chdir(tmpDir)
 
 	// Should error with invalid JSON
-	err := UpdateActions(false, false, false)
+	err := UpdateActions(context.Background(), false, false, false, 0)
 	if err == nil {
 		t.Error("Expected error with invalid JSON, got nil")
 	}
@@ -893,7 +1141,7 @@ func TestResolveLatestRef_CommitSHA(t *testing.T) {
 	// in authenticated environments it will succeed. Either outcome is
 	// acceptable — the key invariant is that the SHA is correctly
 	// identified (tested above) and the function does not panic.
-	_, _ = resolveLatestRef("test/repo", sha, false, false)
+	_, _ = resolveLatestRef(context.Background(), "test/repo", sha, false, false, 0)
 }
 
 // TestResolveLatestRef_NotCommitSHA tests that non-SHA refs are handled appropriately
@@ -979,8 +1227,8 @@ func TestRunUpdateWorkflows_NoSourceWorkflows(t *testing.T) {
 	os.Chdir(tmpDir)
 
 	// Running update with no source workflows should succeed with an info message, not an error
-	err := RunUpdateWorkflows(nil, false, false, false, "", "", false, "", false, false, false)
-	assert.NoError(t, err, "Should not error when no workflows with source field exist")
+	err := RunUpdateWorkflows(context.Background(), UpdateWorkflowsOptions{})
+	require.NoError(t, err, "Should not error when no workflows with source field exist")
 }
 
 // TestRunUpdateWorkflows_SpecificWorkflowNotFound tests that RunUpdateWorkflows errors for unknown workflow name
@@ -995,7 +1243,9 @@ func TestRunUpdateWorkflows_SpecificWorkflowNotFound(t *testing.T) {
 	os.Chdir(tmpDir)
 
 	// Running update with a specific name that doesn't exist should fail
-	err := RunUpdateWorkflows([]string{"nonexistent"}, false, false, false, "", "", false, "", false, false, false)
+	err := RunUpdateWorkflows(context.Background(), UpdateWorkflowsOptions{
+		WorkflowNames: []string{"nonexistent"},
+	})
 	require.Error(t, err, "Should error when specified workflow not found")
-	assert.Contains(t, err.Error(), "no workflows found matching the specified names")
+	require.ErrorContains(t, err, "no workflows found matching the specified names")
 }

@@ -2,25 +2,79 @@ package cli
 
 import (
 	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
 
+	"github.com/github/gh-aw/pkg/console"
+	"github.com/github/gh-aw/pkg/constants"
+	"github.com/github/gh-aw/pkg/fileutil"
+	"github.com/github/gh-aw/pkg/gitutil"
 	"github.com/github/gh-aw/pkg/logger"
 	"github.com/github/gh-aw/pkg/workflow"
 )
 
 var copilotSetupLog = logger.New("cli:copilot_setup")
 
-// getActionRef returns the action reference string based on action mode and version.
+// installScriptTempPath is the temporary file path used for the downloaded gh-aw install script.
+const installScriptTempPath = "/tmp/gh-aw/install-gh-aw.sh"
+
+// copilotSetupStepsStaticSHA is the pinned commit SHA of install-gh-aw.sh used in the static
+// YAML test template and as the fallback when ResolveGhAwRef is unavailable.
+// Run scripts/update-install-script-hashes.sh to refresh both this value and copilotSetupStepsStaticSHA256.
+const copilotSetupStepsStaticSHA = "21a6827c430f89d3b7443074cfc8bd25b84d278f"
+
+// copilotSetupStepsStaticSHA256 is the SHA256 hex digest of install-gh-aw.sh at copilotSetupStepsStaticSHA.
+// Run scripts/update-install-script-hashes.sh to refresh both this value and copilotSetupStepsStaticSHA.
+const copilotSetupStepsStaticSHA256 = "248ccebcb998c6a506548156e1bf9f02429cbbaec407d5adbdfd316ab0f866a0"
+
+// sha256HexRegex matches a valid lowercase SHA256 hex digest (exactly 64 hex chars).
+var sha256HexRegex = regexp.MustCompile(`^[0-9a-f]{64}$`)
+
+// resolveInstallScriptSHA256 fetches install-gh-aw.sh at the given immutable commit SHA
+// and returns its SHA256 hex digest for use in a sha256sum integrity check.
+// Returns an empty string and logs a warning if the fetch or computation fails.
+func resolveInstallScriptSHA256(ctx context.Context, commitSHA string) string {
+	if !gitutil.IsValidFullSHA(commitSHA) {
+		copilotSetupLog.Printf("resolveInstallScriptSHA256: commitSHA %q is not a valid full SHA, skipping", commitSHA)
+		return ""
+	}
+	scriptURL := fmt.Sprintf("https://raw.githubusercontent.com/github/gh-aw/%s/install-gh-aw.sh", commitSHA)
+	res, err := FetchImportURL(ctx, scriptURL, FetchOptions{})
+	if err != nil {
+		copilotSetupLog.Printf("Could not fetch install-gh-aw.sh from %s to compute SHA256: %v", scriptURL, err)
+		return ""
+	}
+	h := sha256.Sum256(res.Body)
+	return hex.EncodeToString(h[:])
+}
+
+// sha256CheckLine returns a YAML-indented shell command (with trailing newline) that verifies
+// digest against path using sha256sum. Returns an empty string if either parameter is invalid.
+// digest must be a 64-char lowercase hex string (sha256HexRegex); path must contain only
+// safe filesystem characters (no spaces, quotes, or shell metacharacters).
+func sha256CheckLine(digest, path string) string {
+	if !sha256HexRegex.MatchString(digest) {
+		return ""
+	}
+	if path == "" || strings.ContainsAny(path, " \t\n\"'\\$`;&|<>(){}*?") {
+		copilotSetupLog.Printf("sha256CheckLine: unsafe path %q, skipping", path)
+		return ""
+	}
+	return fmt.Sprintf(`          echo "%s  %s" | sha256sum -c -`+"\n", digest, path)
+}
+
 // If a resolver is provided and mode is release or action, attempts to resolve the SHA for a SHA-pinned reference.
 // Falls back to a version tag reference if SHA resolution fails or resolver is nil.
-func getActionRef(actionMode workflow.ActionMode, version string, resolver workflow.ActionSHAResolver) string {
+func getActionRef(ctx context.Context, actionMode workflow.ActionMode, version string, resolver workflow.SHAResolver) string {
 	if actionMode.IsRelease() && version != "" && version != "dev" {
 		if resolver != nil {
-			sha, err := resolver.ResolveSHA("github/gh-aw/actions/setup-cli", version)
+			sha, err := resolver.ResolveSHA(ctx, "github/gh-aw-actions/setup-cli", version)
 			if err == nil && sha != "" {
 				return fmt.Sprintf("@%s # %s", sha, version)
 			}
@@ -30,7 +84,7 @@ func getActionRef(actionMode workflow.ActionMode, version string, resolver workf
 	}
 	if actionMode.IsAction() && version != "" && version != "dev" {
 		if resolver != nil {
-			sha, err := resolver.ResolveSHA("github/gh-aw-actions/setup-cli", version)
+			sha, err := resolver.ResolveSHA(ctx, "github/gh-aw-actions/setup-cli", version)
 			if err == nil && sha != "" {
 				return fmt.Sprintf("@%s # %s", sha, version)
 			}
@@ -42,16 +96,13 @@ func getActionRef(actionMode workflow.ActionMode, version string, resolver workf
 }
 
 // generateCopilotSetupStepsYAML generates the copilot-setup-steps.yml content based on action mode
-func generateCopilotSetupStepsYAML(actionMode workflow.ActionMode, version string, resolver workflow.ActionSHAResolver) string {
+func generateCopilotSetupStepsYAML(ctx context.Context, actionMode workflow.ActionMode, version string, resolver workflow.SHAResolver) string {
 	// Determine the action reference - use SHA-pinned or version tag in release/action mode, @main in dev mode
-	actionRef := getActionRef(actionMode, version, resolver)
+	actionRef := getActionRef(ctx, actionMode, version, resolver)
 
 	if actionMode.IsRelease() || actionMode.IsAction() {
 		// Determine the action repo based on mode
-		actionRepo := "github/gh-aw/actions/setup-cli"
-		if actionMode.IsAction() {
-			actionRepo = "github/gh-aw-actions/setup-cli"
-		}
+		actionRepo := "github/gh-aw-actions/setup-cli"
 		return fmt.Sprintf(`name: "Copilot Setup Steps"
 
 # This workflow configures the environment for GitHub Copilot Agent with gh-aw MCP server
@@ -81,8 +132,19 @@ jobs:
 `, actionRepo, actionRef, version)
 	}
 
-	// Default (dev/script mode): use curl to download install script
-	return `name: "Copilot Setup Steps"
+	// Default (dev/script mode): try to resolve the main branch to a pinned SHA so the
+	// downloaded script is immutable; fall back to the mutable branch ref if unavailable.
+	installRef := "refs/heads/main"
+	installSHA256 := ""
+	if sha, err := workflow.ResolveGhAwRef(ctx, "main"); err == nil && sha != "" {
+		installRef = sha
+		// Fetch the script to compute an explicit SHA256 integrity check line.
+		installSHA256 = resolveInstallScriptSHA256(ctx, sha)
+	} else {
+		copilotSetupLog.Printf("Could not resolve github/gh-aw main SHA for dev-mode template, falling back to mutable ref: %v", err)
+	}
+	sha256Cmd := sha256CheckLine(installSHA256, installScriptTempPath)
+	return fmt.Sprintf(`name: "Copilot Setup Steps"
 
 # This workflow configures the environment for GitHub Copilot Agent with gh-aw MCP server
 on:
@@ -104,11 +166,17 @@ jobs:
     steps:
       - name: Install gh-aw extension
         run: |
-          curl -fsSL https://raw.githubusercontent.com/github/gh-aw/refs/heads/main/install-gh-aw.sh | bash
-`
+          mkdir -p /tmp/gh-aw
+          curl -fsSL https://raw.githubusercontent.com/github/gh-aw/%s/install-gh-aw.sh -o %s
+%s          bash %s
+`, installRef, installScriptTempPath, sha256Cmd, installScriptTempPath)
 }
 
-const copilotSetupStepsYAML = `name: "Copilot Setup Steps"
+// copilotSetupStepsYAML is a static dev-mode template used only for YAML validity tests.
+// It is built from copilotSetupStepsStaticSHA and copilotSetupStepsStaticSHA256 so that
+// scripts/update-install-script-hashes.sh can refresh both values in a single place.
+// The runtime function generateCopilotSetupStepsYAML resolves the ref dynamically via ResolveGhAwRef.
+var copilotSetupStepsYAML = fmt.Sprintf(`name: "Copilot Setup Steps"
 
 # This workflow configures the environment for GitHub Copilot Agent with gh-aw MCP server
 on:
@@ -130,8 +198,11 @@ jobs:
     steps:
       - name: Install gh-aw extension
         run: |
-          curl -fsSL https://raw.githubusercontent.com/github/gh-aw/refs/heads/main/install-gh-aw.sh | bash
-`
+          mkdir -p /tmp/gh-aw
+          curl -fsSL https://raw.githubusercontent.com/github/gh-aw/%s/install-gh-aw.sh -o %s
+          echo "%s  %s" | sha256sum -c -
+          bash %s
+`, copilotSetupStepsStaticSHA, installScriptTempPath, copilotSetupStepsStaticSHA256, installScriptTempPath, installScriptTempPath)
 
 // CopilotWorkflowStep represents a GitHub Actions workflow step for Copilot setup scaffolding
 type CopilotWorkflowStep struct {
@@ -157,38 +228,35 @@ type Workflow struct {
 }
 
 // ensureCopilotSetupSteps creates or updates .github/workflows/copilot-setup-steps.yml
-func ensureCopilotSetupSteps(verbose bool, actionMode workflow.ActionMode, version string) error {
-	return ensureCopilotSetupStepsWithUpgrade(verbose, actionMode, version, false)
+func ensureCopilotSetupSteps(ctx context.Context, verbose bool, actionMode workflow.ActionMode, version string) error {
+	return ensureCopilotSetupStepsWithUpgrade(ctx, verbose, actionMode, version, false)
 }
 
 // upgradeCopilotSetupSteps upgrades the version in existing copilot-setup-steps.yml
-func upgradeCopilotSetupSteps(verbose bool, actionMode workflow.ActionMode, version string) error {
-	return ensureCopilotSetupStepsWithUpgrade(verbose, actionMode, version, true)
+func upgradeCopilotSetupSteps(ctx context.Context, verbose bool, actionMode workflow.ActionMode, version string) error {
+	return ensureCopilotSetupStepsWithUpgrade(ctx, verbose, actionMode, version, true)
 }
 
 // ensureCopilotSetupStepsWithUpgrade creates .github/workflows/copilot-setup-steps.yml
 // If the file already exists, it renders console instructions instead of editing
 // When upgradeVersion is true and called from upgrade command, this is a special case
-func ensureCopilotSetupStepsWithUpgrade(verbose bool, actionMode workflow.ActionMode, version string, upgradeVersion bool) error {
+func ensureCopilotSetupStepsWithUpgrade(ctx context.Context, verbose bool, actionMode workflow.ActionMode, version string, upgradeVersion bool) error {
 	copilotSetupLog.Printf("Creating copilot-setup-steps.yml with action mode: %s, version: %s, upgradeVersion: %v", actionMode, version, upgradeVersion)
 
 	// Create a SHA resolver for release/action mode to enable SHA-pinned action references
-	var resolver workflow.ActionSHAResolver
+	var resolver workflow.SHAResolver
 	if actionMode.IsRelease() || actionMode.IsAction() {
 		cache := workflow.NewActionCache(".")
 		_ = cache.Load() // Ignore errors if cache doesn't exist yet
 		resolver = workflow.NewActionResolver(cache)
 	}
 
-	// Create .github/workflows directory if it doesn't exist
-	workflowsDir := filepath.Join(".github", "workflows")
-	if err := os.MkdirAll(workflowsDir, 0755); err != nil {
+	workflowsDir := constants.GetWorkflowDir()
+	setupStepsPath := filepath.Join(workflowsDir, "copilot-setup-steps.yml")
+	if err := fileutil.EnsureParentDir(setupStepsPath, constants.DirPermPublic); err != nil {
 		return fmt.Errorf("failed to create workflows directory: %w", err)
 	}
 	copilotSetupLog.Printf("Ensured directory exists: %s", workflowsDir)
-
-	// Write copilot-setup-steps.yml
-	setupStepsPath := filepath.Join(workflowsDir, "copilot-setup-steps.yml")
 
 	// Check if file already exists
 	if _, err := os.Stat(setupStepsPath); err == nil {
@@ -211,7 +279,7 @@ func ensureCopilotSetupStepsWithUpgrade(verbose bool, actionMode workflow.Action
 		if (hasLegacyInstall || hasActionInstall) && upgradeVersion {
 			copilotSetupLog.Print("Extension install step exists, attempting version upgrade (upgrade command)")
 
-			upgraded, updatedContent, err := upgradeSetupCliVersionInContent(content, actionMode, version, resolver)
+			upgraded, updatedContent, err := upgradeSetupCliVersionInContent(ctx, content, actionMode, version, resolver)
 			if err != nil {
 				return fmt.Errorf("failed to upgrade setup-cli version: %w", err)
 			}
@@ -219,18 +287,18 @@ func ensureCopilotSetupStepsWithUpgrade(verbose bool, actionMode workflow.Action
 			if !upgraded {
 				copilotSetupLog.Print("No version upgrade needed")
 				if verbose {
-					fmt.Fprintf(os.Stderr, "No version upgrade needed for %s\n", setupStepsPath)
+					fmt.Fprintln(os.Stderr, console.FormatInfoMessageStderr("No version upgrade needed for "+setupStepsPath))
 				}
 				return nil
 			}
 
-			if err := os.WriteFile(setupStepsPath, updatedContent, 0600); err != nil {
+			if err := os.WriteFile(setupStepsPath, updatedContent, constants.FilePermSensitive); err != nil {
 				return fmt.Errorf("failed to update copilot-setup-steps.yml: %w", err)
 			}
 			copilotSetupLog.Printf("Upgraded version in file: %s", setupStepsPath)
 
 			if verbose {
-				fmt.Fprintf(os.Stderr, "Updated %s with new version %s\n", setupStepsPath, version)
+				fmt.Fprintln(os.Stderr, console.FormatSuccessMessageStderr(fmt.Sprintf("Updated %s with new version %s", setupStepsPath, version)))
 			}
 			return nil
 		}
@@ -239,19 +307,19 @@ func ensureCopilotSetupStepsWithUpgrade(verbose bool, actionMode workflow.Action
 		if hasLegacyInstall || hasActionInstall {
 			copilotSetupLog.Print("Extension install step already exists, file is up to date")
 			if verbose {
-				fmt.Fprintf(os.Stderr, "Skipping %s (already has gh-aw extension install step)\n", setupStepsPath)
+				fmt.Fprintln(os.Stderr, console.FormatInfoMessageStderr(fmt.Sprintf("Skipping %s (already has gh-aw extension install step)", setupStepsPath)))
 			}
 			return nil
 		}
 
 		// File exists but needs update - render instructions
 		copilotSetupLog.Print("File exists without install step, rendering update instructions instead of editing")
-		renderCopilotSetupUpdateInstructions(setupStepsPath, actionMode, version, resolver)
+		renderCopilotSetupUpdateInstructions(ctx, setupStepsPath, actionMode, version, resolver)
 		return nil
 	}
 
 	// File doesn't exist - create it
-	if err := os.WriteFile(setupStepsPath, []byte(generateCopilotSetupStepsYAML(actionMode, version, resolver)), 0600); err != nil {
+	if err := os.WriteFile(setupStepsPath, []byte(generateCopilotSetupStepsYAML(ctx, actionMode, version, resolver)), constants.FilePermSensitive); err != nil {
 		return fmt.Errorf("failed to write copilot-setup-steps.yml: %w", err)
 	}
 	copilotSetupLog.Printf("Created file: %s", setupStepsPath)
@@ -260,34 +328,42 @@ func ensureCopilotSetupStepsWithUpgrade(verbose bool, actionMode workflow.Action
 }
 
 // renderCopilotSetupUpdateInstructions renders console instructions for updating copilot-setup-steps.yml
-func renderCopilotSetupUpdateInstructions(filePath string, actionMode workflow.ActionMode, version string, resolver workflow.ActionSHAResolver) {
+func renderCopilotSetupUpdateInstructions(ctx context.Context, filePath string, actionMode workflow.ActionMode, version string, resolver workflow.SHAResolver) {
 	fmt.Fprintln(os.Stderr)
-	fmt.Fprintf(os.Stderr, "%s %s\n",
-		"ℹ",
-		"Existing file detected: "+filePath)
+	fmt.Fprintln(os.Stderr, console.FormatInfoMessageStderr("Existing file detected: "+filePath))
 	fmt.Fprintln(os.Stderr)
 	fmt.Fprintln(os.Stderr, "To enable GitHub Copilot Agent integration, please add the following steps")
 	fmt.Fprintln(os.Stderr, "to the 'copilot-setup-steps' job in your .github/workflows/copilot-setup-steps.yml file:")
 	fmt.Fprintln(os.Stderr)
 
 	// Determine the action reference
-	actionRef := getActionRef(actionMode, version, resolver)
+	actionRef := getActionRef(ctx, actionMode, version, resolver)
 
 	if actionMode.IsRelease() || actionMode.IsAction() {
-		actionRepo := "github/gh-aw/actions/setup-cli"
-		if actionMode.IsAction() {
-			actionRepo = "github/gh-aw-actions/setup-cli"
-		}
+		actionRepo := "github/gh-aw-actions/setup-cli"
 		fmt.Fprintln(os.Stderr, "      - name: Checkout repository")
 		fmt.Fprintln(os.Stderr, "        uses: actions/checkout@v6")
-		fmt.Fprintf(os.Stderr, "      - name: Install gh-aw extension\n")
-		fmt.Fprintf(os.Stderr, "        uses: %s%s\n", actionRepo, actionRef)
+		fmt.Fprintln(os.Stderr, "      - name: Install gh-aw extension")
+		fmt.Fprintln(os.Stderr, "        uses: "+actionRepo+actionRef)
 		fmt.Fprintln(os.Stderr, "        with:")
-		fmt.Fprintf(os.Stderr, "          version: %s\n", version)
+		fmt.Fprintln(os.Stderr, "          version: "+version)
 	} else {
+		// Dev/script mode: try to resolve main to a pinned SHA so the instructions emit an
+		// immutable URL; fall back to the mutable branch ref if resolution is unavailable.
+		installRef := "refs/heads/main"
+		installSHA256 := ""
+		if sha, err := workflow.ResolveGhAwRef(ctx, "main"); err == nil && sha != "" {
+			installRef = sha
+			installSHA256 = resolveInstallScriptSHA256(ctx, sha)
+		}
 		fmt.Fprintln(os.Stderr, "      - name: Install gh-aw extension")
 		fmt.Fprintln(os.Stderr, "        run: |")
-		fmt.Fprintln(os.Stderr, "          curl -fsSL https://raw.githubusercontent.com/github/gh-aw/refs/heads/main/install-gh-aw.sh | bash")
+		fmt.Fprintln(os.Stderr, "          mkdir -p /tmp/gh-aw")
+		fmt.Fprintln(os.Stderr, "          curl -fsSL https://raw.githubusercontent.com/github/gh-aw/"+installRef+"/install-gh-aw.sh -o "+installScriptTempPath)
+		if line := sha256CheckLine(installSHA256, installScriptTempPath); line != "" {
+			fmt.Fprint(os.Stderr, line) // sha256CheckLine includes trailing newline
+		}
+		fmt.Fprintln(os.Stderr, "          bash "+installScriptTempPath)
 	}
 	fmt.Fprintln(os.Stderr)
 }
@@ -331,7 +407,7 @@ var versionInWithPattern = regexp.MustCompile(
 //
 // Returns (upgraded, updatedContent, error).  upgraded is false when no change
 // was required (e.g. already at the target version, or file has no setup-cli step).
-func upgradeSetupCliVersionInContent(content []byte, actionMode workflow.ActionMode, version string, resolver workflow.ActionSHAResolver) (bool, []byte, error) {
+func upgradeSetupCliVersionInContent(ctx context.Context, content []byte, actionMode workflow.ActionMode, version string, resolver workflow.SHAResolver) (bool, []byte, error) {
 	if !actionMode.IsRelease() && !actionMode.IsAction() {
 		return false, content, nil
 	}
@@ -340,11 +416,8 @@ func upgradeSetupCliVersionInContent(content []byte, actionMode workflow.ActionM
 		return false, content, nil
 	}
 
-	actionRef := getActionRef(actionMode, version, resolver)
-	actionRepo := "github/gh-aw/actions/setup-cli"
-	if actionMode.IsAction() {
-		actionRepo = "github/gh-aw-actions/setup-cli"
-	}
+	actionRef := getActionRef(ctx, actionMode, version, resolver)
+	actionRepo := "github/gh-aw-actions/setup-cli"
 	newUses := actionRepo + actionRef
 
 	// Replace the uses: line, stripping any surrounding quotes in the process.

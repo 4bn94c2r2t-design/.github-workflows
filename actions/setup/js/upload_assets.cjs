@@ -7,50 +7,11 @@ const crypto = require("crypto");
 const { loadAgentOutput } = require("./load_agent_output.cjs");
 const { getErrorMessage } = require("./error_helpers.cjs");
 const { ERR_API, ERR_CONFIG, ERR_SYSTEM, ERR_VALIDATION } = require("./error_codes.cjs");
+const { normalizeBranchName } = require("./normalize_branch_name.cjs");
 
 /**
- * Normalizes a branch name to be a valid git branch name.
- *
- * IMPORTANT: Keep this function in sync with the normalizeBranchName function in normalize_branch_name.cjs
- *
- * Valid characters: alphanumeric (a-z, A-Z, 0-9), dash (-), underscore (_), forward slash (/), dot (.)
- * Max length: 128 characters
- *
- * The normalization process:
- * 1. Replaces invalid characters with a single dash
- * 2. Collapses multiple consecutive dashes to a single dash
- * 3. Removes leading and trailing dashes
- * 4. Truncates to 128 characters
- * 5. Removes trailing dashes after truncation
- *
- * @param {string} branchName - The branch name to normalize
- * @returns {string} The normalized branch name
+ * @typedef {{ type: string, fileName: string, sha: string, size: number, targetFileName: string, url?: string }} UploadAssetItem
  */
-function normalizeBranchName(branchName) {
-  if (!branchName || typeof branchName !== "string" || branchName.trim() === "") {
-    return branchName;
-  }
-
-  // Replace any sequence of invalid characters with a single dash
-  // Valid characters are: a-z, A-Z, 0-9, -, _, /, .
-  let normalized = branchName.replace(/[^a-zA-Z0-9\-_/.]+/g, "-");
-
-  // Collapse multiple consecutive dashes to a single dash
-  normalized = normalized.replace(/-+/g, "-");
-
-  // Remove leading and trailing dashes
-  normalized = normalized.replace(/^-+|-+$/g, "");
-
-  // Truncate to max 128 characters
-  if (normalized.length > 128) {
-    normalized = normalized.substring(0, 128);
-  }
-
-  // Ensure it doesn't end with a dash after truncation
-  normalized = normalized.replace(/-+$/, "");
-
-  return normalized;
-}
 
 async function main() {
   // Check if we're in staged mode
@@ -75,7 +36,8 @@ async function main() {
   }
 
   // Find all upload-asset items
-  const uploadItems = result.items.filter(/** @param {any} item */ item => item.type === "upload_asset");
+  /** @type {UploadAssetItem[]} */
+  const uploadItems = result.items.filter(item => item.type === "upload_asset");
 
   if (uploadItems.length === 0) {
     core.info("No upload-asset items found in agent output");
@@ -86,7 +48,15 @@ async function main() {
 
   core.info(`Found ${uploadItems.length} upload-asset item(s)`);
 
+  // Read the staged-assets directory directly. The upload_assets job's
+  // download-artifact step writes the safe-outputs assets artifact to this exact
+  // directory, and the Go generator passes the same path via GH_AW_ASSETS_DIR, so
+  // producer and consumer can never disagree on the location. The literal fallback
+  // matches constants.TmpGhAwAssetsDir for robustness if the env var is unset.
+  const assetsDir = process.env.GH_AW_ASSETS_DIR || "/tmp/gh-aw/safeoutputs/assets";
+  core.info(`Reading staged assets from: ${assetsDir}`);
   let uploadCount = 0;
+  let missingAssetCount = 0;
   let hasChanges = false;
 
   try {
@@ -122,11 +92,12 @@ async function main() {
         return;
       }
 
-      // Check if file exists in artifacts
-      const assetSourcePath = path.join("/tmp/gh-aw/safeoutputs/assets", fileName);
+      // Check if file exists in the staged-assets directory
+      const assetSourcePath = path.join(assetsDir, fileName);
       if (!fs.existsSync(assetSourcePath)) {
-        core.setFailed(`${ERR_SYSTEM}: Asset file not found: ${assetSourcePath}`);
-        return;
+        core.warning(`${ERR_SYSTEM}: Asset file not found: ${assetSourcePath} — skipping`);
+        missingAssetCount++;
+        continue;
       }
 
       // Verify SHA matches
@@ -161,6 +132,11 @@ async function main() {
       }
     }
 
+    if (uploadCount === 0 && missingAssetCount > 0 && missingAssetCount === uploadItems.length) {
+      core.setFailed(`All ${missingAssetCount} declared assets were missing; no assets published.`);
+      return;
+    }
+
     // Commit and push if there are changes (skip if staged)
     if (hasChanges) {
       const commitMessage = `[skip-ci] Add ${uploadCount} asset(s)`;
@@ -178,7 +154,7 @@ async function main() {
           core.summary.addRaw(`- [\`${asset.fileName}\`](${asset.url}) → \`${asset.targetFileName}\` (${asset.size} bytes)`);
         }
       }
-      core.summary.write();
+      await core.summary.write();
     } else {
       core.info("No new assets to upload");
     }

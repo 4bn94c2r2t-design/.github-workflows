@@ -10,6 +10,9 @@ import (
 	"runtime"
 	"strings"
 
+	"github.com/github/gh-aw/pkg/constants"
+	"github.com/github/gh-aw/pkg/fileutil"
+
 	"github.com/github/gh-aw/pkg/console"
 	"github.com/github/gh-aw/pkg/logger"
 	"github.com/spf13/cobra"
@@ -33,21 +36,21 @@ func DetectShell() ShellType {
 	shellCompletionLog.Print("Detecting current shell")
 
 	// Check shell-specific version variables first (most reliable)
-	if os.Getenv("ZSH_VERSION") != "" {
+	if os.Getenv("ZSH_VERSION") != "" { //nolint:osgetenvlibrary
 		shellCompletionLog.Print("Detected zsh from ZSH_VERSION")
 		return ShellZsh
 	}
-	if os.Getenv("BASH_VERSION") != "" {
+	if os.Getenv("BASH_VERSION") != "" { //nolint:osgetenvlibrary
 		shellCompletionLog.Print("Detected bash from BASH_VERSION")
 		return ShellBash
 	}
-	if os.Getenv("FISH_VERSION") != "" {
+	if os.Getenv("FISH_VERSION") != "" { //nolint:osgetenvlibrary
 		shellCompletionLog.Print("Detected fish from FISH_VERSION")
 		return ShellFish
 	}
 
 	// Fall back to $SHELL environment variable
-	shell := os.Getenv("SHELL")
+	shell := os.Getenv("SHELL") //nolint:osgetenvlibrary
 	if shell == "" {
 		shellCompletionLog.Print("SHELL environment variable not set, checking platform")
 		// On Windows, check for PowerShell
@@ -140,11 +143,11 @@ func installBashCompletion(verbose bool, cmd *cobra.Command) error {
 	// Try to determine the best location for bash completions
 	if runtime.GOOS == "darwin" {
 		// macOS with Homebrew
-		brewPrefix := os.Getenv("HOMEBREW_PREFIX")
+		brewPrefix := os.Getenv("HOMEBREW_PREFIX") //nolint:osgetenvlibrary
 		if brewPrefix == "" {
 			// Try common locations
-			for _, prefix := range []string{"/opt/homebrew", "/usr/local"} {
-				if _, err := os.Stat(filepath.Join(prefix, "etc", "bash_completion.d")); err == nil {
+			for _, prefix := range []string{constants.HomebrewPrefix, constants.UsrLocalPrefix} {
+				if fileutil.DirExists(filepath.Join(prefix, "etc", "bash_completion.d")) {
 					brewPrefix = prefix
 					break
 				}
@@ -157,8 +160,8 @@ func installBashCompletion(verbose bool, cmd *cobra.Command) error {
 		}
 	} else {
 		// Linux
-		if _, err := os.Stat("/etc/bash_completion.d"); err == nil {
-			completionPath = "/etc/bash_completion.d/gh-aw"
+		if fileutil.DirExists(constants.BashCompletionDir) {
+			completionPath = constants.BashCompletionGhAwPath
 		} else {
 			completionPath = filepath.Join(homeDir, ".bash_completion.d", "gh-aw")
 		}
@@ -168,24 +171,24 @@ func installBashCompletion(verbose bool, cmd *cobra.Command) error {
 	completionDir := filepath.Dir(completionPath)
 	if strings.HasPrefix(completionDir, homeDir) {
 		// Use restrictive permissions (0750) following principle of least privilege
-		if err := os.MkdirAll(completionDir, 0750); err != nil {
+		if err := os.MkdirAll(completionDir, constants.DirPermSensitive); err != nil {
 			return fmt.Errorf("failed to create completion directory: %w", err)
 		}
 	}
 
 	// Try to write completion file
 	// Use restrictive permissions (0600) following principle of least privilege
-	err = os.WriteFile(completionPath, []byte(completionScript), 0600)
+	err = os.WriteFile(completionPath, []byte(completionScript), constants.FilePermSensitive)
 	if err != nil && strings.HasPrefix(completionPath, "/etc") {
 		// If system-wide installation fails, fall back to user directory
 		shellCompletionLog.Printf("Failed to install system-wide, falling back to user directory: %v", err)
 		completionPath = filepath.Join(homeDir, ".bash_completion.d", "gh-aw")
 		// Use restrictive permissions (0750) following principle of least privilege
-		if err := os.MkdirAll(filepath.Dir(completionPath), 0750); err != nil {
+		if err := os.MkdirAll(filepath.Dir(completionPath), constants.DirPermSensitive); err != nil {
 			return fmt.Errorf("failed to create user completion directory: %w", err)
 		}
 		// Use restrictive permissions (0600) following principle of least privilege
-		if err := os.WriteFile(completionPath, []byte(completionScript), 0600); err != nil {
+		if err := os.WriteFile(completionPath, []byte(completionScript), constants.FilePermSensitive); err != nil {
 			return fmt.Errorf("failed to write completion file: %w", err)
 		}
 	} else if err != nil {
@@ -255,14 +258,14 @@ func installZshCompletion(verbose bool, cmd *cobra.Command) error {
 	// Try user's local completion directory first
 	userCompletionDir := filepath.Join(homeDir, ".zsh", "completions")
 	// Use restrictive permissions (0750) following principle of least privilege
-	if err := os.MkdirAll(userCompletionDir, 0750); err != nil {
+	if err := os.MkdirAll(userCompletionDir, constants.DirPermSensitive); err != nil {
 		return fmt.Errorf("failed to create completion directory: %w", err)
 	}
 	completionPath = filepath.Join(userCompletionDir, "_gh-aw")
 
 	// Write completion file
 	// Use restrictive permissions (0600) following principle of least privilege
-	if err := os.WriteFile(completionPath, []byte(completionScript), 0600); err != nil {
+	if err := os.WriteFile(completionPath, []byte(completionScript), constants.FilePermSensitive); err != nil {
 		return fmt.Errorf("failed to write completion file: %w", err)
 	}
 
@@ -321,7 +324,7 @@ func installFishCompletion(verbose bool, cmd *cobra.Command) error {
 	// Fish completion directory
 	completionDir := filepath.Join(homeDir, ".config", "fish", "completions")
 	// Use restrictive permissions (0750) following principle of least privilege
-	if err := os.MkdirAll(completionDir, 0750); err != nil {
+	if err := os.MkdirAll(completionDir, constants.DirPermSensitive); err != nil {
 		return fmt.Errorf("failed to create completion directory: %w", err)
 	}
 
@@ -329,7 +332,7 @@ func installFishCompletion(verbose bool, cmd *cobra.Command) error {
 
 	// Write completion file
 	// Use restrictive permissions (0600) following principle of least privilege
-	if err := os.WriteFile(completionPath, []byte(completionScript), 0600); err != nil {
+	if err := os.WriteFile(completionPath, []byte(completionScript), constants.FilePermSensitive); err != nil {
 		return fmt.Errorf("failed to write completion file: %w", err)
 	}
 
@@ -422,10 +425,10 @@ func uninstallBashCompletion(verbose bool) error {
 
 	// macOS with Homebrew
 	if runtime.GOOS == "darwin" {
-		brewPrefix := os.Getenv("HOMEBREW_PREFIX")
+		brewPrefix := os.Getenv("HOMEBREW_PREFIX") //nolint:osgetenvlibrary
 		if brewPrefix == "" {
-			for _, prefix := range []string{"/opt/homebrew", "/usr/local"} {
-				if _, err := os.Stat(filepath.Join(prefix, "etc", "bash_completion.d")); err == nil {
+			for _, prefix := range []string{constants.HomebrewPrefix, constants.UsrLocalPrefix} {
+				if fileutil.DirExists(filepath.Join(prefix, "etc", "bash_completion.d")) {
 					possiblePaths = append(possiblePaths, filepath.Join(prefix, "etc", "bash_completion.d", "gh-aw"))
 				}
 			}
@@ -436,14 +439,14 @@ func uninstallBashCompletion(verbose bool) error {
 
 	// System-wide installations (Linux)
 	if runtime.GOOS == "linux" {
-		possiblePaths = append(possiblePaths, "/etc/bash_completion.d/gh-aw")
+		possiblePaths = append(possiblePaths, constants.BashCompletionGhAwPath)
 	}
 
 	removed := false
 	var lastErr error
 
 	for _, path := range possiblePaths {
-		if _, err := os.Stat(path); err == nil {
+		if fileutil.FileExists(path) {
 			shellCompletionLog.Printf("Found completion file at: %s", path)
 			if err := os.Remove(path); err != nil {
 				shellCompletionLog.Printf("Failed to remove %s: %v", path, err)

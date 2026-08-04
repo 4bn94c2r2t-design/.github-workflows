@@ -10,191 +10,96 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// TestBuildConsolidatedSafeOutputStep tests individual step building
-func TestBuildConsolidatedSafeOutputStep(t *testing.T) {
+// TestBuildSharedPRCheckoutSteps tests shared PR checkout step generation
+func TestBuildSharedPRCheckoutSteps(t *testing.T) {
+	fetchDepthZero := 0
+
 	tests := []struct {
 		name             string
-		config           SafeOutputStepConfig
+		safeOutputs      *SafeOutputsConfig
+		checkoutConfigs  []*CheckoutConfig
+		trialMode        bool
+		trialRepo        string
 		checkContains    []string
 		checkNotContains []string
 	}{
 		{
-			name: "basic step with inline script",
-			config: SafeOutputStepConfig{
-				StepName: "Test Step",
-				StepID:   "test_step",
-				Script:   "console.log('test');",
-				Token:    "${{ github.token }}",
-			},
-			checkContains: []string{
-				"name: Test Step",
-				"id: test_step",
-				"uses: actions/github-script@",
-				"GH_AW_AGENT_OUTPUT",
-				"github-token:",
-				"setupGlobals",
-			},
-		},
-		{
-			name: "step with script name (file mode)",
-			config: SafeOutputStepConfig{
-				StepName:   "Create Issue",
-				StepID:     "create_issue",
-				ScriptName: "create_issue_handler",
-				Token:      "${{ github.token }}",
-			},
-			checkContains: []string{
-				"name: Create Issue",
-				"id: create_issue",
-				"setupGlobals",
-				"require('${{ runner.temp }}/gh-aw/actions/create_issue_handler.cjs')",
-				"await main();",
-			},
-			checkNotContains: []string{
-				"console.log", // Should not inline script
-			},
-		},
-		{
-			name: "step with condition",
-			config: SafeOutputStepConfig{
-				StepName:  "Conditional Step",
-				StepID:    "conditional",
-				Script:    "console.log('test');",
-				Token:     "${{ github.token }}",
-				Condition: BuildEquals(BuildStringLiteral("test"), BuildStringLiteral("test")),
-			},
-			checkContains: []string{
-				"if: 'test' == 'test'",
-			},
-		},
-		{
-			name: "step with custom env vars",
-			config: SafeOutputStepConfig{
-				StepName: "Step with Env",
-				StepID:   "env_step",
-				Script:   "console.log('test');",
-				Token:    "${{ github.token }}",
-				CustomEnvVars: []string{
-					"          CUSTOM_VAR: \"value\"\n",
-					"          ANOTHER_VAR: \"value2\"\n",
-				},
-			},
-			checkContains: []string{
-				"CUSTOM_VAR: \"value\"",
-				"ANOTHER_VAR: \"value2\"",
-			},
-		},
-		{
-			name: "step with copilot token",
-			config: SafeOutputStepConfig{
-				StepName:                "Copilot Step",
-				StepID:                  "copilot",
-				Script:                  "console.log('test');",
-				Token:                   "${{ secrets.COPILOT_GITHUB_TOKEN }}",
-				UseCopilotRequestsToken: true,
-			},
-			checkContains: []string{
-				"github-token:",
-			},
-		},
-		{
-			name: "step with agent token",
-			config: SafeOutputStepConfig{
-				StepName:                   "Agent Step",
-				StepID:                     "agent",
-				Script:                     "console.log('test');",
-				Token:                      "${{ secrets.AGENT_TOKEN }}",
-				UseCopilotCodingAgentToken: true,
-			},
-			checkContains: []string{
-				"github-token:",
-			},
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			compiler := NewCompiler()
-
-			workflowData := &WorkflowData{
-				Name:        "Test Workflow",
-				SafeOutputs: &SafeOutputsConfig{},
-			}
-
-			steps := compiler.buildConsolidatedSafeOutputStep(workflowData, tt.config)
-
-			require.NotEmpty(t, steps)
-
-			stepsContent := strings.Join(steps, "")
-
-			for _, expected := range tt.checkContains {
-				assert.Contains(t, stepsContent, expected, "Expected to find: "+expected)
-			}
-
-			for _, notExpected := range tt.checkNotContains {
-				assert.NotContains(t, stepsContent, notExpected, "Should not contain: "+notExpected)
-			}
-		})
-	}
-}
-
-// TestBuildSharedPRCheckoutSteps tests shared PR checkout step generation
-func TestBuildSharedPRCheckoutSteps(t *testing.T) {
-	tests := []struct {
-		name          string
-		safeOutputs   *SafeOutputsConfig
-		trialMode     bool
-		trialRepo     string
-		checkContains []string
-	}{
-		{
-			name: "create pull request only",
+			name: "create pull request only mirrors agent default checkout",
 			safeOutputs: &SafeOutputsConfig{
 				CreatePullRequests: &CreatePullRequestsConfig{},
 			},
 			checkContains: []string{
 				"name: Checkout repository",
 				"uses: actions/checkout@",
-				"token: ${{ secrets.GH_AW_GITHUB_TOKEN || secrets.GITHUB_TOKEN }}",
+				// safe_outputs job retains credentials so the handlers can git fetch/push.
+				"persist-credentials: true",
+				"name: Configure Git credentials",
+				"configure_git_credentials.sh",
+				"GITHUB_REPOSITORY: ${{ github.repository }}",
+			},
+			checkNotContains: []string{
+				// No checkout-time base ref or trusted-default-branch guard anymore;
+				// the JS handler resolves the base branch at apply time.
+				"trusted default branch for comment events",
+				"ref: ${{ github.event.repository.default_branch }}",
+				"steps.extract-base-branch.outputs.base-branch",
+				// Credentials must NOT be stripped in the safe_outputs job.
 				"persist-credentials: false",
-				"fetch-depth: 1",
-				"name: Configure Git credentials",
-				"git config --global user.email",
-				"github-actions[bot]@users.noreply.github.com",
 			},
 		},
 		{
-			name: "push to PR branch only",
+			name: "uses custom default checkout fetch-depth",
 			safeOutputs: &SafeOutputsConfig{
-				PushToPullRequestBranch: &PushToPullRequestBranchConfig{},
-			},
-			checkContains: []string{
-				"name: Checkout repository",
-				"name: Configure Git credentials",
-			},
-		},
-		{
-			name: "both create PR and push to PR branch",
-			safeOutputs: &SafeOutputsConfig{
-				CreatePullRequests:      &CreatePullRequestsConfig{},
-				PushToPullRequestBranch: &PushToPullRequestBranchConfig{},
-			},
-			checkContains: []string{
-				"name: Checkout repository",
-				"name: Configure Git credentials",
-			},
-		},
-		{
-			name: "with GitHub App token",
-			safeOutputs: &SafeOutputsConfig{
-				GitHubApp: &GitHubAppConfig{
-					AppID:      "12345",
-					PrivateKey: "test-key",
-				},
 				CreatePullRequests: &CreatePullRequestsConfig{},
 			},
+			checkoutConfigs: []*CheckoutConfig{
+				{FetchDepth: &fetchDepthZero},
+			},
 			checkContains: []string{
-				"token: ${{ steps.safe-outputs-app-token.outputs.token }}",
+				"fetch-depth: 0",
+			},
+		},
+		{
+			name: "default checkout with GitHub App token mints checkout app token",
+			safeOutputs: &SafeOutputsConfig{
+				CreatePullRequests: &CreatePullRequestsConfig{},
+			},
+			checkoutConfigs: []*CheckoutConfig{
+				{
+					GitHubApp: &GitHubAppConfig{
+						AppID:      "12345",
+						PrivateKey: "test-key",
+					},
+				},
+			},
+			checkContains: []string{
+				"token: ${{ steps.checkout-app-token-0.outputs.token }}",
+			},
+		},
+		{
+			name: "safe-output checkout app token is minted and used for git credentials",
+			safeOutputs: &SafeOutputsConfig{
+				CreatePullRequests: &CreatePullRequestsConfig{
+					TargetRepoSlug: "org/target-repo",
+				},
+			},
+			checkoutConfigs: []*CheckoutConfig{
+				{
+					Repository: "org/target-repo",
+					Path:       "./target-repo",
+					SafeOutputGitHubApp: &GitHubAppConfig{
+						AppID:      "12345",
+						PrivateKey: "test-key",
+					},
+				},
+			},
+			checkContains: []string{
+				"id: checkout-safe-output-app-token-0",
+				"token: ${{ secrets.GH_AW_GITHUB_TOKEN || secrets.GITHUB_TOKEN }}",
+				"GIT_TOKEN: ${{ steps.checkout-safe-output-app-token-0.outputs.token }}",
+			},
+			checkNotContains: []string{
+				"id: checkout-safe-output-app-token-0\n        if:",
 			},
 		},
 		{
@@ -209,7 +114,7 @@ func TestBuildSharedPRCheckoutSteps(t *testing.T) {
 			},
 		},
 		{
-			name: "with per-config github-token",
+			name: "create-pr per-config github-token flows into git credentials",
 			safeOutputs: &SafeOutputsConfig{
 				CreatePullRequests: &CreatePullRequestsConfig{
 					BaseSafeOutputConfig: BaseSafeOutputConfig{
@@ -218,40 +123,21 @@ func TestBuildSharedPRCheckoutSteps(t *testing.T) {
 				},
 			},
 			checkContains: []string{
-				"token: ${{ secrets.GH_AW_CROSS_REPO_PAT }}",
 				"GIT_TOKEN: ${{ secrets.GH_AW_CROSS_REPO_PAT }}",
 			},
 		},
 		{
-			name: "with safe-outputs github-token",
+			name: "safe-outputs github-token flows into git credentials",
 			safeOutputs: &SafeOutputsConfig{
 				GitHubToken:        "${{ secrets.SAFE_OUTPUTS_TOKEN }}",
 				CreatePullRequests: &CreatePullRequestsConfig{},
 			},
 			checkContains: []string{
-				"token: ${{ secrets.SAFE_OUTPUTS_TOKEN }}",
 				"GIT_TOKEN: ${{ secrets.SAFE_OUTPUTS_TOKEN }}",
 			},
 		},
 		{
-			name: "cross-repo with custom token",
-			safeOutputs: &SafeOutputsConfig{
-				CreatePullRequests: &CreatePullRequestsConfig{
-					BaseSafeOutputConfig: BaseSafeOutputConfig{
-						GitHubToken: "${{ secrets.GH_AW_CROSS_REPO_PAT }}",
-					},
-					TargetRepoSlug: "org/target-repo",
-				},
-			},
-			checkContains: []string{
-				"repository: org/target-repo",
-				"token: ${{ secrets.GH_AW_CROSS_REPO_PAT }}",
-				"GIT_TOKEN: ${{ secrets.GH_AW_CROSS_REPO_PAT }}",
-				`REPO_NAME: "org/target-repo"`,
-			},
-		},
-		{
-			name: "push-to-pull-request-branch with per-config token",
+			name: "push-to-pull-request-branch per-config token flows into git credentials",
 			safeOutputs: &SafeOutputsConfig{
 				PushToPullRequestBranch: &PushToPullRequestBranchConfig{
 					BaseSafeOutputConfig: BaseSafeOutputConfig{
@@ -260,7 +146,6 @@ func TestBuildSharedPRCheckoutSteps(t *testing.T) {
 				},
 			},
 			checkContains: []string{
-				"token: ${{ secrets.PUSH_BRANCH_PAT }}",
 				"GIT_TOKEN: ${{ secrets.PUSH_BRANCH_PAT }}",
 			},
 		},
@@ -279,39 +164,98 @@ func TestBuildSharedPRCheckoutSteps(t *testing.T) {
 				},
 			},
 			checkContains: []string{
-				"token: ${{ secrets.CREATE_PR_PAT }}",
 				"GIT_TOKEN: ${{ secrets.CREATE_PR_PAT }}",
 			},
 		},
 		{
-			name: "default checkout ref uses github.base_ref || github.event.pull_request.base.ref || github.ref_name || github.event.repository.default_branch",
+			name: "default checkout config ref is honored",
 			safeOutputs: &SafeOutputsConfig{
 				CreatePullRequests: &CreatePullRequestsConfig{},
 			},
-			checkContains: []string{
-				"ref: ${{ github.base_ref || github.event.pull_request.base.ref || github.ref_name || github.event.repository.default_branch }}",
-			},
-		},
-		{
-			name: "checkout ref uses custom base-branch",
-			safeOutputs: &SafeOutputsConfig{
-				CreatePullRequests: &CreatePullRequestsConfig{
-					BaseBranch: "develop",
-				},
+			checkoutConfigs: []*CheckoutConfig{
+				{Ref: "develop"},
 			},
 			checkContains: []string{
 				"ref: develop",
 			},
 		},
 		{
-			name: "checkout ref with release branch base-branch",
+			// Issue #40121: a cross-repo target checked out into a subdirectory mirrors the
+			// agent layout (workflow repo at root + target at its configured path) instead of
+			// collapsing to a single checkout of the target at the workspace root.
+			name: "cross-repo checkout into subdirectory mirrors agent layout",
 			safeOutputs: &SafeOutputsConfig{
-				CreatePullRequests: &CreatePullRequestsConfig{
-					BaseBranch: "release/v2.0",
+				CreatePullRequests: &CreatePullRequestsConfig{},
+			},
+			checkoutConfigs: []*CheckoutConfig{
+				{Repository: "org/a", Path: "a"},
+			},
+			checkContains: []string{
+				"name: Checkout org/a into a",
+				"repository: org/a",
+				"path: a",
+				// Root workflow checkout is still present (the agent default checkout).
+				"name: Checkout repository",
+				// Subdirectory checkout is re-authenticated so the handler can push to it.
+				`git -C "a" remote set-url origin`,
+			},
+		},
+		{
+			name: "two cross-repo checkouts check out both at their paths",
+			safeOutputs: &SafeOutputsConfig{
+				CreatePullRequests: &CreatePullRequestsConfig{},
+			},
+			checkoutConfigs: []*CheckoutConfig{
+				{Repository: "org/a", Path: "a"},
+				{Repository: "org/b", Path: "b"},
+			},
+			checkContains: []string{
+				"name: Checkout org/a into a",
+				"path: a",
+				"name: Checkout org/b into b",
+				"path: b",
+			},
+		},
+		{
+			// Issue #40121: a subdirectory cross-repo checkout that uses sparse-checkout
+			// must emit the non-empty blob filter and the partial-clone-marker reset, just
+			// like the agent job, so the later fetch does not fail on a credential-dependent
+			// partial clone.
+			name: "subdirectory cross-repo sparse checkout mirrors agent filter and partial-clone reset",
+			safeOutputs: &SafeOutputsConfig{
+				CreatePullRequests: &CreatePullRequestsConfig{},
+			},
+			checkoutConfigs: []*CheckoutConfig{
+				{Repository: "org/a", Path: "a", SparseCheckout: ".github\nsrc"},
+			},
+			checkContains: []string{
+				"name: Checkout org/a into a",
+				"filter: 'blob:limit=1073741824'",
+				"name: Clear partial clone markers after sparse checkout",
+			},
+			checkNotContains: []string{
+				"--filter=blob:none",
+			},
+		},
+		{
+			name: "cross-repo checkout with fetch refs emits fetch step",
+			safeOutputs: &SafeOutputsConfig{
+				CreatePullRequests: &CreatePullRequestsConfig{},
+			},
+			checkoutConfigs: []*CheckoutConfig{
+				{
+					Repository: "org/target-repo",
+					Path:       "target-repo",
+					FetchDepth: func() *int { d := 1; return &d }(),
+					Fetch:      []string{"master", "my/branch/*"},
 				},
 			},
 			checkContains: []string{
-				"ref: release/v2.0",
+				"+refs/heads/master:refs/remotes/origin/master",
+				"+refs/heads/my/branch/*:refs/remotes/origin/my/branch/*",
+			},
+			checkNotContains: []string{
+				"--filter=blob:none",
 			},
 		},
 	}
@@ -327,8 +271,9 @@ func TestBuildSharedPRCheckoutSteps(t *testing.T) {
 			}
 
 			workflowData := &WorkflowData{
-				Name:        "Test Workflow",
-				SafeOutputs: tt.safeOutputs,
+				Name:            "Test Workflow",
+				SafeOutputs:     tt.safeOutputs,
+				CheckoutConfigs: tt.checkoutConfigs,
 			}
 
 			steps := compiler.buildSharedPRCheckoutSteps(workflowData)
@@ -339,6 +284,10 @@ func TestBuildSharedPRCheckoutSteps(t *testing.T) {
 
 			for _, expected := range tt.checkContains {
 				assert.Contains(t, stepsContent, expected, "Expected to find: "+expected)
+			}
+
+			for _, notExpected := range tt.checkNotContains {
+				assert.NotContains(t, stepsContent, notExpected, "Expected NOT to find: "+notExpected)
 			}
 		})
 	}
@@ -423,7 +372,7 @@ func TestBuildHandlerManagerStep(t *testing.T) {
 				"GH_AW_AGENT_OUTPUT",
 				"GH_AW_SAFE_OUTPUTS_HANDLER_CONFIG",
 				"setupGlobals",
-				"safe_output_handler_manager.cjs",
+				"process_safe_outputs.cjs",
 			},
 		},
 		{
@@ -516,6 +465,16 @@ func TestBuildHandlerManagerStep(t *testing.T) {
 			},
 		},
 		{
+			name: "handler manager with urls policy propagates to process step",
+			safeOutputs: &SafeOutputsConfig{
+				URLs:        SafeOutputsURLsPolicyAllowedOrCodeRegion,
+				AddComments: &AddCommentsConfig{},
+			},
+			checkContains: []string{
+				"GH_AW_SAFE_OUTPUTS_URLS: \"allowed-or-code-region\"",
+			},
+		},
+		{
 			name: "handler manager without allowed-domains still includes github urls",
 			safeOutputs: &SafeOutputsConfig{
 				CreateIssues: &CreateIssuesConfig{},
@@ -562,7 +521,8 @@ func TestBuildHandlerManagerStep(t *testing.T) {
 				ParsedFrontmatter: tt.parsedFrontmatter,
 			}
 
-			steps := compiler.buildHandlerManagerStep(workflowData)
+			steps, err := compiler.buildHandlerManagerStep(workflowData)
+			require.NoError(t, err)
 
 			require.NotEmpty(t, steps)
 
@@ -626,133 +586,326 @@ func TestStepOrderInConsolidatedJob(t *testing.T) {
 	}
 }
 
-// TestStepWithoutCondition tests step building without condition
-func TestStepWithoutCondition(t *testing.T) {
-	compiler := NewCompiler()
-
-	config := SafeOutputStepConfig{
-		StepName: "Test Step",
-		StepID:   "test",
-		Script:   "console.log('test');",
-		Token:    "${{ github.token }}",
-	}
-
-	workflowData := &WorkflowData{
-		Name:        "Test Workflow",
-		SafeOutputs: &SafeOutputsConfig{},
-	}
-
-	steps := compiler.buildConsolidatedSafeOutputStep(workflowData, config)
-
-	stepsContent := strings.Join(steps, "")
-
-	// Should not have an 'if' line
-	assert.NotContains(t, stepsContent, "if:")
-}
-
-// TestGitHubTokenPrecedence tests GitHub token selection logic
-func TestGitHubTokenPrecedence(t *testing.T) {
+// TestAddAppTokenMintingSteps tests GitHub App token minting step generation
+func TestAddAppTokenMintingSteps(t *testing.T) {
 	tests := []struct {
-		name                       string
-		useCopilotCodingAgentToken bool
-		useCopilotRequestsToken    bool
-		token                      string
-		expectedInContent          string
+		name             string
+		safeOutputs      *SafeOutputsConfig
+		checkContains    []string
+		checkNotContains []string
+		wantEmpty        bool
 	}{
 		{
-			name:                       "standard token",
-			useCopilotCodingAgentToken: false,
-			useCopilotRequestsToken:    false,
-			token:                      "${{ github.token }}",
-			expectedInContent:          "github-token:",
+			name:      "nil safe outputs returns empty",
+			wantEmpty: true,
 		},
 		{
-			name:                       "copilot token",
-			useCopilotCodingAgentToken: false,
-			useCopilotRequestsToken:    true,
-			token:                      "${{ secrets.COPILOT_GITHUB_TOKEN }}",
-			expectedInContent:          "github-token:",
+			name: "no github-app configured returns empty",
+			safeOutputs: &SafeOutputsConfig{
+				CreateIssues: &CreateIssuesConfig{},
+			},
+			wantEmpty: true,
 		},
 		{
-			name:                       "agent token",
-			useCopilotCodingAgentToken: true,
-			useCopilotRequestsToken:    false,
-			token:                      "${{ secrets.AGENT_TOKEN }}",
-			expectedInContent:          "github-token:",
+			name: "per-handler github-app mints token step",
+			safeOutputs: &SafeOutputsConfig{
+				CreateIssues: &CreateIssuesConfig{
+					BaseSafeOutputConfig: BaseSafeOutputConfig{
+						GitHubApp: &GitHubAppConfig{
+							AppID:      "12345",
+							PrivateKey: "${{ secrets.APP_KEY }}",
+						},
+					},
+				},
+			},
+			checkContains: []string{
+				"id: create-issue-app-token",
+				"Generate GitHub App token (create-issue)",
+			},
+		},
+		{
+			name: "dispatch-repository tool with github-app mints token step",
+			safeOutputs: &SafeOutputsConfig{
+				DispatchRepository: &DispatchRepositoryConfig{
+					Tools: map[string]*DispatchRepositoryToolConfig{
+						"my-tool": {
+							GitHubApp: &GitHubAppConfig{
+								AppID:      "99999",
+								PrivateKey: "${{ secrets.TOOL_KEY }}",
+							},
+						},
+					},
+				},
+			},
+			checkContains: []string{
+				"Generate GitHub App token (dispatch-repository my-tool)",
+			},
+		},
+		{
+			name: "staged dispatch-repository tool is skipped",
+			safeOutputs: &SafeOutputsConfig{
+				DispatchRepository: &DispatchRepositoryConfig{
+					Tools: map[string]*DispatchRepositoryToolConfig{
+						"staged-tool": {
+							GitHubApp: &GitHubAppConfig{
+								AppID:      "99999",
+								PrivateKey: "${{ secrets.TOOL_KEY }}",
+							},
+							Staged: func() *TemplatableBool { v := TemplatableBool("true"); return &v }(),
+						},
+					},
+				},
+			},
+			wantEmpty: true,
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			compiler := NewCompiler()
-
-			config := SafeOutputStepConfig{
-				StepName:                   "Test Step",
-				StepID:                     "test",
-				Script:                     "console.log('test');",
-				Token:                      tt.token,
-				UseCopilotRequestsToken:    tt.useCopilotRequestsToken,
-				UseCopilotCodingAgentToken: tt.useCopilotCodingAgentToken,
-			}
-
 			workflowData := &WorkflowData{
-				Name:        "Test Workflow",
-				SafeOutputs: &SafeOutputsConfig{},
+				SafeOutputs: tt.safeOutputs,
 			}
 
-			steps := compiler.buildConsolidatedSafeOutputStep(workflowData, config)
+			steps := compiler.addAppTokenMintingSteps(workflowData)
 
+			if tt.wantEmpty {
+				assert.Empty(t, steps)
+				return
+			}
+
+			require.NotEmpty(t, steps)
 			stepsContent := strings.Join(steps, "")
 
-			assert.Contains(t, stepsContent, tt.expectedInContent)
+			for _, expected := range tt.checkContains {
+				assert.Contains(t, stepsContent, expected, "Expected to find: "+expected)
+			}
+			for _, notExpected := range tt.checkNotContains {
+				assert.NotContains(t, stepsContent, notExpected, "Expected NOT to find: "+notExpected)
+			}
 		})
 	}
 }
 
-// TestScriptNameVsInlineScript tests the two modes of script inclusion
-func TestScriptNameVsInlineScript(t *testing.T) {
-	compiler := NewCompiler()
-
-	workflowData := &WorkflowData{
-		Name:        "Test Workflow",
-		SafeOutputs: &SafeOutputsConfig{},
+// TestAddSafeOutputCoreEnvVars tests core environment variable generation
+func TestAddSafeOutputCoreEnvVars(t *testing.T) {
+	tests := []struct {
+		name             string
+		safeOutputs      *SafeOutputsConfig
+		checkContains    []string
+		checkNotContains []string
+	}{
+		{
+			name: "always includes agent output and comment id",
+			safeOutputs: &SafeOutputsConfig{
+				CreateIssues: &CreateIssuesConfig{},
+			},
+			checkContains: []string{
+				"GH_AW_AGENT_OUTPUT: ${{ steps.setup-agent-output-env.outputs.GH_AW_AGENT_OUTPUT }}",
+				"GH_AW_COMMENT_ID: ${{ needs.activation.outputs.comment_id }}",
+				"GITHUB_SERVER_URL: ${{ github.server_url }}",
+				"GITHUB_API_URL: ${{ github.api_url }}",
+			},
+		},
+		{
+			name: "allowed-domains are propagated",
+			safeOutputs: &SafeOutputsConfig{
+				AllowedDomains: []string{"example.com", "api.example.com"},
+				AddComments:    &AddCommentsConfig{},
+			},
+			checkContains: []string{
+				"GH_AW_ALLOWED_DOMAINS:",
+				"example.com",
+			},
+		},
+		{
+			name: "urls policy is propagated",
+			safeOutputs: &SafeOutputsConfig{
+				URLs:        SafeOutputsURLsPolicyAllowedOrCodeRegion,
+				AddComments: &AddCommentsConfig{},
+			},
+			checkContains: []string{
+				"GH_AW_SAFE_OUTPUTS_URLS:",
+			},
+		},
+		{
+			name: "custom safe jobs are included",
+			safeOutputs: &SafeOutputsConfig{
+				CreateIssues: &CreateIssuesConfig{},
+				Jobs: map[string]*SafeJobConfig{
+					"notify-slack": {Description: "Send Slack notification"},
+				},
+			},
+			checkContains: []string{
+				"GH_AW_SAFE_OUTPUT_JOBS:",
+			},
+		},
+		{
+			name: "without custom jobs does not include jobs env var",
+			safeOutputs: &SafeOutputsConfig{
+				CreateIssues: &CreateIssuesConfig{},
+			},
+			checkNotContains: []string{
+				"GH_AW_SAFE_OUTPUT_JOBS:",
+			},
+		},
+		{
+			name: "handler manager config env var is included",
+			safeOutputs: &SafeOutputsConfig{
+				CreateIssues: &CreateIssuesConfig{},
+			},
+			checkContains: []string{
+				"GH_AW_SAFE_OUTPUTS_HANDLER_CONFIG",
+			},
+		},
 	}
 
-	// Test inline script mode
-	t.Run("inline script", func(t *testing.T) {
-		config := SafeOutputStepConfig{
-			StepName: "Inline Test",
-			StepID:   "inline",
-			Script:   "console.log('inline script');",
-			Token:    "${{ github.token }}",
-		}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			compiler := NewCompiler()
+			workflowData := &WorkflowData{
+				Name:        "Test Workflow",
+				SafeOutputs: tt.safeOutputs,
+			}
 
-		steps := compiler.buildConsolidatedSafeOutputStep(workflowData, config)
-		stepsContent := strings.Join(steps, "")
+			var steps []string
+			err := compiler.addSafeOutputCoreEnvVars(&steps, workflowData)
+			require.NoError(t, err)
+			require.NotEmpty(t, steps)
 
-		assert.Contains(t, stepsContent, "setupGlobals")
-		assert.Contains(t, stepsContent, "console.log")
-		// Inline scripts now include setupGlobals require statement
-		assert.Contains(t, stepsContent, "require")
-		// Inline scripts should not call await main()
-		assert.NotContains(t, stepsContent, "await main()")
-	})
+			stepsContent := strings.Join(steps, "")
 
-	// Test file mode
-	t.Run("file mode", func(t *testing.T) {
-		config := SafeOutputStepConfig{
-			StepName:   "File Test",
-			StepID:     "file",
-			ScriptName: "test_handler",
-			Token:      "${{ github.token }}",
-		}
+			for _, expected := range tt.checkContains {
+				assert.Contains(t, stepsContent, expected, "Expected to find: "+expected)
+			}
+			for _, notExpected := range tt.checkNotContains {
+				assert.NotContains(t, stepsContent, notExpected, "Expected NOT to find: "+notExpected)
+			}
+		})
+	}
+}
 
-		steps := compiler.buildConsolidatedSafeOutputStep(workflowData, config)
-		stepsContent := strings.Join(steps, "")
+// TestAddSafeOutputTokenEnvVars tests token-related environment variable generation
+func TestAddSafeOutputTokenEnvVars(t *testing.T) {
+	tests := []struct {
+		name             string
+		safeOutputs      *SafeOutputsConfig
+		checkContains    []string
+		checkNotContains []string
+	}{
+		{
+			name: "CI trigger token emitted for create-pull-request",
+			safeOutputs: &SafeOutputsConfig{
+				CreatePullRequests: &CreatePullRequestsConfig{},
+			},
+			checkContains: []string{
+				"GH_AW_CI_TRIGGER_TOKEN:",
+			},
+		},
+		{
+			name: "CI trigger token uses app token when configured",
+			safeOutputs: &SafeOutputsConfig{
+				CreatePullRequests: &CreatePullRequestsConfig{
+					GithubTokenForExtraEmptyCommit: "app",
+				},
+			},
+			checkContains: []string{
+				"GH_AW_CI_TRIGGER_TOKEN: ${{ steps.safe-outputs-app-token.outputs.token || '' }}",
+			},
+		},
+		{
+			name: "project URL is emitted when configured",
+			safeOutputs: &SafeOutputsConfig{
+				UpdateProjects: &UpdateProjectConfig{
+					Project: "https://github.com/orgs/myorg/projects/1",
+				},
+			},
+			checkContains: []string{
+				"GH_AW_PROJECT_URL: \"https://github.com/orgs/myorg/projects/1\"",
+			},
+		},
+		{
+			name: "no project env vars without project config",
+			safeOutputs: &SafeOutputsConfig{
+				CreateIssues: &CreateIssuesConfig{},
+			},
+			checkNotContains: []string{
+				"GH_AW_PROJECT_URL",
+				"GH_AW_PROJECT_GITHUB_TOKEN",
+			},
+		},
+		{
+			name: "assign-to-agent token is emitted when configured",
+			safeOutputs: &SafeOutputsConfig{
+				AssignToAgent: &AssignToAgentConfig{},
+			},
+			checkContains: []string{
+				"GH_AW_ASSIGN_TO_AGENT_TOKEN:",
+			},
+		},
+		{
+			name: "assign-to-agent token emitted for create-issue with copilot assignee",
+			safeOutputs: &SafeOutputsConfig{
+				CreateIssues: &CreateIssuesConfig{
+					Assignees: []string{"copilot"},
+				},
+			},
+			checkContains: []string{
+				"GH_AW_ASSIGN_TO_AGENT_TOKEN:",
+			},
+		},
+		{
+			name: "agent session token is emitted when create-agent-session is configured",
+			safeOutputs: &SafeOutputsConfig{
+				CreateAgentSessions: &CreateAgentSessionConfig{},
+			},
+			checkContains: []string{
+				"GH_AW_AGENT_SESSION_TOKEN:",
+			},
+		},
+		{
+			name: "GITHUB_TOKEN override emitted for create-pr with custom token",
+			safeOutputs: &SafeOutputsConfig{
+				CreatePullRequests: &CreatePullRequestsConfig{
+					BaseSafeOutputConfig: BaseSafeOutputConfig{
+						GitHubToken: "${{ secrets.MY_PAT }}",
+					},
+				},
+			},
+			checkContains: []string{
+				"GITHUB_TOKEN: ${{ secrets.MY_PAT }}",
+			},
+		},
+		{
+			name: "no GITHUB_TOKEN override without custom token",
+			safeOutputs: &SafeOutputsConfig{
+				CreatePullRequests: &CreatePullRequestsConfig{},
+			},
+			checkNotContains: []string{
+				"GITHUB_TOKEN:",
+			},
+		},
+	}
 
-		assert.Contains(t, stepsContent, "setupGlobals")
-		assert.Contains(t, stepsContent, "require('${{ runner.temp }}/gh-aw/actions/test_handler.cjs')")
-		assert.Contains(t, stepsContent, "await main()")
-		assert.NotContains(t, stepsContent, "console.log")
-	})
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			compiler := NewCompiler()
+			workflowData := &WorkflowData{
+				Name:        "Test Workflow",
+				SafeOutputs: tt.safeOutputs,
+			}
+
+			var steps []string
+			compiler.addSafeOutputTokenEnvVars(&steps, workflowData)
+
+			stepsContent := strings.Join(steps, "")
+
+			for _, expected := range tt.checkContains {
+				assert.Contains(t, stepsContent, expected, "Expected to find: "+expected)
+			}
+			for _, notExpected := range tt.checkNotContains {
+				assert.NotContains(t, stepsContent, notExpected, "Expected NOT to find: "+notExpected)
+			}
+		})
+	}
 }

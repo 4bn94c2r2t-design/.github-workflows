@@ -2,6 +2,7 @@ package cli
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/github/gh-aw/pkg/logger"
@@ -31,7 +32,8 @@ func getMCPNetworkMigrationCodemod() Codemod {
 
 			// Collect all network.allowed domains from MCP servers
 			var allAllowedDomains []string
-			serversWithNetwork := make(map[string]bool)
+			serversWithNetwork := make(map[string]struct {
+			})
 
 			for serverName, serverValue := range mcpServersMap {
 				serverConfig, ok := serverValue.(map[string]any)
@@ -66,13 +68,15 @@ func getMCPNetworkMigrationCodemod() Codemod {
 					}
 					// Only mark server as having network if it has domains
 					if len(allowed) > 0 {
-						serversWithNetwork[serverName] = true
+						serversWithNetwork[serverName] = struct {
+						}{}
 					}
 				case []string:
 					allAllowedDomains = append(allAllowedDomains, allowed...)
 					// Only mark server as having network if it has domains
 					if len(allowed) > 0 {
-						serversWithNetwork[serverName] = true
+						serversWithNetwork[serverName] = struct {
+						}{}
 					}
 				}
 			}
@@ -167,7 +171,7 @@ func removeFieldFromMCPServer(lines []string, serverName string, fieldName strin
 		}
 
 		// Check if we've left mcp-servers block
-		if inMCPServers && len(trimmedLine) > 0 && !strings.HasPrefix(trimmedLine, "#") {
+		if inMCPServers && trimmedLine != "" && !strings.HasPrefix(trimmedLine, "#") {
 			if hasExitedBlock(line, mcpServersIndent) {
 				inMCPServers = false
 				inServerBlock = false
@@ -183,7 +187,7 @@ func removeFieldFromMCPServer(lines []string, serverName string, fieldName strin
 		}
 
 		// Check if we've left the server block
-		if inServerBlock && len(trimmedLine) > 0 && !strings.HasPrefix(trimmedLine, "#") {
+		if inServerBlock && trimmedLine != "" && !strings.HasPrefix(trimmedLine, "#") {
 			currentIndent := getIndentation(line)
 			// Exit if we're back at mcp-servers level or less
 			if len(currentIndent) <= len(serverIndent) && strings.Contains(line, ":") {
@@ -203,7 +207,7 @@ func removeFieldFromMCPServer(lines []string, serverName string, fieldName strin
 		// Skip nested properties under the field
 		if inFieldBlock {
 			// Empty lines within the field block should be removed
-			if len(trimmedLine) == 0 {
+			if trimmedLine == "" {
 				continue
 			}
 
@@ -251,7 +255,7 @@ func addTopLevelNetwork(lines []string, domains []string) []string {
 				for j := i + 1; j < len(lines); j++ {
 					nextLine := lines[j]
 					nextTrimmed := strings.TrimSpace(nextLine)
-					if len(nextTrimmed) == 0 {
+					if nextTrimmed == "" {
 						continue
 					}
 					if hasExitedBlock(nextLine, onIndent) {
@@ -302,7 +306,7 @@ func updateNetworkAllowed(lines []string, domains []string) []string {
 		}
 
 		// Check if we've left network block
-		if inNetworkBlock && len(trimmedLine) > 0 && !strings.HasPrefix(trimmedLine, "#") {
+		if inNetworkBlock && trimmedLine != "" && !strings.HasPrefix(trimmedLine, "#") {
 			if hasExitedBlock(line, networkIndent) {
 				inNetworkBlock = false
 				inAllowedBlock = false
@@ -327,7 +331,7 @@ func updateNetworkAllowed(lines []string, domains []string) []string {
 			currentIndent := getIndentation(line)
 
 			// Empty lines - skip
-			if len(trimmedLine) == 0 {
+			if trimmedLine == "" {
 				continue
 			}
 
@@ -372,7 +376,7 @@ func addAllowedToNetwork(lines []string, domains []string) []string {
 			networkIndent = getIndentation(line)
 		}
 
-		if inNetworkBlock && len(trimmedLine) > 0 && !strings.HasPrefix(trimmedLine, "#") {
+		if inNetworkBlock && trimmedLine != "" && !strings.HasPrefix(trimmedLine, "#") {
 			if hasExitedBlock(line, networkIndent) {
 				// Found the end of network block
 				insertIndex = i
@@ -397,7 +401,7 @@ func addAllowedToNetwork(lines []string, domains []string) []string {
 	} else {
 		// Append at the end of network block
 		networkIndentStr := ""
-		for i := len(result) - 1; i >= 0; i-- {
+		for i := range slices.Backward(result) {
 			trimmed := strings.TrimSpace(result[i])
 			if strings.HasPrefix(trimmed, "network:") {
 				networkIndentStr = getIndentation(result[i])

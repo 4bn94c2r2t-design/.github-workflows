@@ -225,6 +225,20 @@ func TestGenerateWorkflowHeader(t *testing.T) {
 			},
 		},
 		{
+			name: "header with env sources from main and import",
+			data: &WorkflowData{
+				EnvSources: map[string]string{
+					"MAIN_VAR":     "(main workflow)",
+					"IMPORTED_VAR": ".github/shared/target.md",
+				},
+			},
+			expectInStr: []string{
+				"# Frontmatter env variables:",
+				"#   - IMPORTED_VAR: .github/shared/target.md",
+				"#   - MAIN_VAR: (main workflow)",
+			},
+		},
+		{
 			name:        "minimal header",
 			data:        &WorkflowData{},
 			expectInStr: []string{},
@@ -236,7 +250,7 @@ func TestGenerateWorkflowHeader(t *testing.T) {
 			compiler := NewCompiler()
 			var yaml strings.Builder
 
-			compiler.generateWorkflowHeader(&yaml, tt.data, "", nil, nil)
+			compiler.generateWorkflowHeader(&yaml, tt.data, "", "", nil, nil)
 			result := yaml.String()
 
 			for _, expected := range tt.expectInStr {
@@ -352,6 +366,7 @@ func TestGenerateYAMLRefactored(t *testing.T) {
 					ID: "copilot",
 				},
 				MarkdownContent: "Test content",
+				RawMarkdown:     "# Test Workflow",
 			},
 			expectInStr: []string{
 				"# Test description",
@@ -369,7 +384,7 @@ func TestGenerateYAMLRefactored(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			compiler := NewCompiler()
 
-			result, err := compiler.generateYAML(tt.data, "test.md")
+			result, _, _, err := compiler.generateYAML(tt.data, "test.md")
 
 			if tt.shouldError && err == nil {
 				t.Errorf("generateYAML() expected error but got none")
@@ -458,7 +473,7 @@ func TestGeneratePlaceholderSubstitutionStep(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			var yaml strings.Builder
-			generatePlaceholderSubstitutionStep(&yaml, tt.mappings, "      ")
+			generatePlaceholderSubstitutionStep(&yaml, tt.mappings, "      ", nil)
 			result := yaml.String()
 
 			for _, expected := range tt.expectInStr {

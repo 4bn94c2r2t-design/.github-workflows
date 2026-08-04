@@ -3,8 +3,10 @@
 package cli
 
 import (
+	"io"
 	"testing"
 
+	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -16,6 +18,8 @@ func TestNewSecretsCommand(t *testing.T) {
 	assert.Equal(t, "secrets", cmd.Use, "Command use should be 'secrets'")
 	assert.Equal(t, "Manage GitHub Actions secrets for agentic workflows", cmd.Short, "Command short description should match")
 	assert.Contains(t, cmd.Long, "Manage GitHub Actions secrets", "Command long description should contain expected text")
+	assert.Contains(t, cmd.Long, "for agentic workflows", "Command long description should use lowercase product phrasing")
+	assert.NotContains(t, cmd.Long, "GitHub Agentic Workflows", "Command long description should avoid inconsistent capitalization")
 
 	// Verify subcommands are added
 	assert.True(t, cmd.HasSubCommands(), "Secrets command should have subcommands")
@@ -41,7 +45,7 @@ func TestSecretsCommandHelp(t *testing.T) {
 
 	// Verify RunE returns help when command is run without subcommand
 	err := cmd.RunE(cmd, []string{})
-	assert.NoError(t, err, "Running secrets command without subcommand should show help without error")
+	require.NoError(t, err, "Running secrets command without subcommand should show help without error")
 }
 
 func TestSecretsCommandStructure(t *testing.T) {
@@ -65,4 +69,40 @@ func TestSecretsCommandStructure(t *testing.T) {
 			require.NotNil(t, cmd, "Command should not be nil")
 		})
 	}
+}
+
+func TestSecretsBootstrapEngineFlagUsage(t *testing.T) {
+	cmd := NewSecretsCommand()
+
+	var bootstrapCmd *cobra.Command
+	for _, subcmd := range cmd.Commands() {
+		if subcmd.Name() == "bootstrap" {
+			bootstrapCmd = subcmd
+			break
+		}
+	}
+
+	require.NotNil(t, bootstrapCmd, "bootstrap subcommand should exist")
+
+	engineFlag := bootstrapCmd.Flags().Lookup("engine")
+	require.NotNil(t, engineFlag, "--engine flag should exist on bootstrap")
+
+	// Assert the full shared engine list is present so future additions are detected.
+	expectedEngines := []string{"copilot", "claude", "codex", "gemini", "antigravity", "pi"}
+	for _, engine := range expectedEngines {
+		assert.Contains(t, engineFlag.Usage, engine, "--engine help should include %s engine", engine)
+	}
+}
+
+func TestSecretsCommandUnknownSubcommandReturnsError(t *testing.T) {
+	cmd := NewSecretsCommand()
+	cmd.SetOut(io.Discard)
+	cmd.SetErr(io.Discard)
+	cmd.SilenceUsage = true
+	cmd.SilenceErrors = true
+	cmd.SetArgs([]string{"unknown-cmd"})
+
+	err := cmd.Execute()
+	require.Error(t, err)
+	assert.Equal(t, `unknown command "unknown-cmd" for "secrets"`, err.Error())
 }

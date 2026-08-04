@@ -1,23 +1,27 @@
 package workflow
 
 import (
+	"sync"
+
 	"github.com/github/gh-aw/pkg/constants"
 	"github.com/github/gh-aw/pkg/logger"
+	"github.com/github/gh-aw/pkg/sliceutil"
 )
 
 var runtimeDefLog = logger.New("workflow:runtime_definitions")
 
 // Runtime represents configuration for a runtime environment
 type Runtime struct {
-	ID              string            // Unique identifier (e.g., "node", "python")
-	Name            string            // Display name (e.g., "Node.js", "Python")
-	ActionRepo      string            // GitHub Actions repository (e.g., "actions/setup-node")
-	ActionVersion   string            // Action version (e.g., "v4", without @ prefix)
-	VersionField    string            // Field name for version in action (e.g., "node-version")
-	DefaultVersion  string            // Default version to use
-	Commands        []string          // Commands that indicate this runtime is needed
-	ExtraWithFields map[string]string // Additional 'with' fields for the action
-	ManifestFiles   []string          // Package manifest file names for this runtime (matched by filename, no path)
+	ID                string            // Unique identifier (e.g., "node", "python")
+	Name              string            // Display name (e.g., "Node.js", "Python")
+	ActionRepo        string            // GitHub Actions repository (e.g., "actions/setup-node")
+	ActionVersion     string            // Action version (e.g., "v4", without @ prefix)
+	VersionField      string            // Field name for version in action (e.g., "node-version")
+	DefaultVersion    string            // Default version to use
+	Commands          []string          // Commands that indicate this runtime is needed
+	ExtraWithFields   map[string]string // Additional 'with' fields for the action
+	ManifestFiles     []string          // Package manifest file names for this runtime (matched by filename, no path)
+	UnverifiedCreator bool              // True if the action creator is not GitHub-verified; triggers zizmor suppression
 }
 
 // RuntimeRequirement represents a detected runtime requirement
@@ -27,6 +31,7 @@ type RuntimeRequirement struct {
 	ExtraFields map[string]any // Additional 'with' fields from user's setup step (e.g., cache settings)
 	GoModFile   string         // Path to go.mod file for Go runtime (Go-specific)
 	IfCondition string         // Optional GitHub Actions if condition
+	Cooldown    bool           // If false, disables default dependency cooldown behavior for installs associated with this runtime
 }
 
 // knownRuntimes is the list of all supported runtime configurations (alphabetically sorted by ID)
@@ -72,7 +77,8 @@ var knownRuntimes = []*Runtime{
 		ExtraWithFields: map[string]string{
 			"otp-version": "27",
 		},
-		ManifestFiles: []string{"mix.exs", "mix.lock"},
+		ManifestFiles:     []string{"mix.exs", "mix.lock"},
+		UnverifiedCreator: true, // erlef org is not GitHub-verified on the Marketplace
 	},
 	{
 		ID:             "go",
@@ -86,6 +92,17 @@ var knownRuntimes = []*Runtime{
 			"cache": "false", // Disable caching to prevent cache poisoning in agentic workflows
 		},
 		ManifestFiles: []string{"go.mod", "go.sum"},
+	},
+	{
+		ID:            "gh-aw",
+		Name:          "gh-aw CLI",
+		ActionRepo:    "github/gh-aw-actions/setup-cli",
+		ActionVersion: "", // Derived at compile time from the compiler version; see runtime_step_generator.go
+		VersionField:  "version",
+		// Default version is computed at generation time from the current gh-aw build.
+		DefaultVersion: "",
+		Commands:       []string{"gh-aw"},
+		ManifestFiles:  nil,
 	},
 	{
 		ID:             "haskell",
@@ -144,14 +161,15 @@ var knownRuntimes = []*Runtime{
 		ManifestFiles:  []string{"Gemfile", "Gemfile.lock"},
 	},
 	{
-		ID:             "uv",
-		Name:           "uv",
-		ActionRepo:     "astral-sh/setup-uv",
-		ActionVersion:  "v5",
-		VersionField:   "version",
-		DefaultVersion: "", // Uses latest
-		Commands:       []string{"uv", "uvx"},
-		ManifestFiles:  []string{"pyproject.toml", "uv.lock"},
+		ID:                "uv",
+		Name:              "uv",
+		ActionRepo:        "astral-sh/setup-uv",
+		ActionVersion:     "v5",
+		VersionField:      "version",
+		DefaultVersion:    "", // Uses latest
+		Commands:          []string{"uv", "uvx"},
+		ManifestFiles:     []string{"pyproject.toml", "uv.lock"},
+		UnverifiedCreator: true, // astral-sh org is not GitHub-verified on the Marketplace
 	},
 }
 
@@ -186,7 +204,32 @@ func init() {
 // These complement the path-prefix protection (e.g. ".github/") and ensure
 // that files placed at the repo root or in "docs/" are equally protected.
 var securityConfigFiles = []string{
-	"CODEOWNERS", // Governs required reviewers; valid at repo root, .github/, or docs/
+	"CODEOWNERS",         // Governs required reviewers; valid at repo root, .github/, or docs/
+	"DESIGN.md",          // Captures design-system source of truth consumed by coding agents
+	"README.md",          // Primary documentation file often imported by agents as context
+	"CONTRIBUTING.md",    // Contribution guidelines; modifying could mislead contributors or agents
+	"CHANGELOG.md",       // Release history; modification could misrepresent project state
+	"SECURITY.md",        // Security policy; tampering could suppress vulnerability disclosure
+	"CODE_OF_CONDUCT.md", // Community conduct policy
+}
+
+// allManifestFilesBaseCache caches the base (no-extra) result of getAllManifestFiles.
+// knownRuntimes and securityConfigFiles are package-level constants, so this slice is
+// identical on every call when no extra files are provided.
+var (
+	allManifestFilesBaseOnce  sync.Once
+	allManifestFilesBaseCache []string
+)
+
+// buildBaseManifestFiles computes the deduplicated union of manifest files from all
+// known runtimes plus the security config files. It is the shared computation used by
+// both the cached (no-extra) and uncached (with-extra) paths of getAllManifestFiles.
+func buildBaseManifestFiles() []string {
+	var files []string
+	for _, runtime := range knownRuntimes {
+		files = append(files, runtime.ManifestFiles...)
+	}
+	return append(files, securityConfigFiles...)
 }
 
 // getAllManifestFiles returns the deduplicated union of all manifest file names
@@ -194,43 +237,46 @@ var securityConfigFiles = []string{
 // any additionally-provided filenames.
 // These are matched by basename only (no path comparison).
 func getAllManifestFiles(extra ...string) []string {
-	var files []string
-	for _, runtime := range knownRuntimes {
-		files = append(files, runtime.ManifestFiles...)
+	if len(extra) == 0 {
+		allManifestFilesBaseOnce.Do(func() {
+			allManifestFilesBaseCache = sliceutil.MergeUnique(buildBaseManifestFiles())
+		})
+		result := make([]string, len(allManifestFilesBaseCache))
+		copy(result, allManifestFilesBaseCache)
+		return result
 	}
-	files = append(files, securityConfigFiles...)
-	return mergeUnique(files, extra...)
+	return sliceutil.MergeUnique(buildBaseManifestFiles(), extra...)
 }
 
-// getProtectedPathPrefixes returns path prefixes (relative to repo root) whose
-// contents are always protected regardless of file basename.  Any file whose
-// path in the diff starts with one of these prefixes is considered a protected
-// file and will trigger the same manifest-file protection logic.
+// getProtectedPathPrefixes returns non-dot path prefixes (relative to repo root)
+// whose contents are always protected regardless of file basename.
 //
-// ".github/" covers workflow definitions, Dependabot config, and other
-// repository-level security-sensitive configuration.  Note: CODEOWNERS is
-// additionally protected by filename (see securityConfigFiles) so that root-
-// and docs/-level placements are covered too.
-// ".agents/" covers generic agent instruction and configuration files.
+// Dot-folder prefixes (e.g. ".github/", ".agents/", ".githooks/", ".husky/")
+// are NOT included here because they are already covered by the general
+// top-level dot-folder protection rule (protect_top_level_dot_folders).
+// Only non-dot path prefixes need to be listed explicitly.
+// Any dot-prefix entries in `extra` are also dropped for the same reason.
 func getProtectedPathPrefixes(extra ...string) []string {
-	return mergeUnique([]string{".github/", ".agents/"}, extra...)
-}
-
-// mergeUnique returns a deduplicated slice that starts with base and appends any
-// items from extra that are not already present in base.  Order is preserved.
-func mergeUnique(base []string, extra ...string) []string {
-	seen := make(map[string]bool, len(base)+len(extra))
-	result := make([]string, 0, len(base)+len(extra))
-	for _, v := range base {
-		if !seen[v] {
-			seen[v] = true
-			result = append(result, v)
+	var nonDot []string
+	for _, p := range extra {
+		if len(p) < 2 || p[0] != '.' {
+			nonDot = append(nonDot, p)
 		}
 	}
-	for _, v := range extra {
-		if !seen[v] {
-			seen[v] = true
-			result = append(result, v)
+	return sliceutil.MergeUnique([]string(nil), nonDot...)
+}
+
+// getDotFolderExcludes returns the subset of excludeFiles that are top-level
+// dot-folder path prefixes (i.e. start with "." and end with "/").
+// These are used at compile time to tell the runtime handler which specific
+// dot-folders have been opted out of the general top-level-dot-folder protection.
+func getDotFolderExcludes(excludeFiles []string) []string {
+	var result []string
+	for _, f := range excludeFiles {
+		// Must start with ".", end with "/", and have at least one char between
+		// them (e.g. ".agents/" is valid; "./" is not).
+		if len(f) > 2 && f[0] == '.' && f[len(f)-1] == '/' {
+			result = append(result, f)
 		}
 	}
 	return result

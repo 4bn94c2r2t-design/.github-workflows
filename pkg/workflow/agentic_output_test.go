@@ -63,7 +63,7 @@ This workflow tests the agentic output collection functionality.
 
 	// Verify GH_AW_SAFE_OUTPUTS is set via the "Set runtime paths" step (not job-level env,
 	// because runner context is unavailable in job-level env: blocks).
-	if !strings.Contains(lockContent, `echo "GH_AW_SAFE_OUTPUTS=${RUNNER_TEMP}/gh-aw/safeoutputs/outputs.jsonl" >> "$GITHUB_OUTPUT"`) {
+	if !strings.Contains(lockContent, `echo "GH_AW_SAFE_OUTPUTS=${RUNNER_TEMP}/gh-aw/safeoutputs/outputs.jsonl"`) {
 		t.Error("Expected GH_AW_SAFE_OUTPUTS to be set via 'Set runtime paths' step using $GITHUB_OUTPUT")
 	}
 
@@ -99,6 +99,26 @@ This workflow tests the agentic output collection functionality.
 	// Verify GH_AW_SAFE_OUTPUTS is passed to Claude (via step output, not GITHUB_ENV)
 	if !strings.Contains(lockContent, "GH_AW_SAFE_OUTPUTS: ${{ steps.set-runtime-paths.outputs.GH_AW_SAFE_OUTPUTS }}") {
 		t.Error("Expected GH_AW_SAFE_OUTPUTS environment variable to be passed to engine via step output")
+	}
+
+	// Verify GH_AW_SAFE_OUTPUTS is also present in the "Parse agent logs for step summary" step
+	// so the log parser can detect safe-output entries and downgrade a "no structured log entries"
+	// failure to a warning when the agent demonstrably completed (e.g. emitted a noop).
+	parseAgentLogsIdx := strings.Index(lockContent, "- name: Parse agent logs for step summary")
+	if parseAgentLogsIdx < 0 {
+		t.Error("Expected 'Parse agent logs for step summary' step to be in generated workflow")
+	} else {
+		// Find the next step boundary after the parse step
+		nextStepIdx := strings.Index(lockContent[parseAgentLogsIdx+1:], "      - name: ")
+		var parseAgentLogsSection string
+		if nextStepIdx >= 0 {
+			parseAgentLogsSection = lockContent[parseAgentLogsIdx : parseAgentLogsIdx+1+nextStepIdx]
+		} else {
+			parseAgentLogsSection = lockContent[parseAgentLogsIdx:]
+		}
+		if !strings.Contains(parseAgentLogsSection, "GH_AW_SAFE_OUTPUTS: ${{ steps.set-runtime-paths.outputs.GH_AW_SAFE_OUTPUTS }}") {
+			t.Errorf("Expected GH_AW_SAFE_OUTPUTS to be set in 'Parse agent logs for step summary' step env, got:\n%s", parseAgentLogsSection)
+		}
 	}
 
 	// NOTE: Safe outputs instructions are now provided via the MCP server tool discovery,
@@ -173,7 +193,7 @@ This workflow tests that Codex engine gets GH_AW_SAFE_OUTPUTS but not engine out
 
 	// Verify that Codex workflow DOES have GH_AW_SAFE_OUTPUTS functionality via "Set runtime paths" step
 	// (not job-level env, because runner context is unavailable in job-level env: blocks).
-	if !strings.Contains(lockContent, `echo "GH_AW_SAFE_OUTPUTS=${RUNNER_TEMP}/gh-aw/safeoutputs/outputs.jsonl" >> "$GITHUB_OUTPUT"`) {
+	if !strings.Contains(lockContent, `echo "GH_AW_SAFE_OUTPUTS=${RUNNER_TEMP}/gh-aw/safeoutputs/outputs.jsonl"`) {
 		t.Error("Codex workflow should set GH_AW_SAFE_OUTPUTS via 'Set runtime paths' step (GH_AW_SAFE_OUTPUTS functionality)")
 	}
 
@@ -349,10 +369,10 @@ func TestClaudeEngineNetworkHookCleanup(t *testing.T) {
 	t.Run("No hook cleanup with Claude engine and network permissions (AWF mode)", func(t *testing.T) {
 		// Test data with Claude engine and network permissions with firewall enabled
 		data := &WorkflowData{
-			Name: "test-workflow",
+			Name:  "test-workflow",
+			Model: "claude-3-5-sonnet-20241022",
 			EngineConfig: &EngineConfig{
-				ID:    "claude",
-				Model: "claude-3-5-sonnet-20241022",
+				ID: "claude",
 			},
 			NetworkPermissions: &NetworkPermissions{
 				Allowed:  []string{"example.com", "*.trusted.com"},
@@ -371,7 +391,7 @@ func TestClaudeEngineNetworkHookCleanup(t *testing.T) {
 		result := allStepsStr.String()
 
 		// Verify AWF is used instead of hooks
-		if !strings.Contains(result, "sudo -E awf") {
+		if !strings.Contains(result, "awf") {
 			t.Error("Expected AWF wrapper to be used with network permissions")
 		}
 
@@ -385,10 +405,10 @@ func TestClaudeEngineNetworkHookCleanup(t *testing.T) {
 		// Test data with Claude engine and defaults network permissions
 		// (This simulates what happens when no network section is specified - defaults to "defaults" mode)
 		data := &WorkflowData{
-			Name: "test-workflow",
+			Name:  "test-workflow",
+			Model: "claude-3-5-sonnet-20241022",
 			EngineConfig: &EngineConfig{
-				ID:    "claude",
-				Model: "claude-3-5-sonnet-20241022",
+				ID: "claude",
 			},
 			NetworkPermissions: &NetworkPermissions{
 				Allowed: []string{"defaults"}, // Default network mode
@@ -414,10 +434,10 @@ func TestClaudeEngineNetworkHookCleanup(t *testing.T) {
 	t.Run("No cleanup with Claude engine but no network permissions", func(t *testing.T) {
 		// Test data with Claude engine but no network permissions
 		data := &WorkflowData{
-			Name: "test-workflow",
+			Name:  "test-workflow",
+			Model: "claude-3-5-sonnet-20241022",
 			EngineConfig: &EngineConfig{
-				ID:    "claude",
-				Model: "claude-3-5-sonnet-20241022",
+				ID: "claude",
 			},
 			NetworkPermissions: nil, // No network permissions
 		}
@@ -441,10 +461,10 @@ func TestClaudeEngineNetworkHookCleanup(t *testing.T) {
 	t.Run("No cleanup with empty network permissions (AWF deny-all)", func(t *testing.T) {
 		// Test data with Claude engine and empty network permissions with firewall enabled
 		data := &WorkflowData{
-			Name: "test-workflow",
+			Name:  "test-workflow",
+			Model: "claude-3-5-sonnet-20241022",
 			EngineConfig: &EngineConfig{
-				ID:    "claude",
-				Model: "claude-3-5-sonnet-20241022",
+				ID: "claude",
 			},
 			NetworkPermissions: &NetworkPermissions{
 				Allowed:  []string{}, // Empty allowed list (deny-all)
@@ -463,7 +483,7 @@ func TestClaudeEngineNetworkHookCleanup(t *testing.T) {
 		result := allStepsStr.String()
 
 		// Verify AWF is used
-		if !strings.Contains(result, "sudo -E awf") {
+		if !strings.Contains(result, "awf") {
 			t.Error("Expected AWF to be used even with deny-all policy")
 		}
 

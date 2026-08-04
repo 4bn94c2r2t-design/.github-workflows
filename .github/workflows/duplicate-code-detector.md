@@ -1,16 +1,30 @@
 ---
+private: true
+emoji: "🔍"
 name: Duplicate Code Detector
 description: Identifies duplicate code patterns across the codebase and suggests refactoring opportunities
 on:
   workflow_dispatch:
-  schedule: daily
+  schedule:
+    - cron: "47 21 * * *" # Offset from other nightly scheduled workflows
 permissions:
   contents: read
   issues: read
   pull-requests: read
+
+sandbox:
+  agent:
+    sudo: false
+
 engine: codex
+network:
+  allowed:
+    - defaults
+    - github.com
+    - api.github.com
 imports:
   - shared/go-source-analysis.md
+  - shared/otlp.md
 safe-outputs:
   create-issue:
     expires: 2d
@@ -21,6 +35,20 @@ safe-outputs:
     max: 3
 timeout-minutes: 15
 strict: true
+features:
+  gh-aw-detection: true
+
+tools:
+  bash:
+    - "*"
+  cli-proxy: true
+
+evals:
+  - id: analysis-completed
+    question: Did the agent analyze the codebase for duplicate code patterns and produce findings?
+  - id: issue-created-or-noop
+    question: Was a code duplication issue created when significant duplication was found, or was noop correctly called when none was detected?
+
 ---
 
 # Duplicate Code Detection

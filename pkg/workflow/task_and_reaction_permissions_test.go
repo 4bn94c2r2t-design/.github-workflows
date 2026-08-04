@@ -85,20 +85,27 @@ The activation job references text output: "${{ steps.sanitized.outputs.text }}"
 		t.Error("Activation job should have contents: read permission for GitHub API access")
 	}
 
+	// Test 3b: Verify activation job has actions: read permission for the hash check API step.
+	// check_workflow_timestamp_api.cjs calls github.rest.actions.getWorkflowRun() which
+	// requires actions: read. Stale check is enabled by default, so this must be present.
+	if !strings.Contains(activationJobSection, "actions: read") {
+		t.Error("Activation job should have actions: read permission for check_workflow_timestamp_api.cjs")
+	}
+
 	// Test 4: Verify no separate add_reaction job exists
 	if strings.Contains(lockContentStr, "add_reaction:") {
 		t.Error("Expected no separate add_reaction job - reaction should be in activation job")
 	}
 
 	// Test 5: Verify activation job has required permissions for reactions
-	if !strings.Contains(activationJobSection, "discussions: write") {
-		t.Error("Activation job should have discussions: write permission")
-	}
 	if !strings.Contains(activationJobSection, "issues: write") {
 		t.Error("Activation job should have issues: write permission")
 	}
-	if !strings.Contains(activationJobSection, "pull-requests: write") {
-		t.Error("Activation job should have pull-requests: write permission")
+	if strings.Contains(activationJobSection, "pull-requests: write") {
+		t.Error("Activation job should not have pull-requests: write permission for issues-only trigger")
+	}
+	if strings.Contains(activationJobSection, "discussions: write") {
+		t.Error("Activation job should not have discussions: write permission for issues-only trigger")
 	}
 
 	// Test 6: Verify reaction step is in activation job (moved from pre-activation)

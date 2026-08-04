@@ -6,27 +6,25 @@ import (
 	"strings"
 
 	"github.com/github/gh-aw/pkg/logger"
+	"github.com/github/gh-aw/pkg/setutil"
 )
 
 var templateLog = logger.New("workflow:template")
+var inlineSubAgentPattern = regexp.MustCompile("(?m)^##[ \t]+agent:[ \t]+`[a-z][a-z0-9_-]*`[ \t]*$")
 
 // wrapExpressionsInTemplateConditionals transforms template conditionals by wrapping
 // expressions in ${{ }}. For example:
 // {{#if github.event.issue.number}} becomes {{#if ${{ github.event.issue.number }} }}
+// {{#elseif github.actor}} becomes {{#elseif ${{ github.actor }} }}
 func wrapExpressionsInTemplateConditionals(markdown string) string {
-	// Pattern to match {{#if expression}} where expression is not already wrapped in ${{ }}
-	// This regex captures the entire {{#if ...}} block and handles nested }} within ${{ }} expressions
-	// The pattern (?:\$\{\{[^\}]*\}\}|[^\}])* matches either:
-	//   - A complete ${{ ... }} expression (where ... has no })
-	//   - OR any character that's not }
-	// This allows matching ${{ github.event.issue.number }} as a unit while stopping at the
-	// closing }} of the conditional
-	re := regexp.MustCompile(`\{\{#if\s+((?:\$\{\{[^\}]*\}\}|[^\}])*)\s*\}\}`)
-
 	templateLog.Print("Wrapping expressions in template conditionals")
 
-	result := re.ReplaceAllStringFunc(markdown, func(match string) string {
-		// Extract the expression part (everything between "{{#if " and "}}")
+	// wrapTagExpr applies the wrapping logic to a single extracted expression and
+	// returns the full reconstructed tag. re must be the same regex that produced
+	// match (so FindStringSubmatch reliably extracts capture group 1 = the expression).
+	// prefix is the canonical opening tag text without the expression
+	// (e.g. "{{#if " or "{{#elseif "), used to rebuild the output tag.
+	wrapTagExpr := func(re *regexp.Regexp, match, prefix string) string {
 		submatches := re.FindStringSubmatch(match)
 		if len(submatches) < 2 {
 			return match
@@ -34,37 +32,49 @@ func wrapExpressionsInTemplateConditionals(markdown string) string {
 
 		expr := strings.TrimSpace(submatches[1])
 
-		// Check if expression is empty (after trimming)
 		// Empty expressions are treated as false and wrapped as such
 		if expr == "" {
 			templateLog.Print("Empty expression detected, wrapping as false")
-			return "{{#if ${{ false }} }}"
+			return prefix + "${{ false }} }}"
 		}
 
-		// Check if expression is already wrapped in ${{ ... }}
-		// Look for the pattern starting with "${{"
+		// Already wrapped in ${{ ... }} — return as-is
 		if strings.HasPrefix(expr, "${{") {
 			templateLog.Print("Expression already wrapped, skipping")
-			return match // Already wrapped, return as-is
+			return match
 		}
 
-		// Check if expression is an environment variable reference (starts with ${)
-		// These don't need ${{ }} wrapping as they're already evaluated
+		// Environment variable reference (starts with ${) — already evaluated
 		if strings.HasPrefix(expr, "${") {
 			templateLog.Print("Environment variable reference detected, skipping wrap")
-			return match // Environment variable reference, return as-is
+			return match
 		}
 
-		// Check if expression is a placeholder reference (starts with __)
-		// These are substituted with sed and don't need ${{ }} wrapping
+		// Placeholder reference (starts with __) — substituted at runtime
 		if strings.HasPrefix(expr, "__") {
 			templateLog.Print("Placeholder reference detected, skipping wrap")
-			return match // Placeholder reference, return as-is
+			return match
 		}
 
-		// Always wrap expressions that don't start with ${{ or ${ or __
 		templateLog.Printf("Wrapping expression: %s", expr)
-		return "{{#if ${{ " + expr + " }} }}"
+		return prefix + "${{ " + expr + " }} }}"
+	}
+
+	// Process {{#if ...}} tags
+	result := TemplateIfPattern.ReplaceAllStringFunc(markdown, func(match string) string {
+		return wrapTagExpr(TemplateIfPattern, match, "{{#if ")
+	})
+
+	// Process all elseif variant tags — normalise to canonical {{#elseif ...}} form after wrapping
+	result = TemplateElseIfPattern.ReplaceAllStringFunc(result, func(match string) string {
+		submatches := TemplateElseIfPattern.FindStringSubmatch(match)
+		if len(submatches) < 2 {
+			return match
+		}
+		wrapped := wrapTagExpr(TemplateElseIfPattern, match, "{{#elseif ")
+		// If the original tag used a non-canonical form (else-if / else_if / without #),
+		// the prefix replacement above already normalises it to {{#elseif ...}}.
+		return wrapped
 	})
 
 	return result
@@ -78,20 +88,27 @@ func wrapExpressionsInTemplateConditionals(markdown string) string {
 //   - yaml: The string builder to write the YAML to
 //   - expressionMappings: Array of ExpressionMapping containing the mappings between placeholders and GitHub expressions
 //   - data: WorkflowData containing markdown content and parsed tools
+//   - hasRuntimeImports: True when any prompt chunk contains a {{#runtime-import}} macro that must
+//     be resolved by interpolate_prompt.cjs at runtime. Pass true whenever the compiled prompt
+//     includes such macros (always the case in non-inline compilation mode).
 //
 // The generated step:
 //   - Uses actions/github-script action
 //   - Sets GH_AW_PROMPT environment variable to the prompt file path
 //   - Sets GH_AW_EXPR_* environment variables with the actual GitHub expressions (${{ ... }})
 //   - Runs interpolate_prompt.cjs script to replace placeholders and render template conditionals
-func (c *Compiler) generateInterpolationAndTemplateStep(yaml *strings.Builder, expressionMappings []*ExpressionMapping, data *WorkflowData) {
+func (c *Compiler) generateInterpolationAndTemplateStep(yaml *strings.Builder, expressionMappings []*ExpressionMapping, data *WorkflowData, hasRuntimeImports bool) {
 	// Check if we need interpolation
 	hasExpressions := len(expressionMappings) > 0
 
 	// Check if we need template rendering
 	hasTemplatePattern := strings.Contains(data.MarkdownContent, "{{#if ")
 	hasGitHubContext := hasGitHubTool(data.ParsedTools)
-	hasTemplates := hasTemplatePattern || hasGitHubContext
+	hasInlineSubAgents := inlineSubAgentPattern.MatchString(data.MarkdownContent)
+	// hasRuntimeImports is true when the compiled prompt contains {{#runtime-import}} macros that
+	// must be resolved by interpolate_prompt.cjs. The compiler always emits a self-import macro in
+	// non-inline mode, so this is true even when the markdown source contains no explicit macros.
+	hasTemplates := hasTemplatePattern || hasGitHubContext || hasInlineSubAgents || hasRuntimeImports
 
 	// Skip if neither interpolation nor template rendering is needed
 	if !hasExpressions && !hasTemplates {
@@ -99,21 +116,25 @@ func (c *Compiler) generateInterpolationAndTemplateStep(yaml *strings.Builder, e
 		return
 	}
 
-	templateLog.Printf("Generating interpolation and template step: expressions=%d, hasPattern=%v, hasGitHubContext=%v",
-		len(expressionMappings), hasTemplatePattern, hasGitHubContext)
+	templateLog.Printf("Generating interpolation and template step: expressions=%d, hasPattern=%v, hasGitHubContext=%v, hasInlineSubAgents=%v, hasRuntimeImports=%v",
+		len(expressionMappings), hasTemplatePattern, hasGitHubContext, hasInlineSubAgents, hasRuntimeImports)
 
 	yaml.WriteString("      - name: Interpolate variables and render templates\n")
-	fmt.Fprintf(yaml, "        uses: %s\n", GetActionPin("actions/github-script"))
+	fmt.Fprintf(yaml, "        uses: %s\n", getCachedActionPin("actions/github-script", data))
 	yaml.WriteString("        env:\n")
 	yaml.WriteString("          GH_AW_PROMPT: /tmp/gh-aw/aw-prompts/prompt.txt\n")
+	if data.EngineConfig != nil && data.EngineConfig.ID != "" {
+		fmt.Fprintf(yaml, "          GH_AW_ENGINE_ID: \"%s\"\n", data.EngineConfig.ID)
+	}
 
 	// Add environment variables for extracted expressions (deduplicated by EnvVar)
-	seen := make(map[string]bool)
+	seen := make(map[string]struct{})
 	for _, mapping := range expressionMappings {
-		if seen[mapping.EnvVar] {
+		if setutil.Contains(seen, mapping.EnvVar) {
 			continue
 		}
-		seen[mapping.EnvVar] = true
+		seen[mapping.EnvVar] = struct{}{}
+
 		// Write the environment variable with the original GitHub expression
 		fmt.Fprintf(yaml, "          %s: ${{ %s }}\n", mapping.EnvVar, mapping.Content)
 	}
@@ -124,7 +145,7 @@ func (c *Compiler) generateInterpolationAndTemplateStep(yaml *strings.Builder, e
 	// Load interpolate_prompt script from external file
 	// Use setup_globals helper to store GitHub Actions objects in global scope
 	yaml.WriteString("            const { setupGlobals } = require('${{ runner.temp }}/gh-aw/actions/setup_globals.cjs');\n")
-	yaml.WriteString("            setupGlobals(core, github, context, exec, io);\n")
+	yaml.WriteString("            setupGlobals(core, github, context, exec, io, getOctokit);\n")
 	yaml.WriteString("            const { main } = require('${{ runner.temp }}/gh-aw/actions/interpolate_prompt.cjs');\n")
 	yaml.WriteString("            await main();\n")
 }

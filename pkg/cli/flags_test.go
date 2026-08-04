@@ -59,15 +59,13 @@ func TestShortFlagConsistency(t *testing.T) {
 			shouldExist:  true,
 			description:  "update should have force short flag",
 		},
-
-		// -F flag (raw-field in run command)
 		{
-			name:         "run command has -F for --raw-field",
-			shortFlag:    "F",
-			longFlag:     "raw-field",
-			commandSetup: func() *cobra.Command { return createRunCommandStub() },
+			name:         "compile command has -f for --force",
+			shortFlag:    "f",
+			longFlag:     "force",
+			commandSetup: func() *cobra.Command { return createCompileCommandStub() },
 			shouldExist:  true,
-			description:  "run should have raw-field short flag (uppercase F)",
+			description:  "compile should have force short flag",
 		},
 
 		// -j flag (json)
@@ -147,6 +145,14 @@ func TestShortFlagConsistency(t *testing.T) {
 			shouldExist:  true,
 			description:  "update should have dir short flag",
 		},
+		{
+			name:         "compile command has -l for --logical-repo",
+			shortFlag:    "l",
+			longFlag:     "logical-repo",
+			commandSetup: func() *cobra.Command { return createCompileCommandStub() },
+			shouldExist:  true,
+			description:  "compile should have logical-repo short flag",
+		},
 
 		// -c flag (count) - should only be in logs command
 		{
@@ -174,6 +180,14 @@ func TestShortFlagConsistency(t *testing.T) {
 			commandSetup: func() *cobra.Command { return createDisableCommandStub() },
 			shouldExist:  true,
 			description:  "disable should have repo short flag",
+		},
+		{
+			name:         "logs command has -e for --engine",
+			shortFlag:    "e",
+			longFlag:     "engine",
+			commandSetup: func() *cobra.Command { return NewLogsCommand() },
+			shouldExist:  true,
+			description:  "logs should have engine short flag",
 		},
 
 		// -w flag (watch)
@@ -233,8 +247,10 @@ func TestShortFlagConsistency(t *testing.T) {
 func createCompileCommandStub() *cobra.Command {
 	cmd := &cobra.Command{Use: "compile"}
 	cmd.Flags().StringP("engine", "e", "", "Override AI engine")
+	cmd.Flags().BoolP("force", "f", false, "Force overwrite")
 	cmd.Flags().BoolP("watch", "w", false, "Watch for changes")
 	cmd.Flags().StringP("dir", "d", "", "Workflow directory")
+	cmd.Flags().StringP("logical-repo", "l", "", "Repository to simulate")
 	cmd.Flags().BoolP("json", "j", false, "Output results in JSON format")
 	return cmd
 }
@@ -243,14 +259,6 @@ func createNewCommandStub() *cobra.Command {
 	cmd := &cobra.Command{Use: "new"}
 	cmd.Flags().BoolP("force", "f", false, "Overwrite existing files")
 	cmd.Flags().BoolP("interactive", "i", false, "Launch interactive wizard")
-	return cmd
-}
-
-func createRunCommandStub() *cobra.Command {
-	cmd := &cobra.Command{Use: "run"}
-	cmd.Flags().StringArrayP("raw-field", "F", []string{}, "Add string parameter")
-	cmd.Flags().StringP("engine", "e", "", "Override AI engine")
-	cmd.Flags().StringP("repo", "r", "", "Target repository")
 	return cmd
 }
 
@@ -264,4 +272,96 @@ func createDisableCommandStub() *cobra.Command {
 	cmd := &cobra.Command{Use: "disable"}
 	cmd.Flags().StringP("repo", "r", "", "Target repository")
 	return cmd
+}
+
+func TestEngineFlagUsageText(t *testing.T) {
+	t.Parallel()
+
+	overrideCmd := &cobra.Command{Use: "override-test"}
+	addEngineFlag(overrideCmd)
+
+	engineFlag := overrideCmd.Flags().Lookup("engine")
+	if engineFlag == nil {
+		t.Fatal("Expected --engine override flag to exist")
+	}
+
+	if engineFlag.Usage != EngineFlagOverrideUsage {
+		t.Errorf("Unexpected --engine override usage text: %s", engineFlag.Usage)
+	}
+
+	filterCmd := &cobra.Command{Use: "filter-test"}
+	addEngineFilterFlag(filterCmd)
+	filterFlag := filterCmd.Flags().Lookup("engine")
+	if filterFlag == nil {
+		t.Fatal("Expected --engine filter flag to exist")
+	}
+
+	if filterFlag.Usage != EngineFlagFilterUsage {
+		t.Errorf("Unexpected --engine filter usage text: %s", filterFlag.Usage)
+	}
+}
+
+func TestAddSecurityScannerFlag(t *testing.T) {
+	t.Parallel()
+
+	cmd := &cobra.Command{Use: "test"}
+	addSecurityScannerFlag(cmd)
+
+	primary := cmd.Flags().Lookup("no-security-scanner")
+	if primary == nil {
+		t.Fatal("addSecurityScannerFlag should register --no-security-scanner")
+	}
+	if primary.Usage != "Skip security scanning of workflow markdown content" {
+		t.Errorf("Unexpected --no-security-scanner usage: %s", primary.Usage)
+	}
+
+	deprecated := cmd.Flags().Lookup("disable-security-scanner")
+	if deprecated == nil {
+		t.Fatal("addSecurityScannerFlag should register --disable-security-scanner as a deprecated alias")
+	}
+	if deprecated.Deprecated != "use --no-security-scanner instead" {
+		t.Errorf("Expected deprecation message 'use --no-security-scanner instead', got %q", deprecated.Deprecated)
+	}
+}
+
+func TestResolveDeprecatedBoolFlag(t *testing.T) {
+	t.Parallel()
+
+	setup := func() *cobra.Command {
+		cmd := &cobra.Command{Use: "test"}
+		cmd.Flags().Bool("new-flag", false, "new flag")
+		cmd.Flags().Bool("old-flag", false, "old flag")
+		_ = cmd.Flags().MarkDeprecated("old-flag", "use --new-flag instead")
+		return cmd
+	}
+
+	t.Run("both false returns false", func(t *testing.T) {
+		t.Parallel()
+		cmd := setup()
+		if resolveDeprecatedBoolFlag(cmd, "new-flag", "old-flag") {
+			t.Error("expected false when both flags are unset")
+		}
+	})
+
+	t.Run("new flag true returns true", func(t *testing.T) {
+		t.Parallel()
+		cmd := setup()
+		if err := cmd.Flags().Set("new-flag", "true"); err != nil {
+			t.Fatalf("failed to set new-flag: %v", err)
+		}
+		if !resolveDeprecatedBoolFlag(cmd, "new-flag", "old-flag") {
+			t.Error("expected true when new flag is set")
+		}
+	})
+
+	t.Run("old flag true returns true", func(t *testing.T) {
+		t.Parallel()
+		cmd := setup()
+		if err := cmd.Flags().Set("old-flag", "true"); err != nil {
+			t.Fatalf("failed to set old-flag: %v", err)
+		}
+		if !resolveDeprecatedBoolFlag(cmd, "new-flag", "old-flag") {
+			t.Error("expected true when deprecated old flag is set")
+		}
+	})
 }

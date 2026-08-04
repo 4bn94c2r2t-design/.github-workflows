@@ -37,21 +37,19 @@ func NewHealthCommand() *cobra.Command {
 		Long: `Display workflow health metrics, success rates, and execution trends.
 
 Shows health metrics for workflows including:
-- Success/failure rates over time period
+- Success/failure rates over a time period
 - Trend indicators (↑ improving, → stable, ↓ degrading)
 - Average execution duration
-- Alerts when success rate drops below threshold
+- Warnings when success rate drops below threshold
 
 When called without a workflow name, displays summary for all workflows.
 When called with a specific workflow name, displays detailed metrics for that workflow.
 
-` + WorkflowIDExplanation + `
-
-Examples:
-  ` + string(constants.CLIExtensionPrefix) + ` health                       # Summary of all workflows (last 7 days)
+` + WorkflowIDExplanation,
+		Example: `  ` + string(constants.CLIExtensionPrefix) + ` health                       # Summary of all workflows (last 7 days)
   ` + string(constants.CLIExtensionPrefix) + ` health issue-monster         # Detailed metrics for specific workflow
   ` + string(constants.CLIExtensionPrefix) + ` health --days 30             # Summary for last 30 days
-  ` + string(constants.CLIExtensionPrefix) + ` health --threshold 90        # Alert if below 90% success rate
+  ` + string(constants.CLIExtensionPrefix) + ` health --threshold 90        # Warn if below 90% success rate
   ` + string(constants.CLIExtensionPrefix) + ` health --json                # Output in JSON format
   ` + string(constants.CLIExtensionPrefix) + ` health issue-monster --days 90  # 90-day metrics for workflow`,
 		Args: cobra.MaximumNArgs(1),
@@ -236,10 +234,23 @@ func displayHealthSummary(runs []WorkflowRun, config HealthConfig) error {
 	// Group runs by workflow
 	groupedRuns := GroupRunsByWorkflow(runs)
 
-	// Calculate health for each workflow
+	// Calculate health for each workflow, marking intentional-failure workflows so they
+	// are excluded from the fleet-health / prod-main success-rate rollup in CalculateHealthSummary.
+	// Only classify against the local checkout when no remote repo override is active; when
+	// --repo targets a different repository we cannot reliably read its frontmatter from the
+	// local filesystem, so we fail open (IntentionalFailure stays false).
 	workflowHealths := make([]WorkflowHealth, 0, len(groupedRuns))
 	for workflowName, workflowRuns := range groupedRuns {
 		health := CalculateWorkflowHealth(workflowName, workflowRuns, config.Threshold)
+		if config.RepoOverride == "" {
+			// Derive the workflow path from the first available run and check frontmatter.
+			for _, r := range workflowRuns {
+				if r.WorkflowPath != "" {
+					health.IntentionalFailure = workflow.IsIntentionalFailure(r.WorkflowPath)
+					break
+				}
+			}
+		}
 		workflowHealths = append(workflowHealths, health)
 	}
 
@@ -248,7 +259,7 @@ func displayHealthSummary(runs []WorkflowRun, config HealthConfig) error {
 		return cmp.Compare(a.SuccessRate, b.SuccessRate)
 	})
 
-	// Calculate summary
+	// Calculate summary (intentional-failure workflows excluded from rollup counts)
 	summary := CalculateHealthSummary(workflowHealths, fmt.Sprintf("Last %d Days", config.Days), config.Threshold)
 
 	// Output results
@@ -272,7 +283,7 @@ func displayDetailedHealth(runs []WorkflowRun, config HealthConfig) error {
 		if err != nil {
 			return fmt.Errorf("failed to marshal JSON: %w", err)
 		}
-		fmt.Println(string(jsonBytes))
+		fmt.Fprintln(os.Stdout, string(jsonBytes))
 		return nil
 	}
 
@@ -294,8 +305,6 @@ func displayDetailedHealth(runs []WorkflowRun, config HealthConfig) error {
 		{"Trend", health.Trend},
 		{"Avg Duration", health.DisplayDur},
 		{"Avg Tokens", health.DisplayTokens},
-		{"Avg Cost", "$" + health.DisplayCost},
-		{"Total Cost", fmt.Sprintf("$%.3f", health.TotalCost)},
 	}
 
 	fmt.Fprint(os.Stderr, console.RenderStruct(details))
@@ -317,7 +326,7 @@ func outputHealthJSON(summary HealthSummary) error {
 	if err != nil {
 		return fmt.Errorf("failed to marshal JSON: %w", err)
 	}
-	fmt.Println(string(jsonBytes))
+	fmt.Fprintln(os.Stdout, string(jsonBytes))
 	return nil
 }
 
@@ -335,7 +344,7 @@ func outputHealthTable(summary HealthSummary, threshold float64) error {
 		fmt.Fprintln(os.Stderr, console.FormatWarningMessage(fmt.Sprintf("%d workflow(s) below %.0f%% success threshold", summary.BelowThreshold, threshold)))
 		fmt.Fprintln(os.Stderr, console.FormatInfoMessage(fmt.Sprintf("Run '%s health <workflow-name>' for details", string(constants.CLIExtensionPrefix))))
 	} else {
-		fmt.Fprintln(os.Stderr, console.FormatSuccessMessage(fmt.Sprintf("All workflows above %.0f%% success threshold", threshold)))
+		fmt.Fprintln(os.Stderr, console.FormatSuccessMessage(fmt.Sprintf("All evaluated workflows above %.0f%% success threshold", threshold)))
 	}
 
 	return nil

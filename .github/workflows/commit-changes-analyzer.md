@@ -1,4 +1,6 @@
 ---
+private: true
+emoji: "📊"
 name: Commit Changes Analyzer
 description: Analyzes and provides a comprehensive developer-focused report of all changes in the repository since a specified commit
 on:
@@ -8,15 +10,22 @@ on:
         description: 'GitHub commit URL to analyze changes since (e.g., https://github.com/owner/repo/commit/abc123)'
         required: true
         type: string
+max-daily-ai-credits: 10000
 permissions:
   contents: read
   issues: read
   pull-requests: read
+max-turns: 100
+model: copilot/gpt-5.4
 engine:
-  id: claude
-  max-turns: 100
+  id: pi
+sandbox:
+  agent:
+    sudo: false
 tools:
+  cli-proxy: true
   github:
+    mode: gh-proxy
     toolsets: [default]
   bash:
     - "*"
@@ -29,6 +38,16 @@ safe-outputs:
 timeout-minutes: 30
 imports:
   - shared/reporting.md
+
+
+  - shared/otlp.md
+features:
+  gh-aw-detection: true
+evals:
+  - id: changes_analyzed
+    question: Did the agent analyze all repository changes since the specified commit and produce a comprehensive report?
+  - id: discussion_created
+    question: Was a discussion or report created summarizing the changes since the specified commit?
 ---
 
 # Commit Changes Analyzer
@@ -261,8 +280,7 @@ If any of these conditions occur, explain clearly in the discussion:
 
 Make the error message helpful so the user knows how to correct the input.
 
-**Important**: If no action is needed after completing your analysis, you **MUST** call the `noop` safe-output tool with a brief explanation. Failing to call any safe-output tool is the most common cause of safe-output workflow failures.
 
-```json
-{"noop": {"message": "No action needed: [brief explanation of what was analyzed and why]"}}
-```
+### Output Format
+
+Wrap long content with `<details><summary><b>View Details</b></summary>...</details>`.

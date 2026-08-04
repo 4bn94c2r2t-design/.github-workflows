@@ -76,7 +76,7 @@ func TestCompletionCommand_InvalidShell(t *testing.T) {
 	err := rootCmd.Execute()
 
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "invalid argument")
+	require.ErrorContains(t, err, "invalid argument")
 }
 
 func TestCompletionCommand_NoArgs(t *testing.T) {
@@ -88,7 +88,7 @@ func TestCompletionCommand_NoArgs(t *testing.T) {
 	err := rootCmd.Execute()
 
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "accepts 1 arg(s)")
+	require.ErrorContains(t, err, "accepts 1 arg(s)")
 }
 
 func TestCompletionCommand_InstallSubcommand(t *testing.T) {
@@ -122,18 +122,18 @@ func TestCompletionCommand_LongHelp(t *testing.T) {
 	assert.Contains(t, cmd.Long, "Command name completion")
 	assert.Contains(t, cmd.Long, "Workflow name completion")
 	assert.Contains(t, cmd.Long, "Engine name completion")
-	assert.Contains(t, cmd.Long, "bash, zsh, fish, powershell")
+	assert.Contains(t, cmd.Long, "bash, zsh, fish, PowerShell")
 }
 
 func TestCompletionCommand_Examples(t *testing.T) {
 	cmd := NewCompletionCommand()
 
 	// Verify examples are present for all shells
-	assert.Contains(t, cmd.Long, "gh aw completion install")
-	assert.Contains(t, cmd.Long, "gh aw completion bash")
-	assert.Contains(t, cmd.Long, "gh aw completion zsh")
-	assert.Contains(t, cmd.Long, "gh aw completion fish")
-	assert.Contains(t, cmd.Long, "gh aw completion powershell")
+	assert.Contains(t, cmd.Example, "gh aw completion install")
+	assert.Contains(t, cmd.Example, "gh aw completion bash")
+	assert.Contains(t, cmd.Example, "gh aw completion zsh")
+	assert.Contains(t, cmd.Example, "gh aw completion fish")
+	assert.Contains(t, cmd.Example, "gh aw completion powershell")
 }
 
 func TestCompletionCommand_ValidArgs(t *testing.T) {

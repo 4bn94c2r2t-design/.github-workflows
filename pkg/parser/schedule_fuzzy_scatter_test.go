@@ -4,6 +4,7 @@ package parser
 
 import (
 	"fmt"
+	"math"
 	"strings"
 	"testing"
 )
@@ -557,6 +558,23 @@ func TestStableHash(t *testing.T) {
 	if hash1 == hash3 {
 		t.Logf("Warning: different strings produced same hash (rare but possible)")
 	}
+
+	// Test zero modulo returns 0 (guard against divide-by-zero)
+	if got := stableHash("any", 0); got != 0 {
+		t.Errorf("stableHash(_, 0) = %d, want 0", got)
+	}
+
+	// Test negative modulo returns 0 safely
+	if got := stableHash("any", -1); got != 0 {
+		t.Errorf("stableHash(_, -1) = %d, want 0", got)
+	}
+
+	// Test modulo larger than math.MaxUint32 to guard against truncation regression
+	const largeModulo = math.MaxUint32 + 1 // 4_294_967_296
+	hashLarge := stableHash("test-workflow", largeModulo)
+	if hashLarge < 0 || hashLarge >= largeModulo {
+		t.Errorf("stableHash out of range for large modulo: got %d, want [0, %d)", hashLarge, largeModulo)
+	}
 }
 
 func TestScatterScheduleWeekdays(t *testing.T) {
@@ -812,7 +830,7 @@ func TestScatterScheduleAvoidsUSBusinessHours(t *testing.T) {
 
 // TestScatterScheduleUsesPreferredWindows verifies that full-day scatter patterns
 // (FUZZY:DAILY, FUZZY:DAILY_WEEKDAYS, FUZZY:WEEKLY, etc.) land exclusively in the
-// preferred time windows: BEST (02–05 UTC), GOOD (10–12 UTC), or OK (19–23 UTC).
+// preferred time windows: BEST (02–05 UTC) or BROAD (06–23 UTC).
 func TestScatterScheduleUsesPreferredWindows(t *testing.T) {
 	workflowIDs := []string{
 		"workflow-a.md", "workflow-b.md", "workflow-c.md",
@@ -832,7 +850,8 @@ func TestScatterScheduleUsesPreferredWindows(t *testing.T) {
 	}
 
 	isInPreferredWindow := func(hour int) bool {
-		return (hour >= 2 && hour <= 5) || (hour >= 10 && hour <= 12) || (hour >= 19 && hour <= 23)
+		// BEST (02–05 UTC) or BROAD (06–23 UTC) — hours 00–01 are excluded
+		return hour >= 2 && hour <= 23
 	}
 
 	for _, pattern := range patterns {
@@ -854,7 +873,7 @@ func TestScatterScheduleUsesPreferredWindows(t *testing.T) {
 				}
 
 				if !isInPreferredWindow(hour) {
-					t.Errorf("pattern=%q wfID=%q: cron %q schedules at hour %d, which is not in a preferred window (02-05, 10-12, or 19-23 UTC)",
+					t.Errorf("pattern=%q wfID=%q: cron %q schedules at hour %d, which is not in a preferred window (02-05 or 06-23 UTC)",
 						pattern, wfID, result, hour)
 				}
 			})

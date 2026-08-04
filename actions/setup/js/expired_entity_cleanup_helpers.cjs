@@ -1,5 +1,5 @@
 // @ts-check
-// <reference types="@actions/github-script" />
+/// <reference types="@actions/github-script" />
 
 /**
  * Expired Entity Cleanup Helpers
@@ -32,7 +32,7 @@ function delay(ms) {
  */
 function validateCreationDate(createdAt) {
   const creationDate = new Date(createdAt);
-  return !isNaN(creationDate.getTime());
+  return !Number.isNaN(creationDate.getTime());
 }
 
 /**
@@ -131,7 +131,7 @@ async function processExpiredEntities(expiredEntities, { entityLabel, maxPerRun 
       core.info(`✓ Successfully processed ${entityLabel.toLowerCase()} #${entity.number}: ${entity.url}`);
     } catch (error) {
       core.error(`✗ Failed to close ${entityLabel.toLowerCase()} #${entity.number}: ${getErrorMessage(error)}`);
-      core.error(`  Error details: ${JSON.stringify(error, null, 2)}`);
+      core.error(`  Error details: ${getErrorMessage(error)}`);
       failed.push({
         number: entity.number,
         url: entity.url,
@@ -163,7 +163,7 @@ function buildNotExpiredSection(notExpiredEntities, now, entityLabel) {
 
   let section = `### Not Yet Expired\n\n`;
 
-  const list = notExpiredEntities.length > 10 ? notExpiredEntities.slice(0, 10) : notExpiredEntities;
+  const list = notExpiredEntities.slice(0, 10);
   if (notExpiredEntities.length > 10) {
     section += `${notExpiredEntities.length} ${entityLabel.toLowerCase()}(s) not yet expired (showing first 10):\n\n`;
   }

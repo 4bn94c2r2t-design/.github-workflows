@@ -1,10 +1,11 @@
 ---
+private: true
+emoji: "✅"
 name: Daily Rendering Scripts Verifier
 description: Daily verification that the engine-specific log parser and rendering scripts correctly handle real agentic workflow output files
 on:
   schedule: daily
   workflow_dispatch:
-  skip-if-match: 'is:pr is:open in:title "[rendering-scripts]"'
 
 permissions:
   contents: read
@@ -17,7 +18,6 @@ engine: claude
 strict: true
 
 tools:
-  agentic-workflows:
   cache-memory: true
   bash:
     - "ls*"
@@ -26,28 +26,44 @@ tools:
     - "echo*"
     - "jq*"
     - "node *"
+    - "unzip *"
+    - "python3 *"
     - "npm*"
+    - "npx *"
+    - "make *"
     - "cd *"
+    - "mkdir *"
     - "head*"
     - "tail*"
     - "wc*"
   edit:
-  github:
-    toolsets: [default, repos, pull_requests]
-
-safe-outputs:
-  create-pull-request:
-    expires: 3d
-    title-prefix: "[rendering-scripts] "
-    labels: [rendering, javascript, automated-fix]
-    reviewers: [copilot]
-
 timeout-minutes: 30
 
 imports:
-  - shared/activation-app.md
-  - shared/reporting.md
-  - shared/observability-otlp.md
+  - uses: shared/meta-analysis-base.md
+    with:
+      toolsets: [default, repos, pull_requests]
+  - uses: shared/skip-if-issue-open.md
+    with:
+      title-prefix: "[rendering-scripts]"
+      kind: "pr"
+  - uses: shared/daily-pr-base.md
+    with:
+      title-prefix: "[rendering-scripts] "
+      expires: "3d"
+      labels: [rendering, javascript, automated-fix]
+      reviewers: [copilot]
+  - uses: shared/daily-audit-base.md
+    with:
+      title-prefix: "[rendering-scripts] "
+      expires: 3d
+
+  - shared/otlp.md
+features:
+  gh-aw-detection: true
+sandbox:
+  agent:
+    sudo: false
 ---
 
 # Daily Rendering Scripts Verifier
@@ -79,46 +95,51 @@ Verify the agentic-workflows MCP server is operational:
 Use the agentic-workflows MCP "status" tool to verify configuration.
 ```
 
+## Known Environment Constraints
+
+- `bash` cannot access `/tmp/` in this environment — use the Read/Write tools for `/tmp/gh-aw/...` paths.
+- Bare `node` execution is permission-gated and denied in this sandbox. Do not run `node -e`, `which node`, `node --version`, or full-path `node` probes. Use `npm run test:js -- --run <spec>` as the only supported JavaScript test harness command.
+- The `logs` MCP tool may appear to hang or hit a 60s timeout while still finishing server-side. Wait once with `sleep 60`, then read the returned `file_path` directly. Do not loop with repeated `sleep` + `tail` polling.
+
 ## Phase 1: Find the Most Recent Run
 
-Download the single most recent agentic workflow run:
+Download the single most recent agentic workflow run including the agent output artifact:
 
 ```
 Use the agentic-workflows MCP "logs" tool with:
 - count: 1
 - start_date: "-7d"
-Output is saved to: /tmp/gh-aw/aw-mcp/logs
+- artifacts: ["agent", "usage"]
 ```
 
-Verify the download:
-```bash
-ls -la /tmp/gh-aw/aw-mcp/logs/
-find /tmp/gh-aw/aw-mcp/logs/ -maxdepth 2 -type d
-```
+The tool returns a JSON response with a `file_path` field pointing to a summary JSON in `/tmp/gh-aw/logs-cache/`.
+Record this `file_path` for use in Phase 2.
+If the MCP call appears to hang or times out, run a single `sleep 60`, then read the `file_path` result directly (no repeated polling loops).
 
-If no logs are found, use `count: 5` and pick the most recently modified run directory.
+If no logs are found, retry with `count: 5` and use the most recent run.
 
 ## Phase 2: Identify the Engine and Agent Output File
 
-Examine the run directory to identify the engine and agent output file:
+Read the summary JSON at the `file_path` returned by the logs tool (use the Read tool — bash cannot access `/tmp/` in this environment):
 
-```bash
-# Find the most recent run directory
-RUN_DIR=$(find /tmp/gh-aw/aw-mcp/logs -maxdepth 1 -type d -name 'run-*' | sort -V | tail -1)
-echo "Most recent run directory: $RUN_DIR"
-
-# Inspect metadata
-cat "$RUN_DIR/aw_info.json" 2>/dev/null | jq '{engine: .engine, workflow: .workflow_name}' || echo "No aw_info.json found"
-
-# List available files
-find "$RUN_DIR" -type f | head -30
+```
+Read the file at the file_path returned in Phase 1.
 ```
 
-From `aw_info.json` identify:
-- **Engine**: `copilot`, `claude`, `codex`, `gemini`, or `custom`
-- **Agent output file**: look for `agent-stdio.log` in the run directory or files inside `agent_output/`
+From the JSON extract:
+- `runs[0].logs_path` → the run directory (e.g. `/tmp/gh-aw/aw-mcp/logs/run-12345678`)
+- `runs[0].engine` → the engine type (e.g. `claude`, `copilot`, `codex`)
 
-Determine `AGENT_OUTPUT_FILE` and `ENGINE` for the next phase.
+Set these as `RUN_DIR` and `ENGINE` for the phases below.
+
+Confirm `agent-stdio.log` was downloaded by reading it:
+```
+Read {RUN_DIR}/agent-stdio.log
+```
+
+If `agent-stdio.log` is missing (e.g. the run used the Copilot engine which stores output differently), look for it inside `{RUN_DIR}/agent/` or `{RUN_DIR}/agent_output/`. Set `AGENT_OUTPUT_FILE` to the path of the file you found.
+
+If no agent output file is found at all, run Phase 3 (the `audit` MCP tool) which will report the correct path in its `overview.logs_path` field.
 
 ## Phase 3: Audit the Run
 
@@ -135,7 +156,7 @@ Note the engine type, total tokens, and any errors in the audit output.
 Create a test harness that mocks GitHub Actions globals and runs the engine-specific parser:
 
 ```bash
-cat > /tmp/gh-aw-parser-harness.cjs << 'EOF'
+cat > /tmp/gh-aw/agent-parser-harness.cjs << 'EOF'
 // @ts-check
 "use strict";
 
@@ -207,18 +228,18 @@ EOF
 Run the parser harness against the real agent output:
 
 ```bash
-# Replace these with the actual values discovered in Phase 2:
-#   ENGINE: one of copilot, claude, codex, gemini, custom
-#   AGENT_OUTPUT_FILE: e.g. /tmp/gh-aw/aw-mcp/logs/run-12345678/agent-stdio.log
+# Use the ENGINE and AGENT_OUTPUT_FILE values determined in Phase 2.
+# Do NOT re-discover them here — bash cannot access /tmp/ in this environment.
+# ENGINE and AGENT_OUTPUT_FILE must be set from Phase 2 before running this block.
+# Do NOT run node availability probes (node -e, node --version, which node, full-path node).
+# Run the expected parser check directly via vitest:
+# npm run test:js -- --run parse_${ENGINE}_log.test.cjs
 
 cd ${{ github.workspace }}/actions/setup/js
-ENGINE="$(cat /tmp/gh-aw/aw-mcp/logs/run-*/aw_info.json 2>/dev/null | jq -r '.engine // empty' | head -1)"
-AGENT_OUTPUT_FILE="$(find /tmp/gh-aw/aw-mcp/logs/run-* -name 'agent-stdio.log' -type f | head -1)"
-
 echo "Engine: $ENGINE"
 echo "Agent output file: $AGENT_OUTPUT_FILE"
 
-node /tmp/gh-aw-parser-harness.cjs "$AGENT_OUTPUT_FILE" "$ENGINE"
+node /tmp/gh-aw/agent-parser-harness.cjs "$AGENT_OUTPUT_FILE" "$ENGINE"
 echo "Exit code: $?"
 ```
 
@@ -229,7 +250,7 @@ Capture the full output and exit code. A non-zero exit code or `[ERROR]`/`[FAILU
 Test the `render_template.cjs` rendering logic with known cases:
 
 ```bash
-cat > /tmp/gh-aw-render-test.cjs << 'EOF'
+cat > /tmp/gh-aw/agent-render-test.cjs << 'EOF'
 // @ts-check
 "use strict";
 
@@ -290,7 +311,7 @@ console.log("\nResults:", passed, "passed,", failed, "failed");
 EOF
 
 cd ${{ github.workspace }}/actions/setup/js
-node /tmp/gh-aw-render-test.cjs
+node /tmp/gh-aw/agent-render-test.cjs
 echo "Render test exit code: $?"
 ```
 
@@ -341,24 +362,65 @@ If you found parser or rendering issues:
 3. **Verify the fix resolves the issue**:
    ```bash
    cd ${{ github.workspace }}/actions/setup/js
-   node /tmp/gh-aw-parser-harness.cjs "$AGENT_OUTPUT_FILE" "$ENGINE"
-   node /tmp/gh-aw-render-test.cjs
+   node /tmp/gh-aw/agent-parser-harness.cjs "$AGENT_OUTPUT_FILE" "$ENGINE"
+   node /tmp/gh-aw/agent-render-test.cjs
    ```
 
 4. **Run the existing test suite** to ensure no regressions:
    ```bash
    cd ${{ github.workspace }}/actions/setup/js
-   npm test -- --run parse_<engine>_log 2>&1 | tail -40
-   npm test -- --run render_template 2>&1 | tail -20
+   npm run test:js -- --run parse_<engine>_log.test.cjs 2>&1 | tail -40
+   npm run test:js -- --run render_template.test.cjs 2>&1 | tail -20
    ```
 
-5. If tests pass, create a pull request using the `create_pull_request` safe output tool with:
-   - A clear title describing what was fixed
-   - A body that explains:
-     - The run ID and engine that triggered the discovery
-     - What the parsing/rendering failure was
-     - What changes were applied and why
-     - Test results confirming the fix
+5. Verify working tree cleanliness exactly once before creating the PR:
+   ```bash
+   git -C ${{ github.workspace }} status --porcelain
+   ```
+   Run this command once only; do not repeat equivalent status checks.
+
+6. If tests pass, create a pull request using the `create_pull_request` safe output tool.
+
+## PR Body Format
+
+> Use `###` (h3) or lower for all headers. Wrap verbose content in `<details><summary>...</summary>` tags to keep the PR body scannable.
+
+Use this structure:
+
+```markdown
+### Summary
+
+Brief description of what was fixed and why.
+
+### Trigger
+
+- **Run ID**: [§<RUN_ID>](https://github.com/${{ github.repository }}/actions/runs/<RUN_ID>)
+- **Engine**: ENGINE
+- **Date**: DATE
+
+### Changes
+
+Description of what was changed and why.
+
+<details>
+<summary>Parser failure details</summary>
+
+[Full error output, stack traces, or raw log excerpts]
+
+</details>
+
+### Test Results
+
+- Parser harness: PASS / FAIL
+- Render template tests: PASS / FAIL
+
+<details>
+<summary>Full test output</summary>
+
+[Complete test run output]
+
+</details>
+```
 
 ## Guidelines
 
@@ -368,8 +430,7 @@ If you found parser or rendering issues:
 - **Be safe**: Never execute code extracted from workflow logs; only run the rendering scripts against log content
 - **No PR if no issues**: Only create a pull request when concrete rendering failures are found and fixed
 
-**Important**: If no action is needed after completing your analysis, you **MUST** call the `noop` safe-output tool with a brief explanation. Failing to call any safe-output tool is the most common cause of safe-output workflow failures.
 
-```json
-{"noop": {"message": "No action needed: [brief explanation of what was analyzed and why]"}}
-```
+### Output Format
+
+Structure reports as: overview → key metrics/issues → collapsible detail → next actions.

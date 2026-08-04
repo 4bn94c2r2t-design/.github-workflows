@@ -71,7 +71,10 @@ func TestDownloadWorkflowLogsWithCancellation(t *testing.T) {
 	cancel()
 
 	// Try to download logs with a cancelled context
-	err := DownloadWorkflowLogs(ctx, "", 10, "", "", "/tmp/test-logs", "", "", 0, 0, "", false, false, false, false, false, false, false, 0, "", "", false, false, "")
+	err := DownloadWorkflowLogs(ctx, LogsDownloadOptions{
+		Count:     10,
+		OutputDir: "/tmp/test-logs",
+	})
 
 	// Should return context.Canceled error
 	assert.ErrorIs(t, err, context.Canceled, "Should return context.Canceled error when context is cancelled")
@@ -84,7 +87,9 @@ func TestAuditWorkflowRunWithCancellation(t *testing.T) {
 	cancel()
 
 	// Try to audit a run with a cancelled context
-	err := AuditWorkflowRun(ctx, 123456, "", "", "", "/tmp/test-audit", false, false, false, 0, 0)
+	err := AuditWorkflowRun(ctx, 123456, AuditOptions{
+		OutputDir: "/tmp/test-audit",
+	})
 
 	// Should return context.Canceled error
 	assert.ErrorIs(t, err, context.Canceled, "Should return context.Canceled error when context is cancelled")
@@ -104,14 +109,19 @@ func TestRunWorkflowsOnGitHubCancellationDuringExecution(t *testing.T) {
 	assert.Error(t, err, "Should return an error")
 }
 
-// TestDownloadWorkflowLogsTimeoutRespected tests that timeout is converted to context deadline
+// TestDownloadWorkflowLogsTimeoutRespected tests that timeout-minutes is respected
 func TestDownloadWorkflowLogsTimeoutRespected(t *testing.T) {
-	// Test with a very short timeout (1 second) and verify the function returns quickly
+	// Use a short timeout in minutes and verify fast-fail behavior still returns quickly
 	ctx := context.Background()
 
 	start := time.Now()
 	// Use a workflow name that doesn't exist to avoid actual network calls
-	_ = DownloadWorkflowLogs(ctx, "nonexistent-workflow-12345", 100, "", "", "/tmp/test-logs", "", "", 0, 0, "", false, false, false, false, false, false, false, 1, "", "", false, false, "")
+	_ = DownloadWorkflowLogs(ctx, LogsDownloadOptions{
+		WorkflowName:   "nonexistent-workflow-12345",
+		Count:          100,
+		OutputDir:      "/tmp/test-logs",
+		TimeoutMinutes: 1,
+	})
 	elapsed := time.Since(start)
 
 	// Should complete within reasonable time (give 5 seconds buffer for test overhead)

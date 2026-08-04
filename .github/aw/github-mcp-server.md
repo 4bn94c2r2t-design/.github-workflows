@@ -2,7 +2,7 @@
 
 **Source**: [github/github-mcp-server](https://github.com/github/github-mcp-server/tree/main/pkg/github)
 **Mapping File**: [pkg/workflow/data/github_toolsets_permissions.json](https://github.com/github/gh-aw/blob/main/pkg/workflow/data/github_toolsets_permissions.json)
-**Last Updated**: 2026-03-01
+**Last Updated**: 2026-08-02
 
 ## Overview
 
@@ -34,8 +34,9 @@ tools:
   github:
     toolsets: [default]     # or specific toolsets
     # Optional: GitHub App authentication
-    app-id: ${{ vars.APP_ID }}
-    private-key: ${{ secrets.APP_PRIVATE_KEY }}
+    github-app:
+      client-id: ${{ vars.APP_ID }}
+      private-key: ${{ secrets.APP_PRIVATE_KEY }}
 ```
 
 > ⚠️ **Do NOT use `mode: remote`** in GitHub Actions workflows. Remote mode does not work with the GitHub Actions token (`GITHUB_TOKEN`) — it requires a special PAT or GitHub App token with MCP access. The default `mode: local` (Docker-based) works with `GITHUB_TOKEN` and should always be used.
@@ -51,9 +52,11 @@ tools:
 
 The following toolsets are recommended as defaults for typical agentic workflows:
 
+When the GitHub tool is configured, gh-aw injects a separate `<github-context>` prompt block with workflow identity metadata. That injected block is independent of toolset selection, so enable `context` for its team-awareness tools, not to obtain workflow identity.
+
 | Toolset | Rationale |
 |---------|-----------|
-| `context` | Identity and team awareness (`get_me`, `get_teams`) — essential for any GitHub-aware agent |
+| `context` | Team-awareness helpers (`get_teams`, `get_team_members`) — enable when workflows need org or team membership lookups |
 | `repos` | Core repository operations (read files, list commits/branches) — most workflows need file access |
 | `issues` | Issue management (read, comment, create) — common in CI/CD and automation workflows |
 | `pull_requests` | PR operations (read, create, review) — critical for code review and merge automation |
@@ -63,38 +66,71 @@ The following toolsets are recommended as defaults for typical agentic workflows
 | Toolset | When to Enable |
 |---------|---------------|
 | `actions` | Workflow introspection, triggering runs |
+| `code_quality` | Code quality finding lookups |
 | `code_security` | Code scanning alert management |
+| `copilot` | Copilot assignment, PR creation, and review requests |
+| `copilot_spaces` | GitHub Copilot Spaces (remote mode only) |
 | `dependabot` | Dependency vulnerability management |
 | `discussions` | Community discussion workflows |
-| `experiments` | Dynamic toolset management |
 | `gists` | Gist creation and management |
+| `git` | Git API operations (tree, refs) |
+| `github_support_docs_search` | GitHub support documentation search (remote mode only) |
 | `labels` | Label management automation |
 | `notifications` | Notification processing agents |
-| `orgs` | Organization-level security advisories |
+| `orgs` | Organization search operations |
 | `projects` | GitHub Projects automation (requires PAT) |
-| `search` | Cross-repository search operations |
 | `secret_protection` | Secret scanning alert management |
 | `security_advisories` | Advisory database queries |
 | `stargazers` | Star/unstar repository operations |
-| `users` | (currently empty — no tools registered) |
+| `users` | User search operations |
 
 ## Tools by Toolset
 
 ### context
-**Description**: GitHub context and environment (current user, teams)
-**Source**: [`pkg/github/context_tools.go`](https://github.com/github/github-mcp-server/blob/main/pkg/github/context_tools.go)
+**Description**: Team-awareness helpers for GitHub org membership. Workflow metadata is injected separately as `<github-context>` whenever the GitHub tool is configured.
 
 | Tool | Purpose | Key Parameters |
 |------|---------|----------------|
-| `get_me` | Get details of the authenticated user | — |
+| `get_me` | Get details of the authenticated user | ⚠️ Do not use for workflow identity; read `<github-context>` instead |
 | `get_team_members` | List members of a GitHub team | `org`, `team_slug` |
 | `get_teams` | List teams the authenticated user belongs to | `org` |
 
 ---
 
+### code_quality
+**Description**: Code quality findings
+
+| Tool | Purpose | Key Parameters |
+|------|---------|----------------|
+| `get_code_quality_finding` | Get details of a specific code quality finding | `owner`, `repo`, `alert_number` |
+
+---
+
+### copilot
+**Description**: GitHub Copilot assignment, review, and coding agent tools
+
+| Tool | Purpose | Key Parameters |
+|------|---------|----------------|
+| `assign_copilot_to_issue` | Assign GitHub Copilot to an issue | `owner`, `repo`, `issue_number` |
+| `create_pull_request_with_copilot` | Ask Copilot to create a pull request | `owner`, `repo`, `issue_number` |
+| `request_copilot_review` | Request a Copilot review on a pull request | `owner`, `repo`, `pullNumber` |
+
+---
+
+### copilot_spaces
+**Description**: GitHub Copilot Spaces (remote-only)
+
+> **Note**: Remote-only toolset — only available when using the GitHub MCP server in remote mode (`https://api.githubcopilot.com/mcp/`). Not available with the local `gh mcp` mode.
+
+| Tool | Purpose | Key Parameters |
+|------|---------|----------------|
+| `get_copilot_space` | Get details of a specific Copilot Space | `owner`, `name` |
+| `list_copilot_spaces` | List Copilot Spaces for a user or organization | `owner` |
+
+---
+
 ### repos
 **Description**: Repository operations
-**Source**: [`pkg/github/repositories.go`](https://github.com/github/github-mcp-server/blob/main/pkg/github/repositories.go)
 
 | Tool | Purpose | Key Parameters |
 |------|---------|----------------|
@@ -111,30 +147,61 @@ The following toolsets are recommended as defaults for typical agentic workflows
 | `list_branches` | List branches in a repository | `owner`, `repo`, `page`, `per_page` |
 | `list_commits` | List commits in a repository | `owner`, `repo`, `sha`, `path`, `page` |
 | `list_releases` | List all releases for a repository | `owner`, `repo`, `page`, `per_page` |
+| `list_repository_collaborators` | List collaborators of a repository | `owner`, `repo`, `affiliation`, `page`, `per_page` |
 | `list_tags` | List tags in a repository | `owner`, `repo`, `page`, `per_page` |
+| `search_code` | Search code across repositories | `query`, `page`, `per_page` |
+| `search_commits` | Search commits across GitHub | `query`, `page`, `per_page` |
+| `search_repositories` | Search for repositories | `query`, `page`, `per_page` |
 | `push_files` | Push multiple files in a single commit | `owner`, `repo`, `branch`, `files`, `message` |
+
+> **`search_repositories` known limitation — `repo:` qualifier is ignored**: The `repo:owner/name` qualifier has no effect in `search_repositories` queries. Instead of scoping results to the named repository, the API ranks by star count and may return a completely unrelated high-star repository as the top hit (e.g. querying `repo:github/gh-aw` may return `github/gitignore`). **Do not use `repo:` with `search_repositories`.**
+>
+> - To check whether a specific repository exists or to fetch its metadata, use `get_file_contents` (with explicit `owner` and `repo`) or any other `repos`-toolset call that takes `owner`/`repo` directly.
+> - To discover repositories in a scope, use supported qualifiers such as `org:`, `user:`, `topic:`, `language:`, or `stars:`.
+
+---
+
+### git
+**Description**: Git API operations (tree, refs)
+
+| Tool | Purpose | Key Parameters |
+|------|---------|----------------|
+| `get_repository_tree` | Get the file tree of a repository | `owner`, `repo`, `sha`, `recursive` |
+
+---
+
+### github_support_docs_search
+**Description**: GitHub support documentation search (remote-only)
+
+> **Note**: Remote-only toolset — only available when using the GitHub MCP server in remote mode (`https://api.githubcopilot.com/mcp/`). Not available with the local `gh mcp` mode.
+
+| Tool | Purpose | Key Parameters |
+|------|---------|----------------|
+| `github_support_docs_search` | Search GitHub support documentation | `query` |
 
 ---
 
 ### issues
 **Description**: Issue management
-**Source**: [`pkg/github/issues.go`](https://github.com/github/github-mcp-server/blob/main/pkg/github/issues.go)
 
 | Tool | Purpose | Key Parameters |
 |------|---------|----------------|
 | `add_issue_comment` | Add a comment to an issue | `owner`, `repo`, `issue_number`, `body` |
+| `issue_dependency_read` | Read an issue's dependency relationships | `owner`, `repo`, `issue_number` |
+| `issue_dependency_write` | Add or remove issue dependencies | `owner`, `repo`, `issue_number` |
 | `issue_read` | Read issue details and comments | `owner`, `repo`, `issue_number` |
 | `issue_write` | Create or update an issue | `owner`, `repo`, `title`, `body`, `labels`, `assignees` |
 | `list_issue_types` | List available issue types for a repository | `owner`, `repo` |
 | `list_issues` | List issues in a repository | `owner`, `repo`, `state`, `labels`, `page` |
 | `search_issues` | Search issues across GitHub | `query`, `page`, `per_page` |
+| `semantic_issue_similarity_search` | Find GitHub issues semantically similar to a given issue | `owner`, `repo`, `issue_number` |
+| `semantic_issues_search` | Search issues using natural language queries | `query`, `owner`, `repo` |
 | `sub_issue_write` | Create or manage sub-issues | `owner`, `repo`, `issue_number` |
 
 ---
 
 ### pull_requests
 **Description**: Pull request operations
-**Source**: [`pkg/github/pullrequests.go`](https://github.com/github/github-mcp-server/blob/main/pkg/github/pullrequests.go)
 
 | Tool | Purpose | Key Parameters |
 |------|---------|----------------|
@@ -153,12 +220,11 @@ The following toolsets are recommended as defaults for typical agentic workflows
 
 ### actions
 **Description**: GitHub Actions workflows
-**Source**: [`pkg/github/actions.go`](https://github.com/github/github-mcp-server/blob/main/pkg/github/actions.go)
 
 | Tool | Purpose | Key Parameters |
 |------|---------|----------------|
 | `actions_get` | Get details of a specific workflow run | `owner`, `repo`, `run_id` |
-| `actions_list` | List GitHub Actions workflows and runs | `owner`, `repo`, `workflow_id` |
+| `actions_list` | List GitHub Actions workflows and runs | `owner`, `repo`, `method`, `resource_id`, `per_page`, `page` |
 | `actions_run_trigger` | Trigger a workflow run | `owner`, `repo`, `workflow_id`, `ref`, `inputs` |
 | `get_job_logs` | Download logs for a specific workflow job | `owner`, `repo`, `job_id` |
 
@@ -166,18 +232,18 @@ The following toolsets are recommended as defaults for typical agentic workflows
 
 ### code_security
 **Description**: Code scanning alerts
-**Source**: [`pkg/github/code_scanning.go`](https://github.com/github/github-mcp-server/blob/main/pkg/github/code_scanning.go)
 
 | Tool | Purpose | Key Parameters |
 |------|---------|----------------|
 | `get_code_scanning_alert` | Get details of a specific code scanning alert | `owner`, `repo`, `alert_number` |
 | `list_code_scanning_alerts` | List code scanning alerts for a repository | `owner`, `repo`, `state`, `severity` |
 
+When calling `list_code_scanning_alerts` in workflow prompts/templates, always bound requests with `state: open` and `severity: critical,high`.
+
 ---
 
 ### dependabot
 **Description**: Dependabot alerts
-**Source**: [`pkg/github/dependabot.go`](https://github.com/github/github-mcp-server/blob/main/pkg/github/dependabot.go)
 
 | Tool | Purpose | Key Parameters |
 |------|---------|----------------|
@@ -188,7 +254,6 @@ The following toolsets are recommended as defaults for typical agentic workflows
 
 ### discussions
 **Description**: GitHub Discussions
-**Source**: [`pkg/github/discussions.go`](https://github.com/github/github-mcp-server/blob/main/pkg/github/discussions.go)
 
 | Tool | Purpose | Key Parameters |
 |------|---------|----------------|
@@ -199,21 +264,8 @@ The following toolsets are recommended as defaults for typical agentic workflows
 
 ---
 
-### experiments
-**Description**: Experimental features — dynamic toolset management
-**Source**: [`pkg/github/dynamic_tools.go`](https://github.com/github/github-mcp-server/blob/main/pkg/github/dynamic_tools.go)
-
-| Tool | Purpose | Key Parameters |
-|------|---------|----------------|
-| `enable_toolset` | Dynamically enable a toolset | `toolset` |
-| `get_toolset_tools` | Get tools available in a specific toolset | `toolset` |
-| `list_available_toolsets` | List all available toolsets | — |
-
----
-
 ### gists
 **Description**: Gist operations
-**Source**: [`pkg/github/gists.go`](https://github.com/github/github-mcp-server/blob/main/pkg/github/gists.go)
 
 | Tool | Purpose | Key Parameters |
 |------|---------|----------------|
@@ -226,7 +278,6 @@ The following toolsets are recommended as defaults for typical agentic workflows
 
 ### labels
 **Description**: Label management
-**Source**: [`pkg/github/labels.go`](https://github.com/github/github-mcp-server/blob/main/pkg/github/labels.go)
 
 | Tool | Purpose | Key Parameters |
 |------|---------|----------------|
@@ -238,7 +289,6 @@ The following toolsets are recommended as defaults for typical agentic workflows
 
 ### notifications
 **Description**: Notification management
-**Source**: [`pkg/github/notifications.go`](https://github.com/github/github-mcp-server/blob/main/pkg/github/notifications.go)
 
 | Tool | Purpose | Key Parameters |
 |------|---------|----------------|
@@ -253,17 +303,15 @@ The following toolsets are recommended as defaults for typical agentic workflows
 
 ### orgs
 **Description**: Organization operations
-**Source**: [`pkg/github/security_advisories.go`](https://github.com/github/github-mcp-server/blob/main/pkg/github/security_advisories.go) (for `list_org_repository_security_advisories`)
 
 | Tool | Purpose | Key Parameters |
 |------|---------|----------------|
-| `list_org_repository_security_advisories` | List security advisories for all repos in an org | `org`, `state` |
+| `search_orgs` | Search GitHub organizations | `query`, `page`, `per_page` |
 
 ---
 
 ### projects
 **Description**: GitHub Projects (requires PAT — not supported by GITHUB_TOKEN)
-**Source**: [`pkg/github/projects.go`](https://github.com/github/github-mcp-server/blob/main/pkg/github/projects.go)
 
 | Tool | Purpose | Key Parameters |
 |------|---------|----------------|
@@ -273,45 +321,32 @@ The following toolsets are recommended as defaults for typical agentic workflows
 
 ---
 
-### search
-**Description**: Advanced search across GitHub
-**Source**: [`pkg/github/search.go`](https://github.com/github/github-mcp-server/blob/main/pkg/github/search.go)
-
-| Tool | Purpose | Key Parameters |
-|------|---------|----------------|
-| `search_code` | Search code across repositories | `query`, `page`, `per_page` |
-| `search_orgs` | Search GitHub organizations | `query`, `page`, `per_page` |
-| `search_repositories` | Search for repositories | `query`, `page`, `per_page` |
-| `search_users` | Search GitHub users | `query`, `page`, `per_page` |
-
----
-
 ### secret_protection
 **Description**: Secret scanning
-**Source**: [`pkg/github/secret_scanning.go`](https://github.com/github/github-mcp-server/blob/main/pkg/github/secret_scanning.go)
 
 | Tool | Purpose | Key Parameters |
 |------|---------|----------------|
 | `get_secret_scanning_alert` | Get details of a specific secret scanning alert | `owner`, `repo`, `alert_number` |
 | `list_secret_scanning_alerts` | List secret scanning alerts for a repository | `owner`, `repo`, `state` |
+| `run_secret_scanning` | Scan file contents or diffs for exposed secrets | `content` |
 
 ---
 
 ### security_advisories
 **Description**: Security advisories
-**Source**: [`pkg/github/security_advisories.go`](https://github.com/github/github-mcp-server/blob/main/pkg/github/security_advisories.go)
 
 | Tool | Purpose | Key Parameters |
 |------|---------|----------------|
+| `check_dependency_vulnerabilities` | Check dependencies against known vulnerabilities in the GitHub Advisory Database | `owner`, `repo`, `dependencies` |
 | `get_global_security_advisory` | Get a specific global security advisory | `ghsa_id` |
 | `list_global_security_advisories` | List advisories from the GitHub Advisory Database | `type`, `severity`, `ecosystem` |
+| `list_org_repository_security_advisories` | List security advisories for all repos in an org | `org`, `state` |
 | `list_repository_security_advisories` | List security advisories for a specific repository | `owner`, `repo`, `state` |
 
 ---
 
 ### stargazers
 **Description**: Repository stars
-**Source**: [`pkg/github/repositories.go`](https://github.com/github/github-mcp-server/blob/main/pkg/github/repositories.go)
 
 | Tool | Purpose | Key Parameters |
 |------|---------|----------------|
@@ -323,9 +358,16 @@ The following toolsets are recommended as defaults for typical agentic workflows
 
 ### users
 **Description**: User information
-**Source**: N/A (currently no tools registered)
 
-> **Note**: No tools are currently registered in the `users` toolset. User search is available via the `search` toolset (`search_users`).
+| Tool | Purpose | Key Parameters |
+|------|---------|----------------|
+| `search_users` | Search GitHub users | `query`, `page`, `per_page` |
+
+---
+
+## Pagination
+
+MCP tool responses have a **25,000 token limit**; always pass an explicit `perPage`. See [github-mcp-server-pagination.md](github-mcp-server-pagination.md) for per-tool `perPage` defaults, the pagination loop pattern, known tool quirks (`list_label`, `list_workflows`, `search_repositories` with `repo:`), and oversized-response recovery.
 
 ---
 
@@ -346,37 +388,3 @@ Most toolsets work with the default `GITHUB_TOKEN` in GitHub Actions. Exceptions
 - `projects` — Requires a PAT with `project` scope
 - `security_advisories` (write) — Requires `security-events: write` permission
 - `actions` (write for `actions_run_trigger`) — Requires `actions: write` permission
-
-### Token Scopes for Remote Mode
-
-When using remote mode with a PAT:
-- Basic read: `repo` scope
-- Issues/PRs write: `repo` scope (covers everything)
-- Projects: `project` scope
-- Gists: `gist` scope
-- Notifications: `notifications` scope
-
-## Tool Count Summary
-
-| Toolset | Tool Count |
-|---------|-----------|
-| actions | 4 |
-| code_security | 2 |
-| context | 3 |
-| dependabot | 2 |
-| discussions | 4 |
-| experiments | 3 |
-| gists | 4 |
-| issues | 7 |
-| labels | 3 |
-| notifications | 6 |
-| orgs | 1 |
-| projects | 3 |
-| pull_requests | 10 |
-| repos | 15 |
-| search | 4 |
-| secret_protection | 2 |
-| security_advisories | 3 |
-| stargazers | 3 |
-| users | 0 |
-| **Total** | **79** |

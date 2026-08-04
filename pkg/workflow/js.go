@@ -9,15 +9,8 @@ import (
 
 var jsLog = logger.New("workflow:js")
 
-// init registers scripts from js.go with the DefaultScriptRegistry
-// Note: Embedded scripts have been removed - scripts are now provided by actions/setup at runtime
-func init() {
-	jsLog.Print("Script registration completed (embedded scripts removed)")
-}
-
 // All getter functions return empty strings since embedded scripts were removed
 
-func getAssignToAgentScript() string      { return "" }
 func getNotifyCommentErrorScript() string { return "" }
 func getUploadAssetsScript() string       { return "" }
 
@@ -92,7 +85,7 @@ func removeJavaScriptComments(code string) string {
 
 	// Remove the trailing newline we added
 	resultStr := result.String()
-	if len(resultStr) > 0 && resultStr[len(resultStr)-1] == '\n' {
+	if resultStr != "" && resultStr[len(resultStr)-1] == '\n' {
 		resultStr = resultStr[:len(resultStr)-1]
 	}
 

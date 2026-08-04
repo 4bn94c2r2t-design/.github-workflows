@@ -46,9 +46,9 @@ func extractPipPackages(workflowData *WorkflowData) []string {
 // extractPipFromCommands extracts pip package names from command strings
 func extractPipFromCommands(commands string) []string {
 	extractor := PackageExtractor{
-		CommandNames:       []string{"pip", "pip3"},
-		RequiredSubcommand: "install",
-		TrimSuffixes:       "&|;",
+		CommandNames:        []string{"pip", "pip3"},
+		RequiredSubcommands: []string{"install"},
+		TrimSuffixes:        "&|;",
 	}
 	return extractor.ExtractPackages(commands)
 }
@@ -63,14 +63,13 @@ func extractUvPackages(workflowData *WorkflowData) []string {
 
 // extractUvFromCommands extracts uv package names from command strings
 func extractUvFromCommands(commands string) []string {
-	pipLog.Printf("Extracting uv packages from commands: line_count=%d", len(strings.Split(commands, "\n")))
+	pipLog.Printf("Extracting uv packages from commands: line_count=%d", strings.Count(commands, "\n")+1)
 	var packages []string
 	lines := strings.Split(commands, "\n")
 
 	uvxExtractor := PackageExtractor{
-		CommandNames:       []string{"uvx"},
-		RequiredSubcommand: "",
-		TrimSuffixes:       "&|;",
+		CommandNames: []string{"uvx"},
+		TrimSuffixes: "&|;",
 	}
 
 	uvPipHelper := PackageExtractor{TrimSuffixes: "&|;"}

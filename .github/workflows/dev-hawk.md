@@ -1,4 +1,6 @@
 ---
+private: true
+emoji: "🦅"
 name: Dev Hawk
 description: Monitors development workflow activities and provides real-time alerts and insights on pull requests and CI status
 on:
@@ -14,11 +16,17 @@ permissions:
   contents: read
   actions: read
   pull-requests: read
-engine: copilot
+  copilot-requests: write
+
+sandbox:
+  agent:
+    sudo: false
+
+engine:
+  id: copilot
+  copilot-sdk: true
+max-tool-denials: 3
 tools:
-  agentic-workflows:
-  github:
-    toolsets: [pull_requests, actions, repos]
   bash:
     - "gh agent-task create *"
 safe-outputs:
@@ -26,14 +34,23 @@ safe-outputs:
     max: 1
     target: "*"
   messages:
-    footer: "> 🦅 *Observed from above by [{workflow_name}]({run_url})*{effective_tokens_suffix}{history_link}"
+    footer: "> 🦅 *Observed from above by [{workflow_name}]({run_url})*{ai_credits_suffix}{history_link}"
     run-started: "🦅 Dev Hawk circles the sky! [{workflow_name}]({run_url}) is monitoring this {event_type} from above..."
     run-success: "🦅 Hawk eyes report! [{workflow_name}]({run_url}) has completed reconnaissance. Intel delivered! 🎯"
     run-failure: "🦅 Hawk down! [{workflow_name}]({run_url}) {status}. The skies grow quiet..."
 timeout-minutes: 15
 strict: true
-features:
-  copilot-requests: true
+imports:
+  - uses: shared/meta-analysis-base.md
+    with:
+      toolsets: [pull_requests, actions, repos]
+  - shared/reporting.md
+  - shared/otlp.md
+evals:
+  - id: comment-posted
+    question: Did the agent post a comment with PR or CI analysis?
+  - id: insights-provided
+    question: Does the agent output include specific insights about pull request status or CI results?
 ---
 
 # Dev Hawk - Development Workflow Monitor
@@ -245,9 +262,3 @@ Only create an agent task if ALL of these are true:
 If any are false, provide analysis in comment but don't create a task.
 
 **Security**: Process only workflow_dispatch runs (filtered by `if`), same-repo PRs only, don't execute untrusted code from logs
-
-**Important**: If no action is needed after completing your analysis, you **MUST** call the `noop` safe-output tool with a brief explanation. Failing to call any safe-output tool is the most common cause of safe-output workflow failures.
-
-```json
-{"noop": {"message": "No action needed: [brief explanation of what was analyzed and why]"}}
-```

@@ -7,7 +7,7 @@
  * This script:
  * 1. Reads the compiled version from GH_AW_COMPILED_VERSION env var.
  * 2. Skips the check if the version is not in vMAJOR.MINOR.PATCH official release format.
- * 3. Fetches .github/aw/releases.json from the gh-aw repository via raw.githubusercontent.com.
+ * 3. Fetches .github/aw/compat.json from the gh-aw-actions repository via raw.githubusercontent.com.
  *    - Uses withRetry to handle transient network failures.
  * 4. If the download fails or config is invalid JSON, the check is skipped (soft failure).
  * 5. Validates that the compiled version is not in the blocked list.
@@ -17,8 +17,10 @@
  */
 
 const { withRetry, isTransientError } = require("./error_recovery.cjs");
+const { getErrorMessage } = require("./error_helpers.cjs");
 
-const CONFIG_URL = "https://raw.githubusercontent.com/github/gh-aw/main/.github/aw/releases.json";
+const CONFIG_URL = "https://raw.githubusercontent.com/github/gh-aw-actions/main/.github/aw/compat.json";
+const FETCH_TIMEOUT_MS = 120_000;
 
 /**
  * Parse an official version string (must be in vMAJOR.MINOR.PATCH format).
@@ -88,7 +90,7 @@ async function main() {
   try {
     config = await withRetry(
       async () => {
-        const res = await fetch(CONFIG_URL);
+        const res = await fetch(CONFIG_URL, { signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
         if (!res.ok) {
           const err = new Error(`HTTP ${res.status} fetching ${CONFIG_URL}`);
           // @ts-ignore - Attach status so the retry predicate can inspect it
@@ -108,7 +110,7 @@ async function main() {
       "fetch update configuration"
     );
   } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
+    const message = getErrorMessage(err);
     core.info(`Could not fetch update configuration (${message}). Skipping version check.`);
     return;
   }

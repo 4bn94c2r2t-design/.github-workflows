@@ -28,7 +28,7 @@ const (
 	CheckStatePending CheckState = "pending"
 	// CheckStateNoChecks indicates no checks have been configured or triggered.
 	CheckStateNoChecks CheckState = "no_checks"
-	// CheckStatePolicyBlocked indicates policy or account gates are blocking the PR.
+	// CheckStatePolicyBlocked indicates policy or account gates blocked the PR.
 	CheckStatePolicyBlocked CheckState = "policy_blocked"
 	// CheckStateSuccess indicates all checks passed.
 	CheckStateSuccess CheckState = "success"
@@ -39,6 +39,11 @@ type ChecksConfig struct {
 	Repo       string
 	PRNumber   string
 	JSONOutput bool
+	// HeadSHA is an optional pre-resolved head commit SHA. When non-empty,
+	// the command skips the API call that fetches the PR head SHA, saving one
+	// REST API request. Callers that already have the SHA from a prior batch
+	// fetch (e.g. gh pr list --json headRefOid) should pass it here.
+	HeadSHA string
 }
 
 // PRCheckRun represents a single check run from the GitHub API.
@@ -80,33 +85,33 @@ Maps PR check rollups to one of the following normalized states:
   failed         - one or more checks failed
   pending        - checks are still running or queued
   no_checks      - no checks configured or triggered
-  policy_blocked - policy or account gates are blocking the PR
+  policy_blocked - policy or account gates blocked the PR
 
 ` + "Raw check run and commit status signals are included in JSON output." + `
 
 JSON output includes two state fields:
   state          - aggregate state across all check runs and commit statuses
   required_state - state derived from check runs and policy commit statuses only;
-                   ignores optional third-party commit statuses (e.g. Vercel,
+                   ignores optional third-party commit statuses (e.g., Vercel,
                    Netlify deployments) but still surfaces policy_blocked when
                    branch-protection or account-gate statuses fail
 
 Use required_state as the authoritative CI verdict in repos that have optional
-deployment integrations posting commit statuses alongside required CI checks.
-
-Examples:
-  ` + string(constants.CLIExtensionPrefix) + ` checks 42                    # Classify checks for PR #42
+deployment integrations posting commit statuses alongside required CI checks.`,
+		Example: `  ` + string(constants.CLIExtensionPrefix) + ` checks 42                    # Classify checks for PR #42
   ` + string(constants.CLIExtensionPrefix) + ` checks 42 --repo owner/repo  # Specify repository
   ` + string(constants.CLIExtensionPrefix) + ` checks 42 --json             # Output in JSON format`,
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			repo, _ := cmd.Flags().GetString("repo")
 			jsonOutput, _ := cmd.Flags().GetBool("json")
+			headSHA, _ := cmd.Flags().GetString("head-sha")
 
 			config := ChecksConfig{
 				Repo:       repo,
 				PRNumber:   args[0],
 				JSONOutput: jsonOutput,
+				HeadSHA:    headSHA,
 			}
 
 			return RunChecks(config)
@@ -115,6 +120,7 @@ Examples:
 
 	addRepoFlag(cmd)
 	addJSONFlag(cmd)
+	cmd.Flags().String("head-sha", "", "Pre-resolved head commit SHA; skips the API call that fetches the PR head SHA")
 
 	return cmd
 }
@@ -123,7 +129,7 @@ Examples:
 func RunChecks(config ChecksConfig) error {
 	checksLog.Printf("Running checks: pr=%s, repo=%s", config.PRNumber, config.Repo)
 
-	result, err := FetchChecksResult(config.Repo, config.PRNumber)
+	result, err := fetchChecksResultInternal(config.Repo, config.PRNumber, config.HeadSHA)
 	if err != nil {
 		return err
 	}
@@ -138,14 +144,24 @@ func RunChecks(config ChecksConfig) error {
 // FetchChecksResult fetches check runs and statuses for a PR and returns a classified result.
 // This function is exported for use in tests and other packages.
 func FetchChecksResult(repoOverride string, prNumber string) (*ChecksResult, error) {
+	return fetchChecksResultInternal(repoOverride, prNumber, "")
+}
+
+// fetchChecksResultInternal is the shared implementation used by both RunChecks and
+// FetchChecksResult. When headSHA is non-empty it is used directly, skipping the
+// REST call that would otherwise resolve the SHA from the PR number.
+func fetchChecksResultInternal(repoOverride string, prNumber string, headSHA string) (*ChecksResult, error) {
 	checksLog.Printf("Fetching checks result: repo=%s, pr=%s", repoOverride, prNumber)
 
-	// Step 1: Resolve head SHA from PR
-	headSHA, err := fetchPRHeadSHA(repoOverride, prNumber)
-	if err != nil {
-		return nil, fmt.Errorf("failed to fetch PR head SHA: %w", err)
+	if headSHA == "" {
+		// Step 1: Resolve head SHA from PR (skipped when caller provides it).
+		var err error
+		headSHA, err = fetchPRHeadSHA(repoOverride, prNumber)
+		if err != nil {
+			return nil, fmt.Errorf("failed to fetch PR head SHA: %w", err)
+		}
 	}
-	checksLog.Printf("Resolved head SHA: %s", headSHA)
+	checksLog.Printf("Using head SHA: %s", headSHA)
 
 	// Step 2: Fetch check runs
 	checkRuns, err := fetchCheckRuns(repoOverride, headSHA)
@@ -410,6 +426,6 @@ func printChecksText(result *ChecksResult) error {
 	}
 
 	// Always print the normalized state to stdout for machine consumption.
-	fmt.Println(string(result.State))
+	fmt.Fprintln(os.Stdout, string(result.State))
 	return nil
 }

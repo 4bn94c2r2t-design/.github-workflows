@@ -1,4 +1,5 @@
 ---
+emoji: "🔍"
 description: Inspects MCP (Model Context Protocol) server configurations and validates their functionality
 on:
   schedule: weekly on monday around 18:00
@@ -8,7 +9,10 @@ permissions:
   issues: read
   pull-requests: read
   actions: read
-engine: copilot
+engine:
+  id: copilot
+  copilot-sdk: true
+max-tool-denials: 3
 network:
   allowed:
     - defaults
@@ -17,36 +21,42 @@ network:
     - node-cdns
     - fonts
 sandbox:
-  agent: awf  # Firewall enabled (migrated from network.firewall)
+  agent:
+    id: awf
+    sudo: false
 timeout-minutes: 20
 strict: false
 imports:
-  - uses: shared/daily-audit-discussion.md
+  - uses: shared/daily-audit-base.md
     with:
       title-prefix: "[mcp-inspector] "
       expires: 1d
   - shared/mcp/arxiv.md
   - shared/mcp/ast-grep.md
   # Note: azure.md excluded due to schema validation issue with entrypointArgs
-  - shared/mcp/brave.md
+  # Note: brave.md excluded — docker.io/mcp/brave-search has Critical/High CVEs (see #48546)
+  # Note: markitdown.md excluded — docker.io/mcp/markitdown has Critical/High CVEs (see #49515)
   - shared/mcp/context7.md
   - shared/mcp/datadog.md
   - shared/mcp/deepwiki.md
   - shared/mcp/fabric-rti.md
-  - shared/mcp/markitdown.md
+  # Note: markitdown.md excluded — docker.io/mcp/markitdown has Critical/High CVEs (see #49515)
   - shared/mcp/microsoft-docs.md
-  - shared/mcp/notion.md
+  # Note: notion.md excluded — docker.io/mcp/notion has Critical/High CVEs (see #49517)
   - shared/mcp/sentry.md
   - shared/mcp/server-memory.md
   - shared/mcp/slack.md
   - shared/mcp/tavily.md
-  - shared/reporting.md
   - shared/mcp/serena-go.md
+  - shared/otlp.md
 tools:
+  cli-proxy: true
   agentic-workflows:
   edit:
   bash: true
   cache-memory: true
+
+
 ---
 # MCP Inspector Agent
 
@@ -90,9 +100,3 @@ Generate:
 ```
 
 Save to `/tmp/gh-aw/cache-memory/mcp-inspections/[DATE].json` and create discussion in "audits" category.
-
-**Important**: If no action is needed after completing your analysis, you **MUST** call the `noop` safe-output tool with a brief explanation. Failing to call any safe-output tool is the most common cause of safe-output workflow failures.
-
-```json
-{"noop": {"message": "No action needed: [brief explanation of what was analyzed and why]"}}
-```

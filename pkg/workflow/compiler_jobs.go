@@ -2,18 +2,16 @@ package workflow
 
 import (
 	"fmt"
-	"os"
 	"path/filepath"
 	"sort"
 	"strings"
 
+	"github.com/github/gh-aw/pkg/setutil"
 	"github.com/github/gh-aw/pkg/stringutil"
 
 	"github.com/github/gh-aw/pkg/constants"
 	"github.com/github/gh-aw/pkg/logger"
-	"github.com/github/gh-aw/pkg/parser"
 	"github.com/github/gh-aw/pkg/sliceutil"
-	"github.com/goccy/go-yaml"
 )
 
 var compilerJobsLog = logger.New("workflow:compiler_jobs")
@@ -174,26 +172,97 @@ func (c *Compiler) getCustomJobsReferencedInPromptWithNoActivationDep(data *Work
 	return result
 }
 
+// getEngineEnvReferencedCustomJobsWithNoExplicitNeeds returns custom job names referenced
+// by activation-rendered engine.env values via needs.<job>.outputs.* that have no explicit
+// needs declaration.
+// These jobs must run before activation so their outputs are available in activation steps
+// (e.g. secret validation uses engine.env overrides at activation time).
+//
+// Only jobs with NO explicit needs are returned, matching the same filter applied to
+// markdown-body-referenced jobs. Jobs with explicit needs either already run before activation
+// (pre_activation dependency, picked up by getCustomJobsDependingOnPreActivation) or explicitly
+// depend on activation/agent and therefore cannot be activation prerequisites.
+func (c *Compiler) getEngineEnvReferencedCustomJobsWithNoExplicitNeeds(data *WorkflowData) []string {
+	if data == nil || data.EngineConfig == nil || len(data.EngineConfig.Env) == 0 || data.Jobs == nil {
+		return nil
+	}
+
+	activationRenderedEnvValues := c.getActivationRenderedEngineEnvValues(data)
+	if len(activationRenderedEnvValues) == 0 {
+		return nil
+	}
+
+	var engineEnvBuilder strings.Builder
+	for _, envValue := range activationRenderedEnvValues {
+		engineEnvBuilder.WriteByte('\n')
+		engineEnvBuilder.WriteString(envValue)
+	}
+	referencedJobs := c.getReferencedCustomJobs(engineEnvBuilder.String(), data.Jobs)
+	var result []string
+	for _, jobName := range referencedJobs {
+		jobConfig, ok := data.Jobs[jobName].(map[string]any)
+		if !ok {
+			continue
+		}
+		// Only include jobs with no explicit needs - those get activation auto-added normally.
+		// Jobs with explicit needs either already run before activation (pre_activation dependency)
+		// or explicitly depend on activation/agent and must run after.
+		if _, hasNeeds := jobConfig["needs"]; hasNeeds {
+			continue
+		}
+		result = append(result, jobName)
+		compilerJobsLog.Printf("Found custom job '%s' referenced in engine.env with no explicit needs: will run before activation", jobName)
+	}
+	sort.Strings(result)
+	return result
+}
+
+// getActivationRenderedEngineEnvValues returns the subset of engine.env values that are
+// rendered in activation steps: required secret validation env vars and COPILOT_GITHUB_TOKEN
+// (used by OAuth token checks).
+func (c *Compiler) getActivationRenderedEngineEnvValues(data *WorkflowData) []string {
+	if data == nil || data.EngineConfig == nil || len(data.EngineConfig.Env) == 0 {
+		return nil
+	}
+
+	envKeys := map[string]struct{}{
+		constants.CopilotGitHubToken: {},
+	}
+	engineID := strings.ToLower(resolveActivationEngineID(data))
+	if engine, err := c.engineRegistry.GetEngine(engineID); err == nil {
+		for _, secretName := range engine.GetRequiredSecretNames(data) {
+			envKeys[secretName] = struct{}{}
+		}
+	}
+
+	keyList := make([]string, 0, len(envKeys))
+	for key := range envKeys {
+		keyList = append(keyList, key)
+	}
+	sort.Strings(keyList)
+
+	values := make([]string, 0, len(keyList))
+	for _, key := range keyList {
+		if value, ok := data.EngineConfig.Env[key]; ok {
+			values = append(values, value)
+		}
+	}
+
+	return values
+}
+
 // buildJobs creates all jobs for the workflow and adds them to the job manager.
 // This function orchestrates the building of all job types by delegating to focused helper functions.
 func (c *Compiler) buildJobs(data *WorkflowData, markdownPath string) error {
 	compilerJobsLog.Printf("Building jobs for workflow: %s", markdownPath)
 
-	// Try to read frontmatter to determine event types for safe events check.
-	// Use contentOverride first (set by ParseWorkflowString for wasm/string API mode),
-	// then fall back to reading from disk.
-	var frontmatter map[string]any
-	var rawContent string
-	if c.contentOverride != "" {
-		rawContent = c.contentOverride
-	} else if diskContent, err := os.ReadFile(markdownPath); err == nil {
-		rawContent = string(diskContent)
-	}
-	if rawContent != "" {
-		if result, err := parser.ExtractFrontmatterFromContent(rawContent); err == nil {
-			frontmatter = result.Frontmatter
-		}
-	}
+	// Use the already-parsed frontmatter from WorkflowData (populated by ParseWorkflowFile /
+	// ParseWorkflowString) instead of re-reading and re-parsing the file on every compilation.
+	// Note: RawFrontmatter has already been through preprocessScheduleFields, so shorthand
+	// triggers (e.g. "on: daily") are already expanded into their structured form.
+	// The consumers (needsRoleCheck, hasWorkflowRunTrigger) only inspect event keys in the
+	// "on" field, which is exactly what we need here.
+	frontmatter := data.RawFrontmatter
 
 	// Extract lock filename for timestamp check
 	lockFilename := filepath.Base(stringutil.MarkdownToLockFile(markdownPath))
@@ -212,15 +281,6 @@ func (c *Compiler) buildJobs(data *WorkflowData, markdownPath string) error {
 		return err
 	}
 
-	// Build qmd indexing job if the qmd tool is configured.
-	// This separate job depends on activation and builds the documentation search index.
-	// The agent job then depends on this indexing job to download the pre-built index.
-	if data.QmdConfig != nil {
-		if err := c.buildQmdIndexingJobWrapper(data); err != nil {
-			return err
-		}
-	}
-
 	// Build main workflow job
 	if err := c.buildMainJobWrapper(data, activationJobCreated); err != nil {
 		return err
@@ -229,6 +289,21 @@ func (c *Compiler) buildJobs(data *WorkflowData, markdownPath string) error {
 	// Build safe outputs jobs if configured
 	if err := c.buildSafeOutputsJobs(data, string(constants.AgentJobName), markdownPath); err != nil {
 		return fmt.Errorf("failed to build safe outputs jobs: %w", err)
+	}
+
+	// Build BinEval evals job if evals are declared in frontmatter.
+	if evalsJob, err := c.buildEvalsJob(data); err != nil {
+		return fmt.Errorf("failed to build evals job: %w", err)
+	} else if evalsJob != nil {
+		if err := c.jobManager.AddJob(evalsJob); err != nil {
+			return fmt.Errorf("failed to add evals job: %w", err)
+		}
+	}
+
+	// Apply jobs.<builtin-job>.pre-steps customizations to already-created built-in jobs
+	// before processing non-built-in custom jobs.
+	if err := c.applyBuiltinJobPreSteps(data); err != nil {
+		return fmt.Errorf("failed to apply built-in job pre-steps: %w", err)
 	}
 
 	// Build additional custom jobs from frontmatter jobs section
@@ -242,6 +317,12 @@ func (c *Compiler) buildJobs(data *WorkflowData, markdownPath string) error {
 	// Build memory management jobs (repo-memory and cache-memory)
 	if err := c.buildMemoryManagementJobs(data); err != nil {
 		return err
+	}
+
+	// Apply additive jobs.<built-in>.needs augmentations once all jobs are created,
+	// so referenced custom/imported jobs can be validated against the final job set.
+	if err := c.applyBuiltinJobAugmentations(data); err != nil {
+		return fmt.Errorf("failed to apply built-in job needs augmentations: %w", err)
 	}
 
 	// Final pass: ensure conclusion job depends on ALL remaining workflow jobs.
@@ -265,13 +346,19 @@ func (c *Compiler) buildPreActivationAndActivationJobs(data *WorkflowData, front
 	hasSkipIfNoMatch := data.SkipIfNoMatch != nil
 	hasSkipRoles := len(data.SkipRoles) > 0
 	hasSkipBots := len(data.SkipBots) > 0
+	hasSkipAuthorAssociations := len(data.SkipAuthorAssociations) > 0
 	hasCommandTrigger := len(data.Command) > 0
 	hasRateLimit := data.RateLimit != nil
 	hasOnSteps := len(data.OnSteps) > 0
-	compilerJobsLog.Printf("Job configuration: needsPermissionCheck=%v, hasStopTime=%v, hasSkipIfMatch=%v, hasSkipIfNoMatch=%v, hasSkipRoles=%v, hasSkipBots=%v, hasCommand=%v, hasRateLimit=%v, hasOnSteps=%v", needsPermissionCheck, hasStopTime, hasSkipIfMatch, hasSkipIfNoMatch, hasSkipRoles, hasSkipBots, hasCommandTrigger, hasRateLimit, hasOnSteps)
+	hasOnNeeds := len(data.OnNeeds) > 0
+	hasLabelNames := len(data.LabelNames) > 0
+	compilerJobsLog.Printf("Job configuration: needsPermissionCheck=%v, hasStopTime=%v, hasSkipIfMatch=%v, hasSkipIfNoMatch=%v, hasSkipRoles=%v, hasSkipBots=%v, hasSkipAuthorAssociations=%v, hasCommand=%v, hasRateLimit=%v, hasOnSteps=%v, hasOnNeeds=%v, hasLabelNames=%v", needsPermissionCheck, hasStopTime, hasSkipIfMatch, hasSkipIfNoMatch, hasSkipRoles, hasSkipBots, hasSkipAuthorAssociations, hasCommandTrigger, hasRateLimit, hasOnSteps, hasOnNeeds, hasLabelNames)
 
-	// Build pre-activation job if needed (combines membership checks, stop-time validation, skip-if-match check, skip-if-no-match check, skip-roles check, skip-bots check, rate limit check, command position check, and on.steps injection)
-	if needsPermissionCheck || hasStopTime || hasSkipIfMatch || hasSkipIfNoMatch || hasSkipRoles || hasSkipBots || hasCommandTrigger || hasRateLimit || hasOnSteps {
+	// Build pre-activation job if needed. The job combines:
+	//   - membership checks, stop-time validation, skip-if-match/no-match checks
+	//   - skip-roles/bots checks, rate limit check, command position check
+	//   - on.steps injection, label-names filter
+	if needsPermissionCheck || hasStopTime || hasSkipIfMatch || hasSkipIfNoMatch || hasSkipRoles || hasSkipBots || hasSkipAuthorAssociations || hasCommandTrigger || hasRateLimit || hasOnSteps || hasOnNeeds || hasLabelNames {
 		compilerJobsLog.Print("Building pre-activation job")
 		preActivationJob, err := c.buildPreActivationJob(data, needsPermissionCheck)
 		if err != nil {
@@ -322,20 +409,6 @@ func (c *Compiler) buildMainJobWrapper(data *WorkflowData, activationJobCreated 
 	return nil
 }
 
-// buildQmdIndexingJobWrapper builds the qmd indexing job and adds it to the job manager.
-func (c *Compiler) buildQmdIndexingJobWrapper(data *WorkflowData) error {
-	compilerJobsLog.Print("Building qmd indexing job")
-	indexingJob, err := c.buildQmdIndexingJob(data)
-	if err != nil {
-		return fmt.Errorf("failed to build indexing job: %w", err)
-	}
-	if err := c.jobManager.AddJob(indexingJob); err != nil {
-		return fmt.Errorf("failed to add indexing job: %w", err)
-	}
-	compilerJobsLog.Printf("Successfully added indexing job: %s", string(constants.IndexingJobName))
-	return nil
-}
-
 // buildMemoryManagementJobs builds memory management jobs (push_repo_memory and update_cache_memory).
 // These jobs handle artifact-based memory persistence to git branches and GitHub Actions cache.
 func (c *Compiler) buildMemoryManagementJobs(data *WorkflowData) error {
@@ -353,8 +426,20 @@ func (c *Compiler) buildMemoryManagementJobs(data *WorkflowData) error {
 		return err
 	}
 
+	// Build push_experiments_state job when experiment storage is "repo"
+	pushExperimentsJobName, err := c.buildPushExperimentsStateJobWrapper(data)
+	if err != nil {
+		return err
+	}
+
+	// Build push_evals_state job when evals are configured
+	pushEvalsJobName, err := c.buildPushEvalsStateJobWrapper(data)
+	if err != nil {
+		return err
+	}
+
 	// Update conclusion job dependencies
-	if err := c.updateConclusionJobDependencies(pushRepoMemoryJobName, updateCacheMemoryJobName); err != nil {
+	if err := c.updateConclusionJobDependencies(pushRepoMemoryJobName, updateCacheMemoryJobName, pushExperimentsJobName, pushEvalsJobName); err != nil {
 		return err
 	}
 
@@ -419,8 +504,56 @@ func (c *Compiler) buildUpdateCacheMemoryJobWrapper(data *WorkflowData, threatDe
 	return updateCacheMemoryJob.Name, nil
 }
 
+// buildPushExperimentsStateJobWrapper builds the push_experiments_state job when experiments
+// use repo-based storage.  Returns the job name if created, empty string otherwise.
+func (c *Compiler) buildPushExperimentsStateJobWrapper(data *WorkflowData) (string, error) {
+	if len(data.Experiments) == 0 || data.ExperimentsStorage != ExperimentsStorageRepo {
+		return "", nil
+	}
+
+	compilerJobsLog.Print("Building push_experiments_state job")
+	job, err := c.buildPushExperimentsStateJob(data)
+	if err != nil {
+		return "", fmt.Errorf("failed to build push_experiments_state job: %w", err)
+	}
+	if job == nil {
+		return "", nil
+	}
+
+	if err := c.jobManager.AddJob(job); err != nil {
+		return "", fmt.Errorf("failed to add push_experiments_state job: %w", err)
+	}
+
+	compilerJobsLog.Printf("Successfully added push_experiments_state job: %s", job.Name)
+	return job.Name, nil
+}
+
+// buildPushEvalsStateJobWrapper builds the push_evals_state job when evals are configured.
+// Returns the job name if created, empty string otherwise.
+func (c *Compiler) buildPushEvalsStateJobWrapper(data *WorkflowData) (string, error) {
+	if data.Evals == nil || !data.Evals.HasEvals() {
+		return "", nil
+	}
+
+	compilerJobsLog.Print("Building push_evals_state job")
+	job, err := c.buildPushEvalsStateJob(data)
+	if err != nil {
+		return "", fmt.Errorf("failed to build push_evals_state job: %w", err)
+	}
+	if job == nil {
+		return "", nil
+	}
+
+	if err := c.jobManager.AddJob(job); err != nil {
+		return "", fmt.Errorf("failed to add push_evals_state job: %w", err)
+	}
+
+	compilerJobsLog.Printf("Successfully added push_evals_state job: %s", job.Name)
+	return job.Name, nil
+}
+
 // updateConclusionJobDependencies updates the conclusion job to depend on memory management jobs if they exist.
-func (c *Compiler) updateConclusionJobDependencies(pushRepoMemoryJobName, updateCacheMemoryJobName string) error {
+func (c *Compiler) updateConclusionJobDependencies(pushRepoMemoryJobName, updateCacheMemoryJobName, pushExperimentsJobName, pushEvalsJobName string) error {
 	conclusionJob, exists := c.jobManager.GetJob("conclusion")
 	if !exists {
 		return nil
@@ -434,6 +567,16 @@ func (c *Compiler) updateConclusionJobDependencies(pushRepoMemoryJobName, update
 	if updateCacheMemoryJobName != "" {
 		conclusionJob.Needs = append(conclusionJob.Needs, updateCacheMemoryJobName)
 		compilerJobsLog.Printf("Added update_cache_memory dependency to conclusion job")
+	}
+
+	if pushExperimentsJobName != "" {
+		conclusionJob.Needs = append(conclusionJob.Needs, pushExperimentsJobName)
+		compilerJobsLog.Printf("Added push_experiments_state dependency to conclusion job")
+	}
+
+	if pushEvalsJobName != "" {
+		conclusionJob.Needs = append(conclusionJob.Needs, pushEvalsJobName)
+		compilerJobsLog.Printf("Added push_evals_state dependency to conclusion job")
 	}
 
 	return nil
@@ -454,28 +597,27 @@ func (c *Compiler) ensureConclusionIsLastJob() error {
 	}
 
 	// Build a set of already-listed needs for O(1) lookup
-	currentNeeds := make(map[string]bool, len(conclusionJob.Needs))
+	currentNeeds := make(map[string]struct {
+	}, len(conclusionJob.Needs))
 	for _, need := range conclusionJob.Needs {
-		currentNeeds[need] = true
+		currentNeeds[need] = struct {
+		}{}
 	}
 
 	// Jobs that must never appear in conclusion's needs
-	exclude := map[string]bool{
-		"conclusion":                           true,
-		string(constants.PreActivationJobName): true,
-		"pre-activation":                       true,
+	exclude := map[string]struct {
+	}{
+		"conclusion":                           {},
+		string(constants.PreActivationJobName): {},
+		"pre-activation":                       {},
 	}
 
 	// Iterate over all jobs in alphabetical order for deterministic output
 	allJobs := c.jobManager.GetAllJobs()
-	jobNames := make([]string, 0, len(allJobs))
-	for name := range allJobs {
-		jobNames = append(jobNames, name)
-	}
-	sort.Strings(jobNames)
+	jobNames := sliceutil.SortedKeys(allJobs)
 
 	for _, jobName := range jobNames {
-		if exclude[jobName] || currentNeeds[jobName] {
+		if setutil.Contains(exclude, jobName) || setutil.Contains(currentNeeds, jobName) {
 			continue
 		}
 		conclusionJob.Needs = append(conclusionJob.Needs, jobName)
@@ -494,343 +636,6 @@ func (c *Compiler) extractJobsFromFrontmatter(frontmatter map[string]any) map[st
 	return ExtractMapField(frontmatter, "jobs")
 }
 
-// buildCustomJobs creates custom jobs defined in the frontmatter jobs section
-func (c *Compiler) buildCustomJobs(data *WorkflowData, activationJobCreated bool) error {
-	compilerJobsLog.Printf("Building %d custom jobs", len(data.Jobs))
-
-	// Pre-compute jobs referenced in the markdown body with no explicit needs.
-	// These run before activation (not after), so we must not auto-add activation to them.
-	promptReferencedJobsSlice := c.getCustomJobsReferencedInPromptWithNoActivationDep(data)
-	promptReferencedJobs := make(map[string]bool, len(promptReferencedJobsSlice))
-	for _, j := range promptReferencedJobsSlice {
-		promptReferencedJobs[j] = true
-	}
-
-	for jobName, jobConfig := range data.Jobs {
-		// Skip jobs.pre-activation (or pre_activation) as it's handled specially in buildPreActivationJob
-		if jobName == string(constants.PreActivationJobName) || jobName == "pre-activation" {
-			compilerJobsLog.Printf("Skipping jobs.%s (handled in buildPreActivationJob)", jobName)
-			continue
-		}
-
-		if configMap, ok := jobConfig.(map[string]any); ok {
-			job := &Job{
-				Name: jobName,
-			}
-
-			// Extract job dependencies
-			hasExplicitNeeds := false
-			if needs, hasNeeds := configMap["needs"]; hasNeeds {
-				hasExplicitNeeds = true
-				if needsList, ok := needs.([]any); ok {
-					for _, need := range needsList {
-						if needStr, ok := need.(string); ok {
-							job.Needs = append(job.Needs, needStr)
-						}
-					}
-				} else if needStr, ok := needs.(string); ok {
-					// Single dependency as string
-					job.Needs = append(job.Needs, needStr)
-				}
-			}
-
-			// If no explicit needs and activation job exists, automatically add activation as dependency
-			// This ensures custom jobs wait for workflow validation before executing.
-			// Exception: jobs whose outputs are referenced in the markdown body run before activation
-			// (so the activation job can include their outputs in the prompt).
-			isReferencedInMarkdown := promptReferencedJobs[jobName]
-			if !hasExplicitNeeds && activationJobCreated && !isReferencedInMarkdown {
-				job.Needs = append(job.Needs, string(constants.ActivationJobName))
-				compilerJobsLog.Printf("Added automatic dependency: custom job '%s' now depends on '%s'", jobName, string(constants.ActivationJobName))
-			} else if !hasExplicitNeeds && isReferencedInMarkdown {
-				compilerJobsLog.Printf("Custom job '%s' referenced in markdown body runs before activation (no auto-added dependency)", jobName)
-			}
-
-			// Extract other job properties
-			if runsOn, hasRunsOn := configMap["runs-on"]; hasRunsOn {
-				if runsOnStr, ok := runsOn.(string); ok {
-					job.RunsOn = "runs-on: " + runsOnStr
-				} else {
-					// Array or object form: marshal the value and build indented YAML snippet
-					yamlBytes, err := yaml.Marshal(runsOn)
-					if err != nil {
-						return fmt.Errorf("failed to convert runs-on to YAML for job '%s': %w", jobName, err)
-					}
-					lines := strings.Split(strings.TrimSpace(string(yamlBytes)), "\n")
-					var b strings.Builder
-					b.WriteString("runs-on:\n")
-					for _, line := range lines {
-						b.WriteString("      " + line + "\n")
-					}
-					job.RunsOn = strings.TrimSuffix(b.String(), "\n")
-				}
-			}
-
-			if ifCond, hasIf := configMap["if"]; hasIf {
-				if ifStr, ok := ifCond.(string); ok {
-					job.If = c.extractExpressionFromIfString(ifStr)
-				}
-			}
-
-			// Extract permissions
-			if permissions, hasPermissions := configMap["permissions"]; hasPermissions {
-				if permsMap, ok := permissions.(map[string]any); ok {
-					// Use goccy/go-yaml to marshal permissions
-					yamlBytes, err := yaml.Marshal(permsMap)
-					if err != nil {
-						return fmt.Errorf("failed to convert permissions to YAML for job '%s': %w", jobName, err)
-					}
-					// Indent the YAML properly for job-level permissions
-					permsYAML := string(yamlBytes)
-					lines := strings.Split(strings.TrimSpace(permsYAML), "\n")
-					var formattedPerms strings.Builder
-					formattedPerms.WriteString("permissions:\n")
-					for _, line := range lines {
-						formattedPerms.WriteString("      " + line + "\n")
-					}
-					job.Permissions = formattedPerms.String()
-				}
-			}
-
-			// Extract strategy for custom jobs
-			if strategy, hasStrategy := configMap["strategy"]; hasStrategy {
-				if strategyMap, ok := strategy.(map[string]any); ok {
-					// Use goccy/go-yaml to marshal strategy
-					yamlBytes, err := yaml.Marshal(strategyMap)
-					if err != nil {
-						return fmt.Errorf("failed to convert strategy to YAML for job '%s': %w", jobName, err)
-					}
-					// Indent the YAML properly for job-level strategy
-					strategyYAML := string(yamlBytes)
-					lines := strings.Split(strings.TrimSpace(strategyYAML), "\n")
-					var formattedStrategy strings.Builder
-					formattedStrategy.WriteString("strategy:\n")
-					for _, line := range lines {
-						formattedStrategy.WriteString("      " + line + "\n")
-					}
-					job.Strategy = formattedStrategy.String()
-				}
-			}
-
-			// Extract name (display name) for custom jobs
-			if name, hasName := configMap["name"]; hasName {
-				if nameStr, ok := name.(string); ok {
-					job.DisplayName = nameStr
-				}
-			}
-
-			// Extract timeout-minutes for custom jobs
-			if timeout, hasTimeout := configMap["timeout-minutes"]; hasTimeout {
-				switch v := timeout.(type) {
-				case int:
-					job.TimeoutMinutes = v
-				case uint64:
-					if v <= uint64(^uint(0)>>1) {
-						job.TimeoutMinutes = int(v)
-					}
-				case float64:
-					job.TimeoutMinutes = int(v)
-				}
-			}
-
-			// Extract concurrency for custom jobs
-			if concurrency, hasConcurrency := configMap["concurrency"]; hasConcurrency {
-				switch v := concurrency.(type) {
-				case string:
-					job.Concurrency = "concurrency: " + v
-				case map[string]any:
-					// Default cancel-in-progress to false for non-agent jobs if not explicitly set.
-					// This prevents accidental cancellation of queued runs when multiple agents
-					// are running the same workflow concurrently.
-					if _, hasCancelInProgress := v["cancel-in-progress"]; !hasCancelInProgress {
-						v["cancel-in-progress"] = false
-					}
-					yamlBytes, err := yaml.Marshal(v)
-					if err != nil {
-						return fmt.Errorf("failed to convert concurrency to YAML for job '%s': %w", jobName, err)
-					}
-					lines := strings.Split(strings.TrimSpace(string(yamlBytes)), "\n")
-					var formattedConcurrency strings.Builder
-					formattedConcurrency.WriteString("concurrency:\n")
-					for _, line := range lines {
-						formattedConcurrency.WriteString("      " + line + "\n")
-					}
-					job.Concurrency = formattedConcurrency.String()
-				}
-			}
-
-			// Extract env for custom jobs
-			if env, hasEnv := configMap["env"]; hasEnv {
-				if envMap, ok := env.(map[string]any); ok {
-					job.Env = make(map[string]string)
-					for key, val := range envMap {
-						if valStr, ok := val.(string); ok {
-							job.Env[key] = valStr
-						} else {
-							compilerJobsLog.Printf("Warning: env '%s' in job '%s' has non-string value (type: %T), ignoring", key, jobName, val)
-						}
-					}
-				}
-			}
-
-			// Extract container for custom jobs
-			if container, hasContainer := configMap["container"]; hasContainer {
-				switch v := container.(type) {
-				case string:
-					job.Container = "container: " + v
-				case map[string]any:
-					yamlBytes, err := yaml.Marshal(v)
-					if err != nil {
-						return fmt.Errorf("failed to convert container to YAML for job '%s': %w", jobName, err)
-					}
-					lines := strings.Split(strings.TrimSpace(string(yamlBytes)), "\n")
-					var formattedContainer strings.Builder
-					formattedContainer.WriteString("container:\n")
-					for _, line := range lines {
-						formattedContainer.WriteString("      " + line + "\n")
-					}
-					job.Container = formattedContainer.String()
-				}
-			}
-
-			// Extract services for custom jobs
-			if services, hasServices := configMap["services"]; hasServices {
-				if servicesMap, ok := services.(map[string]any); ok {
-					yamlBytes, err := yaml.Marshal(servicesMap)
-					if err != nil {
-						return fmt.Errorf("failed to convert services to YAML for job '%s': %w", jobName, err)
-					}
-					lines := strings.Split(strings.TrimSpace(string(yamlBytes)), "\n")
-					var formattedServices strings.Builder
-					formattedServices.WriteString("services:\n")
-					for _, line := range lines {
-						formattedServices.WriteString("      " + line + "\n")
-					}
-					job.Services = formattedServices.String()
-				}
-			}
-
-			// Extract continue-on-error for custom jobs
-			if continueOnError, hasCOE := configMap["continue-on-error"]; hasCOE {
-				if coeVal, ok := continueOnError.(bool); ok {
-					job.ContinueOnError = &coeVal
-				}
-			}
-
-			// Extract environment for custom jobs
-			if environment, hasEnvironment := configMap["environment"]; hasEnvironment {
-				switch v := environment.(type) {
-				case string:
-					job.Environment = "environment: " + v
-				case map[string]any:
-					yamlBytes, err := yaml.Marshal(v)
-					if err != nil {
-						return fmt.Errorf("failed to convert environment to YAML for job '%s': %w", jobName, err)
-					}
-					lines := strings.Split(strings.TrimSpace(string(yamlBytes)), "\n")
-					var formattedEnvironment strings.Builder
-					formattedEnvironment.WriteString("environment:\n")
-					for _, line := range lines {
-						formattedEnvironment.WriteString("      " + line + "\n")
-					}
-					job.Environment = strings.TrimSuffix(formattedEnvironment.String(), "\n")
-				}
-			}
-
-			// Extract outputs for custom jobs
-			if outputs, hasOutputs := configMap["outputs"]; hasOutputs {
-				if outputsMap, ok := outputs.(map[string]any); ok {
-					job.Outputs = make(map[string]string)
-					for key, val := range outputsMap {
-						if valStr, ok := val.(string); ok {
-							job.Outputs[key] = valStr
-						} else {
-							compilerJobsLog.Printf("Warning: output '%s' in job '%s' has non-string value (type: %T), ignoring", key, jobName, val)
-						}
-					}
-				}
-			}
-
-			// Check if this is a reusable workflow call
-			if uses, hasUses := configMap["uses"]; hasUses {
-				if usesStr, ok := uses.(string); ok {
-					compilerJobsLog.Printf("Custom job '%s' is a reusable workflow call: %s", jobName, usesStr)
-					job.Uses = usesStr
-
-					// Extract with parameters for reusable workflow
-					if with, hasWith := configMap["with"]; hasWith {
-						if withMap, ok := with.(map[string]any); ok {
-							job.With = withMap
-						}
-					}
-
-					// Extract secrets for reusable workflow
-					if secrets, hasSecrets := configMap["secrets"]; hasSecrets {
-						switch sv := secrets.(type) {
-						case string:
-							if sv == "inherit" {
-								job.SecretsInherit = true
-							}
-						case map[string]any:
-							job.Secrets = make(map[string]string)
-							for key, val := range sv {
-								if valStr, ok := val.(string); ok {
-									// Validate that the secret value is a proper GitHub Actions expression
-									// Note: We don't pass the key to validateSecretsExpression to prevent
-									// CodeQL from detecting sensitive data flow to error messages/logs
-									if err := validateSecretsExpression(valStr); err != nil {
-										return err
-									}
-									job.Secrets[key] = valStr
-								}
-							}
-						}
-					}
-				}
-			} else {
-				// Add basic steps if specified (only for non-reusable workflow jobs)
-				if steps, hasSteps := configMap["steps"]; hasSteps {
-					if stepsList, ok := steps.([]any); ok {
-						// Prepend GH_HOST configuration step for GHES/GHEC compatibility.
-						// Custom frontmatter jobs run as independent GitHub Actions jobs that
-						// don't inherit GITHUB_ENV from the agent job, so the gh CLI won't
-						// know which host to target without this step.
-						job.Steps = append(job.Steps, generateGHESHostConfigurationStep())
-
-						for _, step := range stepsList {
-							if stepMap, ok := step.(map[string]any); ok {
-								// Convert to typed step for action pinning
-								typedStep, err := MapToStep(stepMap)
-								if err != nil {
-									return fmt.Errorf("failed to convert step to typed step for job '%s': %w", jobName, err)
-								}
-
-								// Apply action pinning using type-safe version
-								pinnedStep := ApplyActionPinToTypedStep(typedStep, data)
-
-								// Convert back to map for YAML generation
-								stepYAML, err := ConvertStepToYAML(pinnedStep.ToMap())
-								if err != nil {
-									return fmt.Errorf("failed to convert step to YAML for job '%s': %w", jobName, err)
-								}
-								job.Steps = append(job.Steps, stepYAML)
-							}
-						}
-					}
-				}
-			}
-
-			if err := c.jobManager.AddJob(job); err != nil {
-				return fmt.Errorf("failed to add custom job '%s': %w", jobName, err)
-			}
-			compilerJobsLog.Printf("Successfully added custom job '%s' with %d needs dependencies", jobName, len(job.Needs))
-		}
-	}
-
-	compilerJobsLog.Print("Completed building all custom jobs")
-	return nil
-}
-
 // shouldAddCheckoutStep returns true if the workflow requires a checkout step.
 // The repository checkout is needed in the agent job to access workflow files,
 // custom agent files, and other repository content.
@@ -843,17 +648,17 @@ func (c *Compiler) buildCustomJobs(data *WorkflowData, activationJobCreated bool
 func (c *Compiler) shouldAddCheckoutStep(data *WorkflowData) bool {
 	// If checkout was explicitly disabled via checkout: false, skip it
 	if data.CheckoutDisabled {
-		log.Print("Skipping checkout step: checkout disabled via checkout: false")
+		workflowLog.Print("Skipping checkout step: checkout disabled via checkout: false")
 		return false
 	}
 
 	// If custom steps already contain checkout, don't add another one
 	if data.CustomSteps != "" && ContainsCheckout(data.CustomSteps) {
-		log.Print("Skipping checkout step: custom steps already contain checkout")
+		workflowLog.Print("Skipping checkout step: custom steps already contain checkout")
 		return false
 	}
 
 	// Always add checkout to ensure agent has repository access
-	log.Print("Adding checkout step: agent job requires repository access")
+	workflowLog.Print("Adding checkout step: agent job requires repository access")
 	return true
 }

@@ -170,6 +170,55 @@ describe("redact_secrets.cjs", () => {
           expect(mockCore.info).toHaveBeenCalledWith(expect.stringContaining("GitHub Server-to-Server Token"));
         });
 
+        it("should redact long JWT-like GitHub Server-to-Server Token (ghs_)", async () => {
+          const testFile = path.join(tempDir, "test.txt");
+          const tokenSegments = [
+            Buffer.from(JSON.stringify({ alg: "HS256", typ: "JWT" })).toString("base64url"),
+            Buffer.from(JSON.stringify({ installation_id: 123, repository: "gh-aw", scope: "read_write" })).toString("base64url"),
+            `sig_${"A".repeat(40)}`,
+          ];
+          const ghToken = `${["gh", "s_"].join("")}${tokenSegments.join(".")}`;
+          expect(ghToken).toMatch(/^ghs_[0-9A-Za-z._-]{36,}$/);
+          fs.writeFileSync(testFile, `Long server token: ${ghToken}`);
+          process.env.GH_AW_SECRET_NAMES = "";
+          const modifiedScript = redactScript.replace('findFiles("/tmp/gh-aw", targetExtensions)', `findFiles("${tempDir.replace(/\\/g, "\\\\")}", targetExtensions)`);
+          await eval(`(async () => { ${modifiedScript}; await main(); })()`);
+          const redacted = fs.readFileSync(testFile, "utf8");
+          expect(redacted).toBe("Long server token: ***REDACTED***");
+          expect(mockCore.info).toHaveBeenCalledWith(expect.stringContaining("GitHub Server-to-Server Token"));
+        });
+
+        it("should redact boundary-length JWT-like GitHub Server-to-Server Token (ghs_)", async () => {
+          const testFile = path.join(tempDir, "test.txt");
+          const ghToken = "ghs_abcdefghijk.lmnopqrstuv.wxyzABCDEFGH";
+          expect(ghToken.slice(4)).toHaveLength(36);
+          expect(ghToken).toMatch(/^ghs_[0-9A-Za-z._-]{36,}$/);
+          fs.writeFileSync(testFile, `Boundary server token: ${ghToken}`);
+          process.env.GH_AW_SECRET_NAMES = "";
+          const modifiedScript = redactScript.replace('findFiles("/tmp/gh-aw", targetExtensions)', `findFiles("${tempDir.replace(/\\/g, "\\\\")}", targetExtensions)`);
+          await eval(`(async () => { ${modifiedScript}; await main(); })()`);
+          const redacted = fs.readFileSync(testFile, "utf8");
+          expect(redacted).toBe("Boundary server token: ***REDACTED***");
+          expect(mockCore.info).toHaveBeenCalledWith(expect.stringContaining("GitHub Server-to-Server Token"));
+        });
+
+        it("should redact dash-containing GitHub Server-to-Server Token (ghs_)", async () => {
+          const testFile = path.join(tempDir, "test.txt");
+          const ghToken = "ghs_abcd-efghij.klmn_opqr.stuvwxyz012345";
+          expect(ghToken.slice(4)).toHaveLength(36);
+          expect(ghToken).toContain("-");
+          expect(ghToken).toContain(".");
+          expect(ghToken).toContain("_");
+          expect(ghToken).toMatch(/^ghs_[0-9A-Za-z._-]{36,}$/);
+          fs.writeFileSync(testFile, `Dashed server token: ${ghToken}`);
+          process.env.GH_AW_SECRET_NAMES = "";
+          const modifiedScript = redactScript.replace('findFiles("/tmp/gh-aw", targetExtensions)', `findFiles("${tempDir.replace(/\\/g, "\\\\")}", targetExtensions)`);
+          await eval(`(async () => { ${modifiedScript}; await main(); })()`);
+          const redacted = fs.readFileSync(testFile, "utf8");
+          expect(redacted).toBe("Dashed server token: ***REDACTED***");
+          expect(mockCore.info).toHaveBeenCalledWith(expect.stringContaining("GitHub Server-to-Server Token"));
+        });
+
         it("should redact GitHub OAuth Access Token (gho_)", async () => {
           const testFile = path.join(tempDir, "test.txt");
           const ghToken = "gho_0123456789ABCDEFGHIJKLMNOPQRSTUVWxyz";
@@ -431,13 +480,13 @@ describe("redact_secrets.cjs", () => {
         it("should not redact partial matches", async () => {
           const testFile = path.join(tempDir, "test.txt");
           // These should NOT be redacted (not valid token formats)
-          fs.writeFileSync(testFile, "ghp_short ghs_toolong_this_is_not_a_valid_token_because_its_way_too_long");
+          fs.writeFileSync(testFile, "ghp_short ghs_invalid*token_because_it_has_disallowed_characters_and_is_long_enough ghs_short.segment.other ghs_12345678901234567890123456789012345 ghs_abcdefghij.klmnopqrst");
           process.env.GH_AW_SECRET_NAMES = "";
           const modifiedScript = redactScript.replace('findFiles("/tmp/gh-aw", targetExtensions)', `findFiles("${tempDir.replace(/\\/g, "\\\\")}", targetExtensions)`);
           await eval(`(async () => { ${modifiedScript}; await main(); })()`);
           const content = fs.readFileSync(testFile, "utf8");
-          // These should remain unchanged since they don't match the exact pattern
-          expect(content).toBe("ghp_short ghs_toolong_this_is_not_a_valid_token_because_its_way_too_long");
+          // Includes a 35-char ghs_ token (below the 36-char minimum) and a short dot-separated variant.
+          expect(content).toBe("ghp_short ghs_invalid*token_because_it_has_disallowed_characters_and_is_long_enough ghs_short.segment.other ghs_12345678901234567890123456789012345 ghs_abcdefghij.klmnopqrst");
         });
 
         it("should handle URLs with secrets", async () => {
@@ -549,4 +598,161 @@ Custom secret: my-secret-123456789012`;
         });
       });
     }));
+
+  describe("extractMCPGatewayTokens", () => {
+    it("should extract Authorization tokens from gateway-output.json", () => {
+      const configDir = path.join(tempDir, "mcp-config");
+      fs.mkdirSync(configDir, { recursive: true });
+      const gatewayOutput = path.join(configDir, "gateway-output.json");
+      fs.writeFileSync(
+        gatewayOutput,
+        JSON.stringify({
+          mcpServers: {
+            github: {
+              type: "http",
+              url: "http://host.docker.internal:8080/mcp/github",
+              headers: { Authorization: "my-gateway-token-abc123" },
+            },
+          },
+        })
+      );
+
+      const script = redactScript
+        .replace('path.join(process.env.RUNNER_TEMP || "/tmp", "gh-aw/mcp-config/gateway-output.json")', `"${gatewayOutput.replace(/\\/g, "\\\\")}"`)
+        .replace('path.join(process.env.RUNNER_TEMP || "/tmp", "gh-aw/mcp-config/mcp-servers.json")', `"${path.join(configDir, "mcp-servers.json").replace(/\\/g, "\\\\")}"`);
+      let tokens;
+      eval(`(function() { ${script}; tokens = extractMCPGatewayTokens(MCP_GATEWAY_CONFIG_PATHS); })()`);
+      expect(tokens).toContain("my-gateway-token-abc123");
+    });
+
+    it("should extract Authorization tokens from mcp-servers.json", () => {
+      const configDir = path.join(tempDir, "mcp-config");
+      fs.mkdirSync(configDir, { recursive: true });
+      const mcpServers = path.join(configDir, "mcp-servers.json");
+      fs.writeFileSync(
+        mcpServers,
+        JSON.stringify({
+          mcpServers: {
+            safeoutputs: {
+              type: "http",
+              url: "http://host.docker.internal:8080/mcp/safeoutputs",
+              headers: { Authorization: "safe-output-token-xyz789" },
+            },
+          },
+        })
+      );
+
+      const script = redactScript
+        .replace('path.join(process.env.RUNNER_TEMP || "/tmp", "gh-aw/mcp-config/gateway-output.json")', `"${path.join(configDir, "gateway-output.json").replace(/\\/g, "\\\\")}"`)
+        .replace('path.join(process.env.RUNNER_TEMP || "/tmp", "gh-aw/mcp-config/mcp-servers.json")', `"${mcpServers.replace(/\\/g, "\\\\")}"`);
+      let tokens;
+      eval(`(function() { ${script}; tokens = extractMCPGatewayTokens(MCP_GATEWAY_CONFIG_PATHS); })()`);
+      expect(tokens).toContain("safe-output-token-xyz789");
+    });
+
+    it("should extract both the full Bearer header value and the bare token", () => {
+      const configDir = path.join(tempDir, "mcp-config");
+      fs.mkdirSync(configDir, { recursive: true });
+      const gatewayOutput = path.join(configDir, "gateway-output.json");
+      fs.writeFileSync(
+        gatewayOutput,
+        JSON.stringify({
+          mcpServers: {
+            github: {
+              type: "http",
+              url: "http://host.docker.internal:8080/mcp/github",
+              headers: { Authorization: "Bearer tok-abc123def456" },
+            },
+          },
+        })
+      );
+
+      const script = redactScript
+        .replace('path.join(process.env.RUNNER_TEMP || "/tmp", "gh-aw/mcp-config/gateway-output.json")', `"${gatewayOutput.replace(/\\/g, "\\\\")}"`)
+        .replace('path.join(process.env.RUNNER_TEMP || "/tmp", "gh-aw/mcp-config/mcp-servers.json")', `"${path.join(configDir, "mcp-servers.json").replace(/\\/g, "\\\\")}"`);
+      let tokens;
+      eval(`(function() { ${script}; tokens = extractMCPGatewayTokens(MCP_GATEWAY_CONFIG_PATHS); })()`);
+      expect(tokens).toContain("Bearer tok-abc123def456");
+      expect(tokens).toContain("tok-abc123def456");
+    });
+
+    it("should deduplicate tokens shared across multiple servers", () => {
+      const configDir = path.join(tempDir, "mcp-config");
+      fs.mkdirSync(configDir, { recursive: true });
+      const gatewayOutput = path.join(configDir, "gateway-output.json");
+      const sharedToken = "shared-token-same-for-all";
+      fs.writeFileSync(
+        gatewayOutput,
+        JSON.stringify({
+          mcpServers: {
+            github: { type: "http", url: "http://host.docker.internal:8080/mcp/github", headers: { Authorization: sharedToken } },
+            safeoutputs: { type: "http", url: "http://host.docker.internal:8080/mcp/safeoutputs", headers: { Authorization: sharedToken } },
+          },
+        })
+      );
+
+      const script = redactScript
+        .replace('path.join(process.env.RUNNER_TEMP || "/tmp", "gh-aw/mcp-config/gateway-output.json")', `"${gatewayOutput.replace(/\\/g, "\\\\")}"`)
+        .replace('path.join(process.env.RUNNER_TEMP || "/tmp", "gh-aw/mcp-config/mcp-servers.json")', `"${path.join(configDir, "mcp-servers.json").replace(/\\/g, "\\\\")}"`);
+      let tokens;
+      eval(`(function() { ${script}; tokens = extractMCPGatewayTokens(MCP_GATEWAY_CONFIG_PATHS); })()`);
+      expect(tokens.filter(t => t === sharedToken)).toHaveLength(1);
+    });
+
+    it("should return empty array when config files do not exist", () => {
+      const nonExistent = path.join(tempDir, "nonexistent.json");
+      const script = redactScript
+        .replace('path.join(process.env.RUNNER_TEMP || "/tmp", "gh-aw/mcp-config/gateway-output.json")', `"${nonExistent.replace(/\\/g, "\\\\")}"`)
+        .replace('path.join(process.env.RUNNER_TEMP || "/tmp", "gh-aw/mcp-config/mcp-servers.json")', `"${nonExistent.replace(/\\/g, "\\\\")}"`);
+      let tokens;
+      eval(`(function() { ${script}; tokens = extractMCPGatewayTokens(MCP_GATEWAY_CONFIG_PATHS); })()`);
+      expect(tokens).toEqual([]);
+    });
+
+    it("should silently ignore malformed JSON config files", () => {
+      const configDir = path.join(tempDir, "mcp-config");
+      fs.mkdirSync(configDir, { recursive: true });
+      const gatewayOutput = path.join(configDir, "gateway-output.json");
+      fs.writeFileSync(gatewayOutput, "not valid json {{{");
+
+      const script = redactScript
+        .replace('path.join(process.env.RUNNER_TEMP || "/tmp", "gh-aw/mcp-config/gateway-output.json")', `"${gatewayOutput.replace(/\\/g, "\\\\")}"`)
+        .replace('path.join(process.env.RUNNER_TEMP || "/tmp", "gh-aw/mcp-config/mcp-servers.json")', `"${path.join(configDir, "mcp-servers.json").replace(/\\/g, "\\\\")}"`);
+      let tokens;
+      expect(() => {
+        eval(`(function() { ${script}; tokens = extractMCPGatewayTokens(MCP_GATEWAY_CONFIG_PATHS); })()`);
+      }).not.toThrow();
+      expect(tokens).toEqual([]);
+    });
+
+    it("should redact MCP gateway token from agent-stdio.log in main()", async () => {
+      const configDir = path.join(tempDir, "mcp-config");
+      fs.mkdirSync(configDir, { recursive: true });
+      const gatewayOutput = path.join(configDir, "gateway-output.json");
+      const gatewayToken = "super-secret-gateway-token-98765";
+      fs.writeFileSync(
+        gatewayOutput,
+        JSON.stringify({
+          mcpServers: {
+            github: { type: "http", url: "http://host.docker.internal:8080/mcp/github", headers: { Authorization: gatewayToken } },
+          },
+        })
+      );
+
+      // Write a log file that contains the gateway token (simulating the leak)
+      const logFile = path.join(tempDir, "agent-stdio.log");
+      fs.writeFileSync(logFile, `{"type":"tool_result","content":"Authorization: ${gatewayToken}"}`);
+
+      let modifiedScript = redactScript
+        .replace('findFiles("/tmp/gh-aw", targetExtensions)', `findFiles("${tempDir.replace(/\\/g, "\\\\")}", targetExtensions)`)
+        .replace('path.join(process.env.RUNNER_TEMP || "/tmp", "gh-aw/mcp-config/gateway-output.json")', `"${gatewayOutput.replace(/\\/g, "\\\\")}"`)
+        .replace('path.join(process.env.RUNNER_TEMP || "/tmp", "gh-aw/mcp-config/mcp-servers.json")', `"${path.join(configDir, "mcp-servers.json").replace(/\\/g, "\\\\")}"`);
+
+      await eval(`(async () => { ${modifiedScript}; await main(); })()`);
+
+      const redacted = fs.readFileSync(logFile, "utf8");
+      expect(redacted).not.toContain(gatewayToken);
+      expect(redacted).toContain("***REDACTED***");
+    });
+  });
 });

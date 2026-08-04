@@ -39,19 +39,35 @@
 package workflow
 
 import (
-	"encoding/json"
+	"context"
 	"fmt"
+	"net/http"
 	"os"
 	"strings"
 	"sync"
+	"time"
 
-	"github.com/cli/go-gh/v2"
 	"github.com/cli/go-gh/v2/pkg/api"
 	"github.com/cli/go-gh/v2/pkg/repository"
 	"github.com/github/gh-aw/pkg/console"
+	"github.com/github/gh-aw/pkg/logger"
+	"github.com/github/gh-aw/pkg/syncutil"
 )
 
-var repositoryFeaturesLog = newValidationLogger("repository_features")
+// repositoryFeaturesTimeout is the per-request timeout for repository feature API calls
+// (mirrors the copilot-billing probe timeout).
+const repositoryFeaturesTimeout = 3 * time.Second
+
+var repositoryFeaturesLog = logger.New("workflow:repository_features_validation")
+
+// checkRepositoryHasDiscussionsQuery is a hardcoded static GraphQL query template used to check
+// if discussions are enabled for a repository. Declared as a named constant to make clear
+// it is not user-controlled input (CWE-89 / workflow-graphql-static-concat).
+const checkRepositoryHasDiscussionsQuery = `query($owner: String!, $name: String!) {
+	repository(owner: $owner, name: $name) {
+		hasDiscussionsEnabled
+	}
+}`
 
 // RepositoryFeatures holds cached information about repository capabilities
 type RepositoryFeatures struct {
@@ -59,22 +75,11 @@ type RepositoryFeatures struct {
 	HasIssues      bool
 }
 
-// currentRepositoryCacheState holds the cached current repository and protects it
-// with a mutex. Using a mutex-guarded struct instead of sync.Once avoids the data
-// race that arises when resetting sync.Once via struct assignment (= sync.Once{})
-// after first use.
-type currentRepositoryCacheState struct {
-	mu     sync.Mutex
-	result string
-	err    error
-	done   bool
-}
-
 // Global cache for repository features and current repository info
 var (
 	repositoryFeaturesCache       = sync.Map{} // sync.Map is thread-safe and efficient for read-heavy workloads
 	repositoryFeaturesLoggedCache = sync.Map{} // Tracks which repositories have had their success messages logged
-	currentRepositoryCache        currentRepositoryCacheState
+	currentRepositoryCache        syncutil.OnceLoader[string]
 )
 
 // validateRepositoryFeatures validates that required repository features are enabled
@@ -101,11 +106,8 @@ func (c *Compiler) validateRepositoryFeatures(workflowData *WorkflowData) error 
 	// Collect all validation errors using ErrorCollector
 	collector := NewErrorCollector(c.failFast)
 
-	// Check if discussions are enabled when create-discussion or add-comment with discussion: true is configured
-	needsDiscussions := workflowData.SafeOutputs.CreateDiscussions != nil ||
-		(workflowData.SafeOutputs.AddComments != nil &&
-			workflowData.SafeOutputs.AddComments.Discussion != nil &&
-			*workflowData.SafeOutputs.AddComments.Discussion)
+	// Check if discussions are enabled when create-discussion is configured
+	needsDiscussions := workflowData.SafeOutputs.CreateDiscussions != nil
 
 	if needsDiscussions {
 		hasDiscussions, err := checkRepositoryHasDiscussions(repo, c.verbose)
@@ -123,13 +125,7 @@ func (c *Compiler) validateRepositoryFeatures(workflowData *WorkflowData) error 
 			// Changed to warning instead of error per issue feedback
 			// Strategy: Always try to create the discussion at runtime and investigate if it fails
 			// The runtime create_discussion handler will provide better error messages if creation fails
-			var warningMsg string
-			if workflowData.SafeOutputs.CreateDiscussions != nil {
-				warningMsg = fmt.Sprintf("Repository %s may not have discussions enabled. The workflow will attempt to create discussions at runtime. If creation fails, enable discussions in repository settings.", repo)
-			} else {
-				// For add-comment with discussion: true
-				warningMsg = fmt.Sprintf("Repository %s may not have discussions enabled for add-comment with discussion: true. The workflow will attempt to add comments at runtime. If this fails, enable discussions in repository settings.", repo)
-			}
+			warningMsg := fmt.Sprintf("Repository %s may not have discussions enabled. The workflow will attempt to create discussions at runtime. If creation fails, enable discussions in repository settings.", repo)
 			repositoryFeaturesLog.Printf("Warning: %s", warningMsg)
 			if c.verbose {
 				fmt.Fprintln(os.Stderr, console.FormatWarningMessage(warningMsg))
@@ -166,14 +162,7 @@ func (c *Compiler) validateRepositoryFeatures(workflowData *WorkflowData) error 
 
 // getCurrentRepository gets the current repository from git context (with caching)
 func getCurrentRepository() (string, error) {
-	currentRepositoryCache.mu.Lock()
-	if !currentRepositoryCache.done {
-		currentRepositoryCache.result, currentRepositoryCache.err = getCurrentRepositoryUncached()
-		currentRepositoryCache.done = true
-	}
-	result := currentRepositoryCache.result
-	err := currentRepositoryCache.err
-	currentRepositoryCache.mu.Unlock()
+	result, err := currentRepositoryCache.Get(getCurrentRepositoryUncached)
 
 	if err != nil {
 		return "", err
@@ -208,7 +197,11 @@ func getCurrentRepositoryUncached() (string, error) {
 func getRepositoryFeatures(repo string, verbose bool) (*RepositoryFeatures, error) {
 	// Check cache first using sync.Map
 	if cached, exists := repositoryFeaturesCache.Load(repo); exists {
-		features := cached.(*RepositoryFeatures)
+		features, ok := cached.(*RepositoryFeatures)
+		if !ok {
+			repositoryFeaturesCache.Delete(repo)
+			return nil, fmt.Errorf("invalid repository feature cache entry for %s: expected *RepositoryFeatures, got %T", repo, cached)
+		}
 		repositoryFeaturesLog.Printf("Using cached repository features for: %s", repo)
 		return features, nil
 	}
@@ -235,7 +228,11 @@ func getRepositoryFeatures(repo string, verbose bool) (*RepositoryFeatures, erro
 	// Cache the result using sync.Map's LoadOrStore for atomic caching
 	// This handles the race condition where multiple goroutines might fetch the same repo
 	actual, loaded := repositoryFeaturesCache.LoadOrStore(repo, features)
-	actualFeatures := actual.(*RepositoryFeatures)
+	actualFeatures, ok := actual.(*RepositoryFeatures)
+	if !ok {
+		repositoryFeaturesCache.Delete(repo)
+		return nil, fmt.Errorf("invalid repository feature cache entry for %s: expected *RepositoryFeatures, got %T", repo, actual)
+	}
 
 	repositoryFeaturesLog.Printf("Cached repository features for: %s (discussions: %v, issues: %v)", repo, actualFeatures.HasDiscussions, actualFeatures.HasIssues)
 
@@ -270,14 +267,6 @@ func checkRepositoryHasDiscussions(repo string, verbose bool) (bool, error) {
 
 // checkRepositoryHasDiscussionsUncached checks if a repository has discussions enabled (no caching)
 func checkRepositoryHasDiscussionsUncached(repo string) (bool, error) {
-	// Use GitHub GraphQL API to check if discussions are enabled
-	// The hasDiscussionsEnabled field is the canonical way to check this
-	query := `query($owner: String!, $name: String!) {
-		repository(owner: $owner, name: $name) {
-			hasDiscussionsEnabled
-		}
-	}`
-
 	// Split repo into owner and name
 	parts := strings.SplitN(repo, "/", 2)
 	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
@@ -285,27 +274,26 @@ func checkRepositoryHasDiscussionsUncached(repo string) (bool, error) {
 	}
 	owner, name := parts[0], parts[1]
 
-	// Execute GraphQL query using gh CLI
-	type GraphQLResponse struct {
-		Data struct {
-			Repository struct {
-				HasDiscussionsEnabled bool `json:"hasDiscussionsEnabled"`
-			} `json:"repository"`
-		} `json:"data"`
+	// Use native GraphQL client — no gh binary dependency, native context/cancel support.
+	client, err := api.DefaultGraphQLClient()
+	if err != nil {
+		return false, fmt.Errorf("failed to create GraphQL client: %w", err)
 	}
 
-	stdOut, _, err := gh.Exec("api", "graphql", "-f", "query="+query,
-		"-f", "owner="+owner, "-f", "name="+name)
-	if err != nil {
+	var response struct {
+		Repository struct {
+			HasDiscussionsEnabled bool `json:"hasDiscussionsEnabled"`
+		} `json:"repository"`
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), repositoryFeaturesTimeout)
+	defer cancel()
+
+	if err := client.DoWithContext(ctx, checkRepositoryHasDiscussionsQuery, map[string]any{"owner": owner, "name": name}, &response); err != nil {
 		return false, fmt.Errorf("failed to query discussions status: %w", err)
 	}
 
-	var response GraphQLResponse
-	if err := json.Unmarshal(stdOut.Bytes(), &response); err != nil {
-		return false, fmt.Errorf("failed to parse GraphQL response: %w", err)
-	}
-
-	return response.Data.Repository.HasDiscussionsEnabled, nil
+	return response.Repository.HasDiscussionsEnabled, nil
 }
 
 // checkRepositoryHasIssues checks if a repository has issues enabled (with caching)
@@ -319,22 +307,29 @@ func checkRepositoryHasIssues(repo string, verbose bool) (bool, error) {
 
 // checkRepositoryHasIssuesUncached checks if a repository has issues enabled (no caching)
 func checkRepositoryHasIssuesUncached(repo string) (bool, error) {
+	// Create REST client
+	client, err := api.DefaultRESTClient()
+	if err != nil {
+		return false, fmt.Errorf("failed to create REST client: %w", err)
+	}
+	return checkRepositoryHasIssuesUncachedWithClient(repo, client)
+}
+
+// checkRepositoryHasIssuesUncachedWithClient is the testable core of checkRepositoryHasIssuesUncached.
+// It accepts an injectable REST client so unit tests can pass a stub without live credentials.
+func checkRepositoryHasIssuesUncachedWithClient(repo string, client *api.RESTClient) (bool, error) {
 	// Use GitHub REST API to check if issues are enabled
 	// The has_issues field indicates if issues are enabled
 	type RepositoryResponse struct {
 		HasIssues bool `json:"has_issues"`
 	}
 
-	// Create REST client
-	client, err := api.DefaultRESTClient()
-	if err != nil {
-		return false, fmt.Errorf("failed to create REST client: %w", err)
-	}
+	ctx, cancel := context.WithTimeout(context.Background(), repositoryFeaturesTimeout)
+	defer cancel()
 
-	// Fetch repository data using REST client
+	// Fetch repository data using REST client with timeout context
 	var response RepositoryResponse
-	err = client.Get("repos/"+repo, &response)
-	if err != nil {
+	if err := client.DoWithContext(ctx, http.MethodGet, "repos/"+repo, nil, &response); err != nil {
 		return false, fmt.Errorf("failed to query repository: %w", err)
 	}
 

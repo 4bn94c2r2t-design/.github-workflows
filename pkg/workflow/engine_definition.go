@@ -15,7 +15,7 @@
 //
 // # Built-in Engines
 //
-// NewEngineCatalog registers the four built-in engines: claude, codex, copilot, gemini.
+// NewEngineCatalog registers the built-in engines: claude, codex, copilot, gemini, pi, antigravity.
 // Each EngineDefinition carries the engine's RuntimeID which maps to the corresponding
 // CodingAgentEngine registered in the EngineRegistry.
 //
@@ -28,13 +28,14 @@
 package workflow
 
 import (
+	"errors"
 	"fmt"
-	"sort"
 	"strings"
 
 	"github.com/github/gh-aw/pkg/constants"
 	"github.com/github/gh-aw/pkg/logger"
 	"github.com/github/gh-aw/pkg/parser"
+	"github.com/github/gh-aw/pkg/sliceutil"
 )
 
 var engineCatalogLog = logger.New("workflow:engine_definition")
@@ -52,8 +53,8 @@ const (
 )
 
 // AuthDefinition describes how the engine authenticates with a provider backend.
-// It extends the simple AuthBinding model to support OAuth client-credentials flows,
-// custom header injection, and template-based secret references.
+// It supports OAuth client-credentials flows, custom header injection, and
+// template-based secret references.
 //
 // For backwards compatibility, a plain auth.secret field without a strategy is treated as
 // AuthStrategyAPIKey.
@@ -71,12 +72,14 @@ type AuthDefinition struct {
 	TokenURL string `yaml:"token-url,omitempty"`
 
 	// ClientIDRef is the secret name that holds the OAuth client ID.
-	// Required for oauth-client-credentials strategy.
-	ClientIDRef string `yaml:"client-id-ref,omitempty"`
+	// The "Ref" suffix indicates this is a reference to a GitHub Actions secret name,
+	// not the secret value itself. Required for oauth-client-credentials strategy.
+	ClientIDRef string `yaml:"client-id,omitempty"`
 
 	// ClientSecretRef is the secret name that holds the OAuth client secret.
-	// Required for oauth-client-credentials strategy.
-	ClientSecretRef string `yaml:"client-secret-ref,omitempty"`
+	// The "Ref" suffix indicates this is a reference to a GitHub Actions secret name,
+	// not the secret value itself. Required for oauth-client-credentials strategy.
+	ClientSecretRef string `yaml:"client-secret,omitempty"`
 
 	// TokenField is the JSON field name in the token response that contains the access token.
 	// Defaults to "access_token" when empty.
@@ -118,6 +121,114 @@ type ModelSelection struct {
 	Supported []string `yaml:"supported,omitempty"`
 }
 
+// EngineCapabilitiesDefinition captures declarative engine capabilities loaded from
+// engine definition frontmatter.
+type EngineCapabilitiesDefinition struct {
+	ToolsAllowlist       bool `yaml:"tools-allowlist,omitempty"`
+	MaxTurns             bool `yaml:"max-turns,omitempty"`
+	WebSearch            bool `yaml:"web-search,omitempty"`
+	MaxContinuations     bool `yaml:"max-continuations,omitempty"`
+	NativeAgentFile      bool `yaml:"native-agent-file,omitempty"`
+	BareMode             bool `yaml:"bare-mode,omitempty"`
+	BashCommandAllowlist bool `yaml:"bash-command-allowlist,omitempty"`
+}
+
+// ToRuntimeCapabilities converts the declarative capabilities definition into the
+// runtime EngineCapabilities struct used by CodingAgentEngine implementations.
+func (d EngineCapabilitiesDefinition) ToRuntimeCapabilities() EngineCapabilities {
+	return EngineCapabilities(d)
+}
+
+// EngineManifestDefinition describes engine-specific files and folders that alter
+// agent behaviour and must be protected from untrusted pull requests.
+type EngineManifestDefinition struct {
+	Files        []string `yaml:"files,omitempty"`
+	PathPrefixes []string `yaml:"path-prefixes,omitempty"`
+}
+
+// EngineNetworkDefinition declares the engine's default network requirements.
+// Defaults are always included. ProviderDomains maps a "provider/model" prefix
+// to the API domain that must additionally be reachable for that provider.
+type EngineNetworkDefinition struct {
+	Defaults        []string          `yaml:"defaults,omitempty"`
+	ProviderDomains map[string]string `yaml:"provider-domains,omitempty"`
+	// DefaultProvider names the provider key used when the model carries no
+	// "provider/" prefix. When empty, no provider domain is added.
+	DefaultProvider string `yaml:"default-provider,omitempty"`
+}
+
+// EngineInstallationDefinition describes how an engine CLI is installed.
+type EngineInstallationDefinition struct {
+	PackageManager     string `yaml:"package-manager,omitempty"`
+	PackageName        string `yaml:"package-name,omitempty"`
+	Version            string `yaml:"version,omitempty"`
+	StepName           string `yaml:"step-name,omitempty"`
+	BinaryName         string `yaml:"binary-name,omitempty"`
+	IncludeNodeSetup   bool   `yaml:"include-node-setup,omitempty"`
+	PostInstallScripts bool   `yaml:"post-install-scripts,omitempty"`
+	Cooldown           bool   `yaml:"cooldown,omitempty"`
+	VerifyCommand      string `yaml:"verify-command,omitempty"`
+	VerifyStepName     string `yaml:"verify-step-name,omitempty"`
+	DocumentationURL   string `yaml:"docs-url,omitempty"`
+}
+
+// EngineConfigFileDefinition describes a configuration file that should be written
+// before executing the engine CLI.
+type EngineConfigFileDefinition struct {
+	Path          string `yaml:"path,omitempty"`
+	StepName      string `yaml:"step-name,omitempty"`
+	Content       string `yaml:"content,omitempty"`
+	MergeStrategy string `yaml:"merge-strategy,omitempty"`
+}
+
+// EngineExecutionDefinition describes the common CLI execution pattern used by
+// behavior-defined engines.
+type EngineExecutionDefinition struct {
+	CommandName            string   `yaml:"command-name,omitempty"`
+	Args                   []string `yaml:"args,omitempty"`
+	StepName               string   `yaml:"step-name,omitempty"`
+	ModelEnvVarName        string   `yaml:"model-env-var,omitempty"`
+	ModelEnvProviderPrefix string   `yaml:"model-env-provider-prefix,omitempty"`
+	ModelFlag              string   `yaml:"model-flag,omitempty"`
+	MCPConfigEnvVar        string   `yaml:"mcp-config-env-var,omitempty"`
+	MCPConfigFlag          string   `yaml:"mcp-config-flag,omitempty"`
+	WriteTimestamp         bool     `yaml:"write-timestamp,omitempty"`
+	ProviderEnvMode        string   `yaml:"provider-env-mode,omitempty"`
+	// Env holds additional static environment variables to inject into the
+	// execution step.  Values are rendered verbatim and are not filtered
+	// through the secrets allowlist, so they must not contain secret values.
+	Env map[string]string `yaml:"env,omitempty"`
+}
+
+// EngineMCPDefinition describes how to render MCP configuration for a
+// behavior-defined engine.
+type EngineMCPDefinition struct {
+	ConfigPath string `yaml:"config-path,omitempty"`
+}
+
+// EngineBehaviorDefinition captures declarative runtime behaviour for a custom
+// engine definition.
+type EngineBehaviorDefinition struct {
+	SecretStrategy      string                        `yaml:"secret-strategy,omitempty"`
+	SupportedEnvVarKeys []string                      `yaml:"supported-env-var-keys,omitempty"`
+	Capabilities        EngineCapabilitiesDefinition  `yaml:"capabilities,omitempty"`
+	Manifest            *EngineManifestDefinition     `yaml:"manifest,omitempty"`
+	Network             *EngineNetworkDefinition      `yaml:"network,omitempty"`
+	Installation        *EngineInstallationDefinition `yaml:"installation,omitempty"`
+	ConfigFile          *EngineConfigFileDefinition   `yaml:"config-file,omitempty"`
+	Execution           *EngineExecutionDefinition    `yaml:"execution,omitempty"`
+	MCP                 *EngineMCPDefinition          `yaml:"mcp,omitempty"`
+	// HarnessScript is the JavaScript source of a Node.js harness that spawns the
+	// engine CLI.  When non-empty the script is written to
+	// ${RUNNER_TEMP}/gh-aw/actions/<engine-id>_harness.cjs before execution and the
+	// engine is launched via:
+	//   node <harness-path> <command-name> [args...]
+	// The harness can read process.env.GH_AW_PROMPT for the prompt-file path and
+	// process.env.AWF_REFLECT_ENABLED / the AWF reflect JSON file to dynamically
+	// configure the engine CLI at runtime.
+	HarnessScript string `yaml:"harness-script,omitempty"`
+}
+
 // AuthBinding maps a logical authentication role to a secret name.
 type AuthBinding struct {
 	Role   string `yaml:"role"`
@@ -152,16 +263,19 @@ func (a *AuthDefinition) RequiredSecretNames() []string {
 // It is separate from the runtime adapter (CodingAgentEngine) to allow the catalog
 // layer to carry identity and provider information without coupling to implementation.
 type EngineDefinition struct {
-	ID          string `yaml:"id"`
-	DisplayName string `yaml:"display-name,omitempty"`
-	Description string `yaml:"description,omitempty"`
+	ID               string `yaml:"id"`
+	DisplayName      string `yaml:"display-name,omitempty"`
+	Description      string `yaml:"description,omitempty"`
+	Experimental     bool   `yaml:"experimental,omitempty"`
+	GHSkillAgentName string `yaml:"gh-skill-agent-name,omitempty"`
 	// RuntimeID maps to the CodingAgentEngine registered in EngineRegistry.
 	// Defaults to ID when omitted.
-	RuntimeID string            `yaml:"runtime-id,omitempty"`
-	Provider  ProviderSelection `yaml:"provider,omitempty"`
-	Models    ModelSelection    `yaml:"models,omitempty"`
-	Auth      []AuthBinding     `yaml:"auth,omitempty"`
-	Options   map[string]any    `yaml:"options,omitempty"`
+	RuntimeID string                    `yaml:"runtime-id,omitempty"`
+	Provider  ProviderSelection         `yaml:"provider,omitempty"`
+	Models    ModelSelection            `yaml:"models,omitempty"`
+	Auth      []AuthBinding             `yaml:"auth,omitempty"`
+	Options   map[string]any            `yaml:"options,omitempty"`
+	Behaviors *EngineBehaviorDefinition `yaml:"behaviors,omitempty"`
 }
 
 // EngineCatalog is a collection of EngineDefinition entries backed by an EngineRegistry
@@ -181,7 +295,7 @@ type ResolvedEngineTarget struct {
 }
 
 // NewEngineCatalog creates an EngineCatalog that wraps the given EngineRegistry and
-// pre-registers the four built-in engine definitions (claude, codex, copilot, gemini)
+// pre-registers the built-in engine definitions (claude, codex, copilot, gemini, pi, antigravity)
 // loaded from the embedded Markdown files in data/engines/*.md.
 func NewEngineCatalog(registry *EngineRegistry) *EngineCatalog {
 	catalog := &EngineCatalog{
@@ -209,11 +323,7 @@ func (c *EngineCatalog) Get(id string) *EngineDefinition {
 
 // IDs returns a sorted list of all engine IDs in the catalog.
 func (c *EngineCatalog) IDs() []string {
-	ids := make([]string, 0, len(c.definitions))
-	for id := range c.definitions {
-		ids = append(ids, id)
-	}
-	sort.Strings(ids)
+	ids := sliceutil.SortedKeys(c.definitions)
 	return ids
 }
 
@@ -277,5 +387,5 @@ func (c *EngineCatalog) Resolve(id string, config *EngineConfig) (*ResolvedEngin
 			constants.DocsEnginesURL)
 	}
 
-	return nil, fmt.Errorf("%s", errMsg)
+	return nil, errors.New(errMsg)
 }

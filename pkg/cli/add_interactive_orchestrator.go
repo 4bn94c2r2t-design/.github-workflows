@@ -5,29 +5,44 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strings"
 
 	"charm.land/huh/v2"
 	"github.com/github/gh-aw/pkg/console"
 	"github.com/github/gh-aw/pkg/constants"
+	"github.com/github/gh-aw/pkg/envutil"
 	"github.com/github/gh-aw/pkg/logger"
-	"github.com/github/gh-aw/pkg/styles"
+	"github.com/github/gh-aw/pkg/workflow"
 )
 
 var addInteractiveLog = logger.New("cli:add_interactive")
 
 // AddInteractiveConfig holds configuration for interactive add mode
 type AddInteractiveConfig struct {
-	Ctx             context.Context // Context for cancellation (Ctrl-C handling)
-	WorkflowSpecs   []string
-	Verbose         bool
-	EngineOverride  string
-	NoGitattributes bool
-	WorkflowDir     string
-	NoStopAfter     bool
-	StopAfter       string
-	SkipWorkflowRun bool
-	SkipSecret      bool   // Skip the API secret prompt (useful when secret is set at org level)
-	RepoOverride    string // owner/repo format, if user provides it
+	Ctx                    context.Context // Context for cancellation (Ctrl-C handling)
+	WorkflowSpecs          []string
+	Verbose                bool
+	EngineOverride         string
+	NoGitattributes        bool
+	WorkflowDir            string
+	NoStopAfter            bool
+	StopAfter              string
+	SkipWorkflowRun        bool
+	SkipSecret             bool   // Skip the API secret prompt (useful when secret is set at org level)
+	RepoOverride           string // owner/repo format, if user provides it
+	AppendText             string // Extra content to append to the workflow on installation
+	DisableSecurityScanner bool   // Disable security scanning of workflow markdown content
+
+	// UseCopilotRequests indicates the user chose org-billing (copilot-requests) auth
+	// instead of a PAT when setting up the Copilot engine during the wizard.
+	// When true, COPILOT_GITHUB_TOKEN secret setup is skipped and
+	// permissions.copilot-requests: write is injected into the workflow.
+	UseCopilotRequests bool
+
+	// copilotCLIBillingStatus is the detected org Copilot CLI billing status.
+	// "enabled" — confirmed available; "disabled" — confirmed unavailable; "" — inconclusive.
+	// Populated by selectCopilotAuthMethod() via probeCopilotBillingForOrg().
+	copilotCLIBillingStatus string
 
 	// isPublicRepo tracks whether the target repository is public
 	// This is populated by checkGitRepository() when determining the repo
@@ -39,7 +54,7 @@ type AddInteractiveConfig struct {
 
 	// existingSecrets tracks which secrets already exist in the repository
 	// This is populated by checkExistingSecrets() before engine selection
-	existingSecrets map[string]bool
+	existingSecrets map[string]struct{}
 
 	// addResult holds the result from AddWorkflows, including HasWorkflowDispatch
 	addResult *AddWorkflowsResult
@@ -50,106 +65,41 @@ type AddInteractiveConfig struct {
 }
 
 // RunAddInteractive runs the interactive add workflow
-// This walks the user through adding an agentic workflow to their repository
-func RunAddInteractive(ctx context.Context, workflowSpecs []string, verbose bool, engineOverride string, noGitattributes bool, workflowDir string, noStopAfter bool, stopAfter string, skipSecret bool) error {
+// This walks the user through adding an agentic workflow to their repository.
+// ctx is applied to config.Ctx; callers should not rely on config.Ctx after this call
+// as it will be overwritten by the provided ctx.
+func RunAddInteractive(ctx context.Context, config *AddInteractiveConfig) error {
 	addInteractiveLog.Print("Starting interactive add workflow")
 
-	// Assert this function is not running in automated unit tests or CI
-	if os.Getenv("GO_TEST_MODE") == "true" || os.Getenv("CI") != "" {
+	// Assert this function is not running in automated unit tests or CI.
+	// GO_TEST_MODE intentionally uses GetBoolFromEnv so common boolean spellings
+	// are treated consistently across test and automation environments, while
+	// IsRunningInCI centralizes the broader CI environment detection logic.
+	if envutil.GetBoolFromEnv("GO_TEST_MODE", false, addInteractiveLog) || IsRunningInCI() {
 		return errors.New("interactive add cannot be used in automated tests or CI environments")
 	}
 
-	// Auto-detect GHES host from git remote if not already set
-	if os.Getenv("GH_HOST") == "" {
-		detectedHost := getHostFromOriginRemote()
-		if detectedHost != "github.com" {
-			addInteractiveLog.Printf("Auto-detected GHES host from git remote: %s", detectedHost)
-			os.Setenv("GH_HOST", detectedHost)
-			if verbose {
-				fmt.Fprintln(os.Stderr, console.FormatInfoMessage("Auto-detected GitHub Enterprise host: "+detectedHost))
-			}
-		}
-	}
+	// Set context on the config
+	config.Ctx = ctx
 
-	config := &AddInteractiveConfig{
-		Ctx:             ctx,
-		WorkflowSpecs:   workflowSpecs,
-		Verbose:         verbose,
-		EngineOverride:  engineOverride,
-		NoGitattributes: noGitattributes,
-		WorkflowDir:     workflowDir,
-		NoStopAfter:     noStopAfter,
-		StopAfter:       stopAfter,
-		SkipSecret:      skipSecret,
-	}
+	config.configureDefaultGHHostFromRemote()
 
-	// Step 1: Welcome message
-	console.ShowWelcomeBanner("This tool will walk you through adding an automated workflow to your repository.")
-
-	// Step 1b: Resolve workflows early to get descriptions and validate specs
-	if err := config.resolveWorkflows(); err != nil {
+	if err := config.runInitialAddInteractiveChecks(); err != nil {
 		return err
 	}
 
-	// Step 1c: Show workflow descriptions if available
-	config.showWorkflowDescriptions()
+	remainingBootstrapProfile := config.getRemainingBootstrapProfile()
 
-	// Step 2: Check gh auth status
-	if err := config.checkGHAuthStatus(); err != nil {
-		return err
-	}
-
-	// Step 3: Check git repository and get org/repo
-	if err := config.checkGitRepository(); err != nil {
-		return err
-	}
-
-	// Step 3b: Check working directory is clean (must be clean for PR creation later)
-	if err := config.checkCleanWorkingDirectory(); err != nil {
-		return err
-	}
-
-	// Step 4: Check GitHub Actions is enabled
-	if err := config.checkActionsEnabled(); err != nil {
-		return err
-	}
-
-	// Step 5: Check user permissions
-	if err := config.checkUserPermissions(); err != nil {
-		return err
-	}
-
-	// Step 6: Select coding agent and collect API key
-	if err := config.selectAIEngineAndKey(); err != nil {
-		return err
-	}
-
-	// Step 7: Determine files to add
-	filesToAdd, initFiles, err := config.determineFilesToAdd()
+	filesToAdd, initFiles, secretName, secretValue, err := config.prepareAndConfirmAddInteractive()
 	if err != nil {
 		return err
 	}
 
-	// Step 7b: Offer schedule frequency selection for scheduled workflows
-	if err := config.selectScheduleFrequency(); err != nil {
-		return err
-	}
-
-	// Step 8: Confirm with user
-	var secretName, secretValue string
-	if config.hasWriteAccess && !config.SkipSecret {
-		secretName, secretValue, err = config.resolveEngineApiKeyCredential()
-		if err != nil {
-			return err
-		}
-	}
-
-	if err := config.confirmChanges(filesToAdd, initFiles, secretName, secretValue); err != nil {
-		return err
-	}
-
-	// Step 9: Apply changes (create PR, merge, add secret)
 	if err := config.createWorkflowPRAndConfigureSecret(ctx, filesToAdd, initFiles, secretName, secretValue); err != nil {
+		return err
+	}
+
+	if err := config.applyBootstrapConfigIfNeeded(ctx, remainingBootstrapProfile); err != nil {
 		return err
 	}
 
@@ -161,13 +111,103 @@ func RunAddInteractive(ctx context.Context, workflowSpecs []string, verbose bool
 	return nil
 }
 
+func (c *AddInteractiveConfig) configureDefaultGHHostFromRemote() {
+	if os.Getenv("GH_HOST") != "" { //nolint:osgetenvlibrary
+		return
+	}
+	detectedHost := getHostFromOriginRemote()
+	if detectedHost == "github.com" {
+		return
+	}
+	addInteractiveLog.Printf("Auto-detected GHES host from git remote: %s", detectedHost)
+	workflow.SetDefaultGHHost(detectedHost)
+	if c.Verbose {
+		fmt.Fprintln(os.Stderr, console.FormatInfoMessage("Auto-detected GitHub Enterprise host: "+detectedHost))
+	}
+}
+
+func (c *AddInteractiveConfig) getRemainingBootstrapProfile() *resolvedBootstrapProfile {
+	if c.resolvedWorkflows == nil {
+		return nil
+	}
+	// All config steps run post-install in the exact order they are declared in the
+	// manifest. We no longer split them into a pre-install and post-install phase so
+	// that the declared ordering is preserved.
+	return c.resolvedWorkflows.BootstrapProfile
+}
+
+func (c *AddInteractiveConfig) applyBootstrapConfigIfNeeded(ctx context.Context, profile *resolvedBootstrapProfile) error {
+	if profile == nil {
+		return nil
+	}
+	if c.hasWriteAccess {
+		return executeBootstrapConfigForAdd(ctx, c.RepoOverride, c.WorkflowSpecs, profile, c.UseCopilotRequests, c.Verbose)
+	}
+	printBootstrapConfigTODO(os.Stderr, profile)
+	return nil
+}
+
+func (c *AddInteractiveConfig) runInitialAddInteractiveChecks() error {
+	console.ShowWelcomeBanner("This tool will walk you through adding an automated workflow to your repository.")
+	if err := c.resolveWorkflows(); err != nil {
+		return err
+	}
+	c.showWorkflowDescriptions()
+	if err := c.checkGHAuthStatus(); err != nil {
+		return err
+	}
+	if err := c.checkGitRepository(); err != nil {
+		return err
+	}
+	if err := c.checkCleanWorkingDirectory(); err != nil {
+		return err
+	}
+	if err := c.checkActionsEnabled(); err != nil {
+		return err
+	}
+	return c.checkUserPermissions()
+}
+
+func (c *AddInteractiveConfig) prepareAndConfirmAddInteractive() (workflowFiles, initFiles []string, secretName, secretValue string, err error) {
+	if err := c.selectAIEngineAndKey(); err != nil {
+		return nil, nil, "", "", err
+	}
+
+	initFiles, err = ensureAddRepositoryInitializedWithDetails(c.EngineOverride, c.Verbose, c.NoGitattributes)
+	if err != nil {
+		return nil, nil, "", "", err
+	}
+
+	workflowFiles, _, err = c.determineFilesToAdd()
+	if err != nil {
+		return nil, nil, "", "", err
+	}
+
+	if err := c.selectScheduleFrequency(); err != nil {
+		return nil, nil, "", "", err
+	}
+
+	if c.hasWriteAccess && !c.SkipSecret && !c.UseCopilotRequests {
+		secretName, secretValue, err = c.resolveEngineApiKeyCredential()
+		if err != nil {
+			return nil, nil, "", "", err
+		}
+	}
+
+	if err := c.confirmChanges(workflowFiles, initFiles, secretName, secretValue); err != nil {
+		return nil, nil, "", "", err
+	}
+
+	return workflowFiles, initFiles, secretName, secretValue, nil
+}
+
 // resolveWorkflows resolves workflow specifications by installing repositories,
 // expanding wildcards, and fetching workflow content (including descriptions).
 // This is called early to show workflow information before the user commits to adding them.
 func (c *AddInteractiveConfig) resolveWorkflows() error {
 	addInteractiveLog.Print("Resolving workflows early for description display")
 
-	resolved, err := ResolveWorkflows(c.WorkflowSpecs, c.Verbose)
+	resolved, err := ResolveWorkflows(c.Ctx, c.WorkflowSpecs, c.Verbose)
 	if err != nil {
 		return fmt.Errorf("failed to resolve workflows: %w", err)
 	}
@@ -178,6 +218,10 @@ func (c *AddInteractiveConfig) resolveWorkflows() error {
 
 // showWorkflowDescriptions displays the descriptions of resolved workflows
 func (c *AddInteractiveConfig) showWorkflowDescriptions() {
+	if !c.Verbose {
+		return
+	}
+
 	if c.resolvedWorkflows == nil || len(c.resolvedWorkflows.Workflows) == 0 {
 		return
 	}
@@ -195,14 +239,40 @@ func (c *AddInteractiveConfig) showWorkflowDescriptions() {
 func (c *AddInteractiveConfig) determineFilesToAdd() (workflowFiles []string, initFiles []string, err error) {
 	addInteractiveLog.Print("Determining files to add")
 
-	// Parse the workflow specs to get the files that will be added
-	for _, spec := range c.WorkflowSpecs {
-		parsed, parseErr := parseWorkflowSpec(spec)
-		if parseErr != nil {
-			return nil, nil, fmt.Errorf("invalid workflow specification '%s': %w", spec, parseErr)
+	// Prefer the pre-resolved workflows (populated by resolveWorkflows). Fall back
+	// to parsing the raw WorkflowSpecs when no workflows were resolved.
+	if c.resolvedWorkflows != nil && len(c.resolvedWorkflows.Workflows) > 0 {
+		workflowSpecsForError := strings.Join(c.WorkflowSpecs, ", ")
+		for i, rw := range c.resolvedWorkflows.Workflows {
+			if rw == nil {
+				return nil, nil, fmt.Errorf("resolved workflow at position %d from %q is nil", i+1, workflowSpecsForError)
+			}
+			if rw.Spec == nil {
+				return nil, nil, fmt.Errorf("resolved workflow at position %d from %q is missing its specification", i+1, workflowSpecsForError)
+			}
+			workflowName := strings.TrimSpace(rw.Spec.WorkflowName)
+			if workflowName == "" {
+				return nil, nil, fmt.Errorf("resolved workflow at position %d from %q is missing its workflow name", i+1, workflowSpecsForError)
+			}
+			if rw.IsActionWorkflow {
+				// Raw GitHub Actions YAML files are installed as-is; no .lock.yml is produced.
+				workflowFiles = append(workflowFiles, workflowName+".yml")
+			} else {
+				workflowFiles = append(workflowFiles, workflowName+".md")
+				workflowFiles = append(workflowFiles, workflowName+".lock.yml")
+			}
 		}
-		workflowFiles = append(workflowFiles, parsed.WorkflowName+".md")
-		workflowFiles = append(workflowFiles, parsed.WorkflowName+".lock.yml")
+	} else {
+		// Fallback: derive file names from unresolved spec strings. All are assumed to be
+		// agentic workflow .md files since we have no resolution metadata here.
+		workflowNames, nameErr := c.workflowNamesForInteractiveAdd()
+		if nameErr != nil {
+			return nil, nil, nameErr
+		}
+		for _, workflowName := range workflowNames {
+			workflowFiles = append(workflowFiles, workflowName+".md")
+			workflowFiles = append(workflowFiles, workflowName+".lock.yml")
+		}
 	}
 
 	fmt.Fprintln(os.Stderr, "")
@@ -214,24 +284,68 @@ func (c *AddInteractiveConfig) determineFilesToAdd() (workflowFiles []string, in
 	return workflowFiles, initFiles, nil
 }
 
+func (c *AddInteractiveConfig) workflowNamesForInteractiveAdd() ([]string, error) {
+	workflowSpecsForError := strings.Join(c.WorkflowSpecs, ", ")
+	if c.resolvedWorkflows != nil && len(c.resolvedWorkflows.Workflows) > 0 {
+		workflowNames := make([]string, 0, len(c.resolvedWorkflows.Workflows))
+		for i, resolvedWorkflow := range c.resolvedWorkflows.Workflows {
+			if resolvedWorkflow == nil {
+				return nil, fmt.Errorf("resolved manifest workflow at position %d from %q is nil", i+1, workflowSpecsForError)
+			}
+			if resolvedWorkflow.Spec == nil {
+				return nil, fmt.Errorf("resolved manifest workflow at position %d from %q is missing its specification", i+1, workflowSpecsForError)
+			}
+			workflowName := strings.TrimSpace(resolvedWorkflow.Spec.WorkflowName)
+			if workflowName == "" {
+				return nil, fmt.Errorf("resolved manifest workflow at position %d from %q is missing its workflow name", i+1, workflowSpecsForError)
+			}
+			workflowNames = append(workflowNames, workflowName)
+		}
+		return workflowNames, nil
+	}
+
+	workflowNames := make([]string, 0, len(c.WorkflowSpecs))
+	for _, spec := range c.WorkflowSpecs {
+		parsed, parseErr := parseWorkflowSpec(spec)
+		if parseErr != nil {
+			return nil, fmt.Errorf("invalid workflow specification '%s': %w", spec, parseErr)
+		}
+		workflowNames = append(workflowNames, parsed.WorkflowName)
+	}
+	return workflowNames, nil
+}
+
+func (c *AddInteractiveConfig) primaryWorkflowName() string {
+	workflowNames, err := c.workflowNamesForInteractiveAdd()
+	if err != nil || len(workflowNames) == 0 {
+		return ""
+	}
+	return workflowNames[0]
+}
+
 // confirmChanges asks the user to confirm the changes
 // secretValue is empty if the secret already exists in the repository
 func (c *AddInteractiveConfig) confirmChanges(workflowFiles, initFiles []string, secretName string, secretValue string) error {
 	addInteractiveLog.Print("Confirming changes with user")
 
 	fmt.Fprintln(os.Stderr, "")
+	if len(initFiles) > 0 {
+		fmt.Fprintln(os.Stderr, "The repository will also be initialized with:")
+		for _, f := range initFiles {
+			fmt.Fprintf(os.Stderr, "  • %s\n", f)
+		}
+		fmt.Fprintln(os.Stderr, "")
+	}
 
 	confirmed := true // Default to yes
-	form := huh.NewForm(
-		huh.NewGroup(
-			huh.NewConfirm().
-				Title("Do you want to proceed with these changes?").
-				Description("A pull request will be created with the workflow files").
-				Affirmative("Yes, create pull request").
-				Negative("No, cancel").
-				Value(&confirmed),
-		),
-	).WithTheme(styles.HuhTheme).WithAccessible(console.IsAccessibleMode())
+	form := console.NewConfirmForm(
+		huh.NewConfirm().
+			Title("Do you want to proceed with these changes?").
+			Description("A pull request will be created with the workflow files").
+			Affirmative("Yes, create pull request").
+			Negative("No, cancel").
+			Value(&confirmed),
+	)
 
 	if err := form.RunWithContext(c.Ctx); err != nil {
 		return fmt.Errorf("confirmation failed: %w", err)

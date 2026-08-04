@@ -29,8 +29,6 @@ permissions:
   issues: read
   pull-requests: read
 engine: copilot
-network:
-  firewall: true
 ---
 
 # Test firewall enabled
@@ -49,8 +47,10 @@ permissions:
   issues: read
   pull-requests: read
 engine: copilot
-network:
-  firewall: false
+features:
+  dangerously-disable-sandbox-agent: "controlled environment with no internet access"
+sandbox:
+  agent: false
 strict: false
 ---
 

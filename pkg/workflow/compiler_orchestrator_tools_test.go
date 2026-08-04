@@ -3,8 +3,10 @@
 package workflow
 
 import (
+	"bytes"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/github/gh-aw/pkg/parser"
@@ -340,7 +342,7 @@ tools:
 	// Should error with invalid timeout
 	require.Error(t, err, "Invalid timeout should cause error")
 	assert.Nil(t, result)
-	assert.Contains(t, err.Error(), "timeout")
+	require.ErrorContains(t, err, "timeout")
 }
 
 // TestProcessToolsAndMarkdown_MCPValidation tests MCP config validation
@@ -630,7 +632,7 @@ tracker-id: TEST-123
 	assert.Equal(t, "TEST-123", result.trackerID, "Tracker ID should be extracted")
 }
 
-// TestProcessToolsAndMarkdown_CustomEngineNoTools tests codex engine tool processing
+// TestProcessToolsAndMarkdown_CustomEngineNoTools tests that codex engine rejects restricted bash allowlists
 func TestProcessToolsAndMarkdown_CustomEngineNoTools(t *testing.T) {
 	tmpDir := testutil.TempDir(t, "tools-codex-engine")
 
@@ -658,6 +660,48 @@ tools:
 
 	importsResult := &parser.ImportsResult{}
 
+	_, err = compiler.processToolsAndMarkdown(
+		frontmatterResult,
+		testFile,
+		tmpDir,
+		agenticEngine,
+		"codex",
+		importsResult,
+	)
+
+	// Codex engine does not support restricted bash allowlists - should produce a compile error
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "does not support bash command allow-listing")
+}
+
+// TestProcessToolsAndMarkdown_CodexWildcardBashSucceeds tests that codex engine with bash: ["*"] compiles cleanly
+func TestProcessToolsAndMarkdown_CodexWildcardBashSucceeds(t *testing.T) {
+	tmpDir := testutil.TempDir(t, "tools-codex-wildcard")
+
+	testContent := `---
+on: push
+engine: codex
+tools:
+  bash:
+    - "*"
+---
+
+# Test Workflow
+`
+
+	testFile := filepath.Join(tmpDir, "test.md")
+	require.NoError(t, os.WriteFile(testFile, []byte(testContent), 0644))
+
+	compiler := NewCompiler()
+
+	frontmatterResult, err := parser.ExtractFrontmatterFromContent(testContent)
+	require.NoError(t, err)
+
+	agenticEngine, err := compiler.getAgenticEngine("codex")
+	require.NoError(t, err)
+
+	importsResult := &parser.ImportsResult{}
+
 	result, err := compiler.processToolsAndMarkdown(
 		frontmatterResult,
 		testFile,
@@ -667,11 +711,9 @@ tools:
 		importsResult,
 	)
 
+	// Codex engine with wildcard bash should compile without error
 	require.NoError(t, err)
-	require.NotNil(t, result)
-
-	// Codex engine supports tool allowlists - tools should be processed
-	assert.NotEmpty(t, result.tools)
+	assert.NotNil(t, result)
 }
 
 // TestProcessToolsAndMarkdown_IncludeExpansionError tests include expansion errors
@@ -714,8 +756,131 @@ engine: copilot
 	// Missing includes may be handled gracefully in some cases
 	// This test verifies the function completes
 	if err != nil {
-		assert.Contains(t, err.Error(), "nonexistent", "Error should mention missing file")
+		assert.ErrorContains(t, err, "nonexistent", "Error should mention missing file")
 	} else {
 		assert.NotNil(t, result)
 	}
+}
+
+// captureStderr redirects os.Stderr to a pipe and returns the captured output
+// after calling fn.  The original os.Stderr is always restored.
+func captureStderr(fn func()) string {
+	oldStderr := os.Stderr
+	r, w, _ := os.Pipe()
+	os.Stderr = w
+	fn()
+	w.Close()
+	os.Stderr = oldStderr
+	var buf bytes.Buffer
+	buf.ReadFrom(r)
+	return buf.String()
+}
+
+// TestWarnDeprecatedFrontmatterFields_ToolsGrep verifies that using tools.grep
+// emits the schema-driven deprecation warning.
+func TestWarnDeprecatedFrontmatterFields_ToolsGrep(t *testing.T) {
+	compiler := NewCompiler()
+	frontmatter := map[string]any{
+		"tools": map[string]any{
+			"grep": true,
+		},
+	}
+	stderr := captureStderr(func() {
+		compiler.warnDeprecatedFrontmatterFields(frontmatter)
+	})
+
+	assert.Contains(t, stderr, "grep", "warning should mention grep")
+	assert.Equal(t, 1, compiler.warningCount, "warning count should be incremented")
+}
+
+// TestWarnDeprecatedFrontmatterFields_NoDeprecatedFields verifies that no
+// warning is emitted when no deprecated fields are present.
+func TestWarnDeprecatedFrontmatterFields_NoDeprecatedFields(t *testing.T) {
+	compiler := NewCompiler()
+	frontmatter := map[string]any{
+		"engine": "copilot",
+		"tools":  map[string]any{"bash": true},
+	}
+	stderr := captureStderr(func() {
+		compiler.warnDeprecatedFrontmatterFields(frontmatter)
+	})
+
+	assert.Empty(t, strings.TrimSpace(stderr), "no warning should be emitted for non-deprecated fields")
+	assert.Equal(t, 0, compiler.warningCount)
+}
+
+// TestWarnDeprecatedFrontmatterFields_MessagePriority verifies that
+// x-deprecation-message is preferred over description when both are present,
+// and that description is used as a fallback when x-deprecation-message is empty.
+func TestWarnDeprecatedFrontmatterFields_MessagePriority(t *testing.T) {
+	compiler := NewCompiler()
+
+	// tools.grep has both description and x-deprecation-message in the schema.
+	// The x-deprecation-message should be the one emitted.
+	frontmatter := map[string]any{
+		"tools": map[string]any{"grep": true},
+	}
+	stderr := captureStderr(func() {
+		compiler.warnDeprecatedFrontmatterFields(frontmatter)
+	})
+
+	// x-deprecation-message for tools.grep starts with "grep is always available"
+	assert.Contains(t, stderr, "grep is always available", "x-deprecation-message should be preferred")
+}
+
+// TestWarnDeprecatedFrontmatterFields_ToolsGitHubRepos verifies that using the
+// deprecated tools.github.repos field emits a schema-driven warning.
+func TestWarnDeprecatedFrontmatterFields_ToolsGitHubRepos(t *testing.T) {
+	compiler := NewCompiler()
+	frontmatter := map[string]any{
+		"tools": map[string]any{
+			"github": map[string]any{
+				"repos": []any{"owner/repo"},
+			},
+		},
+	}
+	stderr := captureStderr(func() {
+		compiler.warnDeprecatedFrontmatterFields(frontmatter)
+	})
+
+	assert.Contains(t, stderr, "allowed-repos", "warning should mention the replacement field")
+	assert.Equal(t, 1, compiler.warningCount)
+}
+
+// TestWarnDeprecatedFrontmatterFields_MultipleFields verifies that multiple
+// deprecated fields each emit a warning and increment the count correctly.
+func TestWarnDeprecatedFrontmatterFields_MultipleFields(t *testing.T) {
+	compiler := NewCompiler()
+	frontmatter := map[string]any{
+		"tools": map[string]any{
+			"grep":   true,
+			"serena": true,
+		},
+	}
+	stderr := captureStderr(func() {
+		compiler.warnDeprecatedFrontmatterFields(frontmatter)
+	})
+
+	assert.Contains(t, stderr, "grep", "warning should mention grep")
+	assert.Contains(t, stderr, "serena", "warning should mention serena")
+	assert.Equal(t, 2, compiler.warningCount, "one warning per deprecated field")
+}
+
+// TestWarnDeprecatedFrontmatterFields_SafeOutputsDeprecatedAliases verifies that
+// deprecated safe-outputs aliases (e.g. title-prefix) emit schema-driven warnings.
+func TestWarnDeprecatedFrontmatterFields_SafeOutputsDeprecatedAliases(t *testing.T) {
+	compiler := NewCompiler()
+	frontmatter := map[string]any{
+		"safe-outputs": map[string]any{
+			"close-issue": map[string]any{
+				"title-prefix": "[old] ",
+			},
+		},
+	}
+	stderr := captureStderr(func() {
+		compiler.warnDeprecatedFrontmatterFields(frontmatter)
+	})
+
+	assert.Contains(t, stderr, "required-title-prefix", "warning should mention required-title-prefix replacement")
+	assert.Equal(t, 1, compiler.warningCount, "one warning for the deprecated alias")
 }

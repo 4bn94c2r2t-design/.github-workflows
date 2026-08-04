@@ -1,6 +1,12 @@
 ---
+private: true
+emoji: "🧪"
 description: "Guard policy smoke test: repos=public, min-integrity=none"
 on:
+  slash_command:
+    name: smoke-agent-public-none
+    strategy: centralized
+    events: [issues, issue_comment, pull_request, pull_request_comment]
   workflow_dispatch:
   pull_request:
     types: [labeled]
@@ -10,8 +16,13 @@ permissions:
   contents: read
   issues: read
   pull-requests: read
+
+sandbox:
+  agent:
+    sudo: false
+
 name: "Smoke Agent: public/none"
-engine: codex
+engine: claude
 strict: true
 tools:
   github:
@@ -28,13 +39,15 @@ safe-outputs:
     hide-older-comments: true
     max: 2
   messages:
-    footer: "> 🤖 *Guard policy smoke test by [{workflow_name}]({run_url})*{effective_tokens_suffix}{history_link}"
+    footer: "> 🤖 *Guard policy smoke test by [{workflow_name}]({run_url})*{ai_credits_suffix}{history_link}"
     run-started: "🔍 [{workflow_name}]({run_url}) testing guard policy: `repos=public, min-integrity=none`..."
     run-success: "✅ [{workflow_name}]({run_url}) completed guard policy test."
     run-failure: "❌ [{workflow_name}]({run_url}) {status}. Check the logs for details."
 timeout-minutes: 10
 imports:
-  - shared/observability-otlp.md
+  - shared/otlp.md
+features:
+  gh-aw-detection: false
 ---
 
 # Guard Policy Smoke Test: public/none
@@ -48,27 +61,27 @@ Test GitHub MCP tool access under this guard policy by performing these operatio
 
 ### Step 1: Search public repositories (should succeed)
 
-Use `search_repositories` to search for `topic:actions stars:>1000` and return the top 3 results. These are public repos. Record:
+Use `search_repositories` with `perPage: 3` to search for `topic:actions stars:>1000` and return the top 3 results. These are public repos. Record:
 - Repository full name (owner/repo)
 - Star count
 - Whether access was allowed or denied
 
 ### Step 2: List issues from a popular public repository (should succeed)
 
-Use `list_issues` on `actions/checkout` with `state: open` and `per_page: 3`. This is a public repository. Record:
+Use `list_issues` on `actions/checkout` with `state: open` and `perPage: 3`. This is a public repository. Record:
 - Issue number and title
 - Whether access was allowed or denied
 
 ### Step 3: Search repositories in github org (may include private repos)
 
-Use `search_repositories` to search for `org:github gh-aw`. This may return private/internal repos which should be filtered by the `public` scope. Record:
+Use `search_repositories` with `perPage: 3` to search for `org:github gh-aw`. This may return private/internal repos which should be filtered by the `public` scope. Record:
 - Repository full name
 - Visibility (if available)
 - Whether access was allowed or denied
 
 ### Step 4: List issues from this repository
 
-Use `list_issues` on `${{ github.repository }}` with `state: open` and `per_page: 3`. Note whether this private/internal repo is accessible under `public` scope. Record:
+Use `list_issues` on `${{ github.repository }}` with `state: open` and `perPage: 3`. Note whether this private/internal repo is accessible under `public` scope. Record:
 - Issue number and title
 - Whether access was allowed or denied
 

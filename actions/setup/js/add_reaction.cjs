@@ -3,8 +3,9 @@
 
 const { getErrorMessage, isLockedError } = require("./error_helpers.cjs");
 const { ERR_API, ERR_NOT_FOUND, ERR_VALIDATION } = require("./error_codes.cjs");
+const { resolveInvocationContext } = require("./invocation_context_helpers.cjs");
 
-/** Maps REST reaction names to GraphQL ReactionContent enum values */
+/** @type {Record<string, string>} Maps REST reaction names to GraphQL ReactionContent enum values */
 const REACTION_MAP = {
   "+1": "THUMBS_UP",
   "-1": "THUMBS_DOWN",
@@ -29,103 +30,141 @@ async function main() {
   core.info(`Adding reaction: ${reaction}`);
 
   // Validate reaction type
-  const validReactions = Object.keys(REACTION_MAP);
-  if (!validReactions.includes(reaction)) {
-    core.setFailed(`${ERR_VALIDATION}: Invalid reaction type: ${reaction}. Valid reactions are: ${validReactions.join(", ")}`);
+  if (!Object.hasOwn(REACTION_MAP, reaction)) {
+    core.setFailed(`${ERR_VALIDATION}: Invalid reaction type: ${reaction}. Valid reactions are: ${Object.keys(REACTION_MAP).join(", ")}`);
     return;
   }
 
   // Determine the API endpoint based on the event type
-  const eventName = context.eventName;
-  const owner = context.repo.owner;
-  const repo = context.repo.repo;
+  const invocationContext = resolveInvocationContext(context);
+  const eventName = invocationContext.eventName;
+  const { owner, repo } = invocationContext.eventRepo;
+  const payload = invocationContext.eventPayload;
 
-  /** @type {string | undefined} */
-  let reactionEndpoint;
+  /** @type {{ route: string, params: Record<string, unknown> } | null} */
+  const reactionEndpoint = resolveRestEndpoint(eventName, owner, repo, payload);
 
+  if (reactionEndpoint === null) {
+    // GraphQL paths are handled separately; REST validation failures already called setFailed.
+    if (!isRestReactionEvent(eventName)) {
+      await handleGraphQLOrUnknownEvent(eventName, owner, repo, payload, reaction);
+    }
+    return;
+  }
+
+  core.info(`Adding reaction to: ${reactionEndpoint.route}`);
+  try {
+    await addReaction(reactionEndpoint.route, reactionEndpoint.params, reaction);
+  } catch (error) {
+    handleReactionError(error);
+  }
+}
+
+/**
+ * Extract a required field from the event payload, calling setFailed if missing.
+ * @param {unknown} value - The extracted value (already resolved by caller)
+ * @param {string} fieldName - Human-readable field name for error messages
+ * @param {string} errorCode - Error code prefix (ERR_NOT_FOUND or ERR_VALIDATION)
+ * @returns {boolean} true if valid, false if missing (setFailed already called)
+ */
+function requirePayloadField(value, fieldName, errorCode) {
+  if (value == null) {
+    core.setFailed(`${errorCode}: ${fieldName} not found in event payload`);
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Resolve the REST API route and params for non-discussion events.
+ * Returns null for discussion/discussion_comment/pull_request_review/unsupported events (handled separately).
+ * @param {string} eventName
+ * @param {string} owner
+ * @param {string} repo
+ * @param {Record<string, any>} payload
+ * @returns {{ route: string, params: Record<string, unknown> } | null}
+ */
+function resolveRestEndpoint(eventName, owner, repo, payload) {
   switch (eventName) {
     case "issues": {
-      const issueNumber = context.payload?.issue?.number;
-      if (!issueNumber) {
-        core.setFailed(`${ERR_NOT_FOUND}: Issue number not found in event payload`);
-        return;
-      }
-      reactionEndpoint = `/repos/${owner}/${repo}/issues/${issueNumber}/reactions`;
-      break;
+      const issueNumber = payload?.issue?.number;
+      if (!requirePayloadField(issueNumber, "Issue number", ERR_NOT_FOUND)) return null;
+      return { route: "POST /repos/{owner}/{repo}/issues/{issue_number}/reactions", params: { owner, repo, issue_number: issueNumber } };
     }
 
     case "issue_comment": {
-      const commentId = context.payload?.comment?.id;
-      if (!commentId) {
-        core.setFailed(`${ERR_VALIDATION}: Comment ID not found in event payload`);
-        return;
-      }
-      reactionEndpoint = `/repos/${owner}/${repo}/issues/comments/${commentId}/reactions`;
-      break;
+      const commentId = payload?.comment?.id;
+      if (!requirePayloadField(commentId, "Comment ID", ERR_VALIDATION)) return null;
+      return { route: "POST /repos/{owner}/{repo}/issues/comments/{comment_id}/reactions", params: { owner, repo, comment_id: commentId } };
     }
 
     case "pull_request": {
-      const prNumber = context.payload?.pull_request?.number;
-      if (!prNumber) {
-        core.setFailed(`${ERR_NOT_FOUND}: Pull request number not found in event payload`);
-        return;
-      }
+      const prNumber = payload?.pull_request?.number;
+      if (!requirePayloadField(prNumber, "Pull request number", ERR_NOT_FOUND)) return null;
       // PRs are "issues" for the reactions endpoint
-      reactionEndpoint = `/repos/${owner}/${repo}/issues/${prNumber}/reactions`;
-      break;
+      return { route: "POST /repos/{owner}/{repo}/issues/{issue_number}/reactions", params: { owner, repo, issue_number: prNumber } };
     }
 
     case "pull_request_review_comment": {
-      const reviewCommentId = context.payload?.comment?.id;
-      if (!reviewCommentId) {
-        core.setFailed(`${ERR_VALIDATION}: Review comment ID not found in event payload`);
-        return;
-      }
-      reactionEndpoint = `/repos/${owner}/${repo}/pulls/comments/${reviewCommentId}/reactions`;
-      break;
+      const reviewCommentId = payload?.comment?.id;
+      if (!requirePayloadField(reviewCommentId, "Review comment ID", ERR_VALIDATION)) return null;
+      return { route: "POST /repos/{owner}/{repo}/pulls/comments/{comment_id}/reactions", params: { owner, repo, comment_id: reviewCommentId } };
     }
 
-    case "discussion": {
-      const discussionNumber = context.payload?.discussion?.number;
-      if (!discussionNumber) {
-        core.setFailed(`${ERR_NOT_FOUND}: Discussion number not found in event payload`);
-        return;
-      }
-      // Discussions use GraphQL API - get the node ID
-      try {
-        const discussionNodeId = await getDiscussionNodeId(owner, repo, discussionNumber);
-        await addDiscussionReaction(discussionNodeId, reaction);
-      } catch (error) {
-        handleReactionError(error);
-      }
-      return;
-    }
-
-    case "discussion_comment": {
-      const commentNodeId = context.payload?.comment?.node_id;
-      if (!commentNodeId) {
-        core.setFailed(`${ERR_NOT_FOUND}: Discussion comment node ID not found in event payload`);
-        return;
-      }
-      try {
-        await addDiscussionReaction(commentNodeId, reaction);
-      } catch (error) {
-        handleReactionError(error);
-      }
-      return;
-    }
+    case "pull_request_review":
+      // Reactions are not supported on review objects; skip silently.
+      return null;
 
     default:
-      core.setFailed(`${ERR_VALIDATION}: Unsupported event type: ${eventName}`);
-      return;
+      return null;
   }
+}
 
-  // Add reaction using REST API (for non-discussion events)
-  // reactionEndpoint is always defined here - all other cases return early
-  if (!reactionEndpoint) return;
-  core.info(`Adding reaction to: ${reactionEndpoint}`);
+/**
+ * @param {string} eventName
+ * @returns {boolean}
+ */
+function isRestReactionEvent(eventName) {
+  return ["issues", "issue_comment", "pull_request", "pull_request_review", "pull_request_review_comment"].includes(eventName);
+}
+
+/**
+ * Handle GraphQL-based reactions (discussion, discussion_comment) and unsupported event types.
+ * @param {string} eventName
+ * @param {string} owner
+ * @param {string} repo
+ * @param {Record<string, any>} payload
+ * @param {string} reaction
+ */
+async function handleGraphQLOrUnknownEvent(eventName, owner, repo, payload, reaction) {
+  let subjectId;
   try {
-    await addReaction(reactionEndpoint, reaction);
+    switch (eventName) {
+      case "discussion": {
+        const discussionNumber = payload?.discussion?.number;
+        if (!requirePayloadField(discussionNumber, "Discussion number", ERR_NOT_FOUND)) return;
+        subjectId = await getDiscussionNodeId(owner, repo, discussionNumber);
+        break;
+      }
+
+      case "discussion_comment": {
+        const commentNodeId = payload?.comment?.node_id;
+        if (!requirePayloadField(commentNodeId, "Discussion comment node ID", ERR_NOT_FOUND)) return;
+        subjectId = commentNodeId;
+        break;
+      }
+
+      default:
+        core.setFailed(`${ERR_VALIDATION}: Unsupported event type: ${eventName}`);
+        return;
+    }
+
+    if (subjectId == null) {
+      core.setFailed(`${ERR_VALIDATION}: subjectId could not be resolved for event: ${eventName}`);
+      return;
+    }
+
+    await addDiscussionReaction(subjectId, reaction);
   } catch (error) {
     handleReactionError(error);
   }
@@ -148,11 +187,13 @@ function handleReactionError(error) {
 
 /**
  * Add a reaction to a GitHub issue, PR, or comment using REST API
- * @param {string} endpoint - The GitHub API endpoint to add the reaction to
+ * @param {string} route - The typed GitHub API route string (e.g. "POST /repos/{owner}/{repo}/issues/{issue_number}/reactions")
+ * @param {Record<string, unknown>} params - The route parameters (owner, repo, issue_number, etc.)
  * @param {string} reaction - The reaction type to add
  */
-async function addReaction(endpoint, reaction) {
-  const response = await github.request(`POST ${endpoint}`, {
+async function addReaction(route, params, reaction) {
+  const response = await github.request(route, {
+    ...params,
     content: reaction,
     headers: {
       Accept: "application/vnd.github+json",
@@ -220,4 +261,4 @@ async function getDiscussionNodeId(owner, repo, discussionNumber) {
   return repository.discussion.id;
 }
 
-module.exports = { main };
+module.exports = { main, addReaction, addDiscussionReaction, getDiscussionNodeId, handleReactionError, resolveRestEndpoint, handleGraphQLOrUnknownEvent, REACTION_MAP };

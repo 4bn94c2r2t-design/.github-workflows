@@ -118,7 +118,8 @@ on: push
 
 			// Collect includes
 			var dependencies []IncludeDependency
-			seen := make(map[string]bool)
+			seen := make(map[string]struct {
+			})
 			err := collectLocalIncludeDependenciesRecursive(tt.content, tmpDir, &dependencies, seen, false)
 
 			// Check error expectation
@@ -135,12 +136,14 @@ on: push
 			}
 
 			// Check paths
-			foundPaths := make(map[string]bool)
+			foundPaths := make(map[string]struct {
+			})
 			for _, dep := range dependencies {
-				foundPaths[dep.TargetPath] = true
+				foundPaths[dep.TargetPath] = struct {
+				}{}
 			}
 			for _, expectedPath := range tt.expectedPaths {
-				if !foundPaths[expectedPath] {
+				if _, ok := foundPaths[expectedPath]; !ok {
 					t.Errorf("Expected to find path %s in dependencies", expectedPath)
 				}
 			}
@@ -167,7 +170,7 @@ func TestCollectPackageIncludesRecursive_CircularReference(t *testing.T) {
 
 	// Collect includes starting from a.md
 	var dependencies []IncludeDependency
-	seen := make(map[string]bool)
+	seen := make(map[string]struct{})
 	err := collectLocalIncludeDependenciesRecursive(aContent, tmpDir, &dependencies, seen, false)
 
 	if err != nil {
@@ -399,10 +402,7 @@ func TestCopyIncludeDependenciesFromPackageWithForce_FileTracker(t *testing.T) {
 		t.Fatalf("Failed to write source file: %v", err)
 	}
 
-	tracker, err := NewFileTracker()
-	if err != nil {
-		t.Fatalf("Failed to create file tracker: %v", err)
-	}
+	tracker := NewFileTracker()
 
 	// Test 1: New file should be tracked as created
 	deps := []IncludeDependency{
@@ -413,7 +413,7 @@ func TestCopyIncludeDependenciesFromPackageWithForce_FileTracker(t *testing.T) {
 		},
 	}
 
-	err = copyIncludeDependenciesFromPackageWithForce(deps, targetDir, false, false, tracker)
+	err := copyIncludeDependenciesFromPackageWithForce(deps, targetDir, false, false, tracker)
 	if err != nil {
 		t.Errorf("Unexpected error: %v", err)
 	}
@@ -425,10 +425,7 @@ func TestCopyIncludeDependenciesFromPackageWithForce_FileTracker(t *testing.T) {
 	}
 
 	// Test 2: Modified file should be tracked as modified
-	tracker2, err := NewFileTracker()
-	if err != nil {
-		t.Fatalf("Failed to create file tracker: %v", err)
-	}
+	tracker2 := NewFileTracker()
 	// Update source content
 	if err := os.WriteFile(sourceFile, []byte("New Content"), 0644); err != nil {
 		t.Fatalf("Failed to update source file: %v", err)

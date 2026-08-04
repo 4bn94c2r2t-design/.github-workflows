@@ -1,4 +1,6 @@
 ---
+private: true
+emoji: "🔬"
 description: Performs web research on any topic using Tavily search and creates a discussion with findings
 on:
   workflow_dispatch:
@@ -21,11 +23,14 @@ network:
     - node
 
 sandbox:
-  agent: awf  # Firewall enabled (migrated from network.firewall)
+  agent:
+    id: awf
+    sudo: false
 imports:
   - shared/mcp/tavily.md
   - shared/reporting.md
 
+  - shared/otlp.md
 safe-outputs:
   create-discussion:
     expires: 1d
@@ -34,6 +39,16 @@ safe-outputs:
 
 timeout-minutes: 10
 strict: true
+tools:
+  cli-proxy: true
+evals:
+  - id: discussion-created
+    question: Did the agent create a discussion with research findings?
+  - id: topic-addressed
+    question: Does the agent output confirm that the requested research topic was addressed?
+  - id: findings-substantive
+    question: Does the agent output include more than one distinct finding or data point related to the research topic?
+
 ---
 
 # Basic Research Agent
@@ -62,9 +77,3 @@ Create a GitHub discussion with your research summary including:
 - Relevant sources and links
 
 Keep your summary concise and focused on the most important information.
-
-**Important**: If no action is needed after completing your analysis, you **MUST** call the `noop` safe-output tool with a brief explanation. Failing to call any safe-output tool is the most common cause of safe-output workflow failures.
-
-```json
-{"noop": {"message": "No action needed: [brief explanation of what was analyzed and why]"}}
-```

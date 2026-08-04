@@ -29,7 +29,6 @@ permissions:
   contents: read
 engine: copilot
 network:
-  firewall: true
   allowed:
     - defaults
     - github
@@ -50,7 +49,7 @@ Test workflow with blocked domains.
 		}
 
 		// Compile the workflow
-		compiler := NewCompilerWithVersion("test-blocked-domains")
+		compiler := NewCompiler(WithVersion("test-blocked-domains"))
 		compiler.SetSkipValidation(true)
 
 		if err := compiler.CompileWorkflow(workflowPath); err != nil {
@@ -66,9 +65,11 @@ Test workflow with blocked domains.
 
 		lockYAML := string(lockContent)
 
-		// Verify --block-domains flag is present
-		if !strings.Contains(lockYAML, "--block-domains") {
-			t.Error("Compiled workflow should contain '--block-domains' flag")
+		// Verify blockDomains key is present in the config JSON.
+		// The key appears shell-escaped in the lock file (\"blockDomains\" or "blockDomains"),
+		// so we search for the key name without surrounding quotes to match both forms.
+		if !strings.Contains(lockYAML, "blockDomains") {
+			t.Error("Compiled workflow should contain 'blockDomains' key in config JSON")
 		}
 
 		// Verify blocked domains are in the command
@@ -80,9 +81,11 @@ Test workflow with blocked domains.
 			t.Error("Compiled workflow should contain blocked domain 'tracker.example.com'")
 		}
 
-		// Verify standard AWF flags are still present
-		if !strings.Contains(lockYAML, "--allow-domains") {
-			t.Error("Compiled workflow should still contain '--allow-domains' flag")
+		// Verify allowDomains key is present in the config JSON.
+		// The key appears shell-escaped in the lock file (\"allowDomains\" or "allowDomains"),
+		// so we search for the key name without surrounding quotes to match both forms.
+		if !strings.Contains(lockYAML, "allowDomains") {
+			t.Error("Compiled workflow should still contain 'allowDomains' key in config JSON")
 		}
 
 		if !strings.Contains(lockYAML, "--log-level") {
@@ -106,7 +109,6 @@ permissions:
   contents: read
 engine: copilot
 network:
-  firewall: true
   allowed:
     - defaults
     - github
@@ -126,7 +128,7 @@ Test workflow with blocked ecosystem.
 		}
 
 		// Compile the workflow
-		compiler := NewCompilerWithVersion("test-blocked-ecosystem")
+		compiler := NewCompiler(WithVersion("test-blocked-ecosystem"))
 		compiler.SetSkipValidation(true)
 
 		if err := compiler.CompileWorkflow(workflowPath); err != nil {
@@ -142,9 +144,11 @@ Test workflow with blocked ecosystem.
 
 		lockYAML := string(lockContent)
 
-		// Verify --block-domains flag is present
-		if !strings.Contains(lockYAML, "--block-domains") {
-			t.Error("Compiled workflow should contain '--block-domains' flag")
+		// Verify blockDomains key is present in the config JSON.
+		// The key appears shell-escaped in the lock file (\"blockDomains\" or "blockDomains"),
+		// so we search for the key name without surrounding quotes to match both forms.
+		if !strings.Contains(lockYAML, "blockDomains") {
+			t.Error("Compiled workflow should contain 'blockDomains' key in config JSON")
 		}
 
 		// Verify at least one Python ecosystem domain is blocked
@@ -177,7 +181,6 @@ permissions:
   contents: read
 engine: copilot
 network:
-  firewall: true
   allowed:
     - defaults
     - github
@@ -195,7 +198,7 @@ Test workflow without blocked domains.
 		}
 
 		// Compile the workflow
-		compiler := NewCompilerWithVersion("test-no-blocked")
+		compiler := NewCompiler(WithVersion("test-no-blocked"))
 		compiler.SetSkipValidation(true)
 
 		if err := compiler.CompileWorkflow(workflowPath); err != nil {
@@ -211,14 +214,18 @@ Test workflow without blocked domains.
 
 		lockYAML := string(lockContent)
 
-		// Verify --block-domains flag is NOT present
-		if strings.Contains(lockYAML, "--block-domains") {
-			t.Error("Compiled workflow should NOT contain '--block-domains' flag when no domains are blocked")
+		// Verify blockDomains key is NOT present in the config JSON.
+		// The key appears shell-escaped in the lock file (\"blockDomains\" or "blockDomains"),
+		// so we search for the key name without surrounding quotes to match both forms.
+		if strings.Contains(lockYAML, "blockDomains") {
+			t.Error("Compiled workflow should NOT contain 'blockDomains' key in config JSON when no domains are blocked")
 		}
 
-		// Verify --allow-domains is still present
-		if !strings.Contains(lockYAML, "--allow-domains") {
-			t.Error("Compiled workflow should still contain '--allow-domains' flag")
+		// Verify allowDomains key is still present.
+		// The key appears shell-escaped in the lock file (\"allowDomains\" or "allowDomains"),
+		// so we search for the key name without surrounding quotes to match both forms.
+		if !strings.Contains(lockYAML, "allowDomains") {
+			t.Error("Compiled workflow should still contain 'allowDomains' key in config JSON")
 		}
 	})
 
@@ -238,7 +245,6 @@ permissions:
   contents: read
 engine: claude
 network:
-  firewall: true
   allowed:
     - defaults
   blocked:
@@ -257,7 +263,7 @@ Test Claude workflow with blocked domains.
 		}
 
 		// Compile the workflow
-		compiler := NewCompilerWithVersion("test-claude-blocked")
+		compiler := NewCompiler(WithVersion("test-claude-blocked"))
 		compiler.SetSkipValidation(true)
 
 		if err := compiler.CompileWorkflow(workflowPath); err != nil {
@@ -273,9 +279,11 @@ Test Claude workflow with blocked domains.
 
 		lockYAML := string(lockContent)
 
-		// Verify --block-domains flag is present
-		if !strings.Contains(lockYAML, "--block-domains") {
-			t.Error("Compiled Claude workflow should contain '--block-domains' flag")
+		// Verify blockDomains key is present in the config JSON.
+		// The key appears shell-escaped in the lock file (\"blockDomains\" or "blockDomains"),
+		// so we search for the key name without surrounding quotes to match both forms.
+		if !strings.Contains(lockYAML, "blockDomains") {
+			t.Error("Compiled Claude workflow should contain 'blockDomains' key in config JSON")
 		}
 
 		// Verify blocked domain is in the command
@@ -300,7 +308,6 @@ permissions:
   contents: read
 engine: codex
 network:
-  firewall: true
   allowed:
     - defaults
   blocked:
@@ -319,7 +326,7 @@ Test Codex workflow with blocked domains.
 		}
 
 		// Compile the workflow
-		compiler := NewCompilerWithVersion("test-codex-blocked")
+		compiler := NewCompiler(WithVersion("test-codex-blocked"))
 		compiler.SetSkipValidation(true)
 
 		if err := compiler.CompileWorkflow(workflowPath); err != nil {
@@ -335,9 +342,11 @@ Test Codex workflow with blocked domains.
 
 		lockYAML := string(lockContent)
 
-		// Verify --block-domains flag is present
-		if !strings.Contains(lockYAML, "--block-domains") {
-			t.Error("Compiled Codex workflow should contain '--block-domains' flag")
+		// Verify blockDomains key is present in the config JSON.
+		// The key appears shell-escaped in the lock file (\"blockDomains\" or "blockDomains"),
+		// so we search for the key name without surrounding quotes to match both forms.
+		if !strings.Contains(lockYAML, "blockDomains") {
+			t.Error("Compiled Codex workflow should contain 'blockDomains' key in config JSON")
 		}
 
 		// Verify blocked domain is in the command

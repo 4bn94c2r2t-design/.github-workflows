@@ -144,35 +144,111 @@ func TestBuildConditionTree(t *testing.T) {
 	}
 }
 
-func TestBuildReactionCondition(t *testing.T) {
-	result := BuildReactionCondition()
+func TestBuildReactionConditionForTargetsExcludesPullRequests(t *testing.T) {
+	result := BuildReactionConditionForTargets(true, false, true, false)
 	rendered := result.Render()
 
-	// The result should be a flat OR chain without deep nesting
-	// Note: pull_request_comment is NOT included because it maps to issue_comment in GitHub Actions
-	expectedSubstrings := []string{
-		"github.event_name == 'issues'",
-		"github.event_name == 'issue_comment'",
-		"github.event_name == 'pull_request_review_comment'",
-		"github.event_name == 'discussion'",
-		"github.event_name == 'discussion_comment'",
-		"github.event_name == 'pull_request'",
-		"github.event.pull_request.head.repo.id == github.repository_id",
-		"&&",
-		"||",
+	if strings.Contains(rendered, "github.event_name == 'pull_request'") {
+		t.Errorf("Expected pull_request event to be excluded when pull request reactions are disabled, got: %s", rendered)
 	}
-
-	for _, substr := range expectedSubstrings {
-		if !strings.Contains(rendered, substr) {
-			t.Errorf("Expected rendered condition to contain '%s', but got: %s", substr, rendered)
-		}
+	if strings.Contains(rendered, "github.event_name == 'pull_request_review_comment'") {
+		t.Errorf("Expected pull_request_review_comment event to be excluded when pull request reactions are disabled, got: %s", rendered)
 	}
+	if strings.Contains(rendered, "github.event_name == 'pull_request_review'") {
+		t.Errorf("Expected pull_request_review event to be excluded when pull request reactions are disabled, got: %s", rendered)
+	}
+	if !strings.Contains(rendered, "github.event_name == 'issues'") {
+		t.Errorf("Expected issues event to remain when issue reactions are enabled, got: %s", rendered)
+	}
+}
 
-	// With the fork check, the pull_request condition should be more complex
-	// It should contain both the event name check and the not-from-fork check
-	// (ComparisonNode children of AndNode are not wrapped in parens)
+func TestBuildReactionConditionExcludesPullRequestReview(t *testing.T) {
+	result := BuildReactionConditionForTargets(true, true, true, false)
+	rendered := result.Render()
+
+	if strings.Contains(rendered, "github.event_name == 'pull_request_review'") {
+		t.Errorf("Expected pull_request_review to be excluded from reaction condition, got: %s", rendered)
+	}
+	if !strings.Contains(rendered, "github.event_name == 'issues'") {
+		t.Errorf("Expected issues event to remain in reaction condition, got: %s", rendered)
+	}
 	if !strings.Contains(rendered, "github.event_name == 'pull_request' && github.event.pull_request.head.repo.id == github.repository_id") {
-		t.Errorf("Expected pull_request condition to include fork check, but got: %s", rendered)
+		t.Errorf("Expected pull_request with fork guard to remain in reaction condition, got: %s", rendered)
+	}
+	if !strings.Contains(rendered, "github.event_name == 'discussion'") {
+		t.Errorf("Expected discussion event to remain in reaction condition, got: %s", rendered)
+	}
+}
+
+func TestBuildStatusCommentConditionExcludesPullRequestReview(t *testing.T) {
+	result := BuildStatusCommentCondition(true, true, true, false)
+	rendered := result.Render()
+
+	if strings.Contains(rendered, "github.event_name == 'pull_request_review'") {
+		t.Errorf("Expected pull_request_review to be excluded from status comment condition, got: %s", rendered)
+	}
+	if !strings.Contains(rendered, "github.event_name == 'issues'") {
+		t.Errorf("Expected issues event to remain in status comment condition, got: %s", rendered)
+	}
+	if !strings.Contains(rendered, "github.event_name == 'pull_request' && github.event.pull_request.head.repo.id == github.repository_id") {
+		t.Errorf("Expected pull_request with fork guard to remain in status comment condition, got: %s", rendered)
+	}
+	if !strings.Contains(rendered, "github.event_name == 'discussion'") {
+		t.Errorf("Expected discussion event to remain in status comment condition, got: %s", rendered)
+	}
+}
+
+func TestBuildStatusCommentConditionExcludesPullRequestReviewWhenPullRequestsDisabled(t *testing.T) {
+	result := BuildStatusCommentCondition(true, false, true, false)
+	rendered := result.Render()
+
+	if strings.Contains(rendered, "github.event_name == 'pull_request_review'") {
+		t.Errorf("Expected pull_request_review event to be excluded when includePullRequests is false, got: %s", rendered)
+	}
+}
+
+func TestBuildReactionConditionForTargetsIncludesWorkflowDispatchForCentralized(t *testing.T) {
+	result := BuildReactionConditionForTargets(true, false, true, true)
+	rendered := result.Render()
+
+	if !strings.Contains(rendered, "github.event_name == 'workflow_dispatch'") {
+		t.Errorf("Expected workflow_dispatch branch for centralized reaction condition, got: %s", rendered)
+	}
+	if !strings.Contains(rendered, "fromJSON(github.event.inputs.aw_context || '{}').event_type == 'issue_comment'") {
+		t.Errorf("Expected aw_context source event condition for issue_comment, got: %s", rendered)
+	}
+	if strings.Contains(rendered, "fromJSON(github.event.inputs.aw_context || '{}').event_type == 'pull_request'") {
+		t.Errorf("Did not expect pull_request aw_context condition when includePullRequests is false, got: %s", rendered)
+	}
+}
+
+func TestBuildStatusCommentConditionIncludesWorkflowDispatchForCentralized(t *testing.T) {
+	result := BuildStatusCommentCondition(true, true, true, true)
+	rendered := result.Render()
+
+	if !strings.Contains(rendered, "github.event_name == 'workflow_dispatch'") {
+		t.Errorf("Expected workflow_dispatch branch for centralized status-comment condition, got: %s", rendered)
+	}
+	if strings.Contains(rendered, "fromJSON(github.event.inputs.aw_context || '{}').event_type == 'pull_request_review'") {
+		t.Errorf("Expected aw_context pull_request_review source event condition to be excluded, got: %s", rendered)
+	}
+}
+
+func TestBuildReactionConditionForTargetsNoTargetsReturnsFalse(t *testing.T) {
+	result := BuildReactionConditionForTargets(false, false, false, false)
+	rendered := RenderCondition(result)
+
+	if rendered != "false" {
+		t.Errorf("Expected false condition when all reaction targets are disabled, got: %s", rendered)
+	}
+}
+
+func TestBuildStatusCommentConditionNoTargetsReturnsFalseWithDispatch(t *testing.T) {
+	result := BuildStatusCommentCondition(false, false, false, true)
+	rendered := RenderCondition(result)
+
+	if rendered != "false" {
+		t.Errorf("Expected false condition when all status-comment targets are disabled, got: %s", rendered)
 	}
 }
 
@@ -289,6 +365,16 @@ func TestStringLiteralNode_Render(t *testing.T) {
 			name:     "string with special characters",
 			value:    "issue-123",
 			expected: "'issue-123'",
+		},
+		{
+			name:     "string with single quote",
+			value:    "can't-repro",
+			expected: "'can''t-repro'",
+		},
+		{
+			name:     "string with multiple single quotes",
+			value:    "it's a bug (it's real)",
+			expected: "'it''s a bug (it''s real)'",
 		},
 	}
 
@@ -946,8 +1032,8 @@ func TestBreakLongExpression(t *testing.T) {
 
 			// Verify that joined lines equal normalized original (whitespace differences allowed)
 			joined := strings.Join(lines, " ")
-			originalNorm := NormalizeExpressionForComparison(tt.expression)
-			joinedNorm := NormalizeExpressionForComparison(joined)
+			originalNorm := strings.Join(strings.Fields(tt.expression), " ")
+			joinedNorm := strings.Join(strings.Fields(joined), " ")
 
 			if joinedNorm != originalNorm {
 				t.Errorf("Joined lines don't match original expression\nOriginal: %s\nJoined:   %s", originalNorm, joinedNorm)
@@ -985,53 +1071,11 @@ func TestBreakAtParentheses(t *testing.T) {
 
 			// Verify that joined lines equal normalized original
 			joined := strings.Join(lines, " ")
-			originalNorm := NormalizeExpressionForComparison(tt.expression)
-			joinedNorm := NormalizeExpressionForComparison(joined)
+			originalNorm := strings.Join(strings.Fields(tt.expression), " ")
+			joinedNorm := strings.Join(strings.Fields(joined), " ")
 
 			if joinedNorm != originalNorm {
 				t.Errorf("Joined lines don't match original expression\nOriginal: %s\nJoined:   %s", originalNorm, joinedNorm)
-			}
-		})
-	}
-}
-
-// TestNormalizeExpressionForComparison tests the expression normalization function
-func TestNormalizeExpressionForComparison(t *testing.T) {
-	tests := []struct {
-		name     string
-		input    string
-		expected string
-	}{
-		{
-			name:     "single line with extra spaces",
-			input:    "github.event_name  ==  'issues'  ||  github.event.action  ==  'opened'",
-			expected: "github.event_name == 'issues' || github.event.action == 'opened'",
-		},
-		{
-			name: "multiline expression",
-			input: `github.event_name == 'issues' ||
-github.event_name == 'pull_request' ||
-github.event.action == 'opened'`,
-			expected: "github.event_name == 'issues' || github.event_name == 'pull_request' || github.event.action == 'opened'",
-		},
-		{
-			name: "expression with mixed whitespace",
-			input: `github.event_name == 'issues'   ||   
-		github.event_name == 'pull_request'`,
-			expected: "github.event_name == 'issues' || github.event_name == 'pull_request'",
-		},
-		{
-			name:     "expression with leading/trailing whitespace",
-			input:    "   github.event_name == 'issues'   ",
-			expected: "github.event_name == 'issues'",
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			result := NormalizeExpressionForComparison(tt.input)
-			if result != tt.expected {
-				t.Errorf("NormalizeExpressionForComparison() = '%s', expected '%s'", result, tt.expected)
 			}
 		})
 	}
@@ -1079,8 +1123,8 @@ github.event_name == 'issue_comment' ||
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			singleNorm := NormalizeExpressionForComparison(tt.singleLine)
-			multiNorm := NormalizeExpressionForComparison(tt.multiLine)
+			singleNorm := strings.Join(strings.Fields(tt.singleLine), " ")
+			multiNorm := strings.Join(strings.Fields(tt.multiLine), " ")
 
 			isEqual := singleNorm == multiNorm
 			if isEqual != tt.shouldBeEqual {
@@ -1134,8 +1178,8 @@ func TestLongExpressionBreakingDetailed(t *testing.T) {
 
 			// Most importantly: verify equivalence
 			joined := strings.Join(lines, " ")
-			originalNorm := NormalizeExpressionForComparison(tt.expression)
-			joinedNorm := NormalizeExpressionForComparison(joined)
+			originalNorm := strings.Join(strings.Fields(tt.expression), " ")
+			joinedNorm := strings.Join(strings.Fields(joined), " ")
 
 			if joinedNorm != originalNorm {
 				t.Errorf("Broken expression is not equivalent to original\nOriginal: %s\nBroken:   %s\nJoined:   %s\nOriginal normalized: %s\nJoined normalized:   %s",
@@ -1175,8 +1219,8 @@ func TestExpressionBreakingWithQuotes(t *testing.T) {
 
 			// Verify that quotes are preserved and no breaking happens inside quoted strings
 			joined := strings.Join(lines, " ")
-			originalNorm := NormalizeExpressionForComparison(tt.expression)
-			joinedNorm := NormalizeExpressionForComparison(joined)
+			originalNorm := strings.Join(strings.Fields(tt.expression), " ")
+			joinedNorm := strings.Join(strings.Fields(joined), " ")
 
 			if joinedNorm != originalNorm {
 				t.Errorf("Expression with quotes not preserved correctly\nOriginal: %s\nJoined:   %s", originalNorm, joinedNorm)

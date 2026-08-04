@@ -1,12 +1,14 @@
 ---
 # Semgrep MCP Server
-# Container-based MCP server for static analysis and security scanning
+# SECURITY: semgrep/semgrep has Critical/High CVEs with no upstream fix available (issue #49520).
+# The container definition has been removed until a patched image is published upstream.
+# To re-enable, restore the mcp-servers block and update the pinned digest in actions-lock.json.
 #
 # Documentation: https://semgrep.dev/
 # MCP Server: https://github.com/semgrep/semgrep
 # Docker Image: https://hub.docker.com/r/semgrep/semgrep
 #
-# Available tools:
+# Available tools (when enabled):
 #   - semgrep_rule_schema: Get the schema for writing Semgrep rules
 #   - get_supported_languages: List languages supported by Semgrep
 #   - semgrep_scan: Scan code files for security vulnerabilities and bugs
@@ -17,13 +19,6 @@
 # Usage:
 #   imports:
 #     - shared/mcp/semgrep.md
-
-mcp-servers:
-  semgrep:
-    container: "semgrep/semgrep"
-    version: "latest"
-    entrypointArgs: ["semgrep", "mcp", "-t", "stdio"]
-    allowed: ["*"]
 ---
 
 <!--
@@ -84,7 +79,6 @@ Check which languages are supported by Semgrep for our multi-language repository
 - Official Documentation: https://semgrep.dev/docs/
 - Rule Examples: https://semgrep.dev/explore
 - Writing Rules: https://semgrep.dev/docs/writing-rules/overview
-- Supported Languages: https://semgrep.dev/docs/supported-languages
 - Docker Image: https://hub.docker.com/r/semgrep/semgrep
 
 -->

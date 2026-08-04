@@ -5,7 +5,6 @@ package console
 import (
 	_ "embed"
 	"fmt"
-	"os"
 	"strings"
 
 	lipgloss "charm.land/lipgloss/v2"
@@ -15,9 +14,9 @@ import (
 //go:embed assets/logo.txt
 var bannerLogo string
 
-// BannerStyle defines the style for the ASCII banner
+// bannerStyle defines the style for the ASCII banner
 // Uses GitHub's purple color theme
-var BannerStyle = lipgloss.NewStyle().
+var bannerStyle = lipgloss.NewStyle().
 	Bold(true).
 	Foreground(styles.ColorPurple)
 
@@ -25,12 +24,13 @@ var BannerStyle = lipgloss.NewStyle().
 // It applies the purple color styling when running in a terminal (TTY).
 func FormatBanner() string {
 	logo := strings.TrimRight(bannerLogo, "\n")
-	return applyStyle(BannerStyle, logo)
+	return applyStyle(bannerStyle, logo)
 }
 
 // PrintBanner prints the ASCII logo to stderr with purple GitHub color theme.
 // This is used by the --banner flag to display the logo at the start of command execution.
 func PrintBanner() {
-	fmt.Fprintln(os.Stderr, FormatBanner())
-	fmt.Fprintln(os.Stderr)
+	out := stderrWriter()
+	fmt.Fprintln(out, FormatBanner())
+	fmt.Fprintln(out)
 }

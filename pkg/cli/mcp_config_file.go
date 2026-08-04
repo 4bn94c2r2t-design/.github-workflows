@@ -4,112 +4,160 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
-	"path/filepath"
+	"reflect"
+
+	"github.com/github/gh-aw/pkg/console"
+	"github.com/github/gh-aw/pkg/constants"
+	"github.com/github/gh-aw/pkg/fileutil"
 
 	"github.com/github/gh-aw/pkg/logger"
 )
 
 var mcpConfigLog = logger.New("cli:mcp_config_file")
 
+// mcpConfigFilePath is the path to the MCP configuration file used by GitHub Copilot CLI.
+const mcpConfigFilePath = ".github/mcp.json"
+
 // VSCodeMCPServer represents a single MCP server configuration for VSCode mcp.json
 type VSCodeMCPServer struct {
+	Type    string   `json:"type,omitempty"`
 	Command string   `json:"command"`
 	Args    []string `json:"args"`
+	Tools   []string `json:"tools,omitempty"`
 	CWD     string   `json:"cwd,omitempty"`
 }
 
-// MCPConfig represents the structure of mcp.json
+// MCPConfig represents the structure of .github/mcp.json for Claude Code.
 type MCPConfig struct {
-	Servers map[string]VSCodeMCPServer `json:"servers"`
+	MCPServers map[string]VSCodeMCPServer `json:"mcpServers,omitempty"`
+	// Servers is a legacy key kept for backward-compatible reads of existing mcp config files.
+	Servers map[string]VSCodeMCPServer `json:"servers,omitempty"`
 }
 
-// ensureMCPConfig creates .vscode/mcp.json with gh-aw MCP server configuration
-// If the file already exists, it renders console instructions instead of editing
+// ensureMCPConfig creates or updates .github/mcp.json with gh-aw MCP server configuration.
 func ensureMCPConfig(verbose bool) error {
-	mcpConfigLog.Print("Creating .vscode/mcp.json")
+	mcpConfigLog.Print("Creating .github/mcp.json")
 
-	// Create .vscode directory if it doesn't exist
-	vscodeDir := ".vscode"
-	if err := os.MkdirAll(vscodeDir, 0755); err != nil {
-		return fmt.Errorf("failed to create .vscode directory: %w", err)
-	}
-	mcpConfigLog.Printf("Ensured directory exists: %s", vscodeDir)
-
-	mcpConfigPath := filepath.Join(vscodeDir, "mcp.json")
+	mcpConfigPath := mcpConfigFilePath
 
 	// Add or update gh-aw MCP server configuration
 	ghAwServerName := "github-agentic-workflows"
 	ghAwConfig := VSCodeMCPServer{
+		Type:    "local",
 		Command: "gh",
 		Args:    []string{"aw", "mcp-server"},
+		Tools:   []string{"compile", "audit", "logs", "inspect", "status", "audit-diff"},
 	}
 
 	// Check if file already exists
 	if data, err := os.ReadFile(mcpConfigPath); err == nil {
 		mcpConfigLog.Printf("File already exists: %s", mcpConfigPath)
 
-		// Parse existing config
 		var config MCPConfig
 		if err := json.Unmarshal(data, &config); err != nil {
 			return fmt.Errorf("failed to parse existing mcp.json: %w", err)
 		}
 
-		// Check if the server is already configured correctly
-		if existingConfig, exists := config.Servers[ghAwServerName]; exists {
-			existingJSON, _ := json.Marshal(existingConfig)
-			newJSON, _ := json.Marshal(ghAwConfig)
-			if string(existingJSON) == string(newJSON) {
-				mcpConfigLog.Print("Configuration is identical, skipping")
-				if verbose {
-					fmt.Fprintf(os.Stderr, "MCP server '%s' already configured in %s\n", ghAwServerName, mcpConfigPath)
-				}
-				return nil
+		servers := selectMCPServerMap(&config, ghAwServerName)
+		existingConfig := (*servers)[ghAwServerName]
+		updatedConfig, changed := mergeRequiredMCPServerFields(existingConfig, ghAwConfig)
+		if !changed {
+			mcpConfigLog.Print("Configuration is identical, skipping")
+			if verbose {
+				fmt.Fprintln(os.Stderr, console.FormatInfoMessageStderr(fmt.Sprintf("MCP server '%s' already configured in %s", ghAwServerName, mcpConfigPath)))
 			}
+			return nil
 		}
+		(*servers)[ghAwServerName] = updatedConfig
 
-		// File exists but needs update - render instructions instead of editing
-		mcpConfigLog.Print("File exists, rendering update instructions instead of editing")
-		renderMCPConfigUpdateInstructions(mcpConfigPath, ghAwServerName, ghAwConfig)
+		if err := writeMCPConfigFile(mcpConfigPath, config); err != nil {
+			return err
+		}
+		mcpConfigLog.Printf("Updated existing file: %s", mcpConfigPath)
 		return nil
 	}
 
 	// File doesn't exist - create it
 	mcpConfigLog.Print("No existing config found, creating new one")
 	config := MCPConfig{
-		Servers: make(map[string]VSCodeMCPServer),
+		MCPServers: make(map[string]VSCodeMCPServer),
 	}
-	config.Servers[ghAwServerName] = ghAwConfig
+	config.MCPServers[ghAwServerName] = ghAwConfig
 
-	// Write config file with proper indentation
-	data, err := json.MarshalIndent(config, "", "  ")
-	if err != nil {
-		return fmt.Errorf("failed to marshal mcp.json: %w", err)
+	if err := fileutil.EnsureParentDir(mcpConfigPath, constants.DirPermPublic); err != nil {
+		return fmt.Errorf("failed to create mcp config directory: %w", err)
 	}
 
-	if err := os.WriteFile(mcpConfigPath, data, 0644); err != nil {
-		return fmt.Errorf("failed to write mcp.json: %w", err)
+	if err := writeMCPConfigFile(mcpConfigPath, config); err != nil {
+		return err
 	}
 	mcpConfigLog.Printf("Created new file: %s", mcpConfigPath)
 
 	return nil
 }
 
-// renderMCPConfigUpdateInstructions renders console instructions for updating .vscode/mcp.json
-func renderMCPConfigUpdateInstructions(filePath, serverName string, serverConfig VSCodeMCPServer) {
-	fmt.Fprintln(os.Stderr)
-	fmt.Fprintf(os.Stderr, "%s %s\n",
-		"ℹ",
-		"Existing file detected: "+filePath)
-	fmt.Fprintln(os.Stderr)
-	fmt.Fprintln(os.Stderr, "To enable GitHub Copilot Agent MCP server integration, please add the following")
-	fmt.Fprintln(os.Stderr, "to the \"servers\" section of your .vscode/mcp.json file:")
-	fmt.Fprintln(os.Stderr)
+func selectMCPServerMap(config *MCPConfig, serverName string) *map[string]VSCodeMCPServer {
+	if config.MCPServers != nil {
+		if _, exists := config.MCPServers[serverName]; exists {
+			return &config.MCPServers
+		}
+	}
+	if config.Servers != nil {
+		if _, exists := config.Servers[serverName]; exists {
+			return &config.Servers
+		}
+	}
 
-	// Generate the JSON to add
-	serverJSON, _ := json.MarshalIndent(map[string]VSCodeMCPServer{
-		serverName: serverConfig,
-	}, "", "  ")
+	switch {
+	case config.MCPServers != nil:
+		return &config.MCPServers
+	case config.Servers != nil:
+		return &config.Servers
+	default:
+		config.MCPServers = make(map[string]VSCodeMCPServer)
+		return &config.MCPServers
+	}
+}
 
-	fmt.Fprintln(os.Stderr, string(serverJSON))
-	fmt.Fprintln(os.Stderr)
+func mergeRequiredMCPServerFields(existingConfig, requiredConfig VSCodeMCPServer) (VSCodeMCPServer, bool) {
+	updatedConfig := VSCodeMCPServer{
+		Type:    existingConfig.Type,
+		Command: existingConfig.Command,
+		Args:    append([]string(nil), existingConfig.Args...),
+		Tools:   append([]string(nil), existingConfig.Tools...),
+		CWD:     existingConfig.CWD,
+	}
+	changed := false
+
+	if updatedConfig.Type != requiredConfig.Type {
+		updatedConfig.Type = requiredConfig.Type
+		changed = true
+	}
+	if updatedConfig.Command != requiredConfig.Command {
+		updatedConfig.Command = requiredConfig.Command
+		changed = true
+	}
+	if !reflect.DeepEqual(updatedConfig.Args, requiredConfig.Args) {
+		updatedConfig.Args = append([]string(nil), requiredConfig.Args...)
+		changed = true
+	}
+	if !reflect.DeepEqual(updatedConfig.Tools, requiredConfig.Tools) {
+		updatedConfig.Tools = append([]string(nil), requiredConfig.Tools...)
+		changed = true
+	}
+
+	return updatedConfig, changed
+}
+
+func writeMCPConfigFile(mcpConfigPath string, config MCPConfig) error {
+	data, err := json.MarshalIndent(config, "", "  ")
+	if err != nil {
+		return fmt.Errorf("failed to marshal mcp.json: %w", err)
+	}
+
+	if err := os.WriteFile(mcpConfigPath, data, constants.FilePermPublic); err != nil {
+		return fmt.Errorf("failed to write mcp.json: %w", err)
+	}
+
+	return nil
 }

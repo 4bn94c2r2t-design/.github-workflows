@@ -7,7 +7,8 @@
  */
 
 const { getErrorMessage } = require("./error_helpers.cjs");
-const { ERR_API } = require("./error_codes.cjs");
+const { ERR_API, SAFE_OUTPUT_E010, RATE_LIMIT_EXCEEDED } = require("./error_codes.cjs");
+const { logRetryEvent } = require("./github_rate_limit_logger.cjs");
 
 /**
  * Configuration for retry behavior
@@ -16,6 +17,7 @@ const { ERR_API } = require("./error_codes.cjs");
  * @property {number} initialDelayMs - Initial delay in milliseconds (default: 1000)
  * @property {number} maxDelayMs - Maximum delay in milliseconds (default: 10000)
  * @property {number} backoffMultiplier - Backoff multiplier for exponential backoff (default: 2)
+ * @property {number} jitterMs - Maximum random jitter in milliseconds added to each retry delay (default: 100)
  * @property {(error: any) => boolean} shouldRetry - Function to determine if error is retryable
  */
 
@@ -28,8 +30,44 @@ const DEFAULT_RETRY_CONFIG = {
   initialDelayMs: 1000,
   maxDelayMs: 10000,
   backoffMultiplier: 2,
+  jitterMs: 100,
   shouldRetry: isTransientError,
 };
+
+/**
+ * Retry configuration for GitHub API rate-limit scenarios.
+ * Uses longer delays to handle installation token exhaustion during burst windows.
+ *
+ * Backoff sequence (approximate — jitter of up to 5 s is added per retry):
+ *   ~30 s → ~60 s → ~120 s → ~240 s → ~240 s (capped)
+ *
+ * Note: The first actual retry sleep = initialDelayMs * backoffMultiplier = 15 000 * 2 = 30 000 ms.
+ * @type {RetryConfig}
+ */
+const RATE_LIMIT_RETRY_CONFIG = {
+  maxRetries: 5,
+  initialDelayMs: 15000, // 15 s × backoffMultiplier(2) = 30 s first retry
+  maxDelayMs: 240000, // 4-minute cap
+  backoffMultiplier: 2,
+  jitterMs: 5000, // Up to 5 s of jitter to spread concurrent retries
+  shouldRetry: isTransientError,
+};
+
+/**
+ * Message indicators used to detect GitHub API rate-limit errors.
+ * Matched case-insensitively against lower-cased error messages.
+ * Entries are kept lower-case because we lower-case input messages before substring matching.
+ * @type {string[]}
+ */
+const RATE_LIMIT_INDICATORS = ["rate limit", "secondary rate limit", "abuse detection", "too many requests"];
+
+/**
+ * @param {string} messageLower - Lower-cased error message
+ * @returns {boolean} True when message indicates GitHub rate limiting
+ */
+function hasRateLimitIndicator(messageLower) {
+  return RATE_LIMIT_INDICATORS.some(pattern => messageLower.includes(pattern));
+}
 
 /**
  * Determine if an error is transient and worth retrying
@@ -43,7 +81,14 @@ function isTransientError(error) {
   // GitHub REST APIs may crash and return an HTML error page (e.g. the "Unicorn!"
   // 500 page) instead of JSON. Detect this by checking for an HTML doctype at the
   // start of the error message and treat it as a transient server error.
-  if (errorMsgLower.startsWith("<!doctype html")) {
+  if (errorMsgLower.startsWith("<!doctype html") || errorMsgLower.includes("unexpected html response")) {
+    return true;
+  }
+
+  // Status-based rate-limit detection handles cases where the message text is
+  // not descriptive enough (e.g. Octokit errors with status 429 and a generic
+  // "Request failed" message). Must be checked before the text patterns.
+  if (isRateLimitError(error)) {
     return true;
   }
 
@@ -59,9 +104,7 @@ function isTransientError(error) {
     "502 bad gateway",
     "503 service unavailable",
     "504 gateway timeout",
-    "rate limit", // GitHub API rate limiting
-    "secondary rate limit", // GitHub secondary rate limits
-    "abuse detection", // GitHub abuse detection
+    ...RATE_LIMIT_INDICATORS, // GitHub rate limiting signals (including HTTP 429 text)
     "temporarily unavailable",
     "no server is currently available", // GitHub API server unavailability
   ];
@@ -76,6 +119,80 @@ function isTransientError(error) {
  */
 function sleep(ms) {
   return new Promise(resolve => setTimeout(resolve, ms));
+}
+
+/**
+ * Extract the Retry-After delay in milliseconds from a GitHub API rate-limit error.
+ *
+ * Only applies when the response status indicates a rate-limit condition:
+ *   - HTTP 429 (Too Many Requests)
+ *   - HTTP 403 with `x-ratelimit-remaining: 0` (GitHub secondary rate limit)
+ *
+ * In those cases GitHub returns one of two headers:
+ *   - `retry-after`       – integer seconds to wait (per RFC 6585)
+ *   - `x-ratelimit-reset` – Unix timestamp (seconds) when the quota resets
+ *
+ * For any other status (5xx transient errors, etc.) returns null so normal
+ * exponential backoff applies.
+ *
+ * @param {any} error - The error object from a failed GitHub API call
+ * @returns {number|null} Milliseconds to wait, or null if not a rate-limit response
+ */
+function getRetryAfterMs(error) {
+  // Octokit surfaces response headers via error.response.headers or error.headers
+  const status = error?.response?.status ?? error?.status ?? null;
+  const headers = error?.response?.headers ?? error?.headers ?? null;
+  if (!headers) return null;
+
+  // Only honour rate-limit headers for genuine rate-limit responses.
+  // GitHub uses 429 for primary rate limits and 403 for secondary rate limits
+  // (the latter always sets x-ratelimit-remaining to "0").
+  const remainingHeader = headers["x-ratelimit-remaining"];
+  const isRateLimitStatus = status === 429 || (status === 403 && remainingHeader != null && parseInt(remainingHeader, 10) === 0);
+
+  if (!isRateLimitStatus) return null;
+
+  // retry-after: number of seconds (highest priority)
+  const retryAfter = headers["retry-after"];
+  if (retryAfter != null) {
+    const seconds = parseInt(retryAfter, 10);
+    if (!Number.isNaN(seconds) && seconds > 0) {
+      return seconds * 1000;
+    }
+  }
+
+  // x-ratelimit-reset: Unix timestamp — derive wait time from clock delta
+  const resetAt = headers["x-ratelimit-reset"];
+  if (resetAt != null) {
+    const resetTimestampMs = parseInt(resetAt, 10) * 1000;
+    if (!Number.isNaN(resetTimestampMs)) {
+      const waitMs = resetTimestampMs - Date.now();
+      if (waitMs > 0) {
+        return waitMs;
+      }
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Determine whether an error is specifically a GitHub API rate-limit error.
+ * @param {any} error - The error to classify
+ * @returns {boolean} True when the error indicates primary or secondary rate limiting
+ */
+function isRateLimitError(error) {
+  const status = error?.response?.status ?? error?.status ?? null;
+  const headers = error?.response?.headers ?? error?.headers ?? null;
+  const remainingHeader = headers?.["x-ratelimit-remaining"];
+  const retryAfterHeader = headers?.["retry-after"];
+  const hasRateLimitHeaders = status === 403 && (retryAfterHeader != null || (remainingHeader != null && parseInt(remainingHeader, 10) === 0));
+  if (status === 429 || hasRateLimitHeaders) {
+    return true;
+  }
+
+  const errorMsg = getErrorMessage(error).toLowerCase();
+  return hasRateLimitIndicator(errorMsg);
 }
 
 /**
@@ -95,8 +212,11 @@ async function withRetry(operation, config = {}, operationName = "operation") {
   for (let attempt = 0; attempt <= fullConfig.maxRetries; attempt++) {
     try {
       if (attempt > 0) {
-        core.info(`Retry attempt ${attempt}/${fullConfig.maxRetries} for ${operationName} after ${delay}ms delay`);
-        await sleep(delay);
+        const jitter = fullConfig.jitterMs > 0 ? Math.floor(Math.random() * fullConfig.jitterMs) : 0;
+        const delayWithJitter = delay + jitter;
+        core.info(`Retry attempt ${attempt}/${fullConfig.maxRetries} for ${operationName} after ${delayWithJitter}ms delay`);
+        logRetryEvent(lastError, operationName, attempt, delayWithJitter);
+        await sleep(delayWithJitter);
       }
 
       const result = await operation();
@@ -124,6 +244,18 @@ async function withRetry(operation, config = {}, operationName = "operation") {
       // If this was the last attempt, throw the enhanced error
       if (attempt === fullConfig.maxRetries) {
         core.warning(`${operationName} failed after ${fullConfig.maxRetries} retry attempts: ${errorMsg}`);
+        // E010 applies only when retry budget is at least 3 retries.
+        const hasEnoughRetriesForE010 = fullConfig.maxRetries >= 3;
+        if (hasEnoughRetriesForE010 && isRateLimitError(error)) {
+          throw enhanceError(error, {
+            operation: operationName,
+            attempt: attempt + 1,
+            maxRetries: fullConfig.maxRetries,
+            retryable: true,
+            code: `${SAFE_OUTPUT_E010} ${RATE_LIMIT_EXCEEDED}`,
+            suggestion: "RATE_LIMIT_EXCEEDED: GitHub API rate limit persisted after 3 retries.",
+          });
+        }
         throw enhanceError(error, {
           operation: operationName,
           attempt: attempt + 1,
@@ -136,8 +268,21 @@ async function withRetry(operation, config = {}, operationName = "operation") {
       // Log the retry attempt
       core.warning(`${operationName} failed (attempt ${attempt + 1}/${fullConfig.maxRetries + 1}): ${errorMsg}`);
 
-      // Calculate next delay with exponential backoff
-      delay = Math.min(delay * fullConfig.backoffMultiplier, fullConfig.maxDelayMs);
+      // Calculate next delay: honour Retry-After header when present, otherwise
+      // use exponential backoff.  Either way the result is capped at maxDelayMs.
+      const retryAfterMs = getRetryAfterMs(error);
+      if (retryAfterMs !== null) {
+        const cappedDelay = Math.min(retryAfterMs, fullConfig.maxDelayMs);
+        if (cappedDelay < retryAfterMs) {
+          core.info(`Retry-After header detected for ${operationName}: server requested ${retryAfterMs}ms wait, capped to ${cappedDelay}ms (maxDelayMs)`);
+        } else {
+          core.info(`Retry-After header detected for ${operationName}: next retry will wait ${cappedDelay}ms`);
+        }
+        delay = cappedDelay;
+      } else {
+        // Calculate next delay with exponential backoff
+        delay = Math.min(delay * fullConfig.backoffMultiplier, fullConfig.maxDelayMs);
+      }
     }
   }
 
@@ -262,8 +407,10 @@ module.exports = {
   withRetry,
   sleep,
   isTransientError,
+  getRetryAfterMs,
   enhanceError,
   createValidationError,
   createOperationError,
   DEFAULT_RETRY_CONFIG,
+  RATE_LIMIT_RETRY_CONFIG,
 };

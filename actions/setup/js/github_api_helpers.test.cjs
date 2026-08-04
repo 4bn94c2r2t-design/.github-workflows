@@ -11,6 +11,7 @@ describe("github_api_helpers.cjs", () => {
   let logGraphQLError;
   let fetchAllRepoLabels;
   let resolveTopLevelDiscussionCommentId;
+  let createDiscussionComment;
   let mockGithub;
 
   beforeEach(async () => {
@@ -30,6 +31,7 @@ describe("github_api_helpers.cjs", () => {
     logGraphQLError = module.logGraphQLError;
     fetchAllRepoLabels = module.fetchAllRepoLabels;
     resolveTopLevelDiscussionCommentId = module.resolveTopLevelDiscussionCommentId;
+    createDiscussionComment = module.createDiscussionComment;
   });
 
   describe("getFileContent", () => {
@@ -45,7 +47,8 @@ describe("github_api_helpers.cjs", () => {
 
       const result = await getFileContent(mockGithub, "owner", "repo", "file.txt", "main");
 
-      expect(result).toBe(fileContent);
+      expect(result.content).toBe(fileContent);
+      expect(result.errorStatus).toBeNull();
       expect(mockGithub.rest.repos.getContent).toHaveBeenCalledWith({
         owner: "owner",
         repo: "repo",
@@ -66,10 +69,11 @@ describe("github_api_helpers.cjs", () => {
 
       const result = await getFileContent(mockGithub, "owner", "repo", "file.txt", "main");
 
-      expect(result).toBe(fileContent);
+      expect(result.content).toBe(fileContent);
+      expect(result.errorStatus).toBeNull();
     });
 
-    it("should return null for directory paths", async () => {
+    it("should return null content for directory paths", async () => {
       mockGithub.rest.repos.getContent.mockResolvedValueOnce({
         data: [
           { name: "file1.txt", type: "file" },
@@ -79,11 +83,12 @@ describe("github_api_helpers.cjs", () => {
 
       const result = await getFileContent(mockGithub, "owner", "repo", "directory", "main");
 
-      expect(result).toBeNull();
+      expect(result.content).toBeNull();
+      expect(result.errorStatus).toBeNull();
       expect(mockCore.info).toHaveBeenCalledWith(expect.stringContaining("is a directory"));
     });
 
-    it("should return null for non-file types", async () => {
+    it("should return null content for non-file types", async () => {
       mockGithub.rest.repos.getContent.mockResolvedValueOnce({
         data: {
           type: "symlink",
@@ -94,17 +99,30 @@ describe("github_api_helpers.cjs", () => {
 
       const result = await getFileContent(mockGithub, "owner", "repo", "symlink.txt", "main");
 
-      expect(result).toBeNull();
+      expect(result.content).toBeNull();
+      expect(result.errorStatus).toBeNull();
       expect(mockCore.info).toHaveBeenCalledWith(expect.stringContaining("is not a file"));
     });
 
-    it("should handle API errors gracefully", async () => {
+    it("should handle API errors gracefully and return errorStatus", async () => {
+      const error = new Error("API error");
+      error.status = 404;
+      mockGithub.rest.repos.getContent.mockRejectedValueOnce(error);
+
+      const result = await getFileContent(mockGithub, "owner", "repo", "file.txt", "main");
+
+      expect(result.content).toBeNull();
+      expect(result.errorStatus).toBe(404);
+      expect(mockCore.info).toHaveBeenCalledWith(expect.stringContaining("Could not fetch content"));
+    });
+
+    it("should return null errorStatus when error has no status", async () => {
       mockGithub.rest.repos.getContent.mockRejectedValueOnce(new Error("API error"));
 
       const result = await getFileContent(mockGithub, "owner", "repo", "file.txt", "main");
 
-      expect(result).toBeNull();
-      expect(mockCore.info).toHaveBeenCalledWith(expect.stringContaining("Could not fetch content"));
+      expect(result.content).toBeNull();
+      expect(result.errorStatus).toBeNull();
     });
 
     it("should handle missing content field", async () => {
@@ -118,7 +136,8 @@ describe("github_api_helpers.cjs", () => {
 
       const result = await getFileContent(mockGithub, "owner", "repo", "file.txt", "main");
 
-      expect(result).toBeNull();
+      expect(result.content).toBeNull();
+      expect(result.errorStatus).toBeNull();
     });
   });
 
@@ -399,6 +418,58 @@ describe("github_api_helpers.cjs", () => {
 
       expect(result).toBe("DC_fallback123");
       expect(mockCore.info).toHaveBeenCalledWith(expect.stringContaining("resolving top-level discussion comment"));
+    });
+  });
+
+  describe("createDiscussionComment", () => {
+    it("should create a top-level discussion comment when replyToId is omitted", async () => {
+      const mockGraphql = vi.fn().mockResolvedValueOnce({
+        addDiscussionComment: { comment: { id: "DC_1", url: "https://github.com/o/r/discussions/1#discussioncomment-1" } },
+      });
+
+      const result = await createDiscussionComment({ graphql: mockGraphql }, "D_1", "hello");
+
+      expect(result).toEqual({ id: "DC_1", url: "https://github.com/o/r/discussions/1#discussioncomment-1" });
+      expect(mockGraphql).toHaveBeenCalledWith(expect.stringContaining("addDiscussionComment"), {
+        dId: "D_1",
+        body: "hello",
+      });
+      expect(String(mockGraphql.mock.calls[0][0])).not.toContain("$replyToId");
+    });
+
+    it("should create a threaded discussion comment when replyToId is provided", async () => {
+      const mockGraphql = vi.fn().mockResolvedValueOnce({
+        addDiscussionComment: { comment: { id: "DC_2", url: "https://github.com/o/r/discussions/1#discussioncomment-2" } },
+      });
+
+      await createDiscussionComment({ graphql: mockGraphql }, "D_1", "reply", "DC_parent");
+
+      expect(mockGraphql).toHaveBeenCalledWith(expect.stringContaining("$replyToId"), {
+        dId: "D_1",
+        body: "reply",
+        replyToId: "DC_parent",
+      });
+    });
+
+    it("should treat null replyToId as omitted", async () => {
+      const mockGraphql = vi.fn().mockResolvedValueOnce({
+        addDiscussionComment: { comment: { id: "DC_3", url: "https://github.com/o/r/discussions/1#discussioncomment-3" } },
+      });
+
+      await createDiscussionComment({ graphql: mockGraphql }, "D_1", "top-level", null);
+
+      expect(mockGraphql).toHaveBeenCalledWith(expect.stringContaining("addDiscussionComment"), {
+        dId: "D_1",
+        body: "top-level",
+      });
+      expect(String(mockGraphql.mock.calls[0][0])).not.toContain("$replyToId");
+    });
+
+    it("should propagate graphql errors", async () => {
+      const error = new Error("GraphQL failed");
+      const mockGraphql = vi.fn().mockRejectedValueOnce(error);
+
+      await expect(createDiscussionComment({ graphql: mockGraphql }, "D_1", "hello")).rejects.toThrow("GraphQL failed");
     });
   });
 });

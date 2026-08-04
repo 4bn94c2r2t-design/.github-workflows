@@ -1,7 +1,7 @@
 # Security Architecture Specification Validation
 
 **Document**: Validation of `security-architecture-spec.md` against compiled `.lock.yml` files  
-**Date**: January 29, 2026  
+**Date**: July 6, 2026  
 **Validator**: GitHub Copilot Agent  
 **Scope**: Cross-reference specification requirements with actual implementation
 
@@ -9,7 +9,7 @@
 
 ## Executive Summary
 
-✅ **VALIDATION RESULT**: The specification accurately reflects the implementation in compiled `.lock.yml` files and JavaScript implementation.
+✅ **VALIDATION RESULT**: The specification accurately reflects the implementation in compiled `.lock.yml` files and JavaScript implementation (revalidated on 2026-07-15).
 
 All major security architecture claims in the specification have been verified against actual workflow implementations:
 - ✅ Job architecture (activation, agent, safe_outputs)
@@ -17,10 +17,15 @@ All major security architecture claims in the specification have been verified a
 - ✅ Permission management (read-only agent jobs, write permissions in safe output jobs)
 - ✅ Fork protection (repository ID validation)
 - ✅ Role-based access control (pre_activation with membership checks)
+- ✅ PM-11 formal coverage (`TestFormalPM11_PreActivationContainsMembershipStep`)
+- ✅ Output isolation evidence for handler coverage, token precedence, and write-job separation
+- ✅ Network isolation evidence for allowlist validation, protocol filtering, ecosystem expansion, and MCP/firewall wrapping
+- ⚠️ Sandbox isolation evidence now documented from compiled AWF chroot/container invocations (representative lock-file evidence; direct runtime host-visibility proof remains partial)
 - ✅ Threat detection layer (detection job between agent and safe_outputs)
 - ✅ Action pinning to SHAs
 - ✅ Timestamp validation at runtime
 - ✅ Concurrency control (context-aware grouping with cancel-in-progress)
+- ✅ Documentation maintenance follow-ups for `pre_activation`, `detection`, optional `conclusion`, and companion `trusted-users` references remain aligned with implementation behavior
 
 ---
 
@@ -30,7 +35,7 @@ All major security architecture claims in the specification have been verified a
 
 **Specification Claim**:
 > **OI-01**: A conforming implementation MUST separate workflow execution into distinct job types:
-> 1. **Activation Job**: Performs sanitization and produces `needs.activation.outputs.text`
+> 1. **Activation Job**: Performs sanitization and produces `steps.sanitized.outputs.text`
 > 2. **Agent Job**: Executes AI agent with read-only permissions
 > 3. **Safe Output Jobs**: Perform validated GitHub API operations with write permissions
 
@@ -248,6 +253,33 @@ pre_activation:
 
 ---
 
+### 4a. Documentation Maintenance Follow-ups (2026-07-06)
+
+The July 2026 maintenance pass rechecked the documentation-only clarifications requested by the summary tracker against the same compiled workflow behavior:
+
+- The new PM-11 note is consistent with the verified `pre_activation -> activation` gate shown above.
+- Appendix D now names the compiled `detection` job explicitly as the runtime threat-detection layer that gates `safe_outputs`.
+- The optional `conclusion` job remains a non-normative cleanup/reporting example and is not required by the compiled architecture.
+- `trusted-users` runtime enforcement continues to live in the companion GitHub MCP access-control specifications and tests; the new Section 9 note accurately scopes that behavior without changing the top-level threat-detection contract.
+
+**Status**: ✅ **VERIFIED** - The specification clarifications match current implementation and companion-spec boundaries.
+
+---
+
+### 4b. PM-11 Formal Test Coverage (2026-07-15)
+
+PM-11 (pre_activation membership validation) is now covered by a dedicated formal test in `pkg/workflow/security_architecture_sg_formal_test.go`.
+
+- `TestFormalPM11_PreActivationContainsMembershipStep` compiles a real workflow with `on.roles` configured.
+- The test extracts the compiled `pre_activation` job section and asserts the presence of:
+  - `id: check_membership`
+  - `check_membership.cjs`
+  - `GH_AW_REQUIRED_ROLES: "write"`
+
+**Status**: ✅ **VERIFIED** — PM-11 now has programmatic formal coverage in addition to the lock-file evidence in §4 above.
+
+---
+
 ### 5. Threat Detection Layer (Section 9 - TD-01, TD-04)
 
 **Specification Claim**:
@@ -338,6 +370,61 @@ activation:
 
 ---
 
+### 7a. workflow_dispatch + aw_context PR Checkout Validation (Section 11.3 - RS-05a)
+
+**Specification Claim**:
+> **RS-05a**: For `workflow_dispatch` triggers where the `aw_context` input encodes a pull request context, the implementation MUST enforce: repository scope check, actor trust, parse resilience, and ref isolation.
+
+**Implementation Validation** (`actions/setup/js/checkout_pr_branch.cjs`, lines 200–230):
+
+```js
+// Parse aw_context from workflow_dispatch input
+if (!pullRequest && eventName === "workflow_dispatch") {
+  const awContextStr = context.payload.inputs?.aw_context;
+  if (awContextStr) {
+    try {
+      const awContext = JSON.parse(awContextStr);               // parse resilience: catch block below
+      if (awContext.item_type === "pull_request" && awContext.item_number) {
+        if (awContext.repo) {
+          const currentRepo = `${context.repo.owner}/${context.repo.repo}`;
+          if (awContext.repo !== currentRepo) {
+            core.warning(`Cross-repository workflow_dispatch is not supported: aw_context.repo ` +
+              `(${awContext.repo}) does not match current repository (${currentRepo}), skipping checkout`);
+            // pullRequest remains null — checkout skipped (repository scope check)
+          } else {
+            pullRequest = { number: awContext.item_number, state: "open" };
+          }
+        } else {
+          pullRequest = { number: awContext.item_number, state: "open" };
+        }
+      }
+    } catch (e) {
+      core.warning(`Failed to parse aw_context: ${getErrorMessage(e)}`);  // parse resilience
+    }
+  }
+}
+```
+
+Actor trust and ref isolation are provided by the shared `assertTrustedCheckoutRuntime()` call (lines 247–248) and the `exec.exec("git", [...])` array invocation (lines 305–310) that apply to all PR checkout paths.
+
+**Unit test coverage** (`actions/setup/js/checkout_pr_branch.test.cjs`):
+
+| Test | RS-05a property |
+|------|-----------------|
+| successful checkout via `aw_context` | actor trust + ref isolation |
+| non-PR `item_type` → skip | parse validation |
+| no `aw_context` input → skip | parse resilience |
+| no `inputs` at all → skip | parse resilience |
+| invalid JSON → warn + skip | parse resilience |
+| missing `item_number` → skip | item_number guard |
+| `aw_context.repo` matches current repo → checkout | repository scope |
+| `aw_context.repo` mismatches → warn + skip | repository scope |
+| successful checkout → output `true` | ref isolation |
+
+**Status**: ✅ **VERIFIED** — all four RS-05a properties (repository scope, actor trust, parse resilience, ref isolation) are implemented and covered by unit tests.
+
+---
+
 ### 8. Network Isolation (Section 6 - Claims)
 
 **Specification References Network Isolation** but actual enforcement is engine-specific. Let me check for AWF references:
@@ -350,6 +437,46 @@ activation:
 ```
 
 **Status**: ✅ **VERIFIED** - AWF (Agent Workflow Firewall) binary installed for network isolation.
+
+---
+
+### 8a. Output Isolation Supplemental Evidence (T-OI-003 to T-OI-007)
+
+The compliance-matrix gaps for output isolation are now supported by direct implementation evidence:
+
+- **T-OI-003 / T-OI-004 — safe output type support and validation rules**: `actions/setup/js/collect_ndjson_output.test.cjs` exercises `create_discussion` schema handling (required fields, min/max handling, mixed-type batches), while `pkg/workflow/compiler_safe_outputs_steps.go` wires agent output download plus the single `Process Safe Outputs` dispatcher step that performs validation before any write action is applied.
+- **T-OI-005 — token precedence**: `pkg/workflow/github_token.go` documents and implements the checkout/push token precedence chain, and `pkg/workflow/github_token_test.go` verifies the ordering (per-output PAT overrides checkout-scoped safe-output app token, which overrides safe-outputs level fallbacks). `pkg/workflow/compiler_safe_outputs_steps.go` then persists that resolved token into checkout credentials and the `GITHUB_TOKEN` environment for trusted safe-output handlers only.
+- **T-OI-006 — token secret-expression handling**: `pkg/workflow/github_token.go` emits GitHub Actions secret expressions (`${{ secrets... }}`) instead of raw values for safe-output tokens, and `pkg/workflow/safe_outputs_validation.go` rejects configurations that would attempt workflow-scoped writes without a GitHub App.
+- **T-OI-007 — write-operation isolation**: the compiled architecture in §1 still isolates write-capable processing to `safe_outputs`, after `activation`, `agent`, and `detection`, with read-only permissions preserved on the agent job and write permissions reserved for the safe-output job.
+
+**Status**: ✅ **VERIFIED** — dedicated evidence now exists for T-OI-003 through T-OI-007.
+
+---
+
+### 8b. Network Isolation Supplemental Evidence (T-NI-001 to T-NI-009)
+
+The network-isolation claims now have concrete code and compiled-workflow evidence:
+
+- **T-NI-001 / T-NI-002 / T-NI-003**: `pkg/workflow/network_firewall_validation.go` validates firewall configuration, explicit allowed domains, ecosystem identifiers, and wildcard-domain patterns.
+- **T-NI-004 / T-NI-005 / T-NI-006**: the same validator rejects invalid protocols and malformed wildcard patterns, while `actions/setup/js/sanitize_content_core.cjs` applies `sanitizeUrlProtocols()` and `sanitizeUrlDomains()` so runtime content sanitization and compiled allowlist semantics stay aligned.
+- **T-NI-007**: §8 above already verifies AWF installation in compiled output.
+- **T-NI-008**: representative compiled workflows such as `.github/workflows/portfolio-analyst.lock.yml` run the agent inside AWF with an explicit `--mcp-config "${RUNNER_TEMP}/gh-aw/mcp-config/mcp-servers.json"` argument and sandbox mounts rooted under `${RUNNER_TEMP}/gh-aw`, evidencing that MCP access is routed through the sandbox/firewall wrapper rather than direct host execution.
+- **T-NI-009**: the `GH_AW_ALLOWED_DOMAINS` environment built in `pkg/workflow/compiler_safe_outputs_steps.go` feeds the same allowlist into runtime safe-output sanitization, closing the gap between network policy and content filtering.
+
+**Status**: ✅ **VERIFIED** — the validation report now includes evidence for T-NI-001 through T-NI-009.
+
+---
+
+### 8c. Sandbox Isolation Supplemental Evidence (T-SI-001 to T-SI-007)
+
+Sandbox isolation was previously undocumented in this report; representative compiled-workflow evidence is now recorded:
+
+- **T-SI-001 / T-SI-004**: `actions/setup/js/patch_awf_chroot_config.cjs` injects a `chroot` block into `awf-config.json` with explicit `binariesSourcePath` and runtime identity (`user`, `uid`, `gid`, `home`).
+- **T-SI-002 / T-SI-003 / T-SI-005**: `.github/workflows/portfolio-analyst.lock.yml` patches the AWF config when `DOCKER_HOST` points at a TCP daemon, then launches AWF with read-only mounts, `--env-all`, and explicit `--exclude-env` filters for sensitive tokens. The same compiled invocation passes the Docker endpoint via `--docker-host` rather than mounting `/var/run/docker.sock` into the sandbox.
+- **T-SI-006**: the compiled AWF command mounts only the staged `${RUNNER_TEMP}/gh-aw` tool/config tree and passes MCP configuration through that sandboxed mount, rather than exposing arbitrary host state to the agent container.
+- **T-SI-007**: the representative detection job uses a separate AWF invocation (including the same chroot patch path) even when host access is explicitly enabled for detection, showing that sandboxing and network policy remain composed controls rather than mutually exclusive modes.
+
+**Status**: ⚠️ **PARTIALLY EVIDENCED** — compiled lock-file and runtime-script evidence now cover all T-SI identifiers at least partially, but this report still lacks a direct runtime probe demonstrating host/socket invisibility from inside the sandbox.
 
 ---
 
@@ -440,6 +567,7 @@ concurrency:
 | **9.1** | Threat Detection (TD-01) | ✅ Verified | `detection:` job |
 | **10.6** | Action Pinning (CS-10) | ✅ Verified | All `uses:` statements |
 | **11.1** | Timestamp Validation (RS-01, RS-02) | ✅ Verified | `activation.steps` |
+| **11.3** | workflow_dispatch PR Checkout (RS-05a) | ✅ Verified | `checkout_pr_branch.cjs` lines 200–230 |
 | **11.8** | Concurrency Control (RS-16 to RS-22) | ✅ Verified | `concurrency:` blocks |
 
 ---
@@ -469,6 +597,80 @@ concurrency:
 **Clarification**: The `conclusion` job is an implementation detail for workflow cleanup and summary generation.
 
 **Recommendation**: Consider adding a note about optional cleanup/reporting jobs.
+
+---
+
+## Re-validation Triggers
+
+### Normative Triggers
+
+A conforming maintainer MUST re-run this validation when any of the following occur:
+
+1. `specs/security-architecture-spec.md` changes any MUST/SHALL-level requirement, compliance-test mapping, or security guarantee wording.
+2. Compiler or runtime changes alter compiled job structure, permission separation, threat-detection placement, timestamp validation, or other `.lock.yml` security behaviors described in this report.
+3. Companion security specifications (`scratchpad/guard-policies-specification.md`, `scratchpad/github-mcp-access-control-specification.md`) add or revise GitHub guard-policy or runtime-access-control behaviors that the top-level security architecture depends on.
+4. Validation evidence files, example workflows, or implementation locations cited in the Detailed Validation table move or change substantially.
+
+For each re-validation pass, reviewers MUST rerun the Detailed Validation procedure above, refresh the evidence-location table, update the Minor Discrepancies section, and revise the validation grade if any claim is no longer fully verified.
+
+### Failure Escalation
+
+When a re-validation pass identifies a specification claim that is no longer verifiable against the implementation:
+
+1. The validation grade MUST be downgraded to reflect the unverified claim (e.g., from **A** to **B** or lower).
+2. A tracking issue MUST be opened in the repository describing the gap between specification claim and implementation evidence, referencing the affected requirement identifier (e.g., `OI-01`, `IS-04`).
+3. The affected row in the Specification Accuracy Summary table MUST be updated to ❌ **UNVERIFIED** with a link to the tracking issue.
+4. No new security-impacting features that depend on the unverified claim MUST be merged until the claim is re-verified or the specification is amended to match the implementation.
+5. A re-validation MUST be performed and the validation grade MUST be restored before the tracking issue is closed.
+
+---
+
+## Automation Approach
+
+### Proposed CI Mechanism
+
+To reduce manual re-validation burden and catch specification drift early, the following CI mechanism is proposed for adoption:
+
+**Approach 1 — Compiled YAML structural assertions (recommended)**: Add a CI job that runs after `make recompile` and asserts structural properties of compiled `.lock.yml` files against the security architecture requirements documented in this report. Assertions MUST include:
+
+- Presence and ordering of `pre_activation`, `activation`, `agent`, `detection`, and `safe_outputs` jobs.
+- Permission set on `agent` job is read-only (`contents: read`, no write permissions).
+- Permission set on `safe_outputs` job contains at least one write permission.
+- All non-local `uses:` action references (excluding local paths such as `./actions/...`) match the SHA-pinned format (`owner/action@<40-hex-chars>`).
+- `concurrency.group` contains at least one dynamic expression (`${{ ... }}`).
+
+This job SHOULD be implemented as a lightweight script (e.g., a YAML-parsing shell or Node.js script) that exits non-zero when any assertion fails, blocking merge.
+
+**Approach 2 — Spec-to-implementation cross-reference linter**: Extend the existing `gh aw compile` linter to emit warnings when compiled output omits patterns required by the security architecture specification (e.g., missing timestamp validation step in activation job, missing fork-protection condition in `if:` expressions).
+
+A conforming CI pipeline SHOULD implement at least Approach 1 and SHOULD run the assertion suite on every pull request that modifies `.github/workflows/*.md` files or `specs/security-architecture-spec.md`.
+
+---
+
+## §12 Compliance Test Matrix Gap Analysis
+
+This section audits the compliance test matrix defined in `security-architecture-spec.md §12` against the evidence documented in this validation report. Each test category is classified as **EVIDENCED**, **PARTIALLY EVIDENCED**, or **GAP** based on whether this document provides concrete implementation evidence.
+
+| Test Category | Test IDs | Status | Notes |
+|---------------|----------|--------|-------|
+| Input Sanitization | T-IS-001 to T-IS-008 | ✅ EVIDENCED | Covered in §1a (IS-04 to IS-09); all sanitization functions verified in `sanitize_content_core.cjs` |
+| Output Isolation | T-OI-001 to T-OI-007 | ✅ EVIDENCED | OI-01/OI-06 remain verified, and §8a now adds dedicated evidence for T-OI-003 through T-OI-007 (type coverage, validation rules, token precedence, secret-expression handling, and write-job isolation) |
+| Network Isolation | T-NI-001 to T-NI-009 | ✅ EVIDENCED | §8 and §8b now cover AWF installation, ecosystem/domain validation, protocol filtering, blocked-domain precedence, MCP sandbox routing, and allowlist-driven content sanitization |
+| Permission Management | T-PM-001 to T-PM-007 | ⚠️ PARTIALLY EVIDENCED | PM-01/PM-02 (permission defaults), PM-08 (fork protection), PM-10/PM-11 (RBAC) verified; T-PM-003 (strict mode), T-PM-005 (repository validation for `workflow_run`), T-PM-007 (token validation) lack dedicated evidence entries |
+| Sandbox Isolation | T-SI-001 to T-SI-007 | ⚠️ PARTIALLY EVIDENCED | §8c adds compiled-workflow and runtime-script evidence for AWF chrooting, docker-host indirection, environment filtering, MCP/tool mounts, and composed sandbox/firewall operation; direct runtime host-visibility proof remains outstanding (tracked in [#48686](https://github.com/github/gh-aw/issues/48686)) |
+| Threat Detection | T-TD-001 to T-TD-007 | ⚠️ PARTIALLY EVIDENCED | TD-01 (automatic threat detection) verified via `detection:` job; T-TD-002 (prompt injection), T-TD-003 (secret leaks), T-TD-004 (malicious patches), T-TD-005 (custom prompt), T-TD-006 (engine override), T-TD-007 (workflow failure on detection) lack dedicated evidence entries |
+| Compilation-Time Security | T-CS-001 to T-CS-006, T-SG07-001, T-SG07-002 | ✅ EVIDENCED | T-CS-001 via `TestFormalCS001_SchemaValidationRejectsUnknownField`; T-CS-002 via `TestFormalCS002_ExpressionSafetyRejectsUnauthorizedExpression`; T-CS-003 via `TestFormalSG02_AgentJobHasNoWritePermissions`; T-CS-004 via `TestFormal_P9_CompilationValidatesBeforeEmit`; T-CS-005 via CS-10 evidence in §10; T-CS-006 via `TestStrictModeDeprecatedFields`; T-SG07-001/T-SG07-002 via `TestFormalSG07_FailSecureOnSecurityError` and `TestFormal_P9_CompilationValidatesBeforeEmit`. |
+| Runtime Security | T-RS-001 to T-RS-011 | ✅ EVIDENCED | RS-01/RS-02 (timestamp validation) and RS-16 to RS-22 (concurrency control) remain evidenced; RS-05a (`workflow_dispatch` + `aw_context` PR checkout) evidenced in §7a; T-RS-003 via `TestFormalRS003_WorkflowRunRepositoryValidation`; T-RS-004 via `TestFormalRS004_RuntimeRoleValidation`; T-RS-005 via `TestFormalRS005_RuntimeTokenValidation`; T-RS-006 via `TestFormalRS006_AWFNetworkPolicyValidation`; T-RS-007 via `TestFormalRS007_MCPNetworkPolicyValidation`; T-RS-008 via `TestFormalRS008_OutputTargetValidation`. |
+| Companion MCP Access-Control | T-GH-047 to T-GH-060 | ⚠️ PARTIALLY EVIDENCED | Deferred to companion specifications (`scratchpad/github-mcp-access-control-specification.md`, `scratchpad/guard-policies-specification.md`); not directly evidenced in this document |
+
+### Gap Summary
+
+The following test categories require dedicated evidence entries to achieve full coverage in this validation document:
+
+1. **Sandbox Isolation (T-SI-001 to T-SI-007)** — Reduced from full gap to partial evidence in §8c. Remaining work is a direct runtime probe for host/socket visibility from inside the AWF sandbox (tracked in [#48686](https://github.com/github/gh-aw/issues/48686)).
+2. **Threat Detection (T-TD-002 to T-TD-007)** — Partial evidence. Only TD-01 (job presence) verified; detection capability assertions remain unverified in this report.
+
+Maintainers SHOULD address remaining gaps in order of risk: the residual sandbox-runtime probe, then threat-detection capability evidence.
 
 ---
 
@@ -536,7 +738,7 @@ All major security claims are verifiable:
 - Action pinning to immutable SHAs
 - Runtime timestamp validation
 
-The specification provides an accurate and comprehensive formalization of the security architecture that can be confidently used for:
+The specification provides an accurate formalization of the security architecture that can be used for:
 - Security audits and reviews
 - Implementation in other CI/CD platforms
 - Compliance certification

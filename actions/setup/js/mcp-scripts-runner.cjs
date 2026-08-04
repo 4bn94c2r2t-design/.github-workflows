@@ -1,4 +1,5 @@
 // @ts-check
+const { getErrorMessage } = require("./error_helpers.cjs");
 
 /**
  * MCP Scripts Runner
@@ -21,7 +22,7 @@
  * Reads JSON inputs from stdin, calls execute(inputs), and writes the JSON
  * result to stdout.  On error, writes to stderr and exits with code 1.
  *
- * @param {function(Object): Promise<any>} execute - The tool execute function
+ * @param {(inputs: any) => Promise<any>} execute - The tool execute function
  */
 function runMCPScript(execute) {
   let inputJson = "";
@@ -30,13 +31,14 @@ function runMCPScript(execute) {
     inputJson += chunk;
   });
   process.stdin.on("end", async () => {
+    /** @type {any} */
     let inputs = {};
     try {
       if (inputJson.trim()) {
         inputs = JSON.parse(inputJson.trim());
       }
     } catch (e) {
-      process.stderr.write("Warning: Failed to parse inputs: " + (e instanceof Error ? e.message : String(e)) + "\n");
+      process.stderr.write("Warning: Failed to parse inputs: " + getErrorMessage(e) + "\n");
     }
     try {
       const result = await execute(inputs);

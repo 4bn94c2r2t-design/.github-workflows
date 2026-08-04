@@ -4,6 +4,7 @@ package cli
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -38,7 +39,7 @@ This is not valid frontmatter
 
 	// Create compiler and attempt to compile
 	compiler := workflow.NewCompiler()
-	_ = CompileWorkflowWithValidation(compiler, invalidWorkflow, false, false, false, false, false, false)
+	_ = CompileWorkflowWithValidation(context.Background(), compiler, invalidWorkflow, CompileValidationOptions{})
 
 	// Restore stderr and read captured output
 	w.Close()
@@ -77,7 +78,7 @@ func TestResolveWorkflowErrorFormatting(t *testing.T) {
 	require.Error(t, err, "Expected error for non-existent file")
 
 	// Error message should contain helpful information
-	assert.Contains(t, err.Error(), "not found", "Error should mention file not found")
+	require.ErrorContains(t, err, "not found", "Error should mention file not found")
 }
 
 // TestConsoleFormatErrorMessageUsage verifies console.FormatErrorMessage is used correctly

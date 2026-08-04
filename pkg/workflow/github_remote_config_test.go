@@ -80,11 +80,13 @@ func TestRenderGitHubMCPRemoteConfig(t *testing.T) {
 				`"list_issues"`,
 				`"create_issue"`,
 				`"env": {`,
-				`"GITHUB_PERSONAL_ACCESS_TOKEN": "\${GITHUB_MCP_SERVER_TOKEN}"`,
-				`"GITHUB_HOST": "\${GITHUB_SERVER_URL}"`,
+				`"GITHUB_PERSONAL_ACCESS_TOKEN": "${GITHUB_MCP_SERVER_TOKEN}"`,
+				`"GITHUB_HOST": "${GITHUB_SERVER_URL}"`,
 			},
 			notExpected: []string{
 				`"X-MCP-Readonly"`,
+				// Double-backslash form would expand to \<token> in the heredoc — invalid JSON.
+				`"Authorization": "Bearer \\${GITHUB_PERSONAL_ACCESS_TOKEN}"`,
 			},
 		},
 		{
@@ -104,11 +106,12 @@ func TestRenderGitHubMCPRemoteConfig(t *testing.T) {
 				`"Authorization": "Bearer \${GITHUB_PERSONAL_ACCESS_TOKEN}"`,
 				`"X-MCP-Toolsets": "all"`,
 				`"env": {`,
-				`"GITHUB_PERSONAL_ACCESS_TOKEN": "\${GITHUB_MCP_SERVER_TOKEN}"`,
-				`"GITHUB_HOST": "\${GITHUB_SERVER_URL}"`,
+				`"GITHUB_PERSONAL_ACCESS_TOKEN": "${GITHUB_MCP_SERVER_TOKEN}"`,
+				`"GITHUB_HOST": "${GITHUB_SERVER_URL}"`,
 			},
 			notExpected: []string{
 				`"X-MCP-Readonly"`,
+				`"Authorization": "Bearer \\${GITHUB_PERSONAL_ACCESS_TOKEN}"`,
 			},
 		},
 		{
@@ -132,10 +135,12 @@ func TestRenderGitHubMCPRemoteConfig(t *testing.T) {
 				`"list_repositories"`,
 				`"get_repository"`,
 				`"env": {`,
-				`"GITHUB_PERSONAL_ACCESS_TOKEN": "\${GITHUB_MCP_SERVER_TOKEN}"`,
-				`"GITHUB_HOST": "\${GITHUB_SERVER_URL}"`,
+				`"GITHUB_PERSONAL_ACCESS_TOKEN": "${GITHUB_MCP_SERVER_TOKEN}"`,
+				`"GITHUB_HOST": "${GITHUB_SERVER_URL}"`,
 			},
-			notExpected: []string{},
+			notExpected: []string{
+				`"Authorization": "Bearer \\${GITHUB_PERSONAL_ACCESS_TOKEN}"`,
+			},
 		},
 		{
 			name: "No toolsets configured",

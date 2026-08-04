@@ -15,14 +15,22 @@ type SafeOutputTargetConfig struct {
 // SafeOutputFilterConfig contains common filtering fields for safe output configurations.
 // Embed this in safe output config structs that support filtering by labels or title prefix.
 type SafeOutputFilterConfig struct {
-	RequiredLabels      []string `yaml:"required-labels,omitempty"`       // Required labels for the operation
+	RequiredLabels      []string `yaml:"required-labels,omitempty"`       // Required labels for the operation (ALL must match)
 	RequiredTitlePrefix string   `yaml:"required-title-prefix,omitempty"` // Required title prefix for the operation
+	TitlePrefix         string   `yaml:"title-prefix,omitempty"`          // Deprecated alias for required-title-prefix
 }
 
 // SafeOutputDiscussionFilterConfig extends SafeOutputFilterConfig with discussion-specific fields.
 type SafeOutputDiscussionFilterConfig struct {
 	SafeOutputFilterConfig `yaml:",inline"`
 	RequiredCategory       string `yaml:"required-category,omitempty"` // Required category for discussion operations
+}
+
+// SafeOutputAllowBlockConfig contains common allow/block lists for safe output configurations.
+// Embed this in safe output config structs that support optional allowed/blocked value filters.
+type SafeOutputAllowBlockConfig struct {
+	Allowed []string `yaml:"allowed,omitempty"` // Optional list of allowed values
+	Blocked []string `yaml:"blocked,omitempty"` // Optional list of blocked patterns (supports glob patterns)
 }
 
 // CloseJobConfig represents common configuration for close operations (close-issue, close-discussion, close-pull-request)
@@ -33,9 +41,8 @@ type CloseJobConfig struct {
 
 // ListJobConfig represents common configuration for list-based operations (add-labels, add-reviewer, assign-milestone)
 type ListJobConfig struct {
-	SafeOutputTargetConfig `yaml:",inline"`
-	Allowed                []string `yaml:"allowed,omitempty"` // Optional list of allowed values
-	Blocked                []string `yaml:"blocked,omitempty"` // Optional list of blocked patterns (supports glob patterns)
+	SafeOutputTargetConfig     `yaml:",inline"`
+	SafeOutputAllowBlockConfig `yaml:",inline"`
 }
 
 // ParseTargetConfig parses target and target-repo fields from a config map.
@@ -54,10 +61,10 @@ func ParseTargetConfig(configMap map[string]any) (SafeOutputTargetConfig, bool) 
 	}
 
 	// Parse target-repo; wildcard "*" is allowed and means "any repository"
-	config.TargetRepoSlug = parseTargetRepoFromConfig(configMap)
+	config.TargetRepoSlug = extractStringFromMap(configMap, "target-repo", safeOutputParserLog)
 
 	// Parse allowed-repos
-	config.AllowedRepos = parseAllowedReposFromConfig(configMap)
+	config.AllowedRepos = ParseStringArrayFromConfig(configMap, "allowed-repos", safeOutputParserLog)
 
 	return config, false
 }
@@ -67,26 +74,17 @@ func ParseFilterConfig(configMap map[string]any) SafeOutputFilterConfig {
 	safeOutputParserLog.Print("Parsing filter config from map")
 	config := SafeOutputFilterConfig{}
 
-	// Parse required-labels
-	config.RequiredLabels = parseRequiredLabelsFromConfig(configMap)
+	// Parse required-labels (ALL must match)
+	config.RequiredLabels = ParseStringArrayFromConfig(configMap, "required-labels", safeOutputParserLog)
 	if len(config.RequiredLabels) > 0 {
 		safeOutputParserLog.Printf("Parsed %d required labels", len(config.RequiredLabels))
 	}
 
-	// Parse required-title-prefix
-	config.RequiredTitlePrefix = parseRequiredTitlePrefixFromConfig(configMap)
+	// Parse required-title-prefix (preferred) with fallback to deprecated title-prefix
+	config.RequiredTitlePrefix = extractStringFromMap(configMap, "required-title-prefix", safeOutputParserLog)
+	if config.RequiredTitlePrefix == "" {
+		config.RequiredTitlePrefix = extractStringFromMap(configMap, "title-prefix", safeOutputParserLog)
+	}
 
 	return config
-}
-
-// parseRequiredLabelsFromConfig extracts and validates required-labels from a config map.
-// Returns a slice of label strings, or nil if not present or invalid.
-func parseRequiredLabelsFromConfig(configMap map[string]any) []string {
-	return ParseStringArrayFromConfig(configMap, "required-labels", safeOutputParserLog)
-}
-
-// parseRequiredTitlePrefixFromConfig extracts required-title-prefix from a config map.
-// Returns the prefix string, or empty string if not present or invalid.
-func parseRequiredTitlePrefixFromConfig(configMap map[string]any) string {
-	return extractStringFromMap(configMap, "required-title-prefix", safeOutputParserLog)
 }

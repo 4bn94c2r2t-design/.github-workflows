@@ -1,22 +1,33 @@
 ---
+private: true
+emoji: "📦"
 description: Generates a comprehensive summary of GitHub Actions artifacts usage across all workflows in the repository
 on:
   workflow_dispatch:
   schedule: weekly on sunday around 06:00
+max-daily-ai-credits: 10000
 permissions:
   contents: read
   actions: read
-engine: copilot
+  copilot-requests: write
+engine:
+  id: copilot
+  copilot-sdk: true
+max-tool-denials: 3
 network:
   allowed:
     - defaults
     - node
 sandbox:
-  agent: awf  # Firewall enabled (migrated from network.firewall)
+  agent:
+    id: awf
+    sudo: false
 tools:
+  cli-proxy: true
   edit:
   bash: true
   github:
+    mode: gh-proxy
     toolsets: [actions, repos]
 safe-outputs:
   create-discussion:
@@ -29,15 +40,26 @@ strict: true
 imports:
   - shared/reporting.md
   - shared/safe-output-app.md
+  - shared/otlp.md
 features:
-  copilot-requests: true
+  gh-aw-detection: true
+evals:
+  - id: artifacts_analyzed
+    question: Did the agent analyze GitHub Actions artifacts usage across all workflows in the repository?
+  - id: summary_produced
+    question: Was a comprehensive summary report of artifacts usage produced?
 ---
 
-# Artifacts Summary
+### Artifacts Summary
+
+**Report Formatting**: Use h3 (###) or lower for all headers in your report
+to maintain proper document hierarchy. Wrap long sections in
+`<details><summary>View Full Details</summary>` tags to improve readability.
+
 
 Generate a comprehensive summary table of GitHub Actions artifacts usage in the repository ${{ github.repository }}.
 
-## Task Requirements
+#### Task Requirements
 
 1. **Analyze all workflows** in the repository to identify which ones generate artifacts
 2. **Collect artifact data** for recent workflow runs (last 30 days recommended)
@@ -49,7 +71,7 @@ Generate a comprehensive summary table of GitHub Actions artifacts usage in the 
    - Latest Run Date
    - Status (Active/Inactive)
 
-## Analysis Instructions
+#### Analysis Instructions
 
 Please:
 
@@ -67,7 +89,7 @@ Please:
    - Trends in artifact usage
    - Recommendations for optimization
 
-## Output Format
+#### Output Format
 
 Create an issue with a markdown table like this:
 
@@ -83,15 +105,9 @@ Create an issue with a markdown table like this:
 [Your analysis and recommendations here]
 ```
 
-## Important Notes
+#### Important Notes
 
 - Focus on workflows that actually generate artifacts (skip those without any)
 - Convert sizes to human-readable formats (MB, GB)
 - Consider artifact retention policies in your analysis
 - Include both successful and failed runs in the analysis, ignore cancelled runs
-
-**Important**: If no action is needed after completing your analysis, you **MUST** call the `noop` safe-output tool with a brief explanation. Failing to call any safe-output tool is the most common cause of safe-output workflow failures.
-
-```json
-{"noop": {"message": "No action needed: [brief explanation of what was analyzed and why]"}}
-```

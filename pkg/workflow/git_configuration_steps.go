@@ -4,6 +4,7 @@ import (
 	"fmt"
 
 	"github.com/github/gh-aw/pkg/logger"
+	"github.com/github/gh-aw/pkg/setutil"
 )
 
 var gitConfigStepsLog = logger.New("workflow:git_configuration_steps")
@@ -11,6 +12,57 @@ var gitConfigStepsLog = logger.New("workflow:git_configuration_steps")
 // generateGitConfigurationSteps generates standardized git credential setup as string steps
 func (c *Compiler) generateGitConfigurationSteps() []string {
 	return c.generateGitConfigurationStepsWithToken("${{ github.token }}", "")
+}
+
+// generateGitConfigurationStepsForData generates git credential setup with awareness of the
+// workflow's checkout configuration. When a checkout is marked current: true and is located
+// in a subdirectory, the generated step targets that subdirectory via working-directory so
+// that git operations succeed even when the workspace root is no longer a git repository
+// (for example, after a pre-agent step that removes the private control-plane checkout).
+// Falls back to the standard workspace-root step when no current-checkout subdirectory is
+// configured.
+func (c *Compiler) generateGitConfigurationStepsForData(data *WorkflowData) []string {
+	token := "${{ github.token }}"
+
+	if data == nil || len(data.CheckoutConfigs) == 0 {
+		return c.generateGitConfigurationStepsWithToken(token, "")
+	}
+
+	checkoutMgr := NewCheckoutManager(data.CheckoutConfigs)
+	currentPath := checkoutMgr.GetCurrentCheckoutPath()
+
+	if currentPath == "" {
+		// No current checkout in a subdirectory — use the standard workspace-root behaviour.
+		return c.generateGitConfigurationStepsWithToken(token, "")
+	}
+
+	// current: true checkout is in a subdirectory. Emit the step with a working-directory
+	// so configure_git_credentials.sh runs from that directory. This ensures that
+	// `git remote set-url origin` targets the correct git repository even when the
+	// workspace root no longer contains a .git directory.
+	currentRepo := checkoutMgr.GetCurrentRepository()
+	repoNameValue := "${{ github.repository }}"
+	if currentRepo != "" {
+		repoNameValue = fmt.Sprintf("%q", currentRepo)
+		gitConfigStepsLog.Printf("Generating git config steps for current checkout: path=%s repo=%s", currentPath, currentRepo)
+	} else if c.trialMode && c.trialLogicalRepoSlug != "" {
+		repoNameValue = fmt.Sprintf("%q", c.trialLogicalRepoSlug)
+		gitConfigStepsLog.Printf("Generating git config steps in trial mode with logical repo and current path=%s", currentPath)
+	} else {
+		gitConfigStepsLog.Printf("Generating git config steps for current checkout: path=%s (workflow repo)", currentPath)
+	}
+
+	return []string{
+		"      - name: Configure Git credentials\n",
+		fmt.Sprintf("        working-directory: %q\n", currentPath),
+		"        env:\n",
+		fmt.Sprintf("          GITHUB_REPOSITORY: %s\n", repoNameValue),
+		"          GITHUB_SERVER_URL: ${{ github.server_url }}\n",
+		// SECURITY: token moved to env mapping so the shell treats it as data,
+		// not syntax. Prevents shell injection if token value contains metacharacters.
+		fmt.Sprintf("          GITHUB_TOKEN: %s\n", token),
+		"        run: bash \"${RUNNER_TEMP}/gh-aw/actions/configure_git_credentials.sh\"\n",
+	}
 }
 
 // generateGitConfigurationStepsWithToken generates git credential setup with a custom token
@@ -37,16 +89,12 @@ func (c *Compiler) generateGitConfigurationStepsWithToken(token string, targetRe
 	return []string{
 		"      - name: Configure Git credentials\n",
 		"        env:\n",
-		fmt.Sprintf("          REPO_NAME: %s\n", repoNameValue),
-		"          SERVER_URL: ${{ github.server_url }}\n",
-		"        run: |\n",
-		"          git config --global user.email \"github-actions[bot]@users.noreply.github.com\"\n",
-		"          git config --global user.name \"github-actions[bot]\"\n",
-		"          git config --global am.keepcr true\n",
-		"          # Re-authenticate git with GitHub token\n",
-		"          SERVER_URL_STRIPPED=\"${SERVER_URL#https://}\"\n",
-		fmt.Sprintf("          git remote set-url origin \"https://x-access-token:%s@${SERVER_URL_STRIPPED}/${REPO_NAME}.git\"\n", token),
-		"          echo \"Git configured with standard GitHub Actions identity\"\n",
+		fmt.Sprintf("          GITHUB_REPOSITORY: %s\n", repoNameValue),
+		"          GITHUB_SERVER_URL: ${{ github.server_url }}\n",
+		// SECURITY: token moved to env mapping so the shell treats it as data,
+		// not syntax. Prevents shell injection if token value contains metacharacters.
+		fmt.Sprintf("          GITHUB_TOKEN: %s\n", token),
+		"        run: bash \"${RUNNER_TEMP}/gh-aw/actions/configure_git_credentials.sh\"\n",
 	}
 }
 
@@ -67,14 +115,39 @@ func getGitIdentityEnvVars() map[string]string {
 	}
 }
 
-// generateGitCredentialsCleanerStep generates a step that removes git credentials from .git/config
-// This is a security measure to prevent credentials left by injected steps from being accessed by the agent.
-// The step uses continue-on-error to remain resilient when no .git directory exists (e.g. checkout: false)
-// or when git is not installed.
-func (c *Compiler) generateGitCredentialsCleanerStep() []string {
-	return []string{
-		"      - name: Clean git credentials\n",
+// generateCredentialsCleanerStep generates a single "Clean credentials" step that removes
+// git credentials from .git/config and, when known credential-leaking actions were
+// detected (envVars non-empty), also removes cloud-provider / registry credentials.
+//
+// When envVars is empty the step runs only clean_git_credentials.sh.
+// When envVars is non-empty the env block is included and both scripts are run in sequence.
+//
+// The step always uses continue-on-error to remain resilient when no .git directory
+// exists (e.g. checkout: false) or when git is not installed.
+func (c *Compiler) generateCredentialsCleanerStep(envVars map[string]struct{}) []string {
+	lines := []string{
+		"      - name: Clean credentials\n",
 		"        continue-on-error: true\n",
-		"        run: bash ${RUNNER_TEMP}/gh-aw/actions/clean_git_credentials.sh\n",
 	}
+
+	if len(envVars) > 0 {
+		lines = append(lines, "        env:\n")
+		// Emit env vars in a stable, deterministic order (knownCredentialLeakingActions order)
+		for _, known := range knownCredentialLeakingActions {
+			if setutil.Contains(envVars, known.envVar) {
+				lines = append(lines, fmt.Sprintf("          %s: \"true\"\n", known.envVar))
+			}
+		}
+		lines = append(lines,
+			"        run: |\n",
+			"          bash \"${RUNNER_TEMP}/gh-aw/actions/clean_git_credentials.sh\"\n",
+			"          bash \"${RUNNER_TEMP}/gh-aw/actions/clean_known_action_credentials.sh\"\n",
+		)
+	} else {
+		lines = append(lines,
+			"        run: bash \"${RUNNER_TEMP}/gh-aw/actions/clean_git_credentials.sh\"\n",
+		)
+	}
+
+	return lines
 }

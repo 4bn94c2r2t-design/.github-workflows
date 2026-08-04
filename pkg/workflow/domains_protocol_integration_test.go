@@ -136,10 +136,12 @@ Test protocol-specific domains in safe-outputs.
 				}
 			}
 
-			// If checking AWF args, verify --allow-domains flag is present
+			// If checking AWF args, verify allowDomains key is present in the config JSON.
+			// The key appears shell-escaped in the lock file (\"allowDomains\" or "allowDomains"),
+			// so we search for the key name without surrounding quotes to match both forms.
 			if tt.checkAWFArgs {
-				if !strings.Contains(lockYAML, "--allow-domains") {
-					t.Error("Expected --allow-domains flag in compiled workflow")
+				if !strings.Contains(lockYAML, "allowDomains") {
+					t.Error("Expected 'allowDomains' key in config JSON of compiled workflow")
 				}
 			}
 
@@ -301,8 +303,10 @@ Test backward compatibility with domains without protocols.
 		}
 	}
 
-	// Verify --allow-domains flag is present
-	if !strings.Contains(lockYAML, "--allow-domains") {
-		t.Error("Expected --allow-domains flag in compiled workflow")
+	// Verify allowDomains key is present in the config JSON.
+	// The key appears shell-escaped in the lock file (\"allowDomains\" or "allowDomains"),
+	// so we search for the key name without surrounding quotes to match both forms.
+	if !strings.Contains(lockYAML, "allowDomains") {
+		t.Error("Expected 'allowDomains' key in config JSON of compiled workflow")
 	}
 }

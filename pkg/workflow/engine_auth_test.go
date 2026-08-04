@@ -5,8 +5,8 @@
 //   - OAuth client-credentials definition validates correctly
 //   - Missing tokenUrl/clientId/clientSecret produce helpful errors
 //   - Unknown auth strategy produces a clear error
-//   - Strict mode includes auth-binding secrets in required secret list
-//   - Existing built-in auth flows are unchanged (regression)
+//   - Strict mode includes inline auth secrets in required secret list
+//   - Existing built-in engine definitions remain present in the catalog (regression)
 
 package workflow
 
@@ -15,6 +15,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/github/gh-aw/pkg/setutil"
 )
 
 // TestAuthDefinition_RequiredSecretNames verifies that RequiredSecretNames returns the
@@ -119,8 +121,8 @@ func TestValidateEngineAuthDefinition_MissingTokenURL(t *testing.T) {
 
 	err := compiler.validateEngineAuthDefinition(config)
 	require.Error(t, err, "missing token-url should produce an error")
-	assert.Contains(t, err.Error(), "token-url", "error should mention missing token-url field")
-	assert.Contains(t, err.Error(), "oauth-client-credentials", "error should mention the strategy")
+	require.ErrorContains(t, err, "token-url", "error should mention missing token-url field")
+	require.ErrorContains(t, err, "oauth-client-credentials", "error should mention the strategy")
 }
 
 // TestValidateEngineAuthDefinition_MissingClientID verifies that omitting client-id
@@ -140,7 +142,7 @@ func TestValidateEngineAuthDefinition_MissingClientID(t *testing.T) {
 
 	err := compiler.validateEngineAuthDefinition(config)
 	require.Error(t, err, "missing client-id should produce an error")
-	assert.Contains(t, err.Error(), "client-id", "error should mention missing client-id field")
+	require.ErrorContains(t, err, "client-id", "error should mention missing client-id field")
 }
 
 // TestValidateEngineAuthDefinition_MissingClientSecret verifies that omitting client-secret
@@ -160,7 +162,7 @@ func TestValidateEngineAuthDefinition_MissingClientSecret(t *testing.T) {
 
 	err := compiler.validateEngineAuthDefinition(config)
 	require.Error(t, err, "missing client-secret should produce an error")
-	assert.Contains(t, err.Error(), "client-secret", "error should mention missing client-secret field")
+	require.ErrorContains(t, err, "client-secret", "error should mention missing client-secret field")
 }
 
 // TestValidateEngineAuthDefinition_MissingHeaderNameForOAuth verifies that omitting
@@ -180,7 +182,7 @@ func TestValidateEngineAuthDefinition_MissingHeaderNameForOAuth(t *testing.T) {
 
 	err := compiler.validateEngineAuthDefinition(config)
 	require.Error(t, err, "missing header-name for oauth should produce an error")
-	assert.Contains(t, err.Error(), "header-name", "error should mention missing header-name field")
+	require.ErrorContains(t, err, "header-name", "error should mention missing header-name field")
 }
 
 // TestValidateEngineAuthDefinition_MissingHeaderNameForAPIKey verifies that api-key
@@ -198,7 +200,7 @@ func TestValidateEngineAuthDefinition_MissingHeaderNameForAPIKey(t *testing.T) {
 
 	err := compiler.validateEngineAuthDefinition(config)
 	require.Error(t, err, "api-key without header-name should produce an error")
-	assert.Contains(t, err.Error(), "header-name", "error should mention missing header-name field")
+	require.ErrorContains(t, err, "header-name", "error should mention missing header-name field")
 }
 
 // TestValidateEngineAuthDefinition_APIKeyRequiresSecret verifies that api-key
@@ -217,7 +219,7 @@ func TestValidateEngineAuthDefinition_APIKeyRequiresSecret(t *testing.T) {
 
 	err := compiler.validateEngineAuthDefinition(config)
 	require.Error(t, err, "api-key without secret should produce an error")
-	assert.Contains(t, err.Error(), "auth.secret", "error should mention missing secret field")
+	require.ErrorContains(t, err, "auth.secret", "error should mention missing secret field")
 }
 
 // TestValidateEngineAuthDefinition_BearerRequiresSecret verifies that bearer
@@ -235,7 +237,7 @@ func TestValidateEngineAuthDefinition_BearerRequiresSecret(t *testing.T) {
 
 	err := compiler.validateEngineAuthDefinition(config)
 	require.Error(t, err, "bearer without secret should produce an error")
-	assert.Contains(t, err.Error(), "auth.secret", "error should mention missing secret field")
+	require.ErrorContains(t, err, "auth.secret", "error should mention missing secret field")
 }
 
 // TestValidateEngineAuthDefinition_APIKeyValid verifies that a complete api-key definition
@@ -287,10 +289,10 @@ func TestValidateEngineAuthDefinition_UnknownStrategy(t *testing.T) {
 
 	err := compiler.validateEngineAuthDefinition(config)
 	require.Error(t, err, "unknown strategy should produce an error")
-	assert.Contains(t, err.Error(), "invalid-strategy", "error should mention the unknown strategy")
-	assert.Contains(t, err.Error(), "api-key", "error should list valid strategies")
-	assert.Contains(t, err.Error(), "oauth-client-credentials", "error should list valid strategies")
-	assert.Contains(t, err.Error(), "bearer", "error should list valid strategies")
+	require.ErrorContains(t, err, "invalid-strategy", "error should mention the unknown strategy")
+	require.ErrorContains(t, err, "api-key", "error should list valid strategies")
+	require.ErrorContains(t, err, "oauth-client-credentials", "error should list valid strategies")
+	require.ErrorContains(t, err, "bearer", "error should list valid strategies")
 }
 
 // TestValidateEngineAuthDefinition_NilAuth verifies that a nil InlineProviderAuth is a no-op.
@@ -347,9 +349,8 @@ func TestRegisterInlineEngineDefinition_BackwardsCompatSimpleSecret(t *testing.T
 	compiler := newTestCompiler(t)
 
 	config := &EngineConfig{
-		ID:                   "codex",
-		IsInlineDefinition:   true,
-		InlineProviderSecret: "MY_API_KEY",
+		ID:                 "codex",
+		IsInlineDefinition: true,
 		InlineProviderAuth: &AuthDefinition{
 			Secret: "MY_API_KEY",
 			// Strategy intentionally empty (backwards compat)
@@ -386,39 +387,22 @@ func TestStrictModeGetEngineBaseEnvVarKeys_IncludesAuthSecrets(t *testing.T) {
 	compiler.registerInlineEngineDefinition(config)
 
 	keys := compiler.getEngineBaseEnvVarKeys("codex")
-	assert.True(t, keys["MY_CLIENT_ID"], "client ID secret should be in allowed env-var keys")
-	assert.True(t, keys["MY_CLIENT_SECRET"], "client secret should be in allowed env-var keys")
+	assert.True(t, setutil.Contains(keys, "MY_CLIENT_ID"), "client ID secret should be in allowed env-var keys")
+	assert.True(t, setutil.Contains(keys, "MY_CLIENT_SECRET"), "client secret should be in allowed env-var keys")
 }
 
-// TestBuiltInEngineAuthUnchanged is a regression test verifying that the built-in engines
-// (claude, codex, copilot, gemini) retain their original auth configuration after the
-// AuthDefinition changes.
-func TestBuiltInEngineAuthUnchanged(t *testing.T) {
+// TestBuiltInEngineCatalogIncludesBuiltIns is a regression test verifying that the built-in
+// engines remain present in the catalog after removing legacy auth bindings.
+func TestBuiltInEngineCatalogIncludesBuiltIns(t *testing.T) {
 	registry := NewEngineRegistry()
 	catalog := NewEngineCatalog(registry)
 
-	tests := []struct {
-		engineID       string
-		wantAuthSecret string // expected legacy AuthBinding secret
-	}{
-		{"claude", "ANTHROPIC_API_KEY"},
-		{"codex", "CODEX_API_KEY"},
-		{"copilot", "COPILOT_GITHUB_TOKEN"},
-		{"gemini", "GEMINI_API_KEY"},
-	}
+	engineIDs := []string{"antigravity", "claude", "codex", "copilot", "gemini", "pi"}
 
-	for _, tt := range tests {
-		t.Run(tt.engineID, func(t *testing.T) {
-			def := catalog.Get(tt.engineID)
-			require.NotNilf(t, def, "built-in engine %s should be in catalog", tt.engineID)
-
-			// Provider.Auth should be nil for built-in engines (they use AuthBinding only).
-			assert.Nil(t, def.Provider.Auth,
-				"built-in engine %s should have no Provider.Auth (uses legacy AuthBinding)", tt.engineID)
-
-			require.Lenf(t, def.Auth, 1, "engine %s should have exactly one AuthBinding", tt.engineID)
-			assert.Equal(t, tt.wantAuthSecret, def.Auth[0].Secret,
-				"engine %s AuthBinding.Secret should be unchanged", tt.engineID)
+	for _, engineID := range engineIDs {
+		t.Run(engineID, func(t *testing.T) {
+			def := catalog.Get(engineID)
+			require.NotNilf(t, def, "built-in engine %s should be in catalog", engineID)
 		})
 	}
 }

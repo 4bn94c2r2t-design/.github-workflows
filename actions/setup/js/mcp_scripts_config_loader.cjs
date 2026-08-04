@@ -9,6 +9,7 @@
 
 const fs = require("fs");
 const { ERR_SYSTEM, ERR_VALIDATION } = require("./error_codes.cjs");
+const { getErrorMessage } = require("./error_helpers.cjs");
 
 /**
  * @typedef {Object} MCPScriptsToolConfig
@@ -17,6 +18,7 @@ const { ERR_SYSTEM, ERR_VALIDATION } = require("./error_codes.cjs");
  * @property {Object} inputSchema - JSON Schema for tool inputs
  * @property {string} [handler] - Path to handler file (.cjs, .sh, or .py)
  * @property {number} [timeout] - Timeout in seconds for tool execution (default: 60)
+ * @property {string[]} [dependencies] - Runtime dependencies installed before first invocation
  */
 
 /**
@@ -38,8 +40,18 @@ function loadConfig(configPath) {
     throw new Error(`${ERR_SYSTEM}: Configuration file not found: ${configPath}`);
   }
 
-  const configContent = fs.readFileSync(configPath, "utf-8");
-  const config = JSON.parse(configContent);
+  let configContent;
+  try {
+    configContent = fs.readFileSync(configPath, "utf-8");
+  } catch (err) {
+    throw new Error(`Failed to read file ${configPath}: ${getErrorMessage(err)}`, { cause: err });
+  }
+  let config;
+  try {
+    config = JSON.parse(configContent);
+  } catch (err) {
+    throw new Error("Failed to parse config file " + configPath + ": " + getErrorMessage(err), { cause: err });
+  }
 
   // Validate required fields
   if (!config.tools || !Array.isArray(config.tools)) {

@@ -1,6 +1,8 @@
 // @ts-check
 /// <reference types="@actions/github-script" />
 
+// @safe-outputs-exempt SEC-004: low-level GraphQL helper; body is sanitized by callers (add_comment.cjs, add_reaction_and_edit_comment.cjs) before it reaches this layer.
+
 /**
  * GitHub API helper functions
  * Provides common GitHub API operations with consistent error handling
@@ -12,7 +14,7 @@ const { getErrorMessage } = require("./error_helpers.cjs");
  * @typedef {Object} GraphQLErrorHints
  * @property {string} [insufficientScopesHint] - Message shown when INSUFFICIENT_SCOPES error type is present
  * @property {string} [notFoundHint] - Message shown when NOT_FOUND error type is present
- * @property {function(string): boolean} [notFoundPredicate] - Additional condition for showing the NOT_FOUND hint (receives the error message string)
+ * @property {(msg: string) => boolean} [notFoundPredicate] - Additional condition for showing the NOT_FOUND hint (receives the error message string)
  */
 
 /**
@@ -64,7 +66,7 @@ function logGraphQLError(error, operation, hints = {}) {
  * @param {string} repo - Repository name
  * @param {string} path - File path within the repository
  * @param {string} ref - Git reference (branch, tag, or commit SHA)
- * @returns {Promise<string|null>} File content as string, or null if not found/error
+ * @returns {Promise<{content: string|null, errorStatus: number|null}>} File content and HTTP error status (if any)
  */
 async function getFileContent(github, owner, repo, path, ref) {
   try {
@@ -78,25 +80,25 @@ async function getFileContent(github, owner, repo, path, ref) {
     // Handle case where response is an array (directory listing)
     if (Array.isArray(response.data)) {
       core.info(`Path ${path} is a directory, not a file`);
-      return null;
+      return { content: null, errorStatus: null };
     }
 
     // Check if this is a file (not a symlink or submodule)
     if (response.data.type !== "file") {
       core.info(`Path ${path} is not a file (type: ${response.data.type})`);
-      return null;
+      return { content: null, errorStatus: null };
     }
 
     // Decode base64 content
     if (response.data.encoding === "base64" && response.data.content) {
-      return Buffer.from(response.data.content, "base64").toString("utf8");
+      return { content: Buffer.from(response.data.content, "base64").toString("utf8"), errorStatus: null };
     }
 
-    return response.data.content || null;
+    return { content: response.data.content || null, errorStatus: null };
   } catch (error) {
     const errorMessage = getErrorMessage(error);
     core.info(`Could not fetch content for ${path}: ${errorMessage}`);
-    return null;
+    return { content: null, errorStatus: error.status ?? null };
   }
 }
 
@@ -175,9 +177,57 @@ async function resolveTopLevelDiscussionCommentId(github, commentNodeId) {
   }
 }
 
+/**
+ * Type guard for a resolved REST endpoint descriptor, shared by handlers that
+ * choose between a REST call ({route, params}) and a GraphQL/discussion path.
+ * @param {unknown} endpoint
+ * @returns {endpoint is { route: string, params: Record<string, unknown> }}
+ */
+function isRestEndpoint(endpoint) {
+  return typeof endpoint === "object" && endpoint !== null && "route" in endpoint && "params" in endpoint;
+}
+
+/**
+ * Create a discussion comment with optional threaded reply target.
+ * @param {Object} github - GitHub API client (must support graphql)
+ * @param {string} discussionId - Discussion GraphQL node ID
+ * @param {string} body - Comment body
+ * @param {string|null|undefined} [replyToId] - Optional top-level discussion comment node ID for threading
+ * @returns {Promise<{id: string, url: string}>}
+ */
+async function createDiscussionComment(github, discussionId, body, replyToId) {
+  const mutation = replyToId
+    ? /* GraphQL */ `
+        mutation ($dId: ID!, $body: String!, $replyToId: ID!) {
+          addDiscussionComment(input: { discussionId: $dId, body: $body, replyToId: $replyToId }) {
+            comment {
+              id
+              url
+            }
+          }
+        }
+      `
+    : /* GraphQL */ `
+        mutation ($dId: ID!, $body: String!) {
+          addDiscussionComment(input: { discussionId: $dId, body: $body }) {
+            comment {
+              id
+              url
+            }
+          }
+        }
+      `;
+
+  const variables = { dId: discussionId, body, ...(replyToId ? { replyToId } : {}) };
+  const result = await github.graphql(mutation, variables);
+  return result.addDiscussionComment.comment;
+}
+
 module.exports = {
+  createDiscussionComment,
   fetchAllRepoLabels,
   getFileContent,
+  isRestEndpoint,
   logGraphQLError,
   resolveTopLevelDiscussionCommentId,
 };

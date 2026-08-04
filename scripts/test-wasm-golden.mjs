@@ -31,6 +31,7 @@ const GOLDEN_DIR = join(
   "pkg/workflow/testdata/wasm_golden"
 );
 const WASM_FILE = join(ROOT, "gh-aw.wasm");
+const VERSION_CONSTANTS_FILE = join(ROOT, "pkg/constants/version_constants.go");
 const UPDATE_MODE = process.argv.includes("--update");
 
 // Fixtures with known wasm-vs-native divergence due to filesystem limitations.
@@ -42,6 +43,34 @@ const KNOWN_WASM_DIVERGENCE = new Set([
   "copilot-cli-deep-research", // pre_activation job generated differently in wasm
   "dev-hawk",             // workflow_run trigger: missing zizmor annotation + fork validation
 ]);
+
+function escapeRegex(text) {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function loadDefaultRuntimeVersions() {
+  const source = readFileSync(VERSION_CONSTANTS_FILE, "utf8");
+  const getVersion = (name) => {
+    const match = source.match(new RegExp(`^const\\s+${name}\\s+Version\\s+=\\s+"([^"]+)"`, "m"));
+    if (!match) {
+      throw new Error(`Could not find ${name} in ${VERSION_CONSTANTS_FILE}`);
+    }
+    return match[1];
+  };
+
+  const awfVersion = getVersion("DefaultFirewallVersion");
+  return {
+    awfVersion,
+    awfImageTag: awfVersion.replace(/^v/, ""),
+    mcpgVersion: getVersion("DefaultMCPGatewayVersion"),
+    ghMcpVersion: getVersion("DefaultGitHubMCPServerVersion"),
+    codexVersion: getVersion("DefaultCodexVersion"),
+    piVersion: getVersion("DefaultPiVersion"),
+    copilotVersion: getVersion("DefaultCopilotVersion"),
+  };
+}
+
+const DEFAULT_RUNTIME_VERSIONS = loadDefaultRuntimeVersions();
 
 // ── Build wasm if needed ─────────────────────────────────────────────
 function ensureWasmBuilt() {
@@ -140,6 +169,164 @@ function normalizeHeredocDelimiters(content) {
   return content.replace(/GH_AW_([A-Z0-9_]+)_[0-9a-f]{16}_EOF/g, "GH_AW_$1_NORM_EOF");
 }
 
+// ── Normalize container pin digests ──────────────────────────────────
+// Strips @sha256:<64 hex chars> digest suffixes from Docker image references
+// so that compiled output compares equal regardless of whether the action cache
+// was loaded (native compilation has it, wasm does not).
+// Mirrors normalizeContainerPins() in pkg/workflow/compiler.go.
+function normalizeContainerPins(content) {
+  return content.replace(/@sha256:[0-9a-f]{64}/g, "");
+}
+
+// ── Normalize AWF --image-tag digest suffixes ─────────────────────────
+// Strips ",name=sha256:<64 hex chars>" fragments appended to --image-tag values
+// so output compares equal when runtime image digests are present in one path but not another.
+// Mirrors normalizeOutput() in pkg/workflow/wasm_golden_test.go.
+function normalizeAWFImageTagDigests(content) {
+  return content.replace(/,[a-z-]+=sha256:[0-9a-f]{64}/g, "");
+}
+
+// ── Normalize GH_AW_PROJECT_UTC env line ───────────────────────────────
+// Keep wasm-vs-native comparison stable when GH_AW_PROJECT_UTC is emitted
+// by one compiler path but not the other.
+// Mirrors normalizeOutput() in pkg/workflow/wasm_golden_test.go.
+function normalizeProjectUTC(content) {
+  return content.replace(/^\s*GH_AW_PROJECT_UTC:.*(?:\r?\n|$)/gm, "");
+}
+
+// ── Normalize copilot model fallback ───────────────────────────────────
+// Keep golden fixtures stable across copilot default model fallback updates.
+// Mirrors normalizeOutput() in pkg/workflow/wasm_golden_test.go.
+function normalizeCopilotDefaultModel(content) {
+  return content.replace(
+    /\|\| 'claude-sonnet-[\d.]+'/g,
+    "|| 'default'"
+  ).replace(
+    /\|\| 'auto'/g,
+    "|| 'default'"
+  ).replace(
+    /\|\| 'gpt-[\d.][\w.-]*'/g,
+    "|| 'default'"
+  );
+}
+
+// ── Normalize AWF config payload ─────────────────────────────────────────
+// Keep golden fixtures stable across AWF config payload changes (model aliases,
+// domain allowlists, container image tags). The entire JSON body is replaced with
+// a stable placeholder so that model/domain additions don't break golden comparisons.
+// Mirrors testAWFConfigPayloadRE / normalizeOutput() in pkg/workflow/wasm_golden_test.go.
+function normalizeAWFConfigPayload(content) {
+  return content.replace(
+    /(printf '%s\\n' ")(\{.*\})(" > "\$\{RUNNER_TEMP\}\/gh-aw\/awf-config\.json")/g,
+    "$1AWF_CONFIG_PAYLOAD$3"
+  );
+}
+
+// ── Normalize actions/checkout pin ──────────────────────────────────────
+// Keep golden fixtures stable across actions/checkout pin version bumps.
+// Mirrors testCheckoutPinRE / normalizeOutput() in pkg/workflow/wasm_golden_test.go.
+function normalizeCheckoutPin(content) {
+  return content.replace(
+    /actions\/checkout@[0-9a-f]{40}\s+#\s+v\d+\.\d+\.\d+/g,
+    "actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0"
+  );
+}
+
+// ── Normalize default runtime versions ───────────────────────────────────
+// Keep tracked wasm snapshots stable across default AWF/MCPG version bumps
+// without masking explicitly pinned non-default versions in fixtures.
+function normalizeDefaultRuntimeVersions(content) {
+  const {
+    awfVersion,
+    awfImageTag,
+    mcpgVersion,
+    ghMcpVersion,
+    codexVersion,
+    piVersion,
+    copilotVersion,
+  } = DEFAULT_RUNTIME_VERSIONS;
+  return content
+    .replace(
+      new RegExp(`GH_AW_INFO_AWF_VERSION: "${escapeRegex(awfVersion)}"`, "g"),
+      'GH_AW_INFO_AWF_VERSION: "vAWF_VERSION"'
+    )
+    .replace(
+      new RegExp(`GH_AW_INFO_AWMG_VERSION: "${escapeRegex(mcpgVersion)}"`, "g"),
+      'GH_AW_INFO_AWMG_VERSION: "vMCPG_VERSION"'
+    )
+    .replace(
+      new RegExp(`(install_awf_binary\\.sh"\\s+)${escapeRegex(awfVersion)}\\b`, "g"),
+      "$1vAWF_VERSION"
+    )
+    .replace(
+      new RegExp(`(ghcr\\.io/github/gh-aw-firewall/(?:agent|api-proxy|cli-proxy|squid):)${escapeRegex(awfImageTag)}\\b`, "g"),
+      "$1AWF_VERSION"
+    )
+    .replace(
+      new RegExp(`(releases/download/)${escapeRegex(awfVersion)}(/awf-config\\.schema\\.json)`, "g"),
+      "$1vAWF_VERSION$2"
+    )
+    .replace(
+      new RegExp(`("imageTag"\\s*:\\s*")(?:v)?${escapeRegex(awfImageTag)}"`, "g"),
+      '$1AWF_VERSION"'
+    )
+    .replace(
+      new RegExp(`(ghcr\\.io/github/gh-aw-mcpg:)${escapeRegex(mcpgVersion)}\\b`, "g"),
+      "$1MCPG_VERSION"
+    )
+    .replace(
+      new RegExp(`(ghcr\\.io/github/github-mcp-server:)${escapeRegex(ghMcpVersion)}\\b`, "g"),
+      "$1GH_MCP_VERSION"
+    )
+    .replace(
+      new RegExp(`GH_AW_INFO_VERSION: "${escapeRegex(codexVersion)}"`, "g"),
+      'GH_AW_INFO_VERSION: "CODEX_VERSION"'
+    )
+    .replace(
+      new RegExp(`GH_AW_INFO_AGENT_VERSION: "${escapeRegex(codexVersion)}"`, "g"),
+      'GH_AW_INFO_AGENT_VERSION: "CODEX_VERSION"'
+    )
+    .replace(
+      new RegExp(`(@openai/codex@)${escapeRegex(codexVersion)}\\b`, "g"),
+      "$1CODEX_VERSION"
+    )
+    .replace(
+      new RegExp(`GH_AW_INFO_VERSION: "${escapeRegex(piVersion)}"`, "g"),
+      'GH_AW_INFO_VERSION: "PI_VERSION"'
+    )
+    .replace(
+      new RegExp(`GH_AW_INFO_AGENT_VERSION: "${escapeRegex(piVersion)}"`, "g"),
+      'GH_AW_INFO_AGENT_VERSION: "PI_VERSION"'
+    )
+    .replace(
+      new RegExp(`(@earendil-works/pi-coding-agent@)${escapeRegex(piVersion)}\\b`, "g"),
+      "$1PI_VERSION"
+    )
+    .replace(
+      new RegExp(`GH_AW_INFO_VERSION: "${escapeRegex(copilotVersion)}"`, "g"),
+      'GH_AW_INFO_VERSION: "COPILOT_VERSION"'
+    )
+    .replace(
+      new RegExp(`GH_AW_INFO_AGENT_VERSION: "${escapeRegex(copilotVersion)}"`, "g"),
+      'GH_AW_INFO_AGENT_VERSION: "COPILOT_VERSION"'
+    );
+}
+
+// ── Normalize output ──────────────────────────────────────────────────
+// Applies all normalizations needed for stable golden comparison.
+// Combines heredoc delimiter and container pin normalizations so that
+// new normalization steps only need to be added in one place.
+// Mirrors normalizeOutput() in pkg/workflow/wasm_golden_test.go.
+function normalize(content) {
+  return normalizeAWFConfigPayload(normalizeCheckoutPin(normalizeDefaultRuntimeVersions(normalizeCopilotDefaultModel(
+    normalizeProjectUTC(
+      normalizeAWFImageTagDigests(
+        normalizeContainerPins(normalizeHeredocDelimiters(content))
+      )
+    )
+  ))));
+}
+
 // ── Load golden file ─────────────────────────────────────────────────
 function loadGoldenFile(testName) {
   // Golden files follow the charmbracelet/x/exp/golden convention:
@@ -162,7 +349,7 @@ function saveWasmGoldenFile(testName, content) {
     mkdirSync(dir, { recursive: true });
   }
   const goldenPath = join(dir, testName + ".golden");
-  writeFileSync(goldenPath, content);
+  writeFileSync(goldenPath, normalize(content));
 }
 
 // ── Main test runner ─────────────────────────────────────────────────
@@ -222,8 +409,8 @@ async function main() {
         continue;
       }
 
-      const normalizedWasm = normalizeHeredocDelimiters(wasmYaml);
-      const normalizedGolden = normalizeHeredocDelimiters(goldenYaml);
+      const normalizedWasm = normalize(wasmYaml);
+      const normalizedGolden = normalize(goldenYaml);
 
       if (normalizedWasm === normalizedGolden) {
         console.log("PASS");

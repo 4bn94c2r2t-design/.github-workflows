@@ -1,7 +1,6 @@
 package workflow
 
 import (
-	"fmt"
 	"strings"
 
 	"github.com/github/gh-aw/pkg/logger"
@@ -13,6 +12,20 @@ var expressionNodesLog = logger.New("workflow:expression_nodes")
 type ConditionNode interface {
 	Render() string
 }
+
+// Compile-time assertions: all ConditionNode implementation types must satisfy the interface.
+var (
+	_ ConditionNode = (*ExpressionNode)(nil)
+	_ ConditionNode = (*AndNode)(nil)
+	_ ConditionNode = (*OrNode)(nil)
+	_ ConditionNode = (*NotNode)(nil)
+	_ ConditionNode = (*DisjunctionNode)(nil)
+	_ ConditionNode = (*FunctionCallNode)(nil)
+	_ ConditionNode = (*PropertyAccessNode)(nil)
+	_ ConditionNode = (*StringLiteralNode)(nil)
+	_ ConditionNode = (*BooleanLiteralNode)(nil)
+	_ ConditionNode = (*ComparisonNode)(nil)
+)
 
 // ExpressionNode represents a leaf expression
 type ExpressionNode struct {
@@ -76,7 +89,7 @@ func (n *NotNode) Render() string {
 	if _, isFunctionCall := n.Child.(*FunctionCallNode); isFunctionCall {
 		return "!" + n.Child.Render()
 	}
-	return fmt.Sprintf("!(%s)", n.Child.Render())
+	return "!(" + n.Child.Render() + ")"
 }
 
 // DisjunctionNode represents an OR operation with multiple terms to avoid deep nesting
@@ -151,7 +164,7 @@ func (f *FunctionCallNode) Render() string {
 	for _, arg := range f.Arguments {
 		args = append(args, arg.Render())
 	}
-	return fmt.Sprintf("%s(%s)", f.FunctionName, strings.Join(args, ", "))
+	return f.FunctionName + "(" + strings.Join(args, ", ") + ")"
 }
 
 // PropertyAccessNode represents property access like github.event.action
@@ -169,7 +182,9 @@ type StringLiteralNode struct {
 }
 
 func (s *StringLiteralNode) Render() string {
-	return fmt.Sprintf("'%s'", s.Value)
+	// GitHub Actions single-quoted strings escape embedded single quotes by doubling them.
+	escaped := strings.ReplaceAll(s.Value, "'", "''")
+	return "'" + escaped + "'"
 }
 
 // BooleanLiteralNode represents a boolean literal value
@@ -192,5 +207,5 @@ type ComparisonNode struct {
 }
 
 func (c *ComparisonNode) Render() string {
-	return fmt.Sprintf("%s %s %s", c.Left.Render(), c.Operator, c.Right.Render())
+	return c.Left.Render() + " " + c.Operator + " " + c.Right.Render()
 }

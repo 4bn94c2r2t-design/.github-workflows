@@ -15,6 +15,7 @@ import (
 
 // TestArgumentSyntaxConsistency verifies that command argument syntax is consistent with validators
 func TestArgumentSyntaxConsistency(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		name           string
 		command        *cobra.Command
@@ -26,8 +27,8 @@ func TestArgumentSyntaxConsistency(t *testing.T) {
 		{
 			name:           "audit command requires run-id-or-url",
 			command:        cli.NewAuditCommand(),
-			expectedUse:    "audit <run-id-or-url>",
-			argsValidator:  "ExactArgs(1)",
+			expectedUse:    "audit <run-id-or-url> [run-id-or-url]...",
+			argsValidator:  "MinimumNArgs(1)",
 			shouldValidate: func(cmd *cobra.Command) error { return cmd.Args(cmd, []string{"123456"}) },
 		},
 		{
@@ -41,6 +42,13 @@ func TestArgumentSyntaxConsistency(t *testing.T) {
 			name:           "add command requires workflow",
 			command:        cli.NewAddCommand(validateEngine),
 			expectedUse:    "add <workflow>...",
+			argsValidator:  "MinimumNArgs(1)",
+			shouldValidate: func(cmd *cobra.Command) error { return cmd.Args(cmd, []string{"test"}) },
+		},
+		{
+			name:           "deploy command requires workflow",
+			command:        cli.NewDeployCommand(validateEngine),
+			expectedUse:    "deploy <workflow>...",
 			argsValidator:  "MinimumNArgs(1)",
 			shouldValidate: func(cmd *cobra.Command) error { return cmd.Args(cmd, []string{"test"}) },
 		},
@@ -63,7 +71,7 @@ func TestArgumentSyntaxConsistency(t *testing.T) {
 		{
 			name:           "remove command has optional pattern",
 			command:        removeCmd,
-			expectedUse:    "remove [pattern]",
+			expectedUse:    "remove [filter]",
 			argsValidator:  "no validator (all optional)",
 			shouldValidate: func(cmd *cobra.Command) error { return nil },
 		},
@@ -120,6 +128,7 @@ func TestArgumentSyntaxConsistency(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
 			// Setup step - ensure command is valid
 			require.NotNil(t, tt.command, "Test case %q requires valid command", tt.name)
 
@@ -149,6 +158,7 @@ func TestArgumentSyntaxConsistency(t *testing.T) {
 
 // TestMCPSubcommandArgumentSyntax verifies MCP subcommands have consistent syntax
 func TestMCPSubcommandArgumentSyntax(t *testing.T) {
+	t.Parallel()
 	mcpCmd := cli.NewMCPCommand()
 
 	tests := []struct {
@@ -172,14 +182,15 @@ func TestMCPSubcommandArgumentSyntax(t *testing.T) {
 			expectedUse: "add [workflow] [server]",
 		},
 		{
-			name:        "mcp list-tools requires server with optional workflow",
+			name:        "mcp list-tools has optional workflow",
 			subcommand:  "list-tools",
-			expectedUse: "list-tools <server> [workflow]",
+			expectedUse: "list-tools [workflow]",
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
 			// Find the subcommand - setup step
 			foundCmd := findSubcommand(mcpCmd, tt.subcommand)
 			require.NotNil(t, foundCmd,
@@ -200,6 +211,7 @@ func TestMCPSubcommandArgumentSyntax(t *testing.T) {
 
 // TestPRSubcommandArgumentSyntax verifies PR subcommands have consistent syntax
 func TestPRSubcommandArgumentSyntax(t *testing.T) {
+	t.Parallel()
 	prCmd := cli.NewPRCommand()
 
 	tests := []struct {
@@ -216,6 +228,7 @@ func TestPRSubcommandArgumentSyntax(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
 			// Find the subcommand - setup step
 			foundCmd := findSubcommand(prCmd, tt.subcommand)
 			require.NotNil(t, foundCmd,
@@ -297,6 +310,7 @@ func isValidUseSyntax(use string) bool {
 
 // TestArgumentNamingConventions verifies that argument names follow conventions
 func TestArgumentNamingConventions(t *testing.T) {
+	t.Parallel()
 	// Collect all commands
 	commands := []*cobra.Command{
 		newCmd,
@@ -306,6 +320,7 @@ func TestArgumentNamingConventions(t *testing.T) {
 		compileCmd,
 		runCmd,
 		cli.NewAddCommand(validateEngine),
+		cli.NewDeployCommand(validateEngine),
 		cli.NewAddWizardCommand(validateEngine),
 		cli.NewUpdateCommand(validateEngine),
 		cli.NewTrialCommand(validateEngine),

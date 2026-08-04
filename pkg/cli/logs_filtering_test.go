@@ -66,7 +66,7 @@ func TestLogsCommandFlags(t *testing.T) {
 		t.Fatal("Engine flag not found")
 	}
 
-	if engineFlag.Usage != "Filter logs by AI engine (claude, codex, copilot, custom)" {
+	if engineFlag.Usage != "Filter logs by AI engine (copilot, claude, codex, gemini, antigravity, pi)" {
 		t.Errorf("Unexpected engine flag usage text: %s", engineFlag.Usage)
 	}
 
@@ -74,7 +74,7 @@ func TestLogsCommandFlags(t *testing.T) {
 		t.Errorf("Expected engine flag default value to be empty, got: %s", engineFlag.DefValue)
 	}
 
-	// Test that engine flag has the -e shorthand for consistency with other commands
+	// Engine filter flag now has -e shorthand for consistency with other commands.
 	if engineFlag.Shorthand != "e" {
 		t.Errorf("Expected engine flag shorthand to be 'e', got: %s", engineFlag.Shorthand)
 	}

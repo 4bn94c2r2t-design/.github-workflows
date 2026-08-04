@@ -1,7 +1,10 @@
 ---
+private: true
+emoji: "🔒"
 description: Security-focused AI agent that reviews pull requests to identify changes that could weaken security posture or extend AWF boundaries
 on:
   slash_command:
+    strategy: centralized
     name: security-review
     events: [pull_request_comment, pull_request_review_comment]
 permissions:
@@ -11,6 +14,12 @@ permissions:
   discussions: read
   issues: read
   security-events: read
+  copilot-requests: write
+
+sandbox:
+  agent:
+    sudo: false
+
 tools:
   github:
     toolsets: [all]
@@ -19,16 +28,27 @@ tools:
   edit:
   web-fetch:
 safe-outputs:
-  create-pull-request-review-comment:
-    max: 10
+  data:
+    finding_type: string
+    severity: string
+    confidence: string
+    file: string
   messages:
-    footer: "> 🔒 *Security review by [{workflow_name}]({run_url})*{effective_tokens_suffix}{history_link}"
+    footer: "> 🔒 *Security review by [{workflow_name}]({run_url})*{ai_credits_suffix}{history_link}"
     run-started: "🔍 [{workflow_name}]({run_url}) is analyzing this {event_type} for security implications..."
     run-success: "🔒 [{workflow_name}]({run_url}) completed the security review."
     run-failure: "⚠️ [{workflow_name}]({run_url}) {status} during security review."
 timeout-minutes: 15
 imports:
-  - shared/pr-code-review-config.md
+  - uses: shared/pr-review-base.md
+  - shared/security-analysis-base.md
+
+  - shared/otlp.md
+evals:
+  - id: security_review_posted
+    question: Did the agent post a security review comment or finding on the pull request?
+  - id: findings_specific
+    question: Does the agent output describe specific, concrete security concerns tied to the pull request changes rather than generic advice?
 ---
 
 # Security Review Agent 🔒
@@ -235,9 +255,3 @@ Use cache memory at `/tmp/gh-aw/cache-memory/` to:
 - Acknowledge when security improvements are made (not just concerns)
 
 Begin your security review. 🔒
-
-**Important**: If no action is needed after completing your analysis, you **MUST** call the `noop` safe-output tool with a brief explanation. Failing to call any safe-output tool is the most common cause of safe-output workflow failures.
-
-```json
-{"noop": {"message": "No action needed: [brief explanation of what was analyzed and why]"}}
-```

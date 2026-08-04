@@ -3,12 +3,18 @@
 package cli
 
 import (
+	"net/url"
 	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 
-	"github.com/github/gh-aw/pkg/constants"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/github/gh-aw/pkg/constants"
+	"github.com/github/gh-aw/pkg/setutil"
+	"github.com/github/gh-aw/pkg/testutil"
 )
 
 func TestGetRequiredSecretsForEngine(t *testing.T) {
@@ -96,12 +102,12 @@ func TestGetRequiredSecretsForEngine(t *testing.T) {
 				"Should have at most %d requirements", tt.wantMaxCount)
 
 			// Check that expected secrets are present
-			secretNames := make(map[string]bool)
+			secretNames := make(map[string]struct{})
 			for _, req := range requirements {
-				secretNames[req.Name] = true
+				secretNames[req.Name] = struct{}{}
 			}
 			for _, wantName := range tt.wantSecretNames {
-				assert.True(t, secretNames[wantName],
+				assert.Contains(t, secretNames, wantName,
 					"Should include secret %s", wantName)
 			}
 		})
@@ -140,6 +146,118 @@ func TestGetRequiredSecretsForEngineAttributes(t *testing.T) {
 				assert.Empty(t, req.EngineName, "System secret should have empty engine name")
 			}
 		}
+	})
+}
+
+func TestBuildCopilotPATCreationURL(t *testing.T) {
+	t.Run("defaults to public github", func(t *testing.T) {
+		// Clear all host env vars so the remote-detection fallback is exercised in
+		// isolation.  Higher-priority variables (GITHUB_SERVER_URL, etc.) are set
+		// by GitHub Actions and would otherwise override the expected default.
+		t.Setenv("GITHUB_SERVER_URL", "")
+		t.Setenv("GITHUB_ENTERPRISE_HOST", "")
+		t.Setenv("GITHUB_HOST", "")
+		t.Setenv("GH_HOST", "")
+
+		// Run outside any git checkout so that getHostFromOriginRemote() has no
+		// remote to detect, guaranteeing the github.com default is returned.
+		tmpDir := testutil.TempDir(t, "copilot-pat-url-default-*")
+		t.Chdir(tmpDir)
+
+		rawURL := buildCopilotPATCreationURL()
+		parsed, err := url.Parse(rawURL)
+		require.NoError(t, err)
+
+		assert.Equal(t, "https", parsed.Scheme)
+		assert.Equal(t, "github.com", parsed.Host)
+		assert.Equal(t, "/settings/personal-access-tokens/new", parsed.Path)
+		assert.Equal(t, constants.CopilotGitHubToken, parsed.Query().Get("name"), "token name must be prefilled to COPILOT_GITHUB_TOKEN")
+		assert.Equal(t, "read", parsed.Query().Get("user_copilot_requests"))
+		assert.Empty(t, parsed.Query().Get("contents"), "Copilot PAT setup URL should not request unrelated repository permissions")
+		assert.Empty(t, parsed.Query().Get("issues"), "Copilot PAT setup URL should not request unrelated issue permissions")
+		assert.Empty(t, parsed.Query().Get("pull_requests"), "Copilot PAT setup URL should not request unrelated pull request permissions")
+	})
+
+	t.Run("uses GH_HOST when gh auth is configured for enterprise", func(t *testing.T) {
+		// Clear higher-priority variables first so GH_HOST (the lowest-priority
+		// consumer in getGitHubHost) is actually honoured.
+		t.Setenv("GITHUB_SERVER_URL", "")
+		t.Setenv("GITHUB_ENTERPRISE_HOST", "")
+		t.Setenv("GITHUB_HOST", "")
+		t.Setenv("GH_HOST", "ghe.example.com")
+
+		rawURL := buildCopilotPATCreationURL()
+		parsed, err := url.Parse(rawURL)
+		require.NoError(t, err)
+
+		assert.Equal(t, "https", parsed.Scheme)
+		assert.Equal(t, "ghe.example.com", parsed.Host)
+		assert.Equal(t, "/settings/personal-access-tokens/new", parsed.Path)
+	})
+
+	t.Run("falls back to origin remote host when GH_HOST is unset", func(t *testing.T) {
+		t.Setenv("GH_HOST", "")
+		t.Setenv("GITHUB_HOST", "")
+		t.Setenv("GITHUB_ENTERPRISE_HOST", "")
+		t.Setenv("GITHUB_SERVER_URL", "")
+
+		tmpDir := testutil.TempDir(t, "copilot-pat-url-host-*")
+		require.NoError(t, initTestGitRepo(tmpDir))
+		require.NoError(t, addOriginRemoteToTestRepo(tmpDir, "https://ghes.example.com/org/repo.git"))
+		t.Chdir(tmpDir)
+
+		rawURL := buildCopilotPATCreationURL()
+		parsed, err := url.Parse(rawURL)
+		require.NoError(t, err)
+
+		assert.Equal(t, "https", parsed.Scheme)
+		assert.Equal(t, "ghes.example.com", parsed.Host)
+		assert.Equal(t, "/settings/personal-access-tokens/new", parsed.Path)
+	})
+}
+
+func TestEnsureSecretAvailable_CopilotRepromptsWithOverwrite(t *testing.T) {
+	copilotReq := SecretRequirement{
+		Name:           constants.CopilotGitHubToken,
+		IsEngineSecret: true,
+		EngineName:     string(constants.CopilotEngine),
+	}
+	claudeReq := SecretRequirement{
+		Name:           "ANTHROPIC_API_KEY",
+		IsEngineSecret: true,
+		EngineName:     string(constants.ClaudeEngine),
+	}
+
+	t.Run("existing Copilot secret triggers re-prompt with OverwriteExistingSecret=true", func(t *testing.T) {
+		var capturedConfig EngineSecretConfig
+		orig := engineSecretsPromptFn
+		t.Cleanup(func() { engineSecretsPromptFn = orig })
+		engineSecretsPromptFn = func(req SecretRequirement, config EngineSecretConfig) error {
+			capturedConfig = config
+			return nil
+		}
+
+		cfg := EngineSecretConfig{
+			ExistingSecrets: map[string]struct{}{constants.CopilotGitHubToken: {}},
+		}
+		require.NoError(t, ensureSecretAvailable(copilotReq, cfg))
+		assert.True(t, capturedConfig.OverwriteExistingSecret, "prompt must be called with OverwriteExistingSecret=true")
+	})
+
+	t.Run("existing non-Copilot secret skips prompt", func(t *testing.T) {
+		called := false
+		orig := engineSecretsPromptFn
+		t.Cleanup(func() { engineSecretsPromptFn = orig })
+		engineSecretsPromptFn = func(_ SecretRequirement, _ EngineSecretConfig) error {
+			called = true
+			return nil
+		}
+
+		cfg := EngineSecretConfig{
+			ExistingSecrets: map[string]struct{}{"ANTHROPIC_API_KEY": {}},
+		}
+		require.NoError(t, ensureSecretAvailable(claudeReq, cfg))
+		assert.False(t, called, "non-Copilot existing secret must not trigger a prompt")
 	})
 }
 
@@ -222,6 +340,39 @@ func TestStringContainsSecretName(t *testing.T) {
 	}
 }
 
+func TestUploadSecretToRepo_UsesStdinForSecretValue(t *testing.T) {
+	fakeBinDir := t.TempDir()
+	fakeGH := filepath.Join(fakeBinDir, "gh")
+	argsLog := filepath.Join(fakeBinDir, "gh-args.log")
+	stdinLog := filepath.Join(fakeBinDir, "gh-stdin.log")
+	script := "#!/bin/sh\n" +
+		"printf '%s\\n' \"$*\" >> \"" + argsLog + "\"\n" +
+		"if [ \"$1\" = \"secret\" ] && [ \"$2\" = \"list\" ]; then\n" +
+		"  exit 0\n" +
+		"fi\n" +
+		"if [ \"$1\" = \"secret\" ] && [ \"$2\" = \"set\" ]; then\n" +
+		"  cat > \"" + stdinLog + "\"\n" +
+		"  exit 0\n" +
+		"fi\n" +
+		"exit 1\n"
+	require.NoError(t, os.WriteFile(fakeGH, []byte(script), 0o755))
+	t.Setenv("PATH", fakeBinDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	err := uploadSecretToRepo(t.Context(), "TEST_SECRET", "super-secret-value", "owner/repo", false, true)
+	require.NoError(t, err)
+
+	argsBytes, readArgsErr := os.ReadFile(argsLog)
+	require.NoError(t, readArgsErr)
+	args := string(argsBytes)
+	assert.Contains(t, args, "secret set TEST_SECRET --repo owner/repo")
+	assert.NotContains(t, args, "--body")
+	assert.NotContains(t, args, "super-secret-value")
+
+	stdinBytes, readStdinErr := os.ReadFile(stdinLog)
+	require.NoError(t, readStdinErr)
+	assert.Equal(t, "super-secret-value", strings.TrimSpace(string(stdinBytes)))
+}
+
 func TestGetEngineSecretDescription(t *testing.T) {
 	tests := []struct {
 		name         string
@@ -287,7 +438,7 @@ func TestEngineSecretConfigStructure(t *testing.T) {
 			RepoSlug:             "owner/repo",
 			Engine:               "copilot",
 			Verbose:              true,
-			ExistingSecrets:      map[string]bool{"SECRET1": true},
+			ExistingSecrets:      map[string]struct{}{"SECRET1": {}},
 			IncludeSystemSecrets: true,
 			IncludeOptional:      false,
 		}
@@ -295,7 +446,7 @@ func TestEngineSecretConfigStructure(t *testing.T) {
 		assert.Equal(t, "owner/repo", config.RepoSlug)
 		assert.Equal(t, "copilot", config.Engine)
 		assert.True(t, config.Verbose)
-		assert.True(t, config.ExistingSecrets["SECRET1"])
+		assert.True(t, setutil.Contains(config.ExistingSecrets, "SECRET1"))
 		assert.True(t, config.IncludeSystemSecrets)
 		assert.False(t, config.IncludeOptional)
 	})
@@ -306,6 +457,7 @@ func TestGetEngineSecretNameAndValue(t *testing.T) {
 	oldCopilotToken := os.Getenv("COPILOT_GITHUB_TOKEN")
 	oldAnthropicKey := os.Getenv("ANTHROPIC_API_KEY")
 	oldOpenAIKey := os.Getenv("OPENAI_API_KEY")
+	oldCodexKey := os.Getenv("CODEX_API_KEY")
 	defer func() {
 		if oldCopilotToken != "" {
 			os.Setenv("COPILOT_GITHUB_TOKEN", oldCopilotToken)
@@ -322,11 +474,17 @@ func TestGetEngineSecretNameAndValue(t *testing.T) {
 		} else {
 			os.Unsetenv("OPENAI_API_KEY")
 		}
+		if oldCodexKey != "" {
+			os.Setenv("CODEX_API_KEY", oldCodexKey)
+		} else {
+			os.Unsetenv("CODEX_API_KEY")
+		}
 	}()
 
 	t.Run("secret exists in repository", func(t *testing.T) {
-		existingSecrets := map[string]bool{
-			"COPILOT_GITHUB_TOKEN": true,
+		existingSecrets := map[string]struct {
+		}{
+			"COPILOT_GITHUB_TOKEN": {},
 		}
 
 		name, value, existsInRepo, err := GetEngineSecretNameAndValue("copilot", existingSecrets)
@@ -341,7 +499,8 @@ func TestGetEngineSecretNameAndValue(t *testing.T) {
 		os.Setenv("ANTHROPIC_API_KEY", "test-api-key-12345")
 		defer os.Unsetenv("ANTHROPIC_API_KEY")
 
-		existingSecrets := map[string]bool{}
+		existingSecrets := map[string]struct {
+		}{}
 
 		name, value, existsInRepo, err := GetEngineSecretNameAndValue("claude", existingSecrets)
 
@@ -353,8 +512,10 @@ func TestGetEngineSecretNameAndValue(t *testing.T) {
 
 	t.Run("secret not in repo or environment", func(t *testing.T) {
 		os.Unsetenv("OPENAI_API_KEY")
+		os.Unsetenv("CODEX_API_KEY")
 
-		existingSecrets := map[string]bool{}
+		existingSecrets := map[string]struct {
+		}{}
 
 		name, value, existsInRepo, err := GetEngineSecretNameAndValue("codex", existingSecrets)
 
@@ -365,16 +526,18 @@ func TestGetEngineSecretNameAndValue(t *testing.T) {
 	})
 
 	t.Run("unknown engine returns error", func(t *testing.T) {
-		existingSecrets := map[string]bool{}
+		existingSecrets := map[string]struct {
+		}{}
 
 		_, _, _, err := GetEngineSecretNameAndValue("unknown-engine", existingSecrets)
 
 		require.Error(t, err, "Should error for unknown engine")
-		assert.Contains(t, err.Error(), "unknown engine", "Error should mention unknown engine")
+		require.ErrorContains(t, err, "unknown engine", "Error should mention unknown engine")
 	})
 
 	t.Run("no alternative secret in repo", func(t *testing.T) {
-		existingSecrets := map[string]bool{}
+		existingSecrets := map[string]struct {
+		}{}
 
 		name, value, existsInRepo, err := GetEngineSecretNameAndValue("claude", existingSecrets)
 
@@ -388,8 +551,9 @@ func TestGetEngineSecretNameAndValue(t *testing.T) {
 		os.Setenv("COPILOT_GITHUB_TOKEN", "test-token-from-env")
 		defer os.Unsetenv("COPILOT_GITHUB_TOKEN")
 
-		existingSecrets := map[string]bool{
-			"COPILOT_GITHUB_TOKEN": true,
+		existingSecrets := map[string]struct {
+		}{
+			"COPILOT_GITHUB_TOKEN": {},
 		}
 
 		name, value, existsInRepo, err := GetEngineSecretNameAndValue("copilot", existingSecrets)
@@ -401,6 +565,37 @@ func TestGetEngineSecretNameAndValue(t *testing.T) {
 	})
 }
 
+func TestMustValidateExistingSecretValue(t *testing.T) {
+	t.Run("copilot engine secret requires revalidation", func(t *testing.T) {
+		req := SecretRequirement{
+			Name:           "COPILOT_GITHUB_TOKEN",
+			IsEngineSecret: true,
+			EngineName:     string(constants.CopilotEngine),
+		}
+
+		assert.True(t, mustValidateExistingSecretValue(req))
+	})
+
+	t.Run("non-copilot engine secret does not require revalidation", func(t *testing.T) {
+		req := SecretRequirement{
+			Name:           "ANTHROPIC_API_KEY",
+			IsEngineSecret: true,
+			EngineName:     string(constants.ClaudeEngine),
+		}
+
+		assert.False(t, mustValidateExistingSecretValue(req))
+	})
+
+	t.Run("system secret does not require revalidation", func(t *testing.T) {
+		req := SecretRequirement{
+			Name:           "GH_AW_GITHUB_TOKEN",
+			IsEngineSecret: false,
+		}
+
+		assert.False(t, mustValidateExistingSecretValue(req))
+	})
+}
+
 func TestGetMissingRequiredSecrets(t *testing.T) {
 	t.Run("all secrets missing", func(t *testing.T) {
 		requirements := []SecretRequirement{
@@ -408,7 +603,8 @@ func TestGetMissingRequiredSecrets(t *testing.T) {
 			{Name: "SECRET2", Optional: false},
 			{Name: "SECRET3", Optional: false},
 		}
-		existingSecrets := map[string]bool{}
+		existingSecrets := map[string]struct {
+		}{}
 
 		missing := getMissingRequiredSecrets(requirements, existingSecrets)
 
@@ -423,9 +619,10 @@ func TestGetMissingRequiredSecrets(t *testing.T) {
 			{Name: "SECRET1", Optional: false},
 			{Name: "SECRET2", Optional: false},
 		}
-		existingSecrets := map[string]bool{
-			"SECRET1": true,
-			"SECRET2": true,
+		existingSecrets := map[string]struct {
+		}{
+			"SECRET1": {},
+			"SECRET2": {},
 		}
 
 		missing := getMissingRequiredSecrets(requirements, existingSecrets)
@@ -439,8 +636,9 @@ func TestGetMissingRequiredSecrets(t *testing.T) {
 			{Name: "SECRET2", Optional: false},
 			{Name: "SECRET3", Optional: false},
 		}
-		existingSecrets := map[string]bool{
-			"SECRET1": true,
+		existingSecrets := map[string]struct {
+		}{
+			"SECRET1": {},
 		}
 
 		missing := getMissingRequiredSecrets(requirements, existingSecrets)
@@ -457,7 +655,8 @@ func TestGetMissingRequiredSecrets(t *testing.T) {
 			{Name: "REQUIRED2", Optional: false},
 			{Name: "OPTIONAL2", Optional: true},
 		}
-		existingSecrets := map[string]bool{}
+		existingSecrets := map[string]struct {
+		}{}
 
 		missing := getMissingRequiredSecrets(requirements, existingSecrets)
 
@@ -475,8 +674,10 @@ func TestGetMissingRequiredSecrets(t *testing.T) {
 			},
 			{Name: "OTHER_SECRET", Optional: false},
 		}
-		existingSecrets := map[string]bool{
-			"ALT_SECRET1": true, // Alternative exists
+		existingSecrets := map[string]struct {
+		}{
+			"ALT_SECRET1": { // Alternative exists
+			},
 		}
 
 		missing := getMissingRequiredSecrets(requirements, existingSecrets)
@@ -493,8 +694,10 @@ func TestGetMissingRequiredSecrets(t *testing.T) {
 				AlternativeEnvVars: []string{"ALT_SECRET1", "ALT_SECRET2"},
 			},
 		}
-		existingSecrets := map[string]bool{
-			"ALT_SECRET2": true, // Second alternative exists
+		existingSecrets := map[string]struct {
+		}{
+			"ALT_SECRET2": { // Second alternative exists
+			},
 		}
 
 		missing := getMissingRequiredSecrets(requirements, existingSecrets)
@@ -510,9 +713,10 @@ func TestGetMissingRequiredSecrets(t *testing.T) {
 				AlternativeEnvVars: []string{"ALT_SECRET"},
 			},
 		}
-		existingSecrets := map[string]bool{
-			"PRIMARY_SECRET": true,
-			"ALT_SECRET":     true,
+		existingSecrets := map[string]struct {
+		}{
+			"PRIMARY_SECRET": {},
+			"ALT_SECRET":     {},
 		}
 
 		missing := getMissingRequiredSecrets(requirements, existingSecrets)
@@ -522,8 +726,9 @@ func TestGetMissingRequiredSecrets(t *testing.T) {
 
 	t.Run("empty requirements list", func(t *testing.T) {
 		requirements := []SecretRequirement{}
-		existingSecrets := map[string]bool{
-			"SECRET1": true,
+		existingSecrets := map[string]struct {
+		}{
+			"SECRET1": {},
 		}
 
 		missing := getMissingRequiredSecrets(requirements, existingSecrets)
@@ -536,7 +741,8 @@ func TestGetMissingRequiredSecrets(t *testing.T) {
 			{Name: "SECRET1", Optional: false},
 			{Name: "SECRET2", Optional: false},
 		}
-		existingSecrets := map[string]bool{}
+		existingSecrets := map[string]struct {
+		}{}
 
 		missing := getMissingRequiredSecrets(requirements, existingSecrets)
 
@@ -547,7 +753,8 @@ func TestGetMissingRequiredSecrets(t *testing.T) {
 		requirements := []SecretRequirement{
 			{Name: "SECRET1", Optional: false},
 		}
-		var existingSecrets map[string]bool // nil map
+		var existingSecrets map[string]struct { // nil map
+		}
 
 		missing := getMissingRequiredSecrets(requirements, existingSecrets)
 
@@ -573,8 +780,10 @@ func TestGetMissingRequiredSecrets(t *testing.T) {
 				AlternativeEnvVars: []string{"CLAUDE_API_KEY"},
 			},
 		}
-		existingSecrets := map[string]bool{
-			"GITHUB_TOKEN": true, // Alternative for COPILOT_GITHUB_TOKEN
+		existingSecrets := map[string]struct {
+		}{
+			"GITHUB_TOKEN": { // Alternative for COPILOT_GITHUB_TOKEN
+			},
 		}
 
 		missing := getMissingRequiredSecrets(requirements, existingSecrets)

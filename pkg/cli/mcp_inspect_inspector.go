@@ -1,13 +1,15 @@
 package cli
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
-	"sync"
 	"time"
+
+	"golang.org/x/sync/errgroup"
 
 	"github.com/github/gh-aw/pkg/console"
 	"github.com/github/gh-aw/pkg/logger"
@@ -17,18 +19,61 @@ import (
 
 var mcpInspectorLog = logger.New("cli:mcp_inspect_inspector")
 
+const (
+	// mcpStdioServerStartupDelay gives stdio MCP servers time to start accepting connections.
+	mcpStdioServerStartupDelay = 2 * time.Second
+	// mcpProcessCleanupDelay spaces cleanup signals so each MCP process can exit cleanly.
+	mcpProcessCleanupDelay = 100 * time.Millisecond
+)
+
+var (
+	mcpInspectorLookPath       = exec.LookPath
+	mcpInspectorCommandContext = exec.CommandContext
+	mcpInspectorMonitorDone    = func(string) {}
+)
+
 // spawnMCPInspector launches the official @modelcontextprotocol/inspector tool
 // and spawns any stdio MCP servers beforehand
-func spawnMCPInspector(workflowFile string, serverFilter string, verbose bool) error {
+func spawnMCPInspector(ctx context.Context, workflowFile string, serverFilter string, verbose bool) error {
 	mcpInspectorLog.Printf("Spawning MCP inspector: workflow_file=%s, server_filter=%s", workflowFile, serverFilter)
 	// Check if npx is available
-	if _, err := exec.LookPath("npx"); err != nil {
+	if _, err := mcpInspectorLookPath("npx"); err != nil {
 		return fmt.Errorf("npx not found. Please install Node.js and npm to use the MCP inspector: %w", err)
 	}
 
-	var mcpConfigs []parser.MCPServerConfig
+	var mcpConfigs []parser.RegistryMCPServerConfig
 	var serverProcesses []*exec.Cmd
-	var wg sync.WaitGroup
+
+	g, gctx := errgroup.WithContext(ctx)
+
+	// Set up cleanup function for stdio servers. Registered here, before any
+	// server is started, so that early returns (e.g. context cancellation during
+	// the startup wait) still kill started processes and drain monitor goroutines.
+	defer func() {
+		if len(serverProcesses) > 0 {
+			mcpInspectorLog.Printf("Cleaning up %d MCP server processes", len(serverProcesses))
+			fmt.Fprintln(os.Stderr, console.FormatInfoMessage("Cleaning up MCP servers..."))
+			for i, cmd := range serverProcesses {
+				if cmd.Process != nil {
+					if err := cmd.Process.Kill(); err != nil && verbose {
+						fmt.Fprintln(os.Stderr, console.FormatWarningMessage(fmt.Sprintf("Failed to kill server process %d: %v", cmd.Process.Pid, err)))
+					}
+				}
+				// Give each process a chance to clean up
+				if i < len(serverProcesses)-1 {
+					timer := time.NewTimer(mcpProcessCleanupDelay)
+					select {
+					case <-timer.C:
+					case <-gctx.Done():
+					}
+					timer.Stop()
+				}
+			}
+			if err := g.Wait(); err != nil {
+				mcpInspectorLog.Printf("Error from MCP server monitor goroutine: %v", err)
+			}
+		}
+	}()
 
 	// If workflow file is specified, extract MCP configurations and start servers
 	if workflowFile != "" {
@@ -78,7 +123,7 @@ func spawnMCPInspector(workflowFile string, serverFilter string, verbose bool) e
 			fmt.Fprintln(os.Stderr)
 
 			// Start stdio MCP servers in the background
-			stdioServers := []parser.MCPServerConfig{}
+			stdioServers := []parser.RegistryMCPServerConfig{}
 			for _, config := range mcpConfigs {
 				if config.Type == "stdio" {
 					stdioServers = append(stdioServers, config)
@@ -99,7 +144,7 @@ func spawnMCPInspector(workflowFile string, serverFilter string, verbose bool) e
 					if config.Container != "" {
 						// Docker container mode
 						args := append([]string{"run", "--rm", "-i"}, config.Args...)
-						cmd = exec.Command("docker", args...)
+						cmd = mcpInspectorCommandContext(gctx, "docker", args...)
 					} else {
 						// Direct command mode
 						if config.Command == "" {
@@ -107,13 +152,13 @@ func spawnMCPInspector(workflowFile string, serverFilter string, verbose bool) e
 							continue
 						}
 						// Validate the command exists before executing
-						if _, err := exec.LookPath(config.Command); err != nil {
+						if _, err := mcpInspectorLookPath(config.Command); err != nil {
 							fmt.Fprintln(os.Stderr, console.FormatWarningMessage(fmt.Sprintf("Skipping server %s: command not found: %s", config.Name, config.Command)))
 							continue
 						}
-						// #nosec G204 -- config.Command is validated via exec.LookPath above;
-						// exec.Command with separate args (not shell execution) prevents shell injection.
-						cmd = exec.Command(config.Command, config.Args...)
+						// #nosec G204 -- config.Command is validated via mcpInspectorLookPath above;
+						// mcpInspectorCommandContext passes separate args (not shell execution), which prevents shell injection.
+						cmd = mcpInspectorCommandContext(gctx, config.Command, config.Args...)
 					}
 
 					// Set environment variables
@@ -134,14 +179,29 @@ func spawnMCPInspector(workflowFile string, serverFilter string, verbose bool) e
 					mcpInspectorLog.Printf("Started MCP server %s (PID: %d, type: %s)", config.Name, cmd.Process.Pid, config.Type)
 					serverProcesses = append(serverProcesses, cmd)
 
-					// Monitor the process in the background
-					wg.Add(1)
-					go func(serverCmd *exec.Cmd, serverName string) {
-						defer wg.Done()
-						if err := serverCmd.Wait(); err != nil && verbose {
-							fmt.Fprintln(os.Stderr, console.FormatWarningMessage(fmt.Sprintf("Server %s exited with error: %v", serverName, err)))
+					// Monitor the process in the background using errgroup for structured concurrency.
+					capturedCmd := cmd
+					capturedName := config.Name
+					g.Go(func() error {
+						defer func() {
+							if r := recover(); r != nil {
+								mcpInspectorLog.Printf("Recovered panic while waiting for MCP server %s: %v", capturedName, r)
+							}
+							mcpInspectorMonitorDone(capturedName)
+						}()
+
+						// Background MCP servers are tolerant of exit errors: a server
+						// crashing should not abort the inspector session. Log the event
+						// and return nil so other monitors and the errgroup itself are
+						// unaffected.
+						if err := capturedCmd.Wait(); err != nil {
+							mcpInspectorLog.Printf("MCP server %s exited with error: %v", capturedName, err)
+							if verbose {
+								fmt.Fprintln(os.Stderr, console.FormatWarningMessage(fmt.Sprintf("Server %s exited with error: %v", capturedName, err)))
+							}
 						}
-					}(cmd, config.Name)
+						return nil
+					})
 
 					if verbose {
 						fmt.Fprintln(os.Stderr, console.FormatSuccessMessage(fmt.Sprintf("Started server: %s (PID: %d)", config.Name, cmd.Process.Pid)))
@@ -149,7 +209,11 @@ func spawnMCPInspector(workflowFile string, serverFilter string, verbose bool) e
 				}
 
 				// Give servers a moment to start up
-				time.Sleep(2 * time.Second)
+				select {
+				case <-time.After(mcpStdioServerStartupDelay):
+				case <-gctx.Done():
+					return gctx.Err()
+				}
 				fmt.Fprintln(os.Stderr, console.FormatSuccessMessage("All stdio servers started successfully"))
 			}
 
@@ -180,41 +244,6 @@ func spawnMCPInspector(workflowFile string, serverFilter string, verbose bool) e
 		}
 	}
 
-	// Set up cleanup function for stdio servers
-	defer func() {
-		if len(serverProcesses) > 0 {
-			mcpInspectorLog.Printf("Cleaning up %d MCP server processes", len(serverProcesses))
-			fmt.Fprintln(os.Stderr, console.FormatInfoMessage("Cleaning up MCP servers..."))
-			for i, cmd := range serverProcesses {
-				if cmd.Process != nil {
-					if err := cmd.Process.Kill(); err != nil && verbose {
-						fmt.Fprintln(os.Stderr, console.FormatWarningMessage(fmt.Sprintf("Failed to kill server process %d: %v", cmd.Process.Pid, err)))
-					}
-				}
-				// Give each process a chance to clean up
-				if i < len(serverProcesses)-1 {
-					time.Sleep(100 * time.Millisecond)
-				}
-			}
-			// Wait for all background goroutines to finish (with timeout)
-			done := make(chan struct{})
-			go func() {
-				wg.Wait()
-				close(done)
-			}()
-
-			select {
-			case <-done:
-				// All finished
-			case <-time.After(5 * time.Second):
-				// Timeout waiting for cleanup
-				if verbose {
-					fmt.Fprintln(os.Stderr, console.FormatWarningMessage("Timeout waiting for server cleanup"))
-				}
-			}
-		}
-	}()
-
 	mcpInspectorLog.Print("Launching @modelcontextprotocol/inspector")
 	fmt.Fprintln(os.Stderr, console.FormatInfoMessage("Launching @modelcontextprotocol/inspector..."))
 	fmt.Fprintln(os.Stderr, console.FormatInfoMessage("Visit http://localhost:5173 after the inspector starts"))
@@ -223,7 +252,7 @@ func spawnMCPInspector(workflowFile string, serverFilter string, verbose bool) e
 		fmt.Fprintln(os.Stderr, console.FormatInfoMessage("Configure them in the inspector using the details shown above"))
 	}
 
-	cmd := exec.Command("npx", "@modelcontextprotocol/inspector")
+	cmd := mcpInspectorCommandContext(gctx, "npx", "@modelcontextprotocol/inspector")
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 	cmd.Stdin = os.Stdin

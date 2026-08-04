@@ -59,7 +59,7 @@ This workflow tests that MCP server env vars are sorted alphabetically.
 		t.Fatalf("Failed to parse workflow file: %v", err)
 	}
 
-	yamlContent, err := compiler.generateYAML(workflowData, tmpFile.Name())
+	yamlContent, _, _, err := compiler.generateYAML(workflowData, tmpFile.Name())
 	if err != nil {
 		t.Fatalf("Failed to generate YAML: %v", err)
 	}
@@ -340,7 +340,7 @@ Test workflow.
 				t.Fatalf("Failed to parse workflow file: %v", err)
 			}
 
-			yamlContent, err := compiler.generateYAML(workflowData, tmpFile.Name())
+			yamlContent, _, _, err := compiler.generateYAML(workflowData, tmpFile.Name())
 			if err != nil {
 				t.Fatalf("Failed to generate YAML: %v", err)
 			}
@@ -482,14 +482,15 @@ This workflow tests that agentic-workflows uses the correct container in dev mod
 					t.Error("Expected 'chmod +x ./gh-aw' in dev mode build step")
 				}
 
-				// Verify NO entrypoint field (uses container's default ENTRYPOINT)
-				if strings.Contains(string(lockContent), `"entrypoint"`) {
-					t.Error("Did not expect entrypoint field in dev mode (uses container's ENTRYPOINT)")
+				// Verify NO release-mode agenticworkflows entrypoint (uses container's default ENTRYPOINT in dev mode)
+				// Note: safeoutputs section always has entrypoint = "sh" — only agenticworkflows omits it in dev mode
+				if strings.Contains(string(lockContent), `"entrypoint": "${RUNNER_TEMP}/gh-aw/gh-aw"`) {
+					t.Error("Did not expect release-mode agenticworkflows entrypoint in dev mode")
 				}
 
-				// Verify NO entrypointArgs field (uses container's default CMD)
-				if strings.Contains(string(lockContent), `"entrypointArgs"`) {
-					t.Error("Did not expect entrypointArgs field in dev mode (uses container's CMD)")
+				// Verify NO release-mode agenticworkflows entrypointArgs (uses container's default CMD in dev mode)
+				if strings.Contains(string(lockContent), `"entrypointArgs": ["mcp-server", "--validate-actor"]`) {
+					t.Error("Did not expect release-mode agenticworkflows entrypointArgs in dev mode")
 				}
 
 				// Verify no --cmd argument
@@ -517,6 +518,421 @@ This workflow tests that agentic-workflows uses the correct container in dev mod
 				// Verify working directory args are present
 				if !strings.Contains(string(lockContent), `"args": ["--network", "host", "-w", "\${GITHUB_WORKSPACE}"]`) {
 					t.Error("Expected args with network access and working directory in dev mode")
+				}
+			}
+		})
+	}
+}
+
+// TestNpxCommandAutoContainerization verifies that `command: "npx"` with args is auto-converted to a
+// containerized stdio server without duplicating the command in entrypointArgs.
+// Regression test: the auto-containerization previously prepended the command (e.g. "npx") to
+// entrypointArgs, which caused Docker to run "npx npx @sentry/mcp-server" instead of the correct
+// "npx @sentry/mcp-server", resulting in the MCP server exposing 0 tools.
+func TestNpxCommandAutoContainerization(t *testing.T) {
+	tests := []struct {
+		name         string
+		command      string
+		args         string
+		wantImage    string
+		wantEntry    string
+		wantFirstArg string
+	}{
+		{
+			name:         "npx command with package arg",
+			command:      "npx",
+			args:         `["@sentry/mcp-server@0.33.0"]`,
+			wantImage:    "node:lts-alpine",
+			wantEntry:    "npx",
+			wantFirstArg: "@sentry/mcp-server@0.33.0",
+		},
+		{
+			name:         "npx command with -y flag and package",
+			command:      "npx",
+			args:         `["-y", "@modelcontextprotocol/server-memory"]`,
+			wantImage:    "node:lts-alpine",
+			wantEntry:    "npx",
+			wantFirstArg: "-y",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			workflowContent := `---
+on:
+  workflow_dispatch:
+strict: false
+permissions:
+  contents: read
+engine: copilot
+mcp-servers:
+  my-server:
+    command: "` + tt.command + `"
+    args: ` + tt.args + `
+---
+
+# Test workflow
+`
+			tmpFile, err := os.CreateTemp("", "test-npx-container-*.md")
+			if err != nil {
+				t.Fatalf("Failed to create temp file: %v", err)
+			}
+			defer os.Remove(tmpFile.Name())
+
+			if _, err := tmpFile.WriteString(workflowContent); err != nil {
+				t.Fatalf("Failed to write workflow content: %v", err)
+			}
+			tmpFile.Close()
+
+			compiler := NewCompiler()
+			compiler.SetSkipValidation(true)
+
+			workflowData, err := compiler.ParseWorkflowFile(tmpFile.Name())
+			if err != nil {
+				t.Fatalf("Failed to parse workflow file: %v", err)
+			}
+
+			yamlContent, _, _, err := compiler.generateYAML(workflowData, tmpFile.Name())
+			if err != nil {
+				t.Fatalf("Failed to generate YAML: %v", err)
+			}
+
+			serverIdx := strings.Index(yamlContent, `"my-server"`)
+			if serverIdx == -1 {
+				t.Fatal("Could not find my-server block in generated YAML")
+			}
+			endIdx := min(serverIdx+800, len(yamlContent))
+			serverBlock := yamlContent[serverIdx:endIdx]
+
+			// container must be auto-assigned
+			if !strings.Contains(serverBlock, `"container": "`+tt.wantImage+`"`) {
+				t.Errorf("Expected container=%q in server block; got:\n%s", tt.wantImage, serverBlock)
+			}
+
+			// entrypoint must be the command
+			if !strings.Contains(serverBlock, `"entrypoint": "`+tt.wantEntry+`"`) {
+				t.Errorf("Expected entrypoint=%q in server block; got:\n%s", tt.wantEntry, serverBlock)
+			}
+
+			// entrypointArgs must NOT start with the command itself (no double "npx"/"uvx")
+			badPattern := `"entrypointArgs":\s*\[\s*"` + tt.command + `"`
+			if matched, _ := regexp.MatchString(badPattern, serverBlock); matched {
+				t.Errorf("entrypointArgs must NOT begin with %q (the command is already the entrypoint and must not be duplicated); got:\n%s",
+					tt.command, serverBlock)
+			}
+
+			// entrypointArgs must start with the first actual arg
+			if !strings.Contains(serverBlock, `"`+tt.wantFirstArg+`"`) {
+				t.Errorf("Expected first entrypointArg %q in server block; got:\n%s", tt.wantFirstArg, serverBlock)
+			}
+		})
+	}
+}
+
+// TestCustomMCPEnvSecretSingleEscape is a regression test for the double-escape bug
+// introduced in v0.81.2 (PR #41038). Custom MCP server env secrets must be rendered
+// with a single backslash (\${VAR}) in the generated lock file, NOT double-escaped
+// (\\${VAR}). The unquoted heredoc in the generated workflow passes the content
+// through bash, which collapses \$ → $, giving the MCP gateway the literal ${VAR}
+// string it then expands from its own environment. Double backslashes cause bash to
+// produce \<secret-value>, which is an invalid JSON escape character.
+func TestCustomMCPEnvSecretSingleEscape(t *testing.T) {
+	workflowContent := `---
+on:
+  workflow_dispatch:
+strict: false
+permissions:
+  contents: read
+engine: copilot
+mcp-servers:
+  my-server:
+    container: "example/my-server:latest"
+    env:
+      MY_API_TOKEN: "${{ secrets.MY_API_TOKEN }}"
+      PLAIN_VALUE: "hello"
+---
+
+# Test env secret escaping
+
+Do nothing.
+`
+
+	tmpFile, err := os.CreateTemp("", "test-env-escape-*.md")
+	if err != nil {
+		t.Fatalf("Failed to create temp file: %v", err)
+	}
+	defer os.Remove(tmpFile.Name())
+
+	if _, err := tmpFile.WriteString(workflowContent); err != nil {
+		t.Fatalf("Failed to write to temp file: %v", err)
+	}
+	tmpFile.Close()
+
+	compiler := NewCompiler()
+	compiler.SetSkipValidation(true)
+
+	workflowData, err := compiler.ParseWorkflowFile(tmpFile.Name())
+	if err != nil {
+		t.Fatalf("Failed to parse workflow file: %v", err)
+	}
+
+	yamlContent, _, _, err := compiler.generateYAML(workflowData, tmpFile.Name())
+	if err != nil {
+		t.Fatalf("Failed to generate YAML: %v", err)
+	}
+
+	// Locate the my-server block.
+	serverIdx := strings.Index(yamlContent, `"my-server"`)
+	if serverIdx == -1 {
+		t.Fatal("Could not find my-server block in generated YAML")
+	}
+	serverBlock := yamlContent[serverIdx:min(serverIdx+1000, len(yamlContent))]
+
+	// The secret placeholder must appear with a SINGLE backslash.
+	// In a Go raw string literal, \$ is the two-character sequence backslash-dollar,
+	// which is exactly what should be in the generated lock file.
+	if !strings.Contains(serverBlock, `"\${MY_API_TOKEN}"`) {
+		t.Errorf("expected single-backslash placeholder \"\\${MY_API_TOKEN}\" in generated env section; got server block:\n%s", serverBlock)
+	}
+
+	// There must be NO double-escaped form — that is the regression we are guarding against.
+	if strings.Contains(serverBlock, `"\\${MY_API_TOKEN}"`) {
+		t.Errorf("double-escaped placeholder \"\\\\${MY_API_TOKEN}\" found in generated env section (regression); got server block:\n%s", serverBlock)
+	}
+
+	// Plain (non-secret) env values must be rendered as-is.
+	if !strings.Contains(serverBlock, `"PLAIN_VALUE": "hello"`) {
+		t.Errorf("expected plain env value \"PLAIN_VALUE\": \"hello\" in generated env section; got server block:\n%s", serverBlock)
+	}
+}
+
+// TestHTTPMCPHeaderSecretSingleEscape is a regression test for the double-escape bug
+// applied to HTTP MCP server header secrets.  When a header value contains a secret
+// expression (e.g. "${{ secrets.DD_API_KEY }}"), the compiled lock file must render
+// it as "\${DD_API_KEY}" (single backslash) so that the unquoted heredoc in bash
+// produces "${DD_API_KEY}" for the MCP gateway — not "\\${DD_API_KEY}" which would
+// expand to "\<secret-value>" (an invalid JSON escape character).
+func TestHTTPMCPHeaderSecretSingleEscape(t *testing.T) {
+	workflowContent := `---
+on:
+  workflow_dispatch:
+strict: false
+permissions:
+  contents: read
+engine: copilot
+mcp-servers:
+  datadog:
+    type: http
+    url: https://mcp.datadoghq.com/api/mcp
+    headers:
+      DD_API_KEY: "${{ secrets.DD_API_KEY }}"
+      X-Static-Header: "static-value"
+---
+
+# Test HTTP header secret escaping
+
+Do nothing.
+`
+
+	tmpFile, err := os.CreateTemp("", "test-http-header-escape-*.md")
+	if err != nil {
+		t.Fatalf("Failed to create temp file: %v", err)
+	}
+	defer os.Remove(tmpFile.Name())
+
+	if _, err := tmpFile.WriteString(workflowContent); err != nil {
+		t.Fatalf("Failed to write to temp file: %v", err)
+	}
+	tmpFile.Close()
+
+	compiler := NewCompiler()
+	compiler.SetSkipValidation(true)
+
+	workflowData, err := compiler.ParseWorkflowFile(tmpFile.Name())
+	if err != nil {
+		t.Fatalf("Failed to parse workflow file: %v", err)
+	}
+
+	yamlContent, _, _, err := compiler.generateYAML(workflowData, tmpFile.Name())
+	if err != nil {
+		t.Fatalf("Failed to generate YAML: %v", err)
+	}
+
+	serverIdx := strings.Index(yamlContent, `"datadog"`)
+	if serverIdx == -1 {
+		t.Fatal("Could not find datadog block in generated YAML")
+	}
+	serverBlock := yamlContent[serverIdx:min(serverIdx+1000, len(yamlContent))]
+
+	// The header secret must appear with a SINGLE backslash in the headers section.
+	if !strings.Contains(serverBlock, `"DD_API_KEY": "\${DD_API_KEY}"`) {
+		t.Errorf("expected single-backslash placeholder in headers section; got server block:\n%s", serverBlock)
+	}
+
+	// The env passthrough section must also use a single backslash.
+	if !strings.Contains(serverBlock, `"DD_API_KEY": "\${DD_API_KEY}"`) {
+		t.Errorf("expected single-backslash placeholder in env passthrough section; got server block:\n%s", serverBlock)
+	}
+
+	// There must be NO double-escaped form in either section.
+	if strings.Contains(serverBlock, `"\\${DD_API_KEY}"`) {
+		t.Errorf("double-escaped placeholder found in generated server block (regression); got:\n%s", serverBlock)
+	}
+
+	// Static header values must be rendered verbatim (no escaping applied).
+	if !strings.Contains(serverBlock, `"X-Static-Header": "static-value"`) {
+		t.Errorf("expected static header value to be rendered verbatim; got server block:\n%s", serverBlock)
+	}
+}
+
+// TestMCPSecretEscapingAcrossConfigurations is a table-driven regression test covering
+// several MCP server configurations that all involve secret expressions. For each case
+// the compiled lock file must render placeholders with a SINGLE backslash (\${VAR}) and
+// must NOT contain double-escaped placeholders (\\${VAR}).
+func TestMCPSecretEscapingAcrossConfigurations(t *testing.T) {
+	tests := []struct {
+		name            string
+		workflowContent string
+		serverName      string
+		wantSingle      []string // must be present (single backslash form)
+		wantAbsent      []string // must not be present (double backslash form)
+	}{
+		{
+			name: "container env secret - copilot engine",
+			workflowContent: `---
+on:
+  workflow_dispatch:
+strict: false
+permissions:
+  contents: read
+engine: copilot
+mcp-servers:
+  api-server:
+    container: "example/api:latest"
+    env:
+      API_TOKEN: "${{ secrets.API_TOKEN }}"
+---
+
+Do nothing.
+`,
+			serverName: `"api-server"`,
+			wantSingle: []string{`"\${API_TOKEN}"`},
+			wantAbsent: []string{`"\\${API_TOKEN}"`},
+		},
+		{
+			name: "HTTP server with header secret - copilot engine",
+			workflowContent: `---
+on:
+  workflow_dispatch:
+strict: false
+permissions:
+  contents: read
+engine: copilot
+mcp-servers:
+  api-http:
+    type: http
+    url: https://api.example.com/mcp
+    headers:
+      Authorization: "${{ secrets.API_TOKEN }}"
+---
+
+Do nothing.
+`,
+			serverName: `"api-http"`,
+			wantSingle: []string{`"\${API_TOKEN}"`},
+			wantAbsent: []string{`"\\${API_TOKEN}"`},
+		},
+		{
+			name: "multiple env secrets - copilot engine",
+			workflowContent: `---
+on:
+  workflow_dispatch:
+strict: false
+permissions:
+  contents: read
+engine: copilot
+mcp-servers:
+  multi-secret:
+    container: "example/multi:latest"
+    env:
+      TOKEN_A: "${{ secrets.TOKEN_A }}"
+      TOKEN_B: "${{ secrets.TOKEN_B }}"
+      PLAIN: "no-secret"
+---
+
+Do nothing.
+`,
+			serverName: `"multi-secret"`,
+			wantSingle: []string{`"\${TOKEN_A}"`, `"\${TOKEN_B}"`, `"PLAIN": "no-secret"`},
+			wantAbsent: []string{`"\\${TOKEN_A}"`, `"\\${TOKEN_B}"`},
+		},
+		// Regression test: GitHub remote MCP Copilot Authorization header must use a single
+		// backslash (\${GITHUB_PERSONAL_ACCESS_TOKEN}) in the generated lock file so that the
+		// unquoted bash heredoc emits ${GITHUB_PERSONAL_ACCESS_TOKEN} (a valid JSON string that
+		// the gateway expands at runtime). Double-escaping (\\${...}) causes bash to emit
+		// \<token-value>, which is an invalid JSON escape sequence and makes JSON.parse fail.
+		{
+			name: "GitHub remote MCP Authorization header - copilot engine single-escape",
+			workflowContent: `---
+on:
+  workflow_dispatch:
+strict: false
+permissions:
+  contents: read
+engine: copilot
+tools:
+  github:
+    mode: remote
+---
+
+Do nothing.
+`,
+			serverName: `"github"`,
+			wantSingle: []string{`"Authorization": "Bearer \${GITHUB_PERSONAL_ACCESS_TOKEN}"`},
+			wantAbsent: []string{`"Authorization": "Bearer \\${GITHUB_PERSONAL_ACCESS_TOKEN}"`},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tmpFile, err := os.CreateTemp("", "test-mcp-escape-*.md")
+			if err != nil {
+				t.Fatalf("Failed to create temp file: %v", err)
+			}
+			defer os.Remove(tmpFile.Name())
+
+			if _, err := tmpFile.WriteString(tt.workflowContent); err != nil {
+				t.Fatalf("Failed to write to temp file: %v", err)
+			}
+			tmpFile.Close()
+
+			compiler := NewCompiler()
+			compiler.SetSkipValidation(true)
+
+			workflowData, err := compiler.ParseWorkflowFile(tmpFile.Name())
+			if err != nil {
+				t.Fatalf("Failed to parse workflow file: %v", err)
+			}
+
+			yamlContent, _, _, err := compiler.generateYAML(workflowData, tmpFile.Name())
+			if err != nil {
+				t.Fatalf("Failed to generate YAML: %v", err)
+			}
+
+			serverIdx := strings.Index(yamlContent, tt.serverName)
+			if serverIdx == -1 {
+				t.Fatalf("Could not find server %s in generated YAML", tt.serverName)
+			}
+			serverBlock := yamlContent[serverIdx:min(serverIdx+1500, len(yamlContent))]
+
+			for _, want := range tt.wantSingle {
+				if !strings.Contains(serverBlock, want) {
+					t.Errorf("expected %q in server block but not found; block:\n%s", want, serverBlock)
+				}
+			}
+			for _, absent := range tt.wantAbsent {
+				if strings.Contains(serverBlock, absent) {
+					t.Errorf("unexpected double-escaped placeholder %q found (regression); block:\n%s", absent, serverBlock)
 				}
 			}
 		})

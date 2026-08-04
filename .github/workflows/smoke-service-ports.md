@@ -1,8 +1,13 @@
 ---
+private: true
+emoji: "🧪"
 description: Smoke test to validate --allow-host-service-ports with Redis service container
 on:
+  slash_command:
+    name: smoke-service-ports
+    strategy: centralized
+    events: [issues, issue_comment, pull_request, pull_request_comment]
   workflow_dispatch:
-  schedule: daily
   status-comment: true
 permissions:
   contents: read
@@ -11,6 +16,9 @@ permissions:
 name: Smoke Service Ports
 engine: copilot
 strict: true
+sandbox:
+  agent:
+    legacy-security: enable
 services:
   redis:
     image: redis:7
@@ -34,18 +42,21 @@ safe-outputs:
       hide-older-comments: true
       max: 2
     messages:
-      footer: "> 🔌 *Service ports validation by [{workflow_name}]({run_url})*{effective_tokens_suffix}{history_link}"
+      footer: "> 🔌 *Service ports validation by [{workflow_name}]({run_url})*{ai_credits_suffix}{history_link}"
       run-started: "🔌 Starting service ports validation... [{workflow_name}]({run_url}) is testing Redis connectivity..."
       run-success: "✅ Service ports validation passed! [{workflow_name}]({run_url}) confirms agent can reach Redis."
       run-failure: "❌ Service ports validation failed! [{workflow_name}]({run_url}) could not reach Redis: {status}"
 timeout-minutes: 5
 imports:
-  - shared/observability-otlp.md
+  - shared/otlp.md
+  - shared/token-telemetry-check.md
+features:
+  gh-aw-detection: false
 ---
 
 # Smoke Test: Service Ports (Redis)
 
-**Purpose:** Validate that the `--allow-host-service-ports` feature works end-to-end. The compiler should have automatically detected the Redis service port and configured AWF to allow traffic to it.
+**Purpose:** Validate that the `--allow-host-service-ports` feature works end-to-end. This workflow opts into `legacy-security: enable` so the compiler can configure AWF to allow traffic to the Redis service port.
 
 **IMPORTANT:** Inside AWF's sandbox, you must connect to services via `host.docker.internal` (not `localhost`). The service containers run on the host, and AWF routes traffic through the host gateway. Since the workflow maps port 6379:6379, port 6379 should work. Keep all outputs concise.
 

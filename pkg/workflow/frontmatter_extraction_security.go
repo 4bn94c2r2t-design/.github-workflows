@@ -23,7 +23,7 @@ func (c *Compiler) extractNetworkPermissions(frontmatter map[string]any) *Networ
 			return nil
 		}
 
-		// Handle object format: { allowed: [...], firewall: ... } or {}
+		// Handle object format: { allowed: [...], blocked: [...] } or {}
 		if networkObj, ok := network.(map[string]any); ok {
 			frontmatterExtractionSecurityLog.Printf("Network permissions object format with %d fields", len(networkObj))
 			permissions := &NetworkPermissions{
@@ -42,6 +42,12 @@ func (c *Compiler) extractNetworkPermissions(frontmatter map[string]any) *Networ
 				}
 			}
 
+			if allowedInput, hasAllowedInput := networkObj["allowed-input"]; hasAllowedInput {
+				if allowedInputBool, ok := allowedInput.(bool); ok {
+					permissions.AllowedInput = allowedInputBool
+				}
+			}
+
 			// Extract blocked domains if present
 			if blocked, hasBlocked := networkObj["blocked"]; hasBlocked {
 				if blockedSlice, ok := blocked.([]any); ok {
@@ -54,99 +60,11 @@ func (c *Compiler) extractNetworkPermissions(frontmatter map[string]any) *Networ
 				}
 			}
 
-			// Extract firewall configuration if present
-			if firewall, hasFirewall := networkObj["firewall"]; hasFirewall {
-				frontmatterExtractionSecurityLog.Print("Extracting firewall configuration")
-				permissions.Firewall = c.extractFirewallConfig(firewall)
-			}
-
 			// Empty object {} means no network access (empty allowed list)
 			return permissions
 		}
 	}
 	frontmatterExtractionSecurityLog.Print("No network permissions found in frontmatter")
-	return nil
-}
-
-// extractFirewallConfig extracts firewall configuration from various formats
-func (c *Compiler) extractFirewallConfig(firewall any) *FirewallConfig {
-	// Handle null/empty object format: firewall: or firewall: {}
-	if firewall == nil {
-		return &FirewallConfig{
-			Enabled: true,
-		}
-	}
-
-	// Handle boolean format: firewall: true or firewall: false
-	if firewallBool, ok := firewall.(bool); ok {
-		return &FirewallConfig{
-			Enabled: firewallBool,
-		}
-	}
-
-	// Handle string format: firewall: "disable"
-	if firewallStr, ok := firewall.(string); ok {
-		if firewallStr == "disable" {
-			return &FirewallConfig{
-				Enabled: false,
-			}
-		}
-		// Unknown string format, return nil
-		return nil
-	}
-
-	// Handle object format: firewall: { args: [...], version: "..." }
-	if firewallObj, ok := firewall.(map[string]any); ok {
-		config := &FirewallConfig{
-			Enabled: true, // Default to enabled when object is specified
-		}
-
-		// Extract args if present
-		if args, hasArgs := firewallObj["args"]; hasArgs {
-			if argsSlice, ok := args.([]any); ok {
-				for _, arg := range argsSlice {
-					if argStr, ok := arg.(string); ok {
-						config.Args = append(config.Args, argStr)
-					}
-				}
-			}
-		}
-
-		// Extract version if present
-		if version, hasVersion := firewallObj["version"]; hasVersion {
-			if versionStr, ok := version.(string); ok {
-				config.Version = versionStr
-			}
-		}
-
-		// Extract log-level if present
-		if logLevel, hasLogLevel := firewallObj["log-level"]; hasLogLevel {
-			if logLevelStr, ok := logLevel.(string); ok {
-				config.LogLevel = logLevelStr
-			}
-		}
-
-		// Extract ssl-bump if present
-		if sslBump, hasSslBump := firewallObj["ssl-bump"]; hasSslBump {
-			if sslBumpBool, ok := sslBump.(bool); ok {
-				config.SSLBump = sslBumpBool
-			}
-		}
-
-		// Extract allow-urls if present
-		if allowUrls, hasAllowUrls := firewallObj["allow-urls"]; hasAllowUrls {
-			if urlsSlice, ok := allowUrls.([]any); ok {
-				for _, url := range urlsSlice {
-					if urlStr, ok := url.(string); ok {
-						config.AllowURLs = append(config.AllowURLs, urlStr)
-					}
-				}
-			}
-		}
-
-		return config
-	}
-
 	return nil
 }
 
@@ -272,6 +190,36 @@ func (c *Compiler) extractAgentSandboxConfig(agentVal any) *AgentSandboxConfig {
 		}
 	}
 
+	// Extract version (AWF version override)
+	if versionVal, hasVersion := agentObj["version"]; hasVersion {
+		if versionStr, ok := versionVal.(string); ok {
+			agentConfig.Version = versionStr
+		}
+	}
+
+	// Extract platform (AWF platform.type override)
+	if platformVal, hasPlatform := agentObj["platform"]; hasPlatform {
+		if platformStr, ok := platformVal.(string); ok {
+			agentConfig.Platform = platformStr
+		}
+	}
+
+	// Extract sudo (AWF topology egress mode).
+	// Semantics are inverted from the frontmatter field:
+	//   sudo: false  → no sudo = network isolation mode  → NetworkIsolation=true
+	//   sudo: true   → sudo enabled = normal mode        → NetworkIsolation=false  (deprecated; error in strict mode, warning otherwise)
+	//   (omitted)    → default = network isolation mode  → NetworkIsolation=true   (same as sudo: false)
+	agentConfig.NetworkIsolation = true // Default: sudo: false (network isolation enabled)
+	if sudoVal, hasSudo := agentObj["sudo"]; hasSudo {
+		if sudoBool, ok := sudoVal.(bool); ok {
+			agentConfig.NetworkIsolation = !sudoBool
+			if sudoBool {
+				// sudo: true was explicitly set; record it so validation can warn/error.
+				agentConfig.SudoExplicitlyEnabled = true
+			}
+		}
+	}
+
 	// Extract config for SRT
 	if configVal, hasConfig := agentObj["config"]; hasConfig {
 		agentConfig.Config = c.extractSRTConfig(configVal)
@@ -315,6 +263,95 @@ func (c *Compiler) extractAgentSandboxConfig(agentVal any) *AgentSandboxConfig {
 					agentConfig.Mounts = append(agentConfig.Mounts, mountStr)
 				}
 			}
+		}
+	}
+
+	// Extract memory (memory limit for the AWF container)
+	if memoryVal, hasMemory := agentObj["memory"]; hasMemory {
+		if memoryStr, ok := memoryVal.(string); ok {
+			agentConfig.Memory = memoryStr
+			frontmatterExtractionSecurityLog.Printf("Extracted sandbox.agent.memory: %s", memoryStr)
+		}
+	}
+
+	// Extract runtime (container runtime for the agent container)
+	if runtimeVal, hasRuntime := agentObj["runtime"]; hasRuntime {
+		if runtimeStr, ok := runtimeVal.(string); ok {
+			agentConfig.Runtime = AgentRuntime(runtimeStr)
+			frontmatterExtractionSecurityLog.Printf("Extracted sandbox.agent.runtime: %s", runtimeStr)
+		}
+	}
+
+	// Extract legacy-security (opt-in to legacy sudo/iptables mode)
+	if legacyVal, hasLegacy := agentObj["legacy-security"]; hasLegacy {
+		if legacyStr, ok := legacyVal.(string); ok && legacyStr == "enable" {
+			agentConfig.LegacySecurity = true
+			frontmatterExtractionSecurityLog.Print("Extracted sandbox.agent.legacy-security: enable")
+		}
+	}
+
+	// Extract model-fallback (AWF API proxy model fallback enable/disable flag)
+	if mfVal, hasMF := agentObj["model-fallback"]; hasMF {
+		switch v := mfVal.(type) {
+		case bool:
+			value := TemplatableBool("false")
+			if v {
+				value = TemplatableBool("true")
+			}
+			agentConfig.ModelFallback = &value
+			frontmatterExtractionSecurityLog.Printf("Extracted sandbox.agent.model-fallback")
+		case string:
+			if isExpression(v) {
+				value := TemplatableBool(v)
+				agentConfig.ModelFallback = &value
+				frontmatterExtractionSecurityLog.Printf("Extracted sandbox.agent.model-fallback")
+			}
+		}
+	}
+
+	// Extract token-steering (AWF API proxy token steering enable/disable flag).
+	if tsVal, hasTS := agentObj["token-steering"]; hasTS {
+		if value, ok := tsVal.(bool); ok {
+			agentConfig.TokenSteering = &value
+			frontmatterExtractionSecurityLog.Print("Extracted sandbox.agent.token-steering")
+		}
+	}
+
+	// Extract targets (per-provider API proxy target overrides, e.g. authHeader, extraHeaders)
+	if targetsVal, hasTargets := agentObj["targets"]; hasTargets {
+		if targetsObj, ok := targetsVal.(map[string]any); ok {
+			agentConfig.Targets = make(map[string]*AgentAPIProxyTargetConfig)
+			for provider, targetAny := range targetsObj {
+				targetObj, ok := targetAny.(map[string]any)
+				if !ok {
+					continue
+				}
+				targetConfig := &AgentAPIProxyTargetConfig{}
+				if authHeader, ok := targetObj["authHeader"].(string); ok {
+					targetConfig.AuthHeader = authHeader
+				}
+				if extraHeaders, ok := targetObj["extraHeaders"].(map[string]any); ok {
+					targetConfig.ExtraHeaders = make(map[string]string)
+					for k, v := range extraHeaders {
+						if s, ok := v.(string); ok {
+							targetConfig.ExtraHeaders[k] = s
+						}
+					}
+				}
+				if extraBodyFields, ok := targetObj["extraBodyFields"].(map[string]any); ok {
+					targetConfig.ExtraBodyFields = make(map[string]string)
+					for k, v := range extraBodyFields {
+						if s, ok := v.(string); ok {
+							targetConfig.ExtraBodyFields[k] = s
+						}
+					}
+				}
+				if sessionId, ok := targetObj["sessionId"].(string); ok {
+					targetConfig.SessionId = sessionId
+				}
+				agentConfig.Targets[provider] = targetConfig
+			}
+			frontmatterExtractionSecurityLog.Printf("Extracted sandbox.agent.targets: %d provider(s)", len(agentConfig.Targets))
 		}
 	}
 

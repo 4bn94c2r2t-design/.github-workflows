@@ -10,9 +10,11 @@
  */
 
 const { sanitizeContent } = require("./sanitize_content.cjs");
-const { isTemporaryId } = require("./temporary_id.cjs");
+const { isTemporaryId, normalizeTemporaryId } = require("./temporary_id.cjs");
 const { getErrorMessage } = require("./error_helpers.cjs");
 const { unfenceMarkdown } = require("./markdown_unfencing.cjs");
+const { validateValueAgainstSchema } = require("./mcp_scripts_validation.cjs");
+const { resolveDataSchema } = require("./data_schema_normalizer.cjs");
 
 /**
  * Default max body length for GitHub content
@@ -24,17 +26,175 @@ const MAX_BODY_LENGTH = 65000;
  * Reference: https://github.com/dead-claudia/github-limits
  */
 const MAX_GITHUB_USERNAME_LENGTH = 39;
+const ISSUE_INTENT_RATIONALE_MAX_LENGTH = 280;
 
 /**
- * @typedef {{ allowedAliases?: string[], maxBotMentions?: number }} ValidateOptions
+ * @typedef {{
+ *   allowedAliases?: string[],
+ *   maxBotMentions?: number,
+ *   normalizeIssueClosingKeywords?: boolean,
+ *   dataEnabled?: boolean,
+ *   dataSchema?: any
+ * }} ValidateOptions
  */
+
+// GitHub issue-closing keywords:
+// https://docs.github.com/issues/tracking-your-work-with-issues/linking-a-pull-request-to-an-issue
+const ISSUE_CLOSING_KEYWORDS = "fix|fixes|fixed|close|closes|closed|resolve|resolves|resolved";
+const ISSUE_REFERENCE_PATTERN = "(?:[a-zA-Z0-9_.-]+\\/[a-zA-Z0-9_.-]+)?#\\d+";
+const ISSUE_CLOSING_WHOLE_SPAN_PATTERN = new RegExp(`\`(\\b(?:${ISSUE_CLOSING_KEYWORDS})\\b\\s+${ISSUE_REFERENCE_PATTERN})\``, "gi");
+const ISSUE_CLOSING_BOTH_BACKTICK_PATTERN = new RegExp(`\`(\\b(?:${ISSUE_CLOSING_KEYWORDS})\\b)\`(\\s+)\`(${ISSUE_REFERENCE_PATTERN})\``, "gi");
+const ISSUE_CLOSING_KEYWORD_BACKTICK_PATTERN = new RegExp(`\`(\\b(?:${ISSUE_CLOSING_KEYWORDS})\\b)\`(\\s+)(${ISSUE_REFERENCE_PATTERN})`, "gi");
+const ISSUE_CLOSING_REFERENCE_BACKTICK_PATTERN = new RegExp(`(\\b(?:${ISSUE_CLOSING_KEYWORDS})\\b)(\\s+)\`(${ISSUE_REFERENCE_PATTERN})\``, "gi");
+const NORMALIZE_CLOSER_BODY_TYPES = new Set(["create_issue", "add_comment", "create_pull_request"]);
+const ISSUE_INTENT_LABEL_TYPES = new Set(["add_labels", "remove_labels", "update_issue"]);
+const STRUCTURED_DATA_LABEL = "Structured data:";
+
+/**
+ * Remove markdown backticks around recognized issue-closing keyword references.
+ * Only applied to body fields for configured safe output types.
+ * @param {string} content
+ * @returns {string}
+ */
+function normalizeIssueClosingKeywordBackticks(content) {
+  if (typeof content !== "string" || content.length === 0) {
+    return content;
+  }
+
+  // Order matters:
+  // 1) whole-span backticks: `Closes #1`
+  // 2) both parts backticked: `Closes` `#1`
+  // 3) keyword only: `Closes` #1
+  // 4) reference only: Closes `#1`
+  // Each step removes one specific form without reintroducing backticks, so later steps
+  // only need to handle the remaining unmatched variants.
+  let normalized = content.replace(ISSUE_CLOSING_WHOLE_SPAN_PATTERN, "$1");
+  normalized = normalized.replace(ISSUE_CLOSING_BOTH_BACKTICK_PATTERN, "$1$2$3");
+  normalized = normalized.replace(ISSUE_CLOSING_KEYWORD_BACKTICK_PATTERN, "$1$2$3");
+  return normalized.replace(ISSUE_CLOSING_REFERENCE_BACKTICK_PATTERN, "$1$2$3");
+}
+
+/**
+ * Normalize issue-intent rationale text while enforcing the GitHub API hard limit.
+ * sanitizeContent appends a truncation marker when it shortens content, so this
+ * helper slices again to ensure the final payload never exceeds 280 characters.
+ * @param {string} rationale
+ * @param {ValidateOptions} [options]
+ * @returns {string}
+ */
+function normalizeIssueIntentRationale(rationale, options) {
+  const sanitizedRationale = sanitizeContent(unfenceMarkdown(rationale), {
+    maxLength: ISSUE_INTENT_RATIONALE_MAX_LENGTH,
+    allowedAliases: options?.allowedAliases || [],
+    maxBotMentions: options?.maxBotMentions,
+  }).trim();
+  // sanitizeContent appends "\n[Content truncated due to length]" when it truncates,
+  // so clamp again to guarantee the GitHub API hard limit.
+  return sanitizedRationale.length > ISSUE_INTENT_RATIONALE_MAX_LENGTH ? sanitizedRationale.slice(0, ISSUE_INTENT_RATIONALE_MAX_LENGTH) : sanitizedRationale;
+}
+
+/**
+ * Validate and normalize issue-intent-aware label arrays.
+ * @param {any[]} value
+ * @param {number} lineNum
+ * @param {string} itemType
+ * @param {string} fieldName
+ * @param {ValidateOptions} [options]
+ * @returns {{isValid: boolean, normalizedValue?: any[], error?: string}}
+ */
+function validateIssueIntentLabels(value, lineNum, itemType, fieldName, options) {
+  const normalized = [];
+  // Structured label validation is intentionally handled here (instead of generic field validation),
+  // so optional confidence/rationale stripping is implemented inline in this code path.
+  for (let i = 0; i < value.length; i++) {
+    const label = value[i];
+    if (typeof label === "string") {
+      const name = sanitizeContent(label, {
+        maxLength: 128,
+        allowedAliases: options?.allowedAliases || [],
+        maxBotMentions: options?.maxBotMentions,
+      });
+      if (!name) {
+        return { isValid: false, error: `Line ${lineNum}: ${itemType} ${fieldName}[${i}] must be a non-empty string` };
+      }
+      normalized.push(name);
+      continue;
+    }
+
+    if (!label || typeof label !== "object" || Array.isArray(label)) {
+      return {
+        isValid: false,
+        error: `Line ${lineNum}: ${itemType} ${fieldName}[${i}] must be a string or an object with 'name'`,
+      };
+    }
+
+    const keys = Object.keys(label);
+    const invalidKeys = keys.filter(key => !["name", "rationale", "confidence", "suggest"].includes(key));
+    if (invalidKeys.length > 0) {
+      return {
+        isValid: false,
+        error: `Line ${lineNum}: ${itemType} ${fieldName}[${i}] contains unsupported fields: ${invalidKeys.join(", ")}`,
+      };
+    }
+    if (typeof label.name !== "string") {
+      return {
+        isValid: false,
+        error: `Line ${lineNum}: ${itemType} ${fieldName}[${i}].name must be a string`,
+      };
+    }
+    const name = sanitizeContent(label.name, {
+      maxLength: 128,
+      allowedAliases: options?.allowedAliases || [],
+      maxBotMentions: options?.maxBotMentions,
+    });
+    if (!name) {
+      return {
+        isValid: false,
+        error: `Line ${lineNum}: ${itemType} ${fieldName}[${i}].name must be a non-empty string`,
+      };
+    }
+
+    /** @type {{ name: string, rationale?: string, confidence?: "LOW"|"MEDIUM"|"HIGH", suggest?: boolean }} */
+    const normalizedLabel = { name };
+    // Non-string rationale is silently stripped (optional enrichment field).
+    if (typeof label.rationale === "string") {
+      const rationale = normalizeIssueIntentRationale(label.rationale, options);
+      if (rationale) {
+        normalizedLabel.rationale = rationale;
+      }
+    }
+    if (label.confidence !== undefined && label.confidence !== null && label.confidence !== "") {
+      const confidenceRaw = String(label.confidence).trim().toUpperCase();
+      if (confidenceRaw === "LOW" || confidenceRaw === "MEDIUM" || confidenceRaw === "HIGH") {
+        normalizedLabel.confidence = confidenceRaw;
+      } else {
+        // Strip confidence that doesn't match enum values instead of rejecting (optional enrichment field)
+      }
+    }
+    if (label.suggest !== undefined) {
+      if (typeof label.suggest !== "boolean") {
+        return {
+          isValid: false,
+          error: `Line ${lineNum}: ${itemType} ${fieldName}[${i}].suggest must be a boolean`,
+        };
+      }
+      if (label.suggest) {
+        normalizedLabel.suggest = true;
+      }
+    }
+    normalized.push(normalizedLabel);
+  }
+  return { isValid: true, normalizedValue: normalized };
+}
 
 /**
  * @typedef {Object} FieldValidation
  * @property {boolean} [required] - Whether the field is required
  * @property {string} [type] - Expected type: 'string', 'number', 'boolean', 'array'
+ * @property {string} [typeHint] - Overrides the type description in error messages (e.g. "GraphQL node ID string")
  * @property {boolean} [sanitize] - Whether to sanitize string content
  * @property {number} [maxLength] - Maximum length for strings
+ * @property {number} [minLength] - Minimum length for strings
  * @property {boolean} [positiveInteger] - Must be a positive integer
  * @property {boolean} [optionalPositiveInteger] - Optional but if present must be positive integer
  * @property {boolean} [issueOrPRNumber] - Can be issue/PR number or undefined
@@ -45,6 +205,9 @@ const MAX_GITHUB_USERNAME_LENGTH = 39;
  * @property {number} [itemMaxLength] - For arrays, max length per item
  * @property {string} [pattern] - Regex pattern the value must match
  * @property {string} [patternError] - Error message for pattern mismatch
+ * @property {boolean} [x-strip-on-error] - When true, strip the field on validation failure
+ *   instead of rejecting the whole item. Bracket access only (validation["x-strip-on-error"])
+ *   because the key contains hyphens. Used for optional enrichment fields like confidence and rationale.
  */
 
 /**
@@ -52,6 +215,8 @@ const MAX_GITHUB_USERNAME_LENGTH = 39;
  * @property {number} defaultMax - Default max count for this type
  * @property {Object.<string, FieldValidation>} fields - Field validation rules
  * @property {string} [customValidation] - Custom validation rule identifier
+ * @property {boolean} [dataEnabled] - Whether structured data is enabled for this type
+ * @property {any} [dataSchema] - Optional schema used to validate structured data
  */
 
 /** @type {Object.<string, TypeValidationConfig>|null} */
@@ -147,7 +312,7 @@ function validatePositiveInteger(value, fieldName, lineNum) {
     };
   }
   const parsed = typeof value === "string" ? parseInt(value, 10) : value;
-  if (isNaN(parsed) || parsed <= 0 || !Number.isInteger(parsed)) {
+  if (Number.isNaN(parsed) || parsed <= 0 || !Number.isInteger(parsed)) {
     return {
       isValid: false,
       error: `Line ${lineNum}: ${fieldName} must be a valid positive integer (got: ${value})`,
@@ -174,7 +339,7 @@ function validateOptionalPositiveInteger(value, fieldName, lineNum) {
     };
   }
   const parsed = typeof value === "string" ? parseInt(value, 10) : value;
-  if (isNaN(parsed) || parsed <= 0 || !Number.isInteger(parsed)) {
+  if (Number.isNaN(parsed) || parsed <= 0 || !Number.isInteger(parsed)) {
     return {
       isValid: false,
       error: `Line ${lineNum}: ${fieldName} must be a valid positive integer (got: ${value})`,
@@ -223,13 +388,14 @@ function validateIssueNumberOrTemporaryId(value, fieldName, lineNum) {
       error: `Line ${lineNum}: ${fieldName} must be a number or string`,
     };
   }
-  // Check if it's a temporary ID
+  // Check if it's a temporary ID. Both 'aw_abc1' and '#aw_abc1' are accepted;
+  // isTemporaryId handles both forms, and normalizeTemporaryId strips '#' for map keys.
   if (isTemporaryId(value)) {
-    return { isValid: true, normalizedValue: String(value).toLowerCase(), isTemporary: true };
+    return { isValid: true, normalizedValue: `#${normalizeTemporaryId(String(value))}`, isTemporary: true };
   }
   // Try to parse as positive integer
   const parsed = typeof value === "string" ? parseInt(value, 10) : value;
-  if (isNaN(parsed) || parsed <= 0 || !Number.isInteger(parsed)) {
+  if (Number.isNaN(parsed) || parsed <= 0 || !Number.isInteger(parsed)) {
     return {
       isValid: false,
       error: `Line ${lineNum}: ${fieldName} must be a positive integer or temporary ID (got: ${value})`,
@@ -265,7 +431,7 @@ function validateField(value, fieldName, validation, itemType, lineNum, options)
 
   // Handle required check for other fields
   if (validation.required && (value === undefined || value === null)) {
-    const fieldType = validation.type || "string";
+    const fieldType = validation.typeHint || validation.type || "string";
     return {
       isValid: false,
       error: `Line ${lineNum}: ${itemType} requires a '${fieldName}' field (${fieldType})`,
@@ -292,9 +458,10 @@ function validateField(value, fieldName, validation, itemType, lineNum, options)
     if (typeof value !== "string") {
       // For required fields, use "requires a" format for both missing and wrong type
       if (validation.required) {
+        const fieldType = validation.typeHint || "string";
         return {
           isValid: false,
-          error: `Line ${lineNum}: ${itemType} requires a '${fieldName}' field (string)`,
+          error: `Line ${lineNum}: ${itemType} requires a '${fieldName}' field (${fieldType})`,
         };
       }
       return {
@@ -348,21 +515,40 @@ function validateField(value, fieldName, validation, itemType, lineNum, options)
     }
 
     // Handle sanitization
+    let finalValue = value;
     if (validation.sanitize) {
       // Apply unfencing to remove accidental outer markdown fences before sanitization
-      let processedValue = unfenceMarkdown(value);
-      const sanitized = sanitizeContent(processedValue, {
+      finalValue = sanitizeContent(unfenceMarkdown(value), {
         maxLength: validation.maxLength || MAX_BODY_LENGTH,
         allowedAliases: options?.allowedAliases || [],
         maxBotMentions: options?.maxBotMentions,
       });
-      return { isValid: true, normalizedValue: sanitized };
+    }
+    if (options?.normalizeIssueClosingKeywords && fieldName === "body" && NORMALIZE_CLOSER_BODY_TYPES.has(itemType)) {
+      finalValue = normalizeIssueClosingKeywordBackticks(finalValue);
     }
 
-    return { isValid: true, normalizedValue: value };
+    // Check minimum length after any sanitization (trim before checking to reject whitespace-padded placeholders)
+    if (validation.minLength && finalValue.trim().length < validation.minLength) {
+      return {
+        isValid: false,
+        error: `Line ${lineNum}: ${itemType} '${fieldName}' is too short (minimum ${validation.minLength} characters)`,
+      };
+    }
+
+    return { isValid: true, normalizedValue: finalValue };
   }
 
   if (validation.type === "array") {
+    // Backward compatibility: create_issue agents sometimes provide comma-separated labels as a string.
+    // Normalize this into a string array before strict array validation.
+    if (itemType === "create_issue" && fieldName === "labels" && typeof value === "string") {
+      value = value
+        .split(",")
+        .map(item => item.trim())
+        .filter(Boolean);
+    }
+
     if (!Array.isArray(value)) {
       // For required fields, use "requires a" format for both missing and wrong type
       if (validation.required) {
@@ -375,6 +561,10 @@ function validateField(value, fieldName, validation, itemType, lineNum, options)
         isValid: false,
         error: `Line ${lineNum}: ${itemType} '${fieldName}' must be an array`,
       };
+    }
+
+    if (fieldName === "labels" && ISSUE_INTENT_LABEL_TYPES.has(itemType)) {
+      return validateIssueIntentLabels(value, lineNum, itemType, fieldName, options);
     }
 
     // Validate array items
@@ -445,7 +635,7 @@ function executeCustomValidation(item, customValidation, lineNum, itemType) {
   // Parse custom validation rule
   if (customValidation.startsWith("requiresOneOf:")) {
     const fields = customValidation.slice("requiresOneOf:".length).split(",");
-    const hasValidField = fields.some(field => item[field] !== undefined);
+    const hasValidField = fields.some(field => item[field] !== undefined && item[field] !== false);
     if (!hasValidField) {
       return {
         isValid: false,
@@ -515,7 +705,13 @@ function validateItem(item, itemType, lineNum, options) {
     const result = validateField(fieldValue, fieldName, validation, itemType, lineNum, options);
 
     if (!result.isValid) {
-      errors.push(result.error);
+      // When x-strip-on-error is set, strip the invalid optional field instead of rejecting the item.
+      // This is used for enrichment-only fields like confidence and rationale.
+      if (validation["x-strip-on-error"] && !validation.required) {
+        delete normalizedItem[fieldName];
+      } else {
+        errors.push(result.error);
+      }
     } else if (result.normalizedValue !== undefined) {
       normalizedItem[fieldName] = result.normalizedValue;
     }
@@ -523,6 +719,72 @@ function validateItem(item, itemType, lineNum, options) {
 
   if (errors.length > 0) {
     return { isValid: false, error: errors[0] }; // Return first error
+  }
+
+  if (item.data !== undefined) {
+    const runtimeDataSchema = options?.dataSchema;
+    const runtimeDataEnabled = options?.dataEnabled === true || runtimeDataSchema !== undefined;
+    const configDataEnabled = typeConfig.dataEnabled === true || typeConfig.dataSchema !== undefined;
+    const dataEnabled = runtimeDataEnabled || configDataEnabled;
+    if (!dataEnabled) {
+      return {
+        isValid: false,
+        error: `Line ${lineNum}: ${itemType} 'data' is not enabled (set safe-outputs.data in workflow frontmatter)`,
+      };
+    }
+    if (!item.data || typeof item.data !== "object" || Array.isArray(item.data)) {
+      return {
+        isValid: false,
+        error: `Line ${lineNum}: ${itemType} 'data' must be an object`,
+      };
+    }
+
+    let dataJSON;
+    let normalizedData;
+    try {
+      dataJSON = JSON.stringify(item.data, null, 2);
+      normalizedData = JSON.parse(dataJSON);
+    } catch {
+      return {
+        isValid: false,
+        error: `Line ${lineNum}: ${itemType} 'data' must be JSON-serializable`,
+      };
+    }
+
+    // Preserve normalized data on the item for downstream automation.
+    normalizedItem.data = normalizedData;
+
+    const schemaSource = runtimeDataSchema !== undefined ? runtimeDataSchema : typeConfig.dataSchema;
+    if (schemaSource !== undefined) {
+      let dataSchema;
+      try {
+        dataSchema = resolveDataSchema(schemaSource, `safe-outputs.${itemType}.data`);
+      } catch (error) {
+        return {
+          isValid: false,
+          error: `Line ${lineNum}: ${itemType} 'data' schema is invalid: ${getErrorMessage(error)}`,
+        };
+      }
+      const dataSchemaError = validateValueAgainstSchema(normalizedData, dataSchema);
+      if (dataSchemaError) {
+        const errorPath = dataSchemaError.path ? `.${dataSchemaError.path}` : "";
+        return {
+          isValid: false,
+          error: `Line ${lineNum}: ${itemType} 'data'${errorPath} ${dataSchemaError.message}`,
+        };
+      }
+    }
+
+    // If this safe-output type supports a body field, append structured data
+    // as fenced JSON so it survives body sanitization.
+    if (Object.prototype.hasOwnProperty.call(typeConfig.fields, "body")) {
+      const dataBlock = `${STRUCTURED_DATA_LABEL}\n\`\`\`json\n${dataJSON}\n\`\`\``;
+      if (typeof normalizedItem.body === "string" && normalizedItem.body.length > 0) {
+        normalizedItem.body = `${normalizedItem.body}\n\n${dataBlock}`;
+      } else {
+        normalizedItem.body = dataBlock;
+      }
+    }
   }
 
   return { isValid: true, normalizedItem };

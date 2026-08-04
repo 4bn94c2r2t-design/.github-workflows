@@ -3,6 +3,7 @@
 package workflow
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"os"
@@ -341,10 +342,8 @@ func TestSetupGHCommand(t *testing.T) {
 	}
 }
 
-// TestRunGHWithSpinner tests the core runGHWithSpinner function
-// Note: This test validates the function exists and handles arguments correctly
-// Actual spinner behavior is tested via RunGH and RunGHCombined
-func TestRunGHWithSpinnerHelperExists(t *testing.T) {
+// TestRunGHFunctions tests that RunGH and RunGHCombined delegate correctly to their context variants.
+func TestRunGHFunctions(t *testing.T) {
 	// Save original environment
 	originalGHToken := os.Getenv("GH_TOKEN")
 	originalGitHubToken := os.Getenv("GITHUB_TOKEN")
@@ -353,37 +352,35 @@ func TestRunGHWithSpinnerHelperExists(t *testing.T) {
 		os.Setenv("GITHUB_TOKEN", originalGitHubToken)
 	}()
 
-	// Set up test environment - no tokens so command won't actually execute
+	// Set up test environment with no tokens to keep behavior deterministic for unit tests.
 	os.Unsetenv("GH_TOKEN")
 	os.Unsetenv("GITHUB_TOKEN")
 
-	// Test that the function exists and can be called
-	// We use a command that will fail quickly without credentials
-	// to verify the integration works
-	tests := []struct {
-		name     string
-		combined bool
-	}{
-		{
-			name:     "Test stdout mode",
-			combined: false,
-		},
-		{
-			name:     "Test combined mode",
-			combined: true,
-		},
-	}
+	t.Run("RunGH matches RunGHContext", func(t *testing.T) {
+		gotOut, gotErr := RunGH("Test spinner...", "auth", "status")
+		wantOut, wantErr := RunGHContext(context.Background(), "Test spinner...", "auth", "status")
 
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			// Just verify the function can be called
-			// We expect it to fail since gh command requires auth
-			_, err := runGHWithSpinner("Test spinner...", tt.combined, "auth", "status")
-			// We don't care about the error - we just want to verify the function exists
-			// and doesn't panic when called
-			_ = err
-		})
-	}
+		assert.Equal(t, wantOut, gotOut, "RunGH should return the same output as RunGHContext")
+		if wantErr == nil {
+			assert.NoError(t, gotErr, "RunGH should match RunGHContext error behavior")
+		} else {
+			require.Error(t, gotErr, "RunGH should match RunGHContext error behavior")
+			assert.Equal(t, wantErr.Error(), gotErr.Error(), "RunGH should return the same error text as RunGHContext")
+		}
+	})
+
+	t.Run("RunGHCombined matches RunGHCombinedContext", func(t *testing.T) {
+		gotOut, gotErr := RunGHCombined("Test spinner...", "auth", "status")
+		wantOut, wantErr := RunGHCombinedContext(context.Background(), "Test spinner...", "auth", "status")
+
+		assert.Equal(t, wantOut, gotOut, "RunGHCombined should return the same output as RunGHCombinedContext")
+		if wantErr == nil {
+			assert.NoError(t, gotErr, "RunGHCombined should match RunGHCombinedContext error behavior")
+		} else {
+			require.Error(t, gotErr, "RunGHCombined should match RunGHCombinedContext error behavior")
+			assert.Equal(t, wantErr.Error(), gotErr.Error(), "RunGHCombined should return the same error text as RunGHCombinedContext")
+		}
+	})
 }
 
 // TestEnrichGHError tests that enrichGHError appends stderr from *exec.ExitError
@@ -413,7 +410,142 @@ func TestEnrichGHError(t *testing.T) {
 		_, cmdErr := cmd.Output()
 		require.Error(t, cmdErr, "command should fail")
 		enriched := enrichGHError(cmdErr)
-		assert.Contains(t, enriched.Error(), "not found", "enriched error should contain stderr output")
-		assert.Contains(t, enriched.Error(), "exit status 1", "enriched error should still contain original error")
+		require.ErrorContains(t, enriched, "not found", "enriched error should contain stderr output")
+		require.ErrorContains(t, enriched, "exit status 1", "enriched error should still contain original error")
+	})
+}
+
+func TestSetGHHostEnv(t *testing.T) {
+	tests := []struct {
+		name       string
+		host       string
+		expectSet  bool
+		initialEnv []string
+	}{
+		{
+			name:      "github.com is a no-op",
+			host:      "github.com",
+			expectSet: false,
+		},
+		{
+			name:      "empty host is a no-op",
+			host:      "",
+			expectSet: false,
+		},
+		{
+			name:      "GHES host sets GH_HOST",
+			host:      "myorg.ghe.com",
+			expectSet: true,
+		},
+		{
+			name:      "Proxima host sets GH_HOST",
+			host:      "verizon.ghe.com",
+			expectSet: true,
+		},
+		{
+			name:       "appends to existing env",
+			host:       "myorg.ghe.com",
+			expectSet:  true,
+			initialEnv: []string{"FOO=bar"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cmd := exec.Command("echo", "test")
+			if tt.initialEnv != nil {
+				cmd.Env = tt.initialEnv
+			}
+
+			SetGHHostEnv(cmd, tt.host)
+
+			if !tt.expectSet {
+				if tt.initialEnv == nil {
+					assert.Nil(t, cmd.Env, "Env should remain nil for %s", tt.host)
+				}
+				return
+			}
+
+			require.NotNil(t, cmd.Env, "Env should be set for host %s", tt.host)
+			found := slices.ContainsFunc(cmd.Env, func(e string) bool {
+				return e == "GH_HOST="+tt.host
+			})
+			assert.True(t, found, "GH_HOST=%s should be in cmd.Env", tt.host)
+		})
+	}
+}
+
+func TestSetupGHCommandUsesDefaultGHHost(t *testing.T) {
+	originalDefaultHost := getDefaultGHHost()
+	defer SetDefaultGHHost(originalDefaultHost)
+
+	t.Run("applies default host when GH_HOST is not set", func(t *testing.T) {
+		originalHost, hadOriginalHost := os.LookupEnv("GH_HOST")
+		require.NoError(t, os.Unsetenv("GH_HOST"))
+		t.Cleanup(func() {
+			if hadOriginalHost {
+				require.NoError(t, os.Setenv("GH_HOST", originalHost))
+				return
+			}
+			require.NoError(t, os.Unsetenv("GH_HOST"))
+		})
+		SetDefaultGHHost("myorg.ghe.com")
+
+		cmd := setupGHCommand(context.Background(), "auth", "status")
+		require.NotNil(t, cmd.Env)
+		assert.Contains(t, cmd.Env, "GH_HOST=myorg.ghe.com")
+	})
+
+	t.Run("does not apply default host when GH_HOST is already set", func(t *testing.T) {
+		t.Setenv("GH_HOST", "explicit.ghe.com")
+		SetDefaultGHHost("myorg.ghe.com")
+
+		cmd := setupGHCommand(context.Background(), "auth", "status")
+		if cmd.Env == nil {
+			return
+		}
+		assert.NotContains(t, cmd.Env, "GH_HOST=myorg.ghe.com")
+	})
+}
+
+// TestRunGHInputContext verifies that RunGHInputContext correctly pipes stdin to the
+// command and behaves consistently with RunGHContext for commands that don't read stdin.
+// This guards against regression to the raw -f argument concatenation pattern (Semgrep #627/#628).
+func TestRunGHInputContext(t *testing.T) {
+	originalGHToken := os.Getenv("GH_TOKEN")
+	originalGitHubToken := os.Getenv("GITHUB_TOKEN")
+	defer func() {
+		os.Setenv("GH_TOKEN", originalGHToken)
+		os.Setenv("GITHUB_TOKEN", originalGitHubToken)
+	}()
+	os.Unsetenv("GH_TOKEN")
+	os.Unsetenv("GITHUB_TOKEN")
+
+	ctx := context.Background()
+	payload := []byte(`{"query":"{ viewer { login } }","variables":{}}`)
+
+	t.Run("runs without panic when stdin reader is provided", func(t *testing.T) {
+		// gh version does not read stdin; passing a reader verifies the function
+		// wires cmd.Stdin without panicking or corrupting the command.
+		_, err := RunGHInputContext(ctx, "testing stdin wiring", bytes.NewReader(payload), "version")
+		// gh may or may not be authenticated in CI — both outcomes are acceptable.
+		// The critical assertion is that the call does not panic.
+		_ = err
+	})
+
+	t.Run("output consistent with RunGHContext for commands that ignore stdin", func(t *testing.T) {
+		// gh version ignores stdin, so both calls should produce identical output/error.
+		// This verifies that RunGHInputContext delegates through the same code path as
+		// RunGHContext when the command does not consume the reader.
+		withStdin, withStdinErr := RunGHInputContext(ctx, "test", bytes.NewReader(payload), "version")
+		withoutStdin, withoutStdinErr := RunGHContext(ctx, "test", "version")
+
+		// Error status should agree.
+		assert.Equal(t, withStdinErr != nil, withoutStdinErr != nil,
+			"RunGHInputContext and RunGHContext should have consistent error status for gh version")
+		if withStdinErr == nil && withoutStdinErr == nil {
+			assert.Equal(t, withStdin, withoutStdin,
+				"RunGHInputContext should produce the same output as RunGHContext when stdin is ignored by the command")
+		}
 	})
 }

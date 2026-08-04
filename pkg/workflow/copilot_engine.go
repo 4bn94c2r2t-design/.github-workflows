@@ -30,19 +30,26 @@ type CopilotEngine struct {
 	BaseEngine
 }
 
+var _ CodingAgentEngine = (*CopilotEngine)(nil)
+
 func NewCopilotEngine() *CopilotEngine {
 	copilotLog.Print("Creating new Copilot engine instance")
 	return &CopilotEngine{
 		BaseEngine: BaseEngine{
-			id:                       "copilot",
-			displayName:              "GitHub Copilot CLI",
-			description:              "Uses GitHub Copilot CLI with MCP server support",
-			experimental:             false,
-			supportsToolsAllowlist:   true,
-			supportsMaxTurns:         false, // Copilot CLI does not support max-turns feature yet
-			supportsMaxContinuations: true,  // Copilot CLI supports --autopilot with --max-autopilot-continues
-			supportsWebSearch:        false, // Copilot CLI does not have built-in web-search support
-			llmGatewayPort:           constants.CopilotLLMGatewayPort,
+			id:               "copilot",
+			displayName:      "GitHub Copilot CLI",
+			description:      "Uses GitHub Copilot CLI with MCP server support",
+			experimental:     false,
+			ghSkillAgentName: "github-copilot",
+			capabilities: EngineCapabilities{
+				ToolsAllowlist:       true,
+				MaxTurns:             true,  // AWF max-turns is supported for Copilot runs
+				MaxContinuations:     true,  // Copilot CLI supports --autopilot with --max-autopilot-continues
+				WebSearch:            false, // Copilot CLI does not have built-in web-search support
+				BareMode:             true,  // Copilot CLI supports --no-custom-instructions
+				BashCommandAllowlist: true,  // Copilot enforces tools.bash allowlist via --allow-tool shell(cmd)
+			},
+			dedicatedLLMGatewayPort: constants.CopilotLLMGatewayPort,
 		},
 	}
 }
@@ -58,11 +65,27 @@ func (e *CopilotEngine) GetModelEnvVarName() string {
 	return constants.CopilotCLIModelEnvVar
 }
 
-// GetRequiredSecretNames returns the list of secrets required by the Copilot engine
-// This includes COPILOT_GITHUB_TOKEN and optionally MCP_GATEWAY_API_KEY
+// ResolveLLMProvider returns the effective provider for Copilot inference.
+// Default is github, overridable via engine.model-provider.
+func (e *CopilotEngine) ResolveLLMProvider(workflowData *WorkflowData) LLMProvider {
+	return resolveEngineLLMProvider(workflowData, LLMProviderGitHub)
+}
+
+// GetRequiredSecretNames returns the list of secrets required by the Copilot engine.
+// This includes COPILOT_GITHUB_TOKEN and optionally MCP_GATEWAY_API_KEY.
+// It also includes COPILOT_PROVIDER_* env var keys that may carry secrets when BYOK mode
+// is configured — allowing them to pass through strict-mode validation and the secret filter.
 func (e *CopilotEngine) GetRequiredSecretNames(workflowData *WorkflowData) []string {
 	copilotLog.Print("Collecting required secrets for Copilot engine")
-	secrets := []string{"COPILOT_GITHUB_TOKEN"}
+	provider := e.ResolveLLMProvider(workflowData)
+	secrets := append([]string{}, llmProviderSecretNames(provider)...)
+	// Always include the BYOK provider keys so that secrets assigned to them via engine.env
+	// pass through the strict-mode validator and FilterEnvForSecrets.
+	secrets = append(secrets,
+		constants.CopilotProviderBaseURL,
+		constants.CopilotProviderAPIKey,
+		constants.CopilotProviderBearerToken,
+	)
 
 	// Add MCP gateway API key if MCP servers are present (gateway is always started with MCP servers)
 	if HasMCPServers(workflowData) {
@@ -86,7 +109,7 @@ func (e *CopilotEngine) GetRequiredSecretNames(workflowData *WorkflowData) []str
 	}
 
 	// Add mcp-scripts secret names
-	if IsMCPScriptsEnabled(workflowData.MCPScripts, workflowData) {
+	if IsMCPScriptsEnabled(workflowData.MCPScripts) {
 		mcpScriptsSecrets := collectMCPScriptsSecrets(workflowData.MCPScripts)
 		for varName := range mcpScriptsSecrets {
 			secrets = append(secrets, varName)
@@ -100,6 +123,19 @@ func (e *CopilotEngine) GetRequiredSecretNames(workflowData *WorkflowData) []str
 	return secrets
 }
 
+// GetSupportedEnvVarKeys returns the engine.env variable names that the Copilot engine
+// supports as defined in the AWF specification. These cover the primary auth token and
+// all BYOK provider variables that may carry secret values.
+func (e *CopilotEngine) GetSupportedEnvVarKeys() []string {
+	return []string{
+		constants.CopilotGitHubToken,
+		constants.CopilotProviderBaseURL,
+		constants.CopilotProviderAPIKey,
+		constants.CopilotProviderBearerToken,
+		constants.CopilotProviderWireAPI,
+	}
+}
+
 // GetInstallationSteps is implemented in copilot_engine_installation.go
 
 func (e *CopilotEngine) GetDeclaredOutputFiles() []string {
@@ -107,11 +143,27 @@ func (e *CopilotEngine) GetDeclaredOutputFiles() []string {
 	return []string{logsFolder}
 }
 
-// GetAgentManifestFiles returns Copilot-specific instruction files that should be
-// treated as security-sensitive manifests.  Modifying these files could redirect
-// the AI agent's behaviour in subsequent runs.
+// GetAgentManifestFiles returns instruction files that should be treated as
+// security-sensitive manifests to protect against injection attacks in fork PRs.
+// AGENTS.md is the cross-engine convention read by Copilot; CLAUDE.md and GEMINI.md
+// are also protected so that multi-engine repositories cannot be poisoned via
+// whichever instruction file a given fork PR happens to target.
 func (e *CopilotEngine) GetAgentManifestFiles() []string {
-	return []string{"AGENTS.md"}
+	return []string{"AGENTS.md", "CLAUDE.md", "GEMINI.md"}
+}
+
+// GetAgentManifestPathPrefixes returns Copilot-specific config directory prefixes
+// that must be protected from fork PR injection.
+// The .github/ directory contains copilot-instructions.md, path-specific instruction
+// files, and copilot-setup-steps.yml — any of which can alter agent behaviour.
+func (e *CopilotEngine) GetAgentManifestPathPrefixes() []string {
+	return []string{constants.GithubDir}
+}
+
+// GetHarnessScriptName returns the filename of the JavaScript harness script that wraps
+// the Copilot CLI with retry logic for transient CAPIError 400 errors.
+func (e *CopilotEngine) GetHarnessScriptName() string {
+	return "copilot_harness.cjs"
 }
 
 // GetExecutionSteps is implemented in copilot_engine_execution.go
@@ -161,24 +213,5 @@ func (e *CopilotEngine) GetCleanupStep(workflowData *WorkflowData) GitHubActionS
 
 // generateAWFInstallationStep is implemented in copilot_engine_installation.go
 
-// GenerateCopilotInstallerSteps creates GitHub Actions steps for installing Copilot CLI using the official installer script
-// Parameters:
-//   - version: The Copilot CLI version to install (e.g., "0.0.369" or "v0.0.369")
-//   - stepName: The name to display for the install step (e.g., "Install GitHub Copilot CLI")
-//
-// Returns steps for installing Copilot CLI using the official install.sh script from the Copilot CLI repository.
-// The script is downloaded from https://raw.githubusercontent.com/github/copilot-cli/main/install.sh
-// and executed with the VERSION environment variable set.
-//
-// Security Implementation:
-//  1. Downloads the official installer script from the Copilot CLI repository
-//  2. Saves script to a temporary file before execution (not piped directly to bash)
-//  3. Uses the official script which includes platform detection and error handling
-//
-// Version Handling:
-// The VERSION environment variable is used by the install.sh script.
-// The script automatically adds 'v' prefix if not present.
-// Examples:
-//   - VERSION=0.0.369 → downloads and installs v0.0.369
-//   - VERSION=v0.0.369 → downloads and installs v0.0.369
-//   - VERSION=1.2.3 → downloads and installs v1.2.3
+// GenerateCopilotInstallerSteps is implemented in copilot_installer.go.
+// See that file for the full signature and priority documentation.

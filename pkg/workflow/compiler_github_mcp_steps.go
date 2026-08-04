@@ -1,6 +1,7 @@
 package workflow
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"strings"
@@ -9,11 +10,11 @@ import (
 	"github.com/github/gh-aw/pkg/constants"
 )
 
-// generateGitHubMCPLockdownDetectionStep generates a step to determine automatic guard policy
-// for GitHub MCP server based on repository visibility.
-// This step is added when:
-//   - GitHub tool is enabled AND
-//   - guard policy (repos/min-integrity) is not fully configured in the workflow
+// generateGitHubMCPLockdownDetectionStep generates a step to determine the repository visibility
+// and automatic guard policy for the GitHub MCP server.
+// This step is added when GitHub tool is enabled. It always runs to:
+//   - Output the repository visibility (used as sink-visibility in the mcpg config at runtime)
+//   - Auto-configure guard policies (min-integrity, repos) when not explicitly set in the workflow
 //
 // For public repositories, the step automatically sets min-integrity to "approved" and
 // repos to "all" if they are not already configured.
@@ -23,25 +24,25 @@ func (c *Compiler) generateGitHubMCPLockdownDetectionStep(yaml *strings.Builder,
 	// Check if GitHub tool is present
 	githubTool, hasGitHub := data.Tools["github"]
 	if !hasGitHub || githubTool == false {
+		githubConfigLog.Print("Skipping GitHub MCP lockdown detection step: GitHub tool not enabled")
 		return
 	}
 
-	// Skip when guard policy is already fully configured in the workflow.
-	// The step is only needed to auto-configure guard policies for public repos.
-	if len(getGitHubGuardPolicies(githubTool)) > 0 {
-		githubConfigLog.Print("Guard policy already configured in workflow, skipping automatic guard policy determination")
-		return
-	}
-
+	// NOTE: Do NOT skip this step when guard policies are explicitly configured.
+	// Even when min-integrity/repos are hardcoded, the step must still run to output
+	// the repository visibility via steps.determine-automatic-lockdown.outputs.visibility,
+	// which is referenced as sink-visibility in safe-outputs and other MCP server guard
+	// policies. Removing the step while leaving those references in place breaks workflows
+	// at runtime with undefined step output errors.
 	githubConfigLog.Print("Generating automatic guard policy determination step for GitHub MCP server")
 
 	// Resolve the latest version of actions/github-script
 	actionRepo := "actions/github-script"
 	actionVersion := string(constants.DefaultGitHubScriptVersion)
-	pinnedAction, err := GetActionPinWithData(actionRepo, actionVersion, data)
+	pinnedAction, err := getActionPinWithData(actionRepo, actionVersion, data)
 	if err != nil {
 		githubConfigLog.Printf("Failed to resolve %s@%s: %v", actionRepo, actionVersion, err)
-		// In strict mode, this error would have been returned by GetActionPinWithData
+		// In strict mode, this error would have been returned by getActionPinWithData
 		// In normal mode, we fall back to using the version tag without pinning
 		pinnedAction = fmt.Sprintf("%s@%s", actionRepo, actionVersion)
 	}
@@ -50,15 +51,23 @@ func (c *Compiler) generateGitHubMCPLockdownDetectionStep(yaml *strings.Builder,
 	// detect whether each field is already configured and avoid overriding it.
 	configuredMinIntegrity := ""
 	configuredRepos := ""
+	privateToPublicFlowsAllow := false
 	if toolConfig, ok := githubTool.(map[string]any); ok {
 		if v, exists := toolConfig["min-integrity"]; exists {
-			configuredMinIntegrity = fmt.Sprintf("%v", v)
+			configuredMinIntegrity = serializeEnvStringValue(v)
 		}
 		// Support both 'allowed-repos' (preferred) and deprecated 'repos'
 		if v, exists := toolConfig["allowed-repos"]; exists {
-			configuredRepos = fmt.Sprintf("%v", v)
+			configuredRepos = serializeEnvStringValue(v)
 		} else if v, exists := toolConfig["repos"]; exists {
-			configuredRepos = fmt.Sprintf("%v", v)
+			configuredRepos = serializeEnvStringValue(v)
+		}
+		// Detect private-to-public-flows: allow to inform the default repos value.
+		// When set to "allow", the user has explicitly opted in to cross-visibility data
+		// flows, so the repos default should be "all" rather than "public" even for
+		// public repositories.
+		if ptpFlows, _ := toolConfig["private-to-public-flows"].(string); ptpFlows == "allow" {
+			privateToPublicFlowsAllow = true
 		}
 	}
 
@@ -70,15 +79,43 @@ func (c *Compiler) generateGitHubMCPLockdownDetectionStep(yaml *strings.Builder,
 	yaml.WriteString("          GH_AW_GITHUB_TOKEN: ${{ secrets.GH_AW_GITHUB_TOKEN }}\n")
 	yaml.WriteString("          GH_AW_GITHUB_MCP_SERVER_TOKEN: ${{ secrets.GH_AW_GITHUB_MCP_SERVER_TOKEN }}\n")
 	if configuredMinIntegrity != "" {
-		fmt.Fprintf(yaml, "          GH_AW_GITHUB_MIN_INTEGRITY: %s\n", configuredMinIntegrity)
+		fmt.Fprintf(yaml, "          GH_AW_GITHUB_MIN_INTEGRITY: %s\n", quoteYAMLEnvValue(configuredMinIntegrity))
 	}
 	if configuredRepos != "" {
-		fmt.Fprintf(yaml, "          GH_AW_GITHUB_REPOS: %s\n", configuredRepos)
+		fmt.Fprintf(yaml, "          GH_AW_GITHUB_REPOS: %s\n", quoteYAMLEnvValue(configuredRepos))
+	}
+	if privateToPublicFlowsAllow {
+		yaml.WriteString("          GH_AW_PRIVATE_TO_PUBLIC_FLOWS: " + quoteYAMLEnvValue("allow") + "\n")
 	}
 	yaml.WriteString("        with:\n")
 	yaml.WriteString("          script: |\n")
 	yaml.WriteString("            const determineAutomaticLockdown = require('${{ runner.temp }}/gh-aw/actions/determine_automatic_lockdown.cjs');\n")
 	yaml.WriteString("            await determineAutomaticLockdown(github, context, core);\n")
+}
+
+// serializeEnvStringValue converts a workflow config value to a string suitable for a
+// YAML env variable. Strings are returned as-is; slices are JSON-encoded so that
+// e.g. ["github/gh-aw", "github/*"] becomes `["github/gh-aw","github/*"]`.
+func serializeEnvStringValue(v any) string {
+	switch val := v.(type) {
+	case string:
+		return val
+	default:
+		encoded, err := json.Marshal(v)
+		if err != nil {
+			return fmt.Sprintf("%v", v)
+		}
+		return string(encoded)
+	}
+}
+
+// quoteYAMLEnvValue wraps a string in single quotes for safe use as a YAML scalar env value.
+// This prevents YAML from misinterpreting values that look like sequences (e.g. JSON arrays).
+// Single quotes in the value are escaped by doubling them per YAML 1.2 spec.
+func quoteYAMLEnvValue(s string) string {
+	// Escape embedded single quotes by doubling them
+	escaped := strings.ReplaceAll(s, "'", "''")
+	return "'" + escaped + "'"
 }
 
 // generateGitHubMCPAppTokenMintingSteps returns the YAML steps to mint a GitHub App token
@@ -94,17 +131,21 @@ func (c *Compiler) generateGitHubMCPLockdownDetectionStep(yaml *strings.Builder,
 func (c *Compiler) generateGitHubMCPAppTokenMintingSteps(data *WorkflowData) []string {
 	// Check if GitHub tool has app configuration
 	if data.ParsedTools == nil || data.ParsedTools.GitHub == nil || data.ParsedTools.GitHub.GitHubApp == nil {
+		githubConfigLog.Print("Skipping GitHub MCP app token minting: no github-app configuration on GitHub tool")
 		return nil
 	}
 
 	app := data.ParsedTools.GitHub.GitHubApp
-	githubConfigLog.Printf("Generating GitHub App token minting step for GitHub MCP server: app-id=%s", app.AppID)
+	githubConfigLog.Printf("Generating GitHub App token minting step for GitHub MCP server: client-id=%s", app.AppID)
 
-	// Get permissions from the agent job - parse from YAML string
+	// Get permissions from the agent job - use cached permissions when available to avoid YAML re-parsing.
+	// We must clone CachedPermissions before applying app-specific overrides via permissions.Set() below,
+	// because Set() mutates the object in place and we must not corrupt the shared cached value.
 	var permissions *Permissions
-	if data.Permissions != "" {
-		parser := NewPermissionsParser(data.Permissions)
-		permissions = parser.ToPermissions()
+	if data.CachedPermissions != nil {
+		permissions = data.CachedPermissions.Clone()
+	} else if data.Permissions != "" {
+		permissions = NewPermissionsParser(data.Permissions).ToPermissions()
 	} else {
 		githubConfigLog.Print("No permissions specified, using empty permissions")
 		permissions = NewPermissions()
@@ -131,44 +172,15 @@ func (c *Compiler) generateGitHubMCPAppTokenMintingSteps(data *WorkflowData) []s
 	}
 
 	// Generate the token minting step using the existing helper from safe_outputs_app.go
-	rawSteps := c.buildGitHubAppTokenMintStep(app, permissions, "")
-
-	// Replace the default step ID with github-mcp-app-token to differentiate it from
-	// the safe-outputs app token.
-	var steps []string
-	for _, step := range rawSteps {
-		steps = append(steps, strings.ReplaceAll(step, "id: safe-outputs-app-token", "id: github-mcp-app-token"))
-	}
-	return steps
-}
-
-// generateGitHubMCPAppTokenInvalidationStep generates a step to invalidate the GitHub App token for GitHub MCP server
-// This step always runs (even on failure) to ensure tokens are properly cleaned up.
-// The token was minted in the agent job and is referenced via steps.github-mcp-app-token.outputs.token.
-func (c *Compiler) generateGitHubMCPAppTokenInvalidationStep(yaml *strings.Builder, data *WorkflowData) {
-	// Check if GitHub tool has app configuration
-	if data.ParsedTools == nil || data.ParsedTools.GitHub == nil || data.ParsedTools.GitHub.GitHubApp == nil {
-		return
-	}
-
-	githubConfigLog.Print("Generating GitHub App token invalidation step for GitHub MCP server")
-
-	// The token was minted in the agent job; reference it via steps output.
-	const tokenExpr = "steps.github-mcp-app-token.outputs.token"
-
-	yaml.WriteString("      - name: Invalidate GitHub App token\n")
-	fmt.Fprintf(yaml, "        if: always() && %s != ''\n", tokenExpr)
-	yaml.WriteString("        env:\n")
-	fmt.Fprintf(yaml, "          TOKEN: ${{ %s }}\n", tokenExpr)
-	yaml.WriteString("        run: |\n")
-	yaml.WriteString("          echo \"Revoking GitHub App installation token...\"\n")
-	yaml.WriteString("          # GitHub CLI will auth with the token being revoked.\n")
-	yaml.WriteString("          gh api \\\n")
-	yaml.WriteString("            --method DELETE \\\n")
-	yaml.WriteString("            -H \"Authorization: token $TOKEN\" \\\n")
-	yaml.WriteString("            /installation/token || echo \"Token revoke may already be expired.\"\n")
-	yaml.WriteString("          \n")
-	yaml.WriteString("          echo \"Token invalidation step complete.\"\n")
+	rawSteps := c.buildGitHubAppTokenMintStepWithMeta(
+		app,
+		permissions,
+		"",
+		inferSingleCheckoutRepositoryForGitHubAppOwner(data),
+		"Generate GitHub App token",
+		"github-mcp-app-token",
+	)
+	return rawSteps
 }
 
 // generateParseGuardVarsStep generates a step that parses the blocked-users, trusted-users, and
@@ -189,11 +201,14 @@ func (c *Compiler) generateGitHubMCPAppTokenInvalidationStep(yaml *strings.Build
 func (c *Compiler) generateParseGuardVarsStep(yaml *strings.Builder, data *WorkflowData) {
 	githubTool, hasGitHub := data.Tools["github"]
 	if !hasGitHub || githubTool == false {
+		githubConfigLog.Print("Skipping parse-guard-vars step: GitHub tool not enabled")
 		return
 	}
+	githubToolMap, _ := githubTool.(map[string]any)
 
 	// Only generate the step when guard policies are configured.
-	if len(getGitHubGuardPolicies(githubTool)) == 0 {
+	if len(getGitHubGuardPolicies(githubToolMap)) == 0 {
+		githubConfigLog.Print("Skipping parse-guard-vars step: no explicit guard policies configured")
 		return
 	}
 
@@ -246,5 +261,5 @@ func (c *Compiler) generateParseGuardVarsStep(yaml *strings.Builder, data *Workf
 	}
 	fmt.Fprintf(yaml, "          GH_AW_APPROVAL_LABELS_VAR: ${{ vars.%s || '' }}\n", constants.EnvVarGitHubApprovalLabels)
 
-	yaml.WriteString("        run: bash ${RUNNER_TEMP}/gh-aw/actions/parse_guard_list.sh\n")
+	yaml.WriteString("        run: bash \"${RUNNER_TEMP}/gh-aw/actions/parse_guard_list.sh\"\n")
 }

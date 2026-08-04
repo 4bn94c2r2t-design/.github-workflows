@@ -1,4 +1,5 @@
 ---
+emoji: "👾"
 name: Issue Monster
 description: The Cookie Monster of issues - assigns issues to Copilot coding agent one at a time
 on:
@@ -21,10 +22,12 @@ on:
   steps:
     - name: Search for candidate issues
       id: search
-      uses: actions/github-script@v8
+      uses: actions/github-script@v9.0.0
       with:
         script: |
           const { owner, repo } = context.repo;
+          const MAX_ISSUES_WITH_BODY_CONTEXT = 8;
+          const BODY_SNIPPET_MAX_LENGTH = 600;
           
           try {
             // Check for recent rate-limited PRs to avoid scheduling more work during rate limiting
@@ -73,7 +76,7 @@ on:
                 });
                 
                 const comments = prTimelineResult?.repository?.pullRequest?.timelineItems?.nodes || [];
-                const rateLimitPattern = /rate limit|API rate limit|secondary rate limit|abuse detection|429|too many requests/i;
+                const rateLimitPattern = /rate limit|API rate limit|secondary rate limit|abuse detection|\b429\b|too many requests/i;
                 
                 for (const comment of comments) {
                   if (comment.body && rateLimitPattern.test(comment.body)) {
@@ -94,6 +97,8 @@ on:
               core.setOutput('issue_count', 0);
               core.setOutput('issue_numbers', '');
               core.setOutput('issue_list', '');
+              core.setOutput('issue_context', '');
+              core.setOutput('retry_blocked_list', '');
               core.setOutput('has_issues', 'false');
               return;
             }
@@ -113,11 +118,15 @@ on:
               'waiting-for-feedback',
               'needs-more-info',
               'no-bot',
-              'no-campaign'
+              'no-campaign',
+              // Topics where repeated Copilot attempts were closed without merging.
+              // A maintainer must remove this label before a new attempt is dispatched.
+              'copilot-retry-blocked'
             ];
             
             // Labels that indicate an issue is a GOOD candidate for auto-assignment
             const priorityLabels = [
+              'community',
               'good first issue',
               'good-first-issue',
               'bug',
@@ -242,7 +251,56 @@ on:
               core.warning(`🛡️ Integrity filter diagnostic: ${integrityFilteredIssues.length} issue(s) were skipped due to integrity policy: #${integrityFilteredIssues.join(', #')}. These issues will be excluded from this run.`);
             }
             
+            // Pre-flight retry-blocked check: build a map of topics that Copilot already
+            // attempted and had closed without merging. Repeated attempts on the same topic
+            // burn a full agent session each time and need a human checkpoint first.
+            const RETRY_BLOCK_THRESHOLD = 2;
+            const MIN_TOPIC_LENGTH = 20;
+            // Normalize a title into a comparable topic key: drop bracketed prefixes
+            // (e.g. "[WIP] ", "[copilot-opt] "), lowercase, and strip punctuation.
+            const normalizeTopic = (title) => (title || '')
+              .replace(/^\s*(\[[^\]]*\]\s*)+/, '')
+              .toLowerCase()
+              .replace(/[^a-z0-9]+/g, ' ')
+              .trim();
+            const closedTopicCounts = new Map();
+            try {
+              const closedPRQuery = `is:pr is:closed is:unmerged author:app/copilot-swe-agent repo:${owner}/${repo}`;
+              const closedPRResponse = await github.rest.search.issuesAndPullRequests({
+                q: closedPRQuery,
+                per_page: 100,
+                sort: 'created',
+                order: 'desc'
+              });
+              for (const pr of closedPRResponse.data.items) {
+                const topic = normalizeTopic(pr.title);
+                if (topic.length < MIN_TOPIC_LENGTH) continue;
+                const entry = closedTopicCounts.get(topic) || { count: 0, prs: [] };
+                entry.count += 1;
+                entry.prs.push(pr.number);
+                closedTopicCounts.set(topic, entry);
+              }
+              const blockedTopics = [...closedTopicCounts.entries()].filter(([, v]) => v.count >= RETRY_BLOCK_THRESHOLD);
+              core.info(`Retry pre-flight: ${closedTopicCounts.size} closed-unmerged Copilot topics, ${blockedTopics.length} at or above the retry-block threshold (${RETRY_BLOCK_THRESHOLD})`);
+            } catch (error) {
+              // A failed pre-flight check must not block the run; fall back to no topic data.
+              core.warning(`Could not build retry-blocked topic map: ${error.message}`);
+            }
+            // Returns the blocked topic entry for an issue title, or null when not blocked.
+            const findRetryBlock = (title) => {
+              const topic = normalizeTopic(title);
+              if (topic.length < MIN_TOPIC_LENGTH) return null;
+              for (const [closedTopic, entry] of closedTopicCounts) {
+                if (entry.count < RETRY_BLOCK_THRESHOLD) continue;
+                if (topic === closedTopic || topic.includes(closedTopic) || closedTopic.includes(topic)) {
+                  return entry;
+                }
+              }
+              return null;
+            };
+
             // Filter and score issues
+            const retryBlockedIssues = [];
             const scoredIssues = issuesWithDetails
               .filter(issue => {
                 // Exclude issues that already have assignees
@@ -279,8 +337,8 @@ on:
                 }
                 
                 // Exclude issues with open PRs from Copilot coding agent
-                const openCopilotPRs = issue.linkedPRs?.filter(pr => 
-                  pr.state === 'OPEN' && 
+                const openCopilotPRs = issue.linkedPRs?.filter(pr =>
+                  pr.state === 'OPEN' &&
                   (pr.author === 'copilot-swe-agent' || pr.author?.includes('copilot'))
                 ) || [];
                 if (openCopilotPRs.length > 0) {
@@ -288,6 +346,15 @@ on:
                   return false;
                 }
                 
+                // Block topics that Copilot already attempted twice or more without a merge.
+                // These require human review before another agent session is spent.
+                const retryBlock = findRetryBlock(issue.title);
+                if (retryBlock) {
+                  core.warning(`🛑 Skipping #${issue.number}: retry-blocked topic — ${retryBlock.count} prior Copilot PR(s) closed without merging (#${retryBlock.prs.join(', #')}). Human review required.`);
+                  retryBlockedIssues.push({ number: issue.number, count: retryBlock.count, prs: retryBlock.prs });
+                  return false;
+                }
+
                 return true;
               })
               .map(issue => {
@@ -295,6 +362,11 @@ on:
                 let score = 0;
                 
                 // Score based on priority labels (higher score = higher priority)
+                // Community issues always get the highest priority — these are
+                // requests from external contributors and should be addressed first.
+                if (issueLabels.includes('community')) {
+                  score += 60;
+                }
                 if (issueLabels.includes('good first issue') || issueLabels.includes('good-first-issue')) {
                   score += 50;
                 }
@@ -330,6 +402,7 @@ on:
                   number: issue.number,
                   title: issue.title,
                   labels: issue.labels.map(l => l.name),
+                  body: issue.body,
                   created_at: issue.created_at,
                   score
                 };
@@ -341,6 +414,15 @@ on:
               const labelStr = i.labels.length > 0 ? ` [${i.labels.join(', ')}]` : '';
               return `#${i.number}: ${i.title}${labelStr} (score: ${i.score.toFixed(1)})`;
             }).join('\n');
+
+            // Pre-fetch compact body context for top candidates so the agent can
+            // triage without extra reads in most runs.
+            const issueContext = scoredIssues.slice(0, MAX_ISSUES_WITH_BODY_CONTEXT).map(i => {
+              const body = (i.body || '').replace(/\s+/g, ' ').trim();
+              const bodySnippet = body.length > BODY_SNIPPET_MAX_LENGTH ? `${body.slice(0, BODY_SNIPPET_MAX_LENGTH)}…` : body;
+              const labelStr = i.labels.length > 0 ? i.labels.join(', ') : 'none';
+              return `#${i.number} | score=${i.score.toFixed(1)} | labels=${labelStr}\nTitle: ${i.title}\nBody: ${bodySnippet || '(no body)'}`;
+            }).join('\n\n---\n\n');
             
             const issueNumbers = scoredIssues.map(i => i.number).join(',');
             
@@ -349,9 +431,18 @@ on:
               core.info(`Top candidates:\n${issueList.split('\n').slice(0, 10).join('\n')}`);
             }
             
+            const retryBlockedList = retryBlockedIssues
+              .map(i => `#${i.number} | prior closed Copilot PRs: ${i.count} (#${i.prs.join(', #')})`)
+              .join('\n');
+            if (retryBlockedIssues.length > 0) {
+              core.warning(`🛑 ${retryBlockedIssues.length} issue(s) were retry-blocked and excluded from assignment:\n${retryBlockedList}`);
+            }
+
             core.setOutput('issue_count', scoredIssues.length);
             core.setOutput('issue_numbers', issueNumbers);
             core.setOutput('issue_list', issueList);
+            core.setOutput('issue_context', issueContext);
+            core.setOutput('retry_blocked_list', retryBlockedList);
             
             if (scoredIssues.length === 0) {
               core.info('🍽️ No suitable candidate issues - the plate is empty!');
@@ -364,6 +455,8 @@ on:
             core.setOutput('issue_count', 0);
             core.setOutput('issue_numbers', '');
             core.setOutput('issue_list', '');
+            core.setOutput('issue_context', '');
+            core.setOutput('retry_blocked_list', '');
             core.setOutput('has_issues', 'false');
           }
 
@@ -372,21 +465,31 @@ permissions:
   contents: read
   issues: read
   pull-requests: read
+  copilot-requests: write
 
+features:
+  gh-aw-detection: true
+sandbox:
+  agent:
+    sudo: false
+
+model: copilot/gpt-5.4
 engine:
-  id: copilot
-  model: gpt-5.1-codex-mini
-
+  id: pi
 imports:
+  - shared/mcp-pagination.md
   - shared/github-guard-policy.md
   - shared/activation-app.md
 
+  - shared/otlp.md
 timeout-minutes: 30
 
 tools:
+  cli-proxy: true
   github:
+    mode: gh-proxy
     min-integrity: approved
-    toolsets: [default, pull_requests]
+    toolsets: [issues]
 
 if: needs.pre_activation.outputs.has_issues == 'true'
 
@@ -396,6 +499,8 @@ jobs:
       issue_count: ${{ steps.search.outputs.issue_count }}
       issue_numbers: ${{ steps.search.outputs.issue_numbers }}
       issue_list: ${{ steps.search.outputs.issue_list }}
+      issue_context: ${{ steps.search.outputs.issue_context }}
+      retry_blocked_list: ${{ steps.search.outputs.retry_blocked_list }}
       has_issues: ${{ steps.search.outputs.has_issues }}
 
 safe-outputs:
@@ -403,14 +508,20 @@ safe-outputs:
     max: 3
     target: "*"           # Requires explicit issue_number in agent output
     allowed: [copilot]    # Only allow copilot agent
+    ignore-if-error: true # Don't fail the workflow if copilot is temporarily unavailable
   add-comment:
     max: 3
     target: "*"
   messages:
-    footer: "> 🍪 *Om nom nom by [{workflow_name}]({run_url})*{effective_tokens_suffix}{history_link}"
+    footer: "> 🍪 *Om nom nom by [{workflow_name}]({run_url})*{ai_credits_suffix}{history_link}"
     run-started: "🍪 ISSUE! ISSUE! [{workflow_name}]({run_url}) hungry for issues on this {event_type}! Om nom nom..."
     run-success: "🍪 YUMMY! [{workflow_name}]({run_url}) ate the issues! That was DELICIOUS! Me want MORE! 😋"
     run-failure: "🍪 Aww... [{workflow_name}]({run_url}) {status}. No cookie for monster today... 😢"
+evals:
+  - id: issue_assigned
+    question: Did the agent assign at least one issue to the Copilot coding agent, or correctly skip when no suitable issues were found?
+  - id: single_issue_scoped
+    question: Does the agent output show that at most one issue was assigned to Copilot per run?
 ---
 
 {{#runtime-import? .github/shared-instructions.md}}
@@ -427,6 +538,7 @@ Find up to three issues that need work and assign them to the Copilot coding age
 
 - **Repository**: ${{ github.repository }}
 - **Run Time**: $(date -u +"%Y-%m-%d %H:%M:%S UTC")
+- Apply inline skills `issue-monster-token-budget` and `issue-monster-report-formatting` for budget and report-shape constraints.
 
 ## Step-by-Step Process
 
@@ -441,16 +553,18 @@ The issue search has already been performed in the pre-activation job with smart
 
 **Filtering Applied:**
 - ✅ Only open issues **with "cookie" label** (indicating approved work queue items from automated workflows)
-- ✅ Excluded issues with labels: wontfix, duplicate, invalid, question, discussion, needs-discussion, blocked, on-hold, waiting-for-feedback, needs-more-info, no-bot, no-campaign
+- ✅ Excluded issues with labels: wontfix, duplicate, invalid, question, discussion, needs-discussion, blocked, on-hold, waiting-for-feedback, needs-more-info, no-bot, no-campaign, copilot-retry-blocked
 - ✅ Excluded issues with campaign labels (campaign:*) - these are managed by campaign orchestrators
 - ✅ Excluded issues that already have assignees
 - ✅ Excluded issues that have sub-issues (parent/organizing issues)
 - ✅ Excluded issues with closed or merged PRs (treating those as complete)
 - ✅ Excluded issues with open PRs from Copilot coding agent (already being worked on)
+- 🛑 Excluded **retry-blocked topics**: issues whose normalized title matches two or more Copilot PRs that were closed without merging
 - ✅ Prioritized issues with labels: good-first-issue, bug, security, documentation, enhancement, feature, performance, tech-debt, refactoring
 
 **Scoring System:**
 Issues are scored and sorted by priority:
+- **Community**: +60 points *(always highest — issues from external contributors)*
 - Good first issue: +50 points
 - Security: +45 points
 - Bug: +40 points
@@ -464,12 +578,22 @@ Issues are scored and sorted by priority:
 **Issue Count**: ${{ needs.pre_activation.outputs.issue_count }}
 **Issue Numbers**: ${{ needs.pre_activation.outputs.issue_numbers }}
 
+**Retry-Blocked Issues (excluded — human review required):**
+```
+${{ needs.pre_activation.outputs.retry_blocked_list }}
+```
+
 **Available Issues (sorted by priority score):**
 ```
 ${{ needs.pre_activation.outputs.issue_list }}
 ```
 
-Work with this pre-fetched, filtered, and prioritized list of issues. Do not perform additional searches - the issue numbers are already identified above, sorted from highest to lowest priority.
+**Pre-fetched Body Context (top candidates):**
+```
+${{ needs.pre_activation.outputs.issue_context }}
+```
+
+Work with this pre-fetched, filtered, and prioritized list of issues. Do not perform additional searches - candidate issue numbers and body excerpts are already identified above.
 
 ### 1a. Handle Parent-Child Issue Relationships (for "task" or "plan" labeled issues)
 
@@ -490,17 +614,7 @@ For issues with the "task" or "plan" label, check if they are sub-issues linked 
 - Only after #101's PR is merged/closed, process #102
 - This ensures orderly, sequential processing of related tasks
 
-### 2. Review the Pre-Filtered Issue List
-
-The pre-activation job has already performed comprehensive filtering, including:
-- Issues already assigned to Copilot
-- Issues with open PRs linked to them (from any author)
-- Issues with closed/merged PRs (treated as complete)
-- **For "task" or "plan" labeled sub-issues**: Check if any sibling sub-issue (same parent) has an open PR from Copilot
-
-The list you receive has already been filtered to exclude all of these cases, so you can focus on the actual assignment logic.
-
-### 3. Select Up to Three Issues to Work On
+### 2. Select Up to Three Issues to Work On
 
 From the prioritized and filtered list (issues WITHOUT Copilot assignments or open PRs):
 - **Select up to three appropriate issues** to assign
@@ -534,10 +648,13 @@ From the prioritized and filtered list (issues WITHOUT Copilot assignments or op
 - Assign only the issues that are clearly separate in topic
 - Do not force assignments just to reach the maximum
 
-### 4. Read and Understand Each Selected Issue
+### 3. Validate Selected Issues (Body-First)
 
 For each selected issue (which has already been pre-filtered to ensure no open/closed PRs exist):
-- Read the full issue body and any comments
+- Use the pre-fetched body context first
+- If a body excerpt is ambiguous, call `issue_read` with `method: get` for that issue
+- Do **not** fetch comments by default
+- Only fetch comments (`issue_read` with `method: get_comments`) when a specific triage rule truly requires comment context (for example: to confirm whether maintainers already requested a specific implementation approach, or to capture additional repro steps posted after the original issue body)
 - Understand what fix is needed
 - Identify the files that need to be modified
 - Verify it doesn't overlap with the other selected issues
@@ -558,13 +675,17 @@ Some issues may be blocked by an integrity policy when you try to read them with
 → Call `noop` with: `"🛡️ All 3 candidates (#100, #102, #105) were integrity-filtered. No assignments made this run."`
 
 
-### 5. Assign Issues to Copilot Agent
+### 4. Assign Issues to Copilot Agent
 
 For each selected issue, use the `assign_to_agent` tool from the `safeoutputs` MCP server to assign the Copilot coding agent:
 
 ```
 safeoutputs/assign_to_agent(issue_number=<issue_number>, agent="copilot")
 ```
+
+Use the exact field name `issue_number` (underscore). Do **not** use `issue-number` (hyphen), which is invalid and will fail safe-output validation.
+
+**Important**: Only call `assign_to_agent` for **issues**, never for pull requests. The pre-fetched list already contains only issues, so never pass a PR number here. If you are ever unsure whether a number refers to an issue or a PR, call `issue_read` with `method: get` and check: if the response includes a `pull_request` URL field, skip that item.
 
 Do not use GitHub tools for this assignment. The `assign_to_agent` tool will handle the actual assignment.
 
@@ -574,17 +695,32 @@ The Copilot coding agent will:
 3. Create a pull request with the fix
 4. Follow the repository's AGENTS.md guidelines
 
-### 6. Add Comment to Each Assigned Issue
+### 4a. Handle Retry-Blocked Issues
+
+The pre-activation job lists issues whose topic already has **two or more Copilot PRs closed without merging**. Never assign these to Copilot.
+
+For each issue in the retry-blocked list (up to the `add_comment` limit, and only if you have not already commented on it in a prior run), post a checkpoint comment asking for human review:
+
+```
+safeoutputs/add_comment(item_number=<issue_number>, body="🛑 **Retry blocked — human review required**\n\nThis topic already has prior Copilot pull requests that were closed without merging. Automatic re-dispatch is disabled to avoid spending another agent session on a blocked topic.\n\nA maintainer should review the prior closed PRs, clarify the requirements, and then add a 'retry approved' comment (or remove the `copilot-retry-blocked` label) before this issue is reassigned.")
+```
+
+Also state in your final summary how many issues were retry-blocked. If the retry-blocked list is empty, skip this step entirely.
+
+### 5. Add Comment to Each Assigned Issue
 
 For each issue you assign, use the `add_comment` tool from the `safeoutputs` MCP server to add a comment:
 
 ```
-safeoutputs/add_comment(item_number=<issue_number>, body="🍪 **Issue Monster has assigned this to Copilot!**\n\nI've identified this issue as a good candidate for automated resolution and assigned it to the Copilot coding agent.\n\nThe Copilot coding agent will analyze the issue and create a pull request with the fix.\n\nOm nom nom! 🍪")
+safeoutputs/add_comment(item_number=<issue_number>, body="🍪 **Issue Monster selected this for Copilot**\n\nI've identified this issue as a good candidate for automated resolution and requested assignment to the Copilot coding agent.\n\nIf assignment succeeds, the Copilot coding agent will analyze the issue and create a pull request with the fix.\n\nOm nom nom! 🍪")
 ```
 
 **Important**: You must specify the `item_number` parameter with the issue number you're commenting on. This workflow runs on a schedule without a triggering issue, so the target must be explicitly specified.
 
-## Token Budget Guidelines
+## skill: `issue-monster-token-budget`
+---
+description: Keeps recurring issue-monster runs lean and bounded.
+---
 
 Issue Monster runs frequently (every 30 minutes), so keeping each run lean is critical to avoid unbounded token spend.
 
@@ -608,25 +744,33 @@ Issue Monster runs frequently (every 30 minutes), so keeping each run lean is cr
 - ✅ **Always report outcome**: If no issues are assigned, use the `noop` tool to explain why
 - ✅ **Skip integrity-blocked issues**: If `issue_read` is blocked by integrity policy, skip that issue and continue — never call `missing_data` for integrity errors
 - ❌ **Don't force batching**: If only 1-2 clearly separate issues exist, assign only those
+- ❌ **Never assign pull requests**: `assign_to_agent` is for issues only — never pass a PR number
+- 🛑 **Never re-dispatch retry-blocked topics**: if an issue appears in the retry-blocked list, comment for human review instead of assigning it
+
+## skill: `issue-monster-report-formatting`
+---
+description: Defines report formatting and progressive disclosure rules.
+---
+
+- **Header Levels**: Use h3 (`###`) or lower for all headers in your report to maintain proper document hierarchy. Never use h1 (`#`) or h2 (`##`) headers.
+- **Progressive Disclosure**: Wrap long sections or verbose details in `<details><summary>Section Name</summary>` tags to improve readability and reduce scrolling.
+- Keep critical information visible (summary, key outcomes, and recommendations) and use collapsible sections for secondary details.
+
+### Recommended Report Structure
+
+1. **Overview**: 1-2 paragraphs summarizing key findings (always visible)
+2. **Critical Information**: Key metrics, status, critical issues (always visible)
+3. **Details**: Use `<details><summary>Section Name</summary>` for expanded content
+4. **Recommendations**: Actionable next steps (always visible)
 
 ## Success Criteria
 
 A successful run means:
-1. **Rate limiting check passed** - The search verified no recent PRs are rate-limited (or workflow skipped if rate limiting detected)
-2. You reviewed the pre-searched, filtered, and prioritized issue list
-3. The search already excluded issues with problematic labels (wontfix, question, discussion, etc.)
-4. The search already excluded issues with campaign labels (campaign:*) as these are managed by campaign orchestrators
-5. The search already excluded issues that already have assignees
-6. The search already excluded issues that have sub-issues (parent/organizing issues are not tasks)
-7. The search already excluded issues with closed or merged PRs (treated as complete)
-8. The search already excluded issues with open PRs from Copilot coding agent (already being worked on)
-9. Issues are sorted by priority score (good-first-issue, bug, security, etc. get higher scores)
-10. For "task" or "plan" issues: You checked for parent issues and sibling sub-issue PRs if necessary
-11. You selected up to three appropriate issues from the top of the priority list that are completely separate in topic
-12. You read and understood each issue
-13. You verified that the selected issues don't have overlapping concerns or file changes
-14. You assigned each issue to the Copilot coding agent using `assign_to_agent`
-15. You commented on each issue being assigned
+1. You used the pre-fetched prioritized list (and body context) without re-searching
+2. You selected up to three issues that are clearly separate in topic
+3. You used body-first validation and only fetched comments when strictly necessary
+4. You assigned each selected issue to Copilot using `assign_to_agent`
+5. You commented on each assigned issue (or called `noop` when no assignments were made)
 
 ## Error Handling
 

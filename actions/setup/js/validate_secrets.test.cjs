@@ -1,7 +1,21 @@
 // @ts-check
 
-import { describe, it, expect } from "vitest";
-import { testGitHubRESTAPI, testGitHubGraphQLAPI, testCopilotCLI, testAnthropicAPI, testOpenAIAPI, testBraveSearchAPI, testNotionAPI, generateMarkdownReport, isForkRepository } from "./validate_secrets.cjs";
+import { describe, it, expect, vi, afterEach } from "vitest";
+import {
+  makePostRequest,
+  testGitHubRESTAPI,
+  testGitHubGraphQLAPI,
+  testCopilotCLI,
+  testCopilotToken,
+  testAnthropicAPI,
+  testOpenAIAPI,
+  testBraveSearchAPI,
+  testNotionAPI,
+  generateMarkdownReport,
+  isForkRepository,
+  statusEmoji,
+  Status,
+} from "./validate_secrets.cjs";
 
 describe("validate_secrets", () => {
   describe("testGitHubRESTAPI", () => {
@@ -40,6 +54,38 @@ describe("validate_secrets", () => {
     });
   });
 
+  describe("testCopilotToken", () => {
+    it("should return SKIPPED when token is not set and org billing is active", async () => {
+      const result = await testCopilotToken("", true);
+      expect(result.status).toBe("skipped");
+      expect(result.message).toContain("org billing");
+    });
+
+    it("should return SKIPPED when token is undefined and org billing is active", async () => {
+      const result = await testCopilotToken(undefined, true);
+      expect(result.status).toBe("skipped");
+      expect(result.message).toContain("GITHUB_TOKEN");
+    });
+
+    it("should return NOT_SET when token is not set and org billing is not active", async () => {
+      const result = await testCopilotToken("", false);
+      expect(result.status).toBe("not_set");
+      expect(result.message).toBe("Token not set");
+    });
+
+    it("should delegate to testCopilotCLI when token is set regardless of org billing", async () => {
+      // testCopilotCLI with a non-empty token checks CLI availability (skipped if not installed)
+      const result = await testCopilotToken("some-token", true);
+      // Result should be skipped or success depending on environment, but NOT the org billing skip
+      expect(result.message).not.toContain("org billing");
+    });
+
+    it("should not suppress warning when token is missing and org billing is false", async () => {
+      const result = await testCopilotToken(undefined, false);
+      expect(result.status).toBe("not_set");
+    });
+  });
+
   describe("testAnthropicAPI", () => {
     it("should return NOT_SET when API key is not provided", async () => {
       const result = await testAnthropicAPI("");
@@ -69,6 +115,58 @@ describe("validate_secrets", () => {
       const result = await testNotionAPI("");
       expect(result.status).toBe("not_set");
       expect(result.message).toBe("Token not set");
+    });
+  });
+
+  describe("makePostRequest", () => {
+    afterEach(() => {
+      vi.unstubAllGlobals();
+    });
+
+    /**
+     * @param {number} statusCode
+     * @param {string} responseBody
+     */
+    function mockFetch(statusCode, responseBody) {
+      vi.stubGlobal(
+        "fetch",
+        vi.fn().mockResolvedValue({
+          status: statusCode,
+          text: () => Promise.resolve(responseBody),
+        })
+      );
+    }
+
+    it("resolves with statusCode and data on success", async () => {
+      mockFetch(200, '{"ok":true}');
+
+      const result = await makePostRequest("api.example.com", "/v1/test", { "Content-Type": "application/json" }, '{"query":"test"}');
+      expect(result.statusCode).toBe(200);
+      expect(result.data).toBe('{"ok":true}');
+    });
+
+    it("rejects on network error", async () => {
+      vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new Error("connection refused")));
+
+      await expect(makePostRequest("api.example.com", "/v1/test", {}, "{}")).rejects.toThrow("connection refused");
+    });
+
+    it("rejects with timeout error on abort", async () => {
+      vi.stubGlobal("fetch", vi.fn().mockRejectedValue(Object.assign(new Error("The operation was aborted"), { name: "AbortError" })));
+
+      await expect(makePostRequest("api.example.com", "/v1/test", {}, "{}")).rejects.toThrow("Request timeout");
+    });
+
+    it("rejects with timeout error when abort fires during body read", async () => {
+      vi.stubGlobal(
+        "fetch",
+        vi.fn().mockResolvedValue({
+          status: 200,
+          text: () => Promise.reject(Object.assign(new Error("The operation was aborted"), { name: "AbortError" })),
+        })
+      );
+
+      await expect(makePostRequest("api.example.com", "/v1/test", {}, "{}")).rejects.toThrow("Request timeout");
     });
   });
 
@@ -239,6 +337,32 @@ describe("validate_secrets", () => {
 
     it("should return false when payload is undefined", () => {
       expect(isForkRepository(undefined)).toBe(false);
+    });
+  });
+
+  describe("statusEmoji", () => {
+    it("should return ✅ for success", () => {
+      expect(statusEmoji(Status.SUCCESS)).toBe("✅");
+    });
+
+    it("should return ❌ for failure", () => {
+      expect(statusEmoji(Status.FAILURE)).toBe("❌");
+    });
+
+    it("should return ⚪ for not_set", () => {
+      expect(statusEmoji(Status.NOT_SET)).toBe("⚪");
+    });
+
+    it("should return ⏭️ for skipped", () => {
+      expect(statusEmoji(Status.SKIPPED)).toBe("⏭️");
+    });
+
+    it("should return ❓ for unknown status", () => {
+      expect(statusEmoji("unknown")).toBe("❓");
+    });
+
+    it("should return ❓ for empty string", () => {
+      expect(statusEmoji("")).toBe("❓");
     });
   });
 });

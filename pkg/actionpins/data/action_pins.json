@@ -1,0 +1,244 @@
+{
+  "entries": {
+    "actions-ecosystem/action-add-labels@v1.1.3": {
+      "repo": "actions-ecosystem/action-add-labels",
+      "version": "v1.1.3",
+      "sha": "18f1af5e3544586314bbe15c0273249c770b2daf",
+      "inputs": {
+        "github_token": {
+          "description": "A GitHub token.",
+          "default": "${{ github.token }}"
+        },
+        "labels": {
+          "description": "The labels' name to be added. Must be separated with line breaks if there're multiple labels.",
+          "required": true
+        },
+        "number": {
+          "description": "The number of the issue or pull request."
+        },
+        "repo": {
+          "description": "The owner and repository name. e.g.) Codertocat/Hello-World",
+          "default": "${{ github.repository }}"
+        }
+      },
+      "action_description": "Add labels to an issue or a pull request."
+    },
+    "actions/cache/restore@v6.1.0": {
+      "repo": "actions/cache/restore",
+      "version": "v6.1.0",
+      "sha": "55cc8345863c7cc4c66a329aec7e433d2d1c52a9"
+    },
+    "actions/cache/save@v6.1.0": {
+      "repo": "actions/cache/save",
+      "version": "v6.1.0",
+      "sha": "55cc8345863c7cc4c66a329aec7e433d2d1c52a9"
+    },
+    "actions/cache@v6.1.0": {
+      "repo": "actions/cache",
+      "version": "v6.1.0",
+      "sha": "55cc8345863c7cc4c66a329aec7e433d2d1c52a9"
+    },
+    "actions/checkout@v7.0.1": {
+      "repo": "actions/checkout",
+      "version": "v7.0.1",
+      "sha": "3d3c42e5aac5ba805825da76410c181273ba90b1"
+    },
+    "actions/create-github-app-token@v3.2.0": {
+      "repo": "actions/create-github-app-token",
+      "version": "v3.2.0",
+      "sha": "bcd2ba49218906704ab6c1aa796996da409d3eb1"
+    },
+    "actions/download-artifact@v8.0.1": {
+      "repo": "actions/download-artifact",
+      "version": "v8.0.1",
+      "sha": "3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c"
+    },
+    "actions/github-script@v9.0.0": {
+      "repo": "actions/github-script",
+      "version": "v9.0.0",
+      "sha": "3a2844b7e9c422d3c10d287c895573f7108da1b3"
+    },
+    "actions/setup-dotnet@v6.0.0": {
+      "repo": "actions/setup-dotnet",
+      "version": "v6.0.0",
+      "sha": "a98b56852c35b8e3190ac28c8c2271da59106c68"
+    },
+    "actions/setup-go@v7.0.0": {
+      "repo": "actions/setup-go",
+      "version": "v7.0.0",
+      "sha": "b7ad1dad31e06c5925ef5d2fc7ad053ef454303e"
+    },
+    "actions/setup-java@v5.7.0": {
+      "repo": "actions/setup-java",
+      "version": "v5.7.0",
+      "sha": "b6effb05e454b25005698d916606bdc6ffcbf961"
+    },
+    "actions/setup-node@v7.0.0": {
+      "repo": "actions/setup-node",
+      "version": "v7.0.0",
+      "sha": "820762786026740c76f36085b0efc47a31fe5020"
+    },
+    "actions/setup-python@v7.0.0": {
+      "repo": "actions/setup-python",
+      "version": "v7.0.0",
+      "sha": "5fda3b95a4ea91299a34e894583c3862153e4b97"
+    },
+    "actions/upload-artifact@v7.0.1": {
+      "repo": "actions/upload-artifact",
+      "version": "v7.0.1",
+      "sha": "043fb46d1a93c77aae656e7c1c64a875d1fc6a0a"
+    },
+    "anchore/sbom-action@v0.24.0": {
+      "repo": "anchore/sbom-action",
+      "version": "v0.24.0",
+      "sha": "e22c389904149dbc22b58101806040fa8d37a610"
+    },
+    "astral-sh/setup-uv@v9.0.0": {
+      "repo": "astral-sh/setup-uv",
+      "version": "v9.0.0",
+      "sha": "c771a70e6277c0a99b617c7a806ffedaca235ff9"
+    },
+    "denoland/setup-deno@v2.0.5": {
+      "repo": "denoland/setup-deno",
+      "version": "v2.0.5",
+      "sha": "22d081ff2d3a40755e97629de92e3bcbfa7cf2ed"
+    },
+    "docker/build-push-action@v7.3.0": {
+      "repo": "docker/build-push-action",
+      "version": "v7.3.0",
+      "sha": "53b7df96c91f9c12dcc8a07bcb9ccacbed38856a"
+    },
+    "docker/login-action@v4.6.0": {
+      "repo": "docker/login-action",
+      "version": "v4.6.0",
+      "sha": "dbcb813823bdd20940b903addbd779551569679f"
+    },
+    "docker/metadata-action@v6.2.0": {
+      "repo": "docker/metadata-action",
+      "version": "v6.2.0",
+      "sha": "dc802804100637a589fabce1cb79ff13a1411302"
+    },
+    "docker/setup-buildx-action@v4.2.0": {
+      "repo": "docker/setup-buildx-action",
+      "version": "v4.2.0",
+      "sha": "bb05f3f5519dd87d3ba754cc423b652a5edd6d2c"
+    },
+    "erlef/setup-beam@v1.24.1": {
+      "repo": "erlef/setup-beam",
+      "version": "v1.24.1",
+      "sha": "54075bcc5e249e4758d363f27d099f55d843f124"
+    },
+    "github/codeql-action/upload-sarif@v4.37.5": {
+      "repo": "github/codeql-action/upload-sarif",
+      "version": "v4.37.5",
+      "sha": "d1ba80a13dd99fba24a470575428917156a28b43"
+    },
+    "github/stale-repos@v9.0.16": {
+      "repo": "github/stale-repos",
+      "version": "v9.0.16",
+      "sha": "1528080fabb5abf5d12213736bb1e3b5f7e682cd"
+    },
+    "haskell-actions/setup@v2.11.0": {
+      "repo": "haskell-actions/setup",
+      "version": "v2.11.0",
+      "sha": "cd0d9bdd65b20557f41bea4dbe43d0b5fbbfe553"
+    },
+    "oven-sh/setup-bun@v2.2.0": {
+      "repo": "oven-sh/setup-bun",
+      "version": "v2.2.0",
+      "sha": "0c5077e51419868618aeaa5fe8019c62421857d6"
+    },
+    "ruby/setup-ruby@v1.321.0": {
+      "repo": "ruby/setup-ruby",
+      "version": "v1.321.0",
+      "sha": "95ef2b042f9d7a56d8268cba8559e2842e2ad01b"
+    },
+    "safedep/pmg@v1": {
+      "repo": "safedep/pmg",
+      "version": "v1",
+      "sha": "5ac0f275b83d9d5a9342c6aae977ec32fa330daa"
+    },
+    "super-linter/super-linter@v8.7.0": {
+      "repo": "super-linter/super-linter",
+      "version": "v8.7.0",
+      "sha": "4ce20838b8ab83717e78138c5b3a1407148e0918"
+    }
+  },
+  "containers": {
+    "ghcr.io/github/gh-aw-firewall/agent:0.27.43": {
+      "image": "ghcr.io/github/gh-aw-firewall/agent:0.27.43",
+      "digest": "sha256:04e2d1987a565000a8f114b89d806ae7a3864dd4f944be65275b28c93d8690e6",
+      "pinned_image": "ghcr.io/github/gh-aw-firewall/agent:0.27.43@sha256:04e2d1987a565000a8f114b89d806ae7a3864dd4f944be65275b28c93d8690e6"
+    },
+    "ghcr.io/github/gh-aw-firewall/api-proxy:0.27.43": {
+      "image": "ghcr.io/github/gh-aw-firewall/api-proxy:0.27.43",
+      "digest": "sha256:d85f57975af5ea23af4996e41ed73fbc8f5b4a47402472bfe82e508f352cb0c1",
+      "pinned_image": "ghcr.io/github/gh-aw-firewall/api-proxy:0.27.43@sha256:d85f57975af5ea23af4996e41ed73fbc8f5b4a47402472bfe82e508f352cb0c1"
+    },
+    "ghcr.io/github/gh-aw-firewall/cli-proxy:0.27.43": {
+      "image": "ghcr.io/github/gh-aw-firewall/cli-proxy:0.27.43",
+      "digest": "sha256:65c45ea2967984d0024f3df61bc71335658a77ede96c8d9665da7a5f33a795ab",
+      "pinned_image": "ghcr.io/github/gh-aw-firewall/cli-proxy:0.27.43@sha256:65c45ea2967984d0024f3df61bc71335658a77ede96c8d9665da7a5f33a795ab"
+    },
+    "ghcr.io/github/gh-aw-firewall/squid:0.27.43": {
+      "image": "ghcr.io/github/gh-aw-firewall/squid:0.27.43",
+      "digest": "sha256:26be5e0b8c8f4c41c8a59126b29bb5d80b07253597472ded2a16bdd75abcbf9d",
+      "pinned_image": "ghcr.io/github/gh-aw-firewall/squid:0.27.43@sha256:26be5e0b8c8f4c41c8a59126b29bb5d80b07253597472ded2a16bdd75abcbf9d"
+    },
+    "ghcr.io/github/gh-aw-mcpg:v0.4.7": {
+      "image": "ghcr.io/github/gh-aw-mcpg:v0.4.7",
+      "digest": "sha256:7545220a9aca134b71e51193ee0eaf4c50756ebf8fbd25a63ae7556e62815c00",
+      "pinned_image": "ghcr.io/github/gh-aw-mcpg:v0.4.7@sha256:7545220a9aca134b71e51193ee0eaf4c50756ebf8fbd25a63ae7556e62815c00"
+    },
+    "ghcr.io/github/gh-aw-node": {
+      "image": "ghcr.io/github/gh-aw-node",
+      "digest": "sha256:0d9f1fb5fd6610c0ac1f5194a38e45a8a1e81f8a390d5142d8e4e6f26a4b3196",
+      "pinned_image": "ghcr.io/github/gh-aw-node@sha256:0d9f1fb5fd6610c0ac1f5194a38e45a8a1e81f8a390d5142d8e4e6f26a4b3196"
+    },
+    "ghcr.io/github/github-mcp-server:v1.8.0": {
+      "image": "ghcr.io/github/github-mcp-server:v1.8.0",
+      "digest": "sha256:d5a18c04b92714c309eb46a2305087e91a4dbd80420f6e462656699f95093520",
+      "pinned_image": "ghcr.io/github/github-mcp-server:v1.8.0@sha256:d5a18c04b92714c309eb46a2305087e91a4dbd80420f6e462656699f95093520"
+    },
+    "ghcr.io/github/serena-mcp-server:sha-891c160": {
+      "image": "ghcr.io/github/serena-mcp-server:sha-891c160",
+      "digest": "sha256:bf343399e3725c45528f531a230f3a04521d4cdef29f9a5af6282ff0d3c393c5",
+      "pinned_image": "ghcr.io/github/serena-mcp-server:sha-891c160@sha256:bf343399e3725c45528f531a230f3a04521d4cdef29f9a5af6282ff0d3c393c5"
+    },
+    "grafana/mcp-grafana": {
+      "image": "grafana/mcp-grafana",
+      "digest": "sha256:5efeafd01cd7e1aea9c4b0f03305951f2944db8f43e5ae290cce9578c977f241",
+      "pinned_image": "grafana/mcp-grafana@sha256:5efeafd01cd7e1aea9c4b0f03305951f2944db8f43e5ae290cce9578c977f241"
+    },
+    "mcp/arxiv-mcp-server": {
+      "image": "mcp/arxiv-mcp-server",
+      "digest": "sha256:6dc6bba6dfed97f4ad6eb8d23a5c98ef5b7fa6184937d54b2d675801cd9dd29e",
+      "pinned_image": "mcp/arxiv-mcp-server@sha256:6dc6bba6dfed97f4ad6eb8d23a5c98ef5b7fa6184937d54b2d675801cd9dd29e"
+    },
+    "mcp/ast-grep:latest": {
+      "image": "mcp/ast-grep:latest",
+      "digest": "sha256:5fc3f2e9dcf2c019e92662f608b8d89e12134ed6d91e6f5461de6efd506a1e72",
+      "pinned_image": "mcp/ast-grep:latest@sha256:5fc3f2e9dcf2c019e92662f608b8d89e12134ed6d91e6f5461de6efd506a1e72"
+    },
+    "mcp/context7": {
+      "image": "mcp/context7",
+      "digest": "sha256:1174e6a29634a83b2be93ac1fefabf63265f498c02c72201fe3464e687dd8836",
+      "pinned_image": "mcp/context7@sha256:1174e6a29634a83b2be93ac1fefabf63265f498c02c72201fe3464e687dd8836"
+    },
+    "mcp/memory": {
+      "image": "mcp/memory",
+      "digest": "sha256:db0c2db07a44b6797eba7a832b1bda142ffc899588aae82c92780cbb2252407f",
+      "pinned_image": "mcp/memory@sha256:db0c2db07a44b6797eba7a832b1bda142ffc899588aae82c92780cbb2252407f"
+    },
+    "node:lts-alpine": {
+      "image": "node:lts-alpine",
+      "digest": "sha256:d32cdf619f63fe0471182d08996dd516c6275bb5fd31ae06e55a570bd9e1ad43",
+      "pinned_image": "node:lts-alpine@sha256:d32cdf619f63fe0471182d08996dd516c6275bb5fd31ae06e55a570bd9e1ad43"
+    },
+    "python:alpine": {
+      "image": "python:alpine",
+      "digest": "sha256:26730869004e2b9c4b9ad09cab8625e81d256d1ce97e72df5520e806b1709f92",
+      "pinned_image": "python:alpine@sha256:26730869004e2b9c4b9ad09cab8625e81d256d1ce97e72df5520e806b1709f92"
+    }
+  }
+}

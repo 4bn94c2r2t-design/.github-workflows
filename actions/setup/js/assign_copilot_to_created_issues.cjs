@@ -40,6 +40,7 @@ async function main() {
 
   const agentName = "copilot";
   const results = [];
+  /** @type {any} */
   let agentId = null;
 
   for (let i = 0; i < issueEntries.length; i++) {
@@ -54,7 +55,7 @@ async function main() {
     const repoSlug = parts[0];
     const issueNumber = parseInt(parts[1], 10);
 
-    if (isNaN(issueNumber) || issueNumber <= 0) {
+    if (Number.isNaN(issueNumber) || issueNumber <= 0) {
       core.warning(`Invalid issue number in entry: ${entry}`);
       continue;
     }
@@ -73,7 +74,7 @@ async function main() {
       // Find agent (reuse cached ID for same repo)
       if (!agentId) {
         core.info(`Looking for ${agentName} coding agent...`);
-        agentId = await findAgent(owner, repo, agentName);
+        agentId = await findAgent(owner, repo, agentName, issueNumber);
         if (!agentId) {
           throw new Error(`${ERR_PERMISSION}: ${agentName} coding agent is not available for this repository`);
         }

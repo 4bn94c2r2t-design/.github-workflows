@@ -22,6 +22,35 @@ var oidcVaultActions = []string{
 	"cyberark/conjur-action",                // CyberArk Conjur
 }
 
+// checkoutActions is the list of GitHub Actions that require contents: read to
+// clone or fetch repository contents. When a user-provided safe-output step uses
+// one of these actions, the compiled safe_outputs job must include contents: read
+// so the checkout succeeds in private repositories.
+var checkoutActions = []string{
+	"actions/checkout",
+}
+
+// stepsRequireContentsRead returns true if any of the provided steps use an action
+// that needs to read repository contents (e.g. actions/checkout).
+func stepsRequireContentsRead(steps []any) bool {
+	for _, step := range steps {
+		stepMap, ok := step.(map[string]any)
+		if !ok {
+			continue
+		}
+		uses, ok := stepMap["uses"].(string)
+		if !ok || uses == "" {
+			continue
+		}
+		// Strip the @version suffix before matching
+		actionRef, _, _ := strings.Cut(uses, "@")
+		if slices.Contains(checkoutActions, actionRef) {
+			return true
+		}
+	}
+	return false
+}
+
 // stepsRequireIDToken returns true if any of the provided steps use a known
 // OIDC/secret-vault action that requires the id-token: write permission.
 func stepsRequireIDToken(steps []any) bool {
@@ -47,8 +76,24 @@ func stepsRequireIDToken(steps []any) bool {
 // (i.e., it will only emit preview output, not make real API calls). A handler is
 // staged when either the global safe-outputs staged flag is true, or the
 // per-handler staged flag is true. Staged handlers do not require write permissions.
-func isHandlerStaged(globalStaged, handlerStaged bool) bool {
-	return globalStaged || handlerStaged
+func isHandlerStaged(globalStaged bool, handlerStaged *TemplatableBool) bool {
+	return globalStaged || templatableBoolIsTrue(handlerStaged)
+}
+
+// getPushFallbackAsPullRequest returns the effective fallback-as-pull-request setting (defaults to true).
+func getPushFallbackAsPullRequest(config *PushToPullRequestBranchConfig) bool {
+	if config == nil || config.FallbackAsPullRequest == nil {
+		return true // Default
+	}
+	return *config.FallbackAsPullRequest
+}
+
+// getCheckBranchProtection returns the effective check-branch-protection setting (defaults to true).
+func getCheckBranchProtection(config *PushToPullRequestBranchConfig) bool {
+	if config == nil || config.CheckBranchProtection == nil {
+		return true // Default: check is enabled
+	}
+	return *config.CheckBranchProtection
 }
 
 // ComputePermissionsForSafeOutputs computes the minimal required permissions
@@ -61,6 +106,10 @@ func isHandlerStaged(globalStaged, handlerStaged bool) bool {
 // Handlers that are staged (globally or per-handler) are skipped because
 // staged mode only emits preview output and does not make any API calls.
 func ComputePermissionsForSafeOutputs(safeOutputs *SafeOutputsConfig) *Permissions {
+	return computePermissionsForSafeOutputs(safeOutputs, false)
+}
+
+func computePermissionsForSafeOutputs(safeOutputs *SafeOutputsConfig, excludePerHandlerApps bool) *Permissions {
 	if safeOutputs == nil {
 		safeOutputsPermissionsLog.Print("No safe outputs configured, returning empty permissions")
 		return NewPermissions()
@@ -68,152 +117,25 @@ func ComputePermissionsForSafeOutputs(safeOutputs *SafeOutputsConfig) *Permissio
 
 	permissions := NewPermissions()
 
-	// Merge permissions for all handler-managed types.
-	// Staged handlers are skipped because they do not make real API calls.
-	if safeOutputs.CreateIssues != nil && !isHandlerStaged(safeOutputs.Staged, safeOutputs.CreateIssues.Staged) {
-		safeOutputsPermissionsLog.Print("Adding permissions for create-issue")
-		permissions.Merge(NewPermissionsContentsReadIssuesWrite())
-	}
-	if safeOutputs.CreateDiscussions != nil && !isHandlerStaged(safeOutputs.Staged, safeOutputs.CreateDiscussions.Staged) {
-		safeOutputsPermissionsLog.Print("Adding permissions for create-discussion")
-		permissions.Merge(NewPermissionsContentsReadIssuesWriteDiscussionsWrite())
-	}
-	if safeOutputs.AddComments != nil && !isHandlerStaged(safeOutputs.Staged, safeOutputs.AddComments.Staged) {
-		safeOutputsPermissionsLog.Print("Adding permissions for add-comment")
-		permissions.Merge(buildAddCommentPermissions(safeOutputs.AddComments))
-	}
-	if safeOutputs.CloseIssues != nil && !isHandlerStaged(safeOutputs.Staged, safeOutputs.CloseIssues.Staged) {
-		safeOutputsPermissionsLog.Print("Adding permissions for close-issue")
-		permissions.Merge(NewPermissionsContentsReadIssuesWrite())
-	}
-	if safeOutputs.CloseDiscussions != nil && !isHandlerStaged(safeOutputs.Staged, safeOutputs.CloseDiscussions.Staged) {
-		safeOutputsPermissionsLog.Print("Adding permissions for close-discussion")
-		permissions.Merge(NewPermissionsContentsReadDiscussionsWrite())
-	}
-	if safeOutputs.AddLabels != nil && !isHandlerStaged(safeOutputs.Staged, safeOutputs.AddLabels.Staged) {
-		safeOutputsPermissionsLog.Print("Adding permissions for add-labels")
-		permissions.Merge(NewPermissionsContentsReadIssuesWritePRWrite())
-	}
-	if safeOutputs.RemoveLabels != nil && !isHandlerStaged(safeOutputs.Staged, safeOutputs.RemoveLabels.Staged) {
-		safeOutputsPermissionsLog.Print("Adding permissions for remove-labels")
-		permissions.Merge(NewPermissionsContentsReadIssuesWritePRWrite())
-	}
-	if safeOutputs.UpdateIssues != nil && !isHandlerStaged(safeOutputs.Staged, safeOutputs.UpdateIssues.Staged) {
-		safeOutputsPermissionsLog.Print("Adding permissions for update-issue")
-		permissions.Merge(NewPermissionsContentsReadIssuesWrite())
-	}
-	if safeOutputs.UpdateDiscussions != nil && !isHandlerStaged(safeOutputs.Staged, safeOutputs.UpdateDiscussions.Staged) {
-		safeOutputsPermissionsLog.Print("Adding permissions for update-discussion")
-		permissions.Merge(NewPermissionsContentsReadDiscussionsWrite())
-	}
-	if safeOutputs.LinkSubIssue != nil && !isHandlerStaged(safeOutputs.Staged, safeOutputs.LinkSubIssue.Staged) {
-		safeOutputsPermissionsLog.Print("Adding permissions for link-sub-issue")
-		permissions.Merge(NewPermissionsContentsReadIssuesWrite())
-	}
-	if safeOutputs.UpdateRelease != nil && !isHandlerStaged(safeOutputs.Staged, safeOutputs.UpdateRelease.Staged) {
-		safeOutputsPermissionsLog.Print("Adding permissions for update-release")
-		permissions.Merge(NewPermissionsContentsWrite())
-	}
-	if (safeOutputs.CreatePullRequestReviewComments != nil && !isHandlerStaged(safeOutputs.Staged, safeOutputs.CreatePullRequestReviewComments.Staged)) ||
-		(safeOutputs.SubmitPullRequestReview != nil && !isHandlerStaged(safeOutputs.Staged, safeOutputs.SubmitPullRequestReview.Staged)) ||
-		(safeOutputs.ReplyToPullRequestReviewComment != nil && !isHandlerStaged(safeOutputs.Staged, safeOutputs.ReplyToPullRequestReviewComment.Staged)) ||
-		(safeOutputs.ResolvePullRequestReviewThread != nil && !isHandlerStaged(safeOutputs.Staged, safeOutputs.ResolvePullRequestReviewThread.Staged)) {
-		safeOutputsPermissionsLog.Print("Adding permissions for PR review operations")
-		permissions.Merge(NewPermissionsContentsReadPRWrite())
-	}
-	if safeOutputs.CreatePullRequests != nil && !isHandlerStaged(safeOutputs.Staged, safeOutputs.CreatePullRequests.Staged) {
-		// Check fallback-as-issue setting to determine permissions
-		if getFallbackAsIssue(safeOutputs.CreatePullRequests) {
-			safeOutputsPermissionsLog.Print("Adding permissions for create-pull-request with fallback-as-issue")
-			permissions.Merge(NewPermissionsContentsWriteIssuesWritePRWrite())
-		} else {
-			safeOutputsPermissionsLog.Print("Adding permissions for create-pull-request")
-			permissions.Merge(NewPermissionsContentsWritePRWrite())
+	for _, handler := range safeOutputHandlers {
+		if handler.PermissionBuilder == nil {
+			continue
 		}
-	}
-	if safeOutputs.PushToPullRequestBranch != nil && !isHandlerStaged(safeOutputs.Staged, safeOutputs.PushToPullRequestBranch.Staged) {
-		safeOutputsPermissionsLog.Print("Adding permissions for push-to-pull-request-branch")
-		permissions.Merge(NewPermissionsContentsWritePRWrite())
-	}
-	if safeOutputs.UpdatePullRequests != nil && !isHandlerStaged(safeOutputs.Staged, safeOutputs.UpdatePullRequests.Staged) {
-		safeOutputsPermissionsLog.Print("Adding permissions for update-pull-request")
-		permissions.Merge(NewPermissionsContentsReadPRWrite())
-	}
-	if safeOutputs.ClosePullRequests != nil && !isHandlerStaged(safeOutputs.Staged, safeOutputs.ClosePullRequests.Staged) {
-		safeOutputsPermissionsLog.Print("Adding permissions for close-pull-request")
-		permissions.Merge(NewPermissionsContentsReadPRWrite())
-	}
-	if safeOutputs.MarkPullRequestAsReadyForReview != nil && !isHandlerStaged(safeOutputs.Staged, safeOutputs.MarkPullRequestAsReadyForReview.Staged) {
-		safeOutputsPermissionsLog.Print("Adding permissions for mark-pull-request-as-ready-for-review")
-		permissions.Merge(NewPermissionsContentsReadPRWrite())
-	}
-	if safeOutputs.HideComment != nil && !isHandlerStaged(safeOutputs.Staged, safeOutputs.HideComment.Staged) {
-		safeOutputsPermissionsLog.Print("Adding permissions for hide-comment")
-		// Check if discussions permission should be excluded (discussions: false)
-		// Default (nil or true) includes discussions:write for GitHub Apps with Discussions permission
-		// Note: Hiding comments (issue/PR/discussion) only needs issues:write, not pull_requests:write
-		if safeOutputs.HideComment.Discussions != nil && !*safeOutputs.HideComment.Discussions {
-			permissions.Merge(NewPermissionsContentsReadIssuesWrite())
-		} else {
-			permissions.Merge(NewPermissionsContentsReadIssuesWriteDiscussionsWrite())
+		if excludePerHandlerApps && handler.StructField != "" && getHandlerGitHubApp(safeOutputs, handler.StructField) != nil {
+			continue
 		}
+		handlerPermissions := handler.PermissionBuilder(safeOutputs)
+		if handlerPermissions == nil {
+			continue
+		}
+		if handler.Key != "" {
+			safeOutputsPermissionsLog.Printf("Adding permissions for %s", handler.Key)
+		}
+		permissions.Merge(handlerPermissions)
 	}
-	if safeOutputs.DispatchWorkflow != nil && !isHandlerStaged(safeOutputs.Staged, safeOutputs.DispatchWorkflow.Staged) {
-		safeOutputsPermissionsLog.Print("Adding permissions for dispatch-workflow")
-		permissions.Merge(NewPermissionsActionsWrite())
-	}
-	// Project-related types
-	if safeOutputs.CreateProjects != nil && !isHandlerStaged(safeOutputs.Staged, safeOutputs.CreateProjects.Staged) {
-		safeOutputsPermissionsLog.Print("Adding permissions for create-project")
-		permissions.Merge(NewPermissionsContentsReadProjectsWrite())
-	}
-	if safeOutputs.UpdateProjects != nil && !isHandlerStaged(safeOutputs.Staged, safeOutputs.UpdateProjects.Staged) {
-		safeOutputsPermissionsLog.Print("Adding permissions for update-project")
-		permissions.Merge(NewPermissionsContentsReadProjectsWrite())
-	}
-	if safeOutputs.CreateProjectStatusUpdates != nil && !isHandlerStaged(safeOutputs.Staged, safeOutputs.CreateProjectStatusUpdates.Staged) {
-		safeOutputsPermissionsLog.Print("Adding permissions for create-project-status-update")
-		permissions.Merge(NewPermissionsContentsReadProjectsWrite())
-	}
-	if safeOutputs.AssignToAgent != nil && !isHandlerStaged(safeOutputs.Staged, safeOutputs.AssignToAgent.Staged) {
-		safeOutputsPermissionsLog.Print("Adding permissions for assign-to-agent")
-		permissions.Merge(NewPermissionsContentsReadIssuesWrite())
-	}
-	if safeOutputs.CreateAgentSessions != nil && !isHandlerStaged(safeOutputs.Staged, safeOutputs.CreateAgentSessions.Staged) {
-		safeOutputsPermissionsLog.Print("Adding permissions for create-agent-session")
-		permissions.Merge(NewPermissionsContentsReadIssuesWrite())
-	}
-	if safeOutputs.CreateCodeScanningAlerts != nil && !isHandlerStaged(safeOutputs.Staged, safeOutputs.CreateCodeScanningAlerts.Staged) {
-		safeOutputsPermissionsLog.Print("Adding permissions for create-code-scanning-alert")
-		permissions.Merge(NewPermissionsContentsReadSecurityEventsWrite())
-	}
-	if safeOutputs.AutofixCodeScanningAlert != nil && !isHandlerStaged(safeOutputs.Staged, safeOutputs.AutofixCodeScanningAlert.Staged) {
-		safeOutputsPermissionsLog.Print("Adding permissions for autofix-code-scanning-alert")
-		permissions.Merge(NewPermissionsContentsReadSecurityEventsWriteActionsRead())
-	}
-	if safeOutputs.AssignToUser != nil && !isHandlerStaged(safeOutputs.Staged, safeOutputs.AssignToUser.Staged) {
-		safeOutputsPermissionsLog.Print("Adding permissions for assign-to-user")
-		permissions.Merge(NewPermissionsContentsReadIssuesWrite())
-	}
-	if safeOutputs.UnassignFromUser != nil && !isHandlerStaged(safeOutputs.Staged, safeOutputs.UnassignFromUser.Staged) {
-		safeOutputsPermissionsLog.Print("Adding permissions for unassign-from-user")
-		permissions.Merge(NewPermissionsContentsReadIssuesWrite())
-	}
-	if safeOutputs.AssignMilestone != nil && !isHandlerStaged(safeOutputs.Staged, safeOutputs.AssignMilestone.Staged) {
-		safeOutputsPermissionsLog.Print("Adding permissions for assign-milestone")
-		permissions.Merge(NewPermissionsContentsReadIssuesWrite())
-	}
-	if safeOutputs.SetIssueType != nil && !isHandlerStaged(safeOutputs.Staged, safeOutputs.SetIssueType.Staged) {
-		safeOutputsPermissionsLog.Print("Adding permissions for set-issue-type")
-		permissions.Merge(NewPermissionsContentsReadIssuesWrite())
-	}
-	if safeOutputs.AddReviewer != nil && !isHandlerStaged(safeOutputs.Staged, safeOutputs.AddReviewer.Staged) {
-		safeOutputsPermissionsLog.Print("Adding permissions for add-reviewer")
-		permissions.Merge(NewPermissionsContentsReadPRWrite())
-	}
-	if safeOutputs.UploadAssets != nil && !isHandlerStaged(safeOutputs.Staged, safeOutputs.UploadAssets.Staged) {
-		safeOutputsPermissionsLog.Print("Adding permissions for upload-asset")
-		permissions.Merge(NewPermissionsContentsWrite())
+
+	if dispatchRepositoryPermissions := computeDispatchRepositoryPermissions(safeOutputs, excludePerHandlerApps); dispatchRepositoryPermissions != nil {
+		permissions.Merge(dispatchRepositoryPermissions)
 	}
 
 	// NoOp and MissingTool don't require write permissions beyond what's already included
@@ -232,6 +154,14 @@ func ComputePermissionsForSafeOutputs(safeOutputs *SafeOutputsConfig) *Permissio
 		permissions.Set(PermissionIdToken, PermissionWrite)
 	}
 
+	// Auto-detect checkout actions in user-provided steps and add contents: read.
+	// Without this, private-repository checkouts in safe-output steps would fail
+	// because the safe_outputs job would not include a contents permission.
+	if stepsRequireContentsRead(safeOutputs.Steps) {
+		safeOutputsPermissionsLog.Print("Auto-detected checkout action in steps; adding contents: read")
+		permissions.Set(PermissionContents, PermissionRead)
+	}
+
 	// If safeOutputs is configured but no permissions were accumulated (all handlers staged),
 	// return explicit empty permissions so the compiled safe_outputs job renders
 	// "permissions: {}" rather than omitting the block and inheriting workflow-level permissions.
@@ -245,6 +175,30 @@ func ComputePermissionsForSafeOutputs(safeOutputs *SafeOutputsConfig) *Permissio
 	return permissions
 }
 
+func computeDispatchRepositoryPermissions(safeOutputs *SafeOutputsConfig, excludePerToolApps bool) *Permissions {
+	if safeOutputs == nil || safeOutputs.DispatchRepository == nil || len(safeOutputs.DispatchRepository.Tools) == 0 {
+		return nil
+	}
+
+	var permissions *Permissions
+	globalStaged := templatableBoolIsTrue(safeOutputs.Staged)
+	for _, tool := range safeOutputs.DispatchRepository.Tools {
+		if tool == nil || isHandlerStaged(globalStaged, tool.Staged) {
+			continue
+		}
+		if excludePerToolApps && tool.GitHubApp != nil {
+			continue
+		}
+		if permissions == nil {
+			permissions = NewPermissionsContentsWrite()
+			continue
+		}
+		permissions.Merge(NewPermissionsContentsWrite())
+	}
+
+	return permissions
+}
+
 // SafeOutputsConfigFromKeys builds a minimal SafeOutputsConfig from a list of safe-output
 // key names (e.g. "create-issue", "add-comment"). Only the fields needed for permission
 // computation are populated. This is used by external callers (e.g. the interactive wizard)
@@ -252,73 +206,19 @@ func ComputePermissionsForSafeOutputs(safeOutputs *SafeOutputsConfig) *Permissio
 func SafeOutputsConfigFromKeys(keys []string) *SafeOutputsConfig {
 	config := &SafeOutputsConfig{}
 	for _, key := range keys {
-		switch key {
-		case "create-issue":
-			config.CreateIssues = &CreateIssuesConfig{}
-		case "create-agent-session":
-			config.CreateAgentSessions = &CreateAgentSessionConfig{}
-		case "create-discussion":
-			config.CreateDiscussions = &CreateDiscussionsConfig{}
-		case "update-discussion":
-			config.UpdateDiscussions = &UpdateDiscussionsConfig{}
-		case "close-discussion":
-			config.CloseDiscussions = &CloseDiscussionsConfig{}
-		case "add-comment":
-			config.AddComments = &AddCommentsConfig{}
-		case "close-issue":
-			config.CloseIssues = &CloseIssuesConfig{}
-		case "close-pull-request":
-			config.ClosePullRequests = &ClosePullRequestsConfig{}
-		case "create-pull-request":
-			config.CreatePullRequests = &CreatePullRequestsConfig{}
-		case "create-pull-request-review-comment":
-			config.CreatePullRequestReviewComments = &CreatePullRequestReviewCommentsConfig{}
-		case "submit-pull-request-review":
-			config.SubmitPullRequestReview = &SubmitPullRequestReviewConfig{}
-		case "reply-to-pull-request-review-comment":
-			config.ReplyToPullRequestReviewComment = &ReplyToPullRequestReviewCommentConfig{}
-		case "resolve-pull-request-review-thread":
-			config.ResolvePullRequestReviewThread = &ResolvePullRequestReviewThreadConfig{}
-		case "create-code-scanning-alert":
-			config.CreateCodeScanningAlerts = &CreateCodeScanningAlertsConfig{}
-		case "autofix-code-scanning-alert":
-			config.AutofixCodeScanningAlert = &AutofixCodeScanningAlertConfig{}
-		case "add-labels":
-			config.AddLabels = &AddLabelsConfig{}
-		case "remove-labels":
-			config.RemoveLabels = &RemoveLabelsConfig{}
-		case "add-reviewer":
-			config.AddReviewer = &AddReviewerConfig{}
-		case "assign-milestone":
-			config.AssignMilestone = &AssignMilestoneConfig{}
-		case "assign-to-agent":
-			config.AssignToAgent = &AssignToAgentConfig{}
-		case "assign-to-user":
-			config.AssignToUser = &AssignToUserConfig{}
-		case "unassign-from-user":
-			config.UnassignFromUser = &UnassignFromUserConfig{}
-		case "update-issue":
-			config.UpdateIssues = &UpdateIssuesConfig{}
-		case "update-pull-request":
-			config.UpdatePullRequests = &UpdatePullRequestsConfig{}
-		case "push-to-pull-request-branch":
-			config.PushToPullRequestBranch = &PushToPullRequestBranchConfig{}
-		case "upload-asset":
-			config.UploadAssets = &UploadAssetsConfig{}
-		case "update-release":
-			config.UpdateRelease = &UpdateReleaseConfig{}
-		case "hide-comment":
-			config.HideComment = &HideCommentConfig{}
-		case "link-sub-issue":
-			config.LinkSubIssue = &LinkSubIssueConfig{}
-		case "update-project":
-			config.UpdateProjects = &UpdateProjectConfig{}
-		case "create-project":
-			config.CreateProjects = &CreateProjectsConfig{}
-		case "create-project-status-update":
-			config.CreateProjectStatusUpdates = &CreateProjectStatusUpdateConfig{}
-		case "mark-pull-request-as-ready-for-review":
-			config.MarkPullRequestAsReadyForReview = &MarkPullRequestAsReadyForReviewConfig{}
+		handler, ok := getSafeOutputHandlerByKey(key)
+		if !ok || handler.NewConfig == nil {
+			continue
+		}
+		if hasSafeOutputFieldSet(config, handler.StructField) {
+			continue
+		}
+		if !setSafeOutputField(config, handler.StructField, handler.NewConfig()) {
+			safeOutputsPermissionsLog.Printf(
+				"Warning: failed to set safe-output field %q for key %q from descriptor constructor",
+				handler.StructField,
+				key,
+			)
 		}
 	}
 	return config

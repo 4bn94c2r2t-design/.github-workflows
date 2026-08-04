@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, vi } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 
 const mockCore = {
   debug: vi.fn(),
@@ -38,7 +38,7 @@ global.github = {
   graphql: vi.fn().mockResolvedValue({}),
 };
 
-const { createReviewBuffer } = require("./pr_review_buffer.cjs");
+const { createReviewBuffer, createPrReviewBufferRegistry } = require("./pr_review_buffer.cjs");
 
 describe("submit_pr_review (Handler Factory Architecture)", () => {
   let handler;
@@ -94,6 +94,21 @@ describe("submit_pr_review (Handler Factory Architecture)", () => {
     expect(result.error).toContain("No PR review buffer available");
   });
 
+  it("should enable supersede mode on review buffer when configured", async () => {
+    const { main } = require("./submit_pr_review.cjs");
+    const localBuffer = createReviewBuffer();
+    const supersedeSpy = vi.spyOn(localBuffer, "setSupersedeOlderReviews");
+
+    await main({
+      max: 1,
+      _prReviewBuffer: localBuffer,
+      supersede_older_reviews: true,
+    });
+
+    expect(supersedeSpy).toHaveBeenCalledWith(true);
+    expect(mockCore.warning).toHaveBeenCalledWith(expect.stringContaining("supersede-older-reviews is best-effort"));
+  });
+
   it("should set review metadata for APPROVE event", async () => {
     const message = {
       type: "submit_pull_request_review",
@@ -106,6 +121,7 @@ describe("submit_pr_review (Handler Factory Architecture)", () => {
     expect(result.success).toBe(true);
     expect(result.event).toBe("APPROVE");
     expect(result.body_length).toBe(20);
+    expect(result.deferred_manifest).toBe(true);
     expect(buffer.hasReviewMetadata()).toBe(true);
   });
 
@@ -171,6 +187,83 @@ describe("submit_pr_review (Handler Factory Architecture)", () => {
 
     expect(result.success).toBe(false);
     expect(result.error).toContain("Invalid review event");
+  });
+
+  it("should allow all events when allowed_events not configured", async () => {
+    const { main } = require("./submit_pr_review.cjs");
+
+    for (const event of ["APPROVE", "COMMENT", "REQUEST_CHANGES"]) {
+      const localBuffer = createReviewBuffer();
+      const h = await main({ max: 5, _prReviewBuffer: localBuffer });
+      const result = await h({ event, body: event === "REQUEST_CHANGES" ? "body" : "" }, {});
+      expect(result.success).toBe(true);
+      expect(result.event).toBe(event);
+    }
+  });
+
+  it("should block APPROVE when allowed_events is [COMMENT, REQUEST_CHANGES]", async () => {
+    const { main } = require("./submit_pr_review.cjs");
+    const localBuffer = createReviewBuffer();
+    const localHandler = await main({
+      max: 5,
+      _prReviewBuffer: localBuffer,
+      allowed_events: ["COMMENT", "REQUEST_CHANGES"],
+    });
+
+    const result = await localHandler({ event: "APPROVE", body: "" }, {});
+
+    expect(result.success).toBe(false);
+    expect(result.error).toContain("not allowed");
+    expect(result.error).toContain("APPROVE");
+  });
+
+  it("should allow COMMENT when allowed_events is [COMMENT, REQUEST_CHANGES]", async () => {
+    const { main } = require("./submit_pr_review.cjs");
+    const localBuffer = createReviewBuffer();
+    const localHandler = await main({
+      max: 5,
+      _prReviewBuffer: localBuffer,
+      allowed_events: ["COMMENT", "REQUEST_CHANGES"],
+    });
+
+    const result = await localHandler({ event: "COMMENT", body: "some feedback" }, {});
+
+    expect(result.success).toBe(true);
+    expect(result.event).toBe("COMMENT");
+  });
+
+  it("should normalize event case before checking allowed_events", async () => {
+    const { main } = require("./submit_pr_review.cjs");
+    const localBuffer = createReviewBuffer();
+    const localHandler = await main({
+      max: 5,
+      _prReviewBuffer: localBuffer,
+      allowed_events: ["COMMENT"],
+    });
+
+    const result = await localHandler({ event: "comment", body: "feedback" }, {});
+
+    expect(result.success).toBe(true);
+    expect(result.event).toBe("COMMENT");
+  });
+
+  it("should not consume max count slot when event is blocked by allowed_events", async () => {
+    const { main } = require("./submit_pr_review.cjs");
+    const localBuffer = createReviewBuffer();
+    const localHandler = await main({
+      max: 1,
+      _prReviewBuffer: localBuffer,
+      allowed_events: ["COMMENT"],
+    });
+
+    // Blocked event should not consume a slot
+    const blocked = await localHandler({ event: "APPROVE", body: "" }, {});
+    expect(blocked.success).toBe(false);
+
+    // Allowed event should still succeed since blocked one didn't count
+    const allowed = await localHandler({ event: "COMMENT", body: "feedback" }, {});
+    expect(allowed.success).toBe(true);
+    expect(allowed.event).toBe("COMMENT");
   });
 
   it("should allow empty body for APPROVE event", async () => {
@@ -324,6 +417,61 @@ describe("submit_pr_review (Handler Factory Architecture)", () => {
     expect(ctx.pullRequestNumber).toBe(42);
 
     delete global.context;
+  });
+
+  it("should set review context from issue_comment on a PR for body-only reviews", async () => {
+    global.github = {
+      rest: {
+        pulls: {
+          get: vi.fn().mockResolvedValue({
+            data: {
+              number: 42,
+              head: { sha: "issue-comment-pr-sha" },
+            },
+          }),
+        },
+      },
+      graphql: vi.fn().mockResolvedValue({}),
+    };
+
+    global.context = {
+      eventName: "issue_comment",
+      repo: { owner: "test-owner", repo: "test-repo" },
+      payload: {
+        issue: {
+          number: 42,
+          pull_request: { url: "https://api.github.com/repos/test-owner/test-repo/pulls/42" },
+        },
+      },
+    };
+
+    const localBuffer = createReviewBuffer();
+    const { main } = require("./submit_pr_review.cjs");
+    const localHandler = await main({ max: 1, _prReviewBuffer: localBuffer });
+
+    const result = await localHandler(
+      {
+        type: "submit_pull_request_review",
+        body: "Looks good overall.",
+        event: "COMMENT",
+      },
+      {}
+    );
+
+    expect(result.success).toBe(true);
+    expect(localBuffer.hasReviewMetadata()).toBe(true);
+    const ctx = localBuffer.getReviewContext();
+    expect(ctx).not.toBeNull();
+    expect(ctx.repo).toBe("test-owner/test-repo");
+    expect(ctx.pullRequestNumber).toBe(42);
+    expect(global.github.rest.pulls.get).toHaveBeenCalledWith({
+      owner: "test-owner",
+      repo: "test-repo",
+      pull_number: 42,
+    });
+
+    delete global.context;
+    delete global.github;
   });
 
   it("should set review context from target config when explicit PR number (e.g. workflow_dispatch)", async () => {
@@ -582,8 +730,8 @@ describe("submit_pr_review (Handler Factory Architecture)", () => {
     expect(result.success).toBe(true);
     expect(localBuffer.hasReviewMetadata()).toBe(true);
 
-    // Review context should NOT be set because the disallowed repo was rejected
-    // submitReview() will subsequently fail with "No review context available"
+    // Review context should NOT be set because the disallowed repo was rejected.
+    // submitReview() will subsequently be skipped due to missing review context.
     expect(localBuffer.getReviewContext()).toBeNull();
 
     delete global.context;
@@ -622,5 +770,186 @@ describe("submit_pr_review (Handler Factory Architecture)", () => {
 
     // Clean up
     delete global.context;
+  });
+});
+
+describe("submit_pr_review multi-buffer (registry mode)", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    global.context = {
+      eventName: "workflow_dispatch",
+      repo: { owner: "o", repo: "r" },
+      payload: {},
+    };
+    global.github = {
+      rest: {
+        pulls: {
+          get: vi.fn().mockImplementation(({ pull_number }) => Promise.resolve({ data: { number: pull_number, head: { sha: `sha-${pull_number}` } } })),
+        },
+      },
+    };
+  });
+
+  afterEach(() => {
+    delete global.context;
+    delete global.github;
+  });
+
+  it("two calls targeting distinct PRs each populate their own buffer", async () => {
+    const registry = createPrReviewBufferRegistry();
+    const { main } = require("./submit_pr_review.cjs");
+    const handler = await main({ max: 5, target: "*", _prReviewBufferRegistry: registry });
+
+    const result1 = await handler({ type: "submit_pull_request_review", body: "Body for PR 1", event: "COMMENT", pull_request_number: 1 }, {});
+    const result2 = await handler({ type: "submit_pull_request_review", body: "Body for PR 2", event: "APPROVE", pull_request_number: 2 }, {});
+
+    expect(result1.success).toBe(true);
+    expect(result1.pull_request_number).toBe(1);
+    expect(result1.repo).toBe("o/r");
+
+    expect(result2.success).toBe(true);
+    expect(result2.pull_request_number).toBe(2);
+    expect(result2.repo).toBe("o/r");
+
+    const entries = registry.getAllEntries();
+    expect(entries).toHaveLength(2);
+
+    const [e1, e2] = entries;
+    expect(e1.prNumber).toBe(1);
+    expect(e1.buffer.hasReviewMetadata()).toBe(true);
+
+    expect(e2.prNumber).toBe(2);
+    expect(e2.buffer.hasReviewMetadata()).toBe(true);
+
+    // Buffers are independent — metadata does not leak between them
+    const ctx1 = e1.buffer.getReviewContext();
+    const ctx2 = e2.buffer.getReviewContext();
+    expect(ctx1.pullRequestNumber).toBe(1);
+    expect(ctx2.pullRequestNumber).toBe(2);
+  });
+
+  it("second call targeting the same PR is rejected with an error", async () => {
+    const registry = createPrReviewBufferRegistry();
+    const { main } = require("./submit_pr_review.cjs");
+    const handler = await main({ max: 5, target: "*", _prReviewBufferRegistry: registry });
+
+    const result1 = await handler({ body: "First call", event: "COMMENT", pull_request_number: 7 }, {});
+    const result2 = await handler({ body: "Second call", event: "APPROVE", pull_request_number: 7 }, {});
+
+    expect(result1.success).toBe(true);
+    // Second call to the same PR must be rejected — only one submit per PR per run is allowed
+    expect(result2.success).toBe(false);
+    expect(result2.error).toMatch(/already has a pending review submission/);
+
+    // Only one buffer entry created (PR 7)
+    const entries = registry.getAllEntries();
+    expect(entries).toHaveLength(1);
+    expect(entries[0].prNumber).toBe(7);
+  });
+
+  it("returns success:false when target cannot be resolved in registry mode", async () => {
+    // workflow_dispatch with target:triggering => can't resolve PR
+    const registry = createPrReviewBufferRegistry();
+    const { main } = require("./submit_pr_review.cjs");
+    const handler = await main({ max: 1, target: "triggering", _prReviewBufferRegistry: registry });
+
+    const result = await handler({ body: "Review", event: "COMMENT" }, {});
+
+    expect(result.success).toBe(false);
+    expect(result.error).toBeTruthy();
+    // Registry should be empty — nothing was buffered
+    expect(registry.getAllEntries()).toHaveLength(0);
+  });
+
+  it("staged defaults propagate to each new buffer via registry.setDefaultStaged", async () => {
+    const registry = createPrReviewBufferRegistry();
+    const setDefaultStagedSpy = vi.spyOn(registry, "setDefaultStaged");
+    const { main } = require("./submit_pr_review.cjs");
+    await main({ max: 1, target: "*", staged: true, _prReviewBufferRegistry: registry });
+    expect(setDefaultStagedSpy).toHaveBeenCalledWith(true);
+  });
+
+  it("supersede_older_reviews default propagates via registry.setDefaultSupersedeOlderReviews", async () => {
+    const registry = createPrReviewBufferRegistry();
+    const setSuperSpy = vi.spyOn(registry, "setDefaultSupersedeOlderReviews");
+    const { main } = require("./submit_pr_review.cjs");
+    await main({ max: 1, target: "*", supersede_older_reviews: true, _prReviewBufferRegistry: registry });
+    expect(setSuperSpy).toHaveBeenCalledWith(true);
+  });
+});
+
+describe("submit_pr_review: GH_AW_HEAD_SHA automatic commit pinning", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  afterEach(() => {
+    delete global.context;
+    delete global.github;
+  });
+
+  it("review context has no commitId field (GH_AW_HEAD_SHA is used at submit time instead)", async () => {
+    global.context = {
+      eventName: "pull_request",
+      repo: { owner: "test-owner", repo: "test-repo" },
+      payload: {
+        pull_request: { number: 42, head: { sha: "live-head-sha" } },
+      },
+    };
+    global.github = {
+      rest: { pulls: { get: vi.fn() } },
+      graphql: vi.fn(),
+    };
+
+    const localBuffer = createReviewBuffer();
+    const { main } = require("./submit_pr_review.cjs");
+    const localHandler = await main({
+      max: 1,
+      _prReviewBuffer: localBuffer,
+    });
+
+    const result = await localHandler({ type: "submit_pull_request_review", body: "Review", event: "COMMENT" }, {});
+
+    expect(result.success).toBe(true);
+    const ctx = localBuffer.getReviewContext();
+    expect(ctx).not.toBeNull();
+    // No commitId on the context; GH_AW_HEAD_SHA is read at submitReview() time
+    expect(ctx.commitId).toBeUndefined();
+    expect(ctx.pullRequest.head.sha).toBe("live-head-sha");
+    expect(global.github.rest.pulls.get).not.toHaveBeenCalled();
+  });
+
+  it("review context has no commitId in workflow_run scenario (GH_AW_HEAD_SHA used automatically)", async () => {
+    const fetchedPR = { number: 55, head: { sha: "live-head-after-push" } };
+    global.context = {
+      eventName: "workflow_run",
+      repo: { owner: "org", repo: "repo" },
+      payload: {},
+    };
+    global.github = {
+      rest: {
+        pulls: {
+          get: vi.fn().mockResolvedValue({ data: fetchedPR }),
+        },
+      },
+      graphql: vi.fn(),
+    };
+
+    const localBuffer = createReviewBuffer();
+    const { main } = require("./submit_pr_review.cjs");
+    const localHandler = await main({
+      max: 1,
+      target: "55",
+      _prReviewBuffer: localBuffer,
+    });
+
+    const result = await localHandler({ type: "submit_pull_request_review", body: "Review", event: "COMMENT" }, {});
+
+    expect(result.success).toBe(true);
+    const ctx = localBuffer.getReviewContext();
+    expect(ctx).not.toBeNull();
+    // No commitId on context; GH_AW_HEAD_SHA env var is used at submit time
+    expect(ctx.commitId).toBeUndefined();
+    expect(ctx.pullRequest.head.sha).toBe("live-head-after-push");
   });
 });

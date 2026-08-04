@@ -57,13 +57,13 @@ func TestScatterScheduleCrossPlatformConsistency(t *testing.T) {
 			name:               "daily - workflow-a.md",
 			fuzzyCron:          "FUZZY:DAILY * * *",
 			workflowIdentifier: "workflow-a.md",
-			expectedCron:       "23 2 * * *",
+			expectedCron:       "22 15 * * *",
 		},
 		{
 			name:               "daily - workflow-b.md",
 			fuzzyCron:          "FUZZY:DAILY * * *",
 			workflowIdentifier: "workflow-b.md",
-			expectedCron:       "41 22 * * *",
+			expectedCron:       "34 16 * * *",
 		},
 		{
 			name:               "hourly/1 - workflow-a.md",
@@ -81,13 +81,13 @@ func TestScatterScheduleCrossPlatformConsistency(t *testing.T) {
 			name:               "weekly - workflow-a.md",
 			fuzzyCron:          "FUZZY:WEEKLY * * *",
 			workflowIdentifier: "workflow-a.md",
-			expectedCron:       "23 2 * * 6",
+			expectedCron:       "22 15 * * 6",
 		},
 		{
 			name:               "weekly:1 - workflow-a.md",
 			fuzzyCron:          "FUZZY:WEEKLY:1 * * *",
 			workflowIdentifier: "workflow-a.md",
-			expectedCron:       "23 2 * * 1",
+			expectedCron:       "22 15 * * 1",
 		},
 		{
 			name:               "daily around 14:00 - workflow-a.md",
@@ -100,6 +100,36 @@ func TestScatterScheduleCrossPlatformConsistency(t *testing.T) {
 			fuzzyCron:          "FUZZY:WEEKLY_AROUND:1:9:0 * * *",
 			workflowIdentifier: "workflow-a.md",
 			expectedCron:       "21 8 * * 1",
+		},
+		{
+			name:               "every 10 minutes - workflow-a.md",
+			fuzzyCron:          "FUZZY:EVERY_MINUTE/10 * * * *",
+			workflowIdentifier: "workflow-a.md",
+			expectedCron:       "1/10 * * * *",
+		},
+		{
+			name:               "every 10 minutes - workflow-b.md",
+			fuzzyCron:          "FUZZY:EVERY_MINUTE/10 * * * *",
+			workflowIdentifier: "workflow-b.md",
+			expectedCron:       "2/10 * * * *",
+		},
+		{
+			name:               "every 5 minutes - workflow-a.md",
+			fuzzyCron:          "FUZZY:EVERY_MINUTE/5 * * * *",
+			workflowIdentifier: "workflow-a.md",
+			expectedCron:       "1/5 * * * *",
+		},
+		{
+			name:               "every 30 minutes - workflow-a.md",
+			fuzzyCron:          "FUZZY:EVERY_MINUTE/30 * * * *",
+			workflowIdentifier: "workflow-a.md",
+			expectedCron:       "21/30 * * * *",
+		},
+		{
+			name:               "every 15 minutes - workflow-b.md",
+			fuzzyCron:          "FUZZY:EVERY_MINUTE/15 * * * *",
+			workflowIdentifier: "workflow-b.md",
+			expectedCron:       "7/15 * * * *",
 		},
 	}
 

@@ -133,6 +133,35 @@ func TestValidateStrictSandboxCustomization(t *testing.T) {
 			},
 			expectError: false,
 		},
+		{
+			// A bare sandbox.agent object with no id/type is explicitly set to AWF in strict mode.
+			name: "sandbox.agent without id is allowed in strict mode (defaults to awf)",
+			sandbox: &SandboxConfig{
+				Agent: &AgentSandboxConfig{
+					Version: "v0.25.29",
+				},
+			},
+			expectError: false,
+		},
+		{
+			// An empty AgentSandboxConfig (no id, no type, no version) is explicitly set to AWF in strict mode.
+			name: "empty sandbox.agent is allowed in strict mode (defaults to awf)",
+			sandbox: &SandboxConfig{
+				Agent: &AgentSandboxConfig{},
+			},
+			expectError: false,
+		},
+		{
+			// sandbox.agent: false (Disabled) is handled by validateStrictFirewall, not here.
+			// validateStrictSandboxCustomization must not produce an additional error for it.
+			name: "disabled sandbox.agent is not rejected here (handled by validateStrictFirewall)",
+			sandbox: &SandboxConfig{
+				Agent: &AgentSandboxConfig{
+					Disabled: true,
+				},
+			},
+			expectError: false,
+		},
 	}
 
 	for _, tt := range tests {
@@ -181,4 +210,98 @@ func TestValidateStrictSandboxCustomizationNonStrictMode(t *testing.T) {
 	if err != nil {
 		t.Errorf("Expected non-strict mode to allow all sandbox fields, got error: %v", err)
 	}
+}
+
+// TestValidateStrictSandboxCustomizationSetsAWFDefault verifies that in strict mode
+// a sandbox.agent with no id/type is explicitly set to AWF.
+func TestValidateStrictSandboxCustomizationSetsAWFDefault(t *testing.T) {
+	tests := []struct {
+		name  string
+		agent *AgentSandboxConfig
+	}{
+		{
+			name:  "version-only agent gets AWF type",
+			agent: &AgentSandboxConfig{Version: "v0.25.29"},
+		},
+		{
+			name:  "empty agent gets AWF type",
+			agent: &AgentSandboxConfig{},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			compiler := NewCompiler()
+			compiler.strictMode = true
+
+			sandbox := &SandboxConfig{Agent: tt.agent}
+			err := compiler.validateStrictSandboxCustomization(sandbox)
+			if err != nil {
+				t.Errorf("Expected validation to succeed but it failed: %v", err)
+			}
+			if sandbox.Agent.Type != SandboxTypeAWF {
+				t.Errorf("Expected sandbox.agent.Type to be %q after strict mode validation, got %q", SandboxTypeAWF, sandbox.Agent.Type)
+			}
+		})
+	}
+}
+
+// TestValidateStrictSandboxCustomizationSudoTrue tests that sandbox.agent.sudo: true
+// (SudoExplicitlyEnabled=true) is an error in strict mode and a warning in non-strict mode.
+func TestValidateStrictSandboxCustomizationSudoTrue(t *testing.T) {
+	sudoTrueSandbox := &SandboxConfig{
+		Agent: &AgentSandboxConfig{
+			ID:                    "awf",
+			NetworkIsolation:      false, // sudo: true
+			SudoExplicitlyEnabled: true,
+		},
+	}
+
+	t.Run("strict mode: sudo: true is an error", func(t *testing.T) {
+		compiler := NewCompiler()
+		compiler.strictMode = true
+
+		err := compiler.validateStrictSandboxCustomization(sudoTrueSandbox)
+		if err == nil {
+			t.Fatal("Expected error for sandbox.agent.sudo: true in strict mode, got nil")
+		}
+		if !strings.Contains(err.Error(), "strict mode") {
+			t.Errorf("Expected error to mention strict mode, got: %v", err)
+		}
+		if !strings.Contains(err.Error(), "sudo: true") {
+			t.Errorf("Expected error to mention sudo: true, got: %v", err)
+		}
+	})
+
+	t.Run("non-strict mode: sudo: true emits warning but no error", func(t *testing.T) {
+		compiler := NewCompiler()
+		compiler.strictMode = false
+		initialWarnings := compiler.GetWarningCount()
+
+		err := compiler.validateStrictSandboxCustomization(sudoTrueSandbox)
+		if err != nil {
+			t.Errorf("Expected no error for sandbox.agent.sudo: true in non-strict mode, got: %v", err)
+		}
+		if compiler.GetWarningCount() <= initialWarnings {
+			t.Error("Expected warning count to increase for sandbox.agent.sudo: true in non-strict mode")
+		}
+	})
+
+	t.Run("sudo: false does not trigger warning or error", func(t *testing.T) {
+		sandbox := &SandboxConfig{
+			Agent: &AgentSandboxConfig{
+				ID:               "awf",
+				NetworkIsolation: true, // sudo: false (default)
+			},
+		}
+		for _, strict := range []bool{true, false} {
+			compiler := NewCompiler()
+			compiler.strictMode = strict
+
+			err := compiler.validateStrictSandboxCustomization(sandbox)
+			if err != nil {
+				t.Errorf("Expected no error for sudo: false (strict=%v), got: %v", strict, err)
+			}
+		}
+	})
 }

@@ -5,8 +5,11 @@ package workflow
 import (
 	"bytes"
 	"context"
-	"fmt"
+	"errors"
+	"io"
 	"os/exec"
+
+	"github.com/github/gh-aw/pkg/ctxutil"
 )
 
 // Note: os/exec compiles fine for GOOS=js GOARCH=wasm (it just fails at runtime).
@@ -16,29 +19,50 @@ import (
 // tool validation (WithSkipValidation(true)).
 
 func setupGHCommand(ctx context.Context, args ...string) *exec.Cmd {
-	return exec.Command("echo", "gh CLI not available in Wasm")
+	return ghUnavailableCommand(ctx)
 }
 
 func ExecGH(args ...string) *exec.Cmd {
-	return exec.Command("echo", "gh CLI not available in Wasm")
+	return ghUnavailableCommand(context.Background())
 }
 
 func ExecGHContext(ctx context.Context, args ...string) *exec.Cmd {
-	return exec.Command("echo", "gh CLI not available in Wasm")
+	return ghUnavailableCommand(ctx)
 }
 
 func ExecGHWithOutput(args ...string) (stdout, stderr bytes.Buffer, err error) {
-	return stdout, stderr, fmt.Errorf("gh CLI not available in Wasm")
+	return stdout, stderr, errors.New("gh CLI not available in Wasm")
 }
 
 func RunGH(spinnerMessage string, args ...string) ([]byte, error) {
-	return nil, fmt.Errorf("gh CLI not available in Wasm")
+	return nil, errors.New("gh CLI not available in Wasm")
 }
 
 func RunGHContext(ctx context.Context, spinnerMessage string, args ...string) ([]byte, error) {
-	return nil, fmt.Errorf("gh CLI not available in Wasm")
+	return nil, errors.New("gh CLI not available in Wasm")
 }
 
 func RunGHCombined(spinnerMessage string, args ...string) ([]byte, error) {
-	return nil, fmt.Errorf("gh CLI not available in Wasm")
+	return nil, errors.New("gh CLI not available in Wasm")
 }
+
+// RunGHInputContext is a no-op stub for Wasm builds.
+// The input reader is intentionally not used in this build target.
+func RunGHInputContext(ctx context.Context, spinnerMessage string, input io.Reader, args ...string) ([]byte, error) {
+	return nil, errors.New("gh CLI not available in Wasm")
+}
+
+func ghUnavailableCommand(ctx context.Context) *exec.Cmd {
+	ctx = ctxutil.OrBackground(ctx)
+	return exec.CommandContext(ctx, "echo", "gh CLI not available in Wasm")
+}
+
+func ForceGHHostEnv(cmd *exec.Cmd, host string) {
+	// no-op in Wasm: gh CLI subprocesses are not run
+}
+
+// SetDefaultGHHost is a no-op in Wasm builds; GH CLI is unavailable.
+func SetDefaultGHHost(_ string) {}
+
+// getDefaultGHHost always returns "" in Wasm builds.
+func getDefaultGHHost() string { return "" }

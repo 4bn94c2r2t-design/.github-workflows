@@ -3,12 +3,15 @@ package workflow
 import (
 	"encoding/json"
 	"fmt"
-	"sort"
+	"maps"
+	"strings"
 
 	"github.com/github/gh-aw/pkg/logger"
+	"github.com/github/gh-aw/pkg/sliceutil"
 )
 
 var safeOutputsAppLog = logger.New("workflow:safe_outputs_app")
+var githubExpressionWhitespaceReplacer = strings.NewReplacer("\r\n", " ", "\n", " ", "\r", " ", "\t", " ")
 
 // ========================================
 // GitHub App Configuration
@@ -16,11 +19,12 @@ var safeOutputsAppLog = logger.New("workflow:safe_outputs_app")
 
 // GitHubAppConfig holds configuration for GitHub App-based token minting
 type GitHubAppConfig struct {
-	AppID        string            `yaml:"app-id,omitempty"`       // GitHub App ID (e.g., "${{ vars.APP_ID }}")
-	PrivateKey   string            `yaml:"private-key,omitempty"`  // GitHub App private key (e.g., "${{ secrets.APP_PRIVATE_KEY }}")
-	Owner        string            `yaml:"owner,omitempty"`        // Optional: owner of the GitHub App installation (defaults to current repository owner)
-	Repositories []string          `yaml:"repositories,omitempty"` // Optional: comma or newline-separated list of repositories to grant access to
-	Permissions  map[string]string `yaml:"permissions,omitempty"`  // Optional: extra permission-* fields to merge into the minted token (nested wins over job-level)
+	AppID           string            `yaml:"client-id,omitempty"`         // GitHub App client ID (or legacy app ID) (e.g., "${{ vars.APP_ID }}")
+	PrivateKey      string            `yaml:"private-key,omitempty"`       // GitHub App private key (e.g., "${{ secrets.APP_PRIVATE_KEY }}")
+	IgnoreIfMissing bool              `yaml:"ignore-if-missing,omitempty"` // If true, skip token minting when client-id/private-key resolve empty
+	Owner           string            `yaml:"owner,omitempty"`             // Optional: owner of the GitHub App installation (defaults to checkout.repository owner when derivable, otherwise current repository owner)
+	Repositories    []string          `yaml:"repositories,omitempty"`      // Optional: comma or newline-separated list of repositories to grant access to
+	Permissions     map[string]string `yaml:"permissions,omitempty"`       // Optional: extra permission-* fields to merge into the minted token (nested wins over job-level)
 }
 
 // ========================================
@@ -32,8 +36,13 @@ func parseAppConfig(appMap map[string]any) *GitHubAppConfig {
 	safeOutputsAppLog.Print("Parsing GitHub App configuration")
 	appConfig := &GitHubAppConfig{}
 
-	// Parse app-id (required)
-	if appID, exists := appMap["app-id"]; exists {
+	// Parse client-id/app-id (required)
+	// Prefer client-id when both are provided; app-id is accepted for backward compatibility.
+	if clientID, exists := appMap["client-id"]; exists {
+		if clientIDStr, ok := clientID.(string); ok {
+			appConfig.AppID = clientIDStr
+		}
+	} else if appID, exists := appMap["app-id"]; exists {
 		if appIDStr, ok := appID.(string); ok {
 			appConfig.AppID = appIDStr
 		}
@@ -43,6 +52,15 @@ func parseAppConfig(appMap map[string]any) *GitHubAppConfig {
 	if privateKey, exists := appMap["private-key"]; exists {
 		if privateKeyStr, ok := privateKey.(string); ok {
 			appConfig.PrivateKey = privateKeyStr
+		}
+	}
+
+	// Parse ignore-if-missing behavior (optional): true to skip minting when key inputs are empty
+	if ignoreIfMissing, exists := appMap["ignore-if-missing"]; exists {
+		if ignore, ok := ignoreIfMissing.(bool); ok {
+			appConfig.IgnoreIfMissing = ignore
+		} else {
+			safeOutputsAppLog.Printf("Ignoring github-app.ignore-if-missing: expected boolean, got %T", ignoreIfMissing)
 		}
 	}
 
@@ -83,6 +101,211 @@ func parseAppConfig(appMap map[string]any) *GitHubAppConfig {
 	}
 
 	return appConfig
+}
+
+func (app *GitHubAppConfig) shouldIgnoreMissingKey() bool {
+	if app == nil {
+		return false
+	}
+	return app.IgnoreIfMissing
+}
+
+func (app *GitHubAppConfig) hasRequiredCredentials() bool {
+	if app == nil {
+		return false
+	}
+	return strings.TrimSpace(app.AppID) != "" && strings.TrimSpace(app.PrivateKey) != ""
+}
+
+// extractWrappedGitHubExpression returns the inner text for values wrapped as
+// `${{ ... }}` (for example, `${{ secrets.APP_ID }}` -> `secrets.APP_ID`).
+// It returns false for literals and malformed/empty wrappers.
+func extractWrappedGitHubExpression(value string) (string, bool) {
+	trimmed := strings.TrimSpace(value)
+	if !strings.HasPrefix(trimmed, "${{") || !strings.HasSuffix(trimmed, "}}") {
+		return "", false
+	}
+	inner := strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(trimmed, "${{"), "}}"))
+	// Reject wrappers with no usable expression body (e.g. `${{ }}`).
+	if inner == "" {
+		return "", false
+	}
+	return inner, true
+}
+
+// buildGitHubExpressionNonEmptyCheck renders a non-empty check node from wrapped
+// expressions (`${{ secrets.KEY }}` -> `secrets.KEY != ”`) or literals
+// (`plain-value` -> `'plain-value' != ”`).
+func buildGitHubExpressionNonEmptyCheck(value string) ConditionNode {
+	trimmed := strings.TrimSpace(value)
+	if inner, ok := extractWrappedGitHubExpression(trimmed); ok {
+		return BuildNotEquals(&ExpressionNode{Expression: inner}, BuildStringLiteral(""))
+	}
+	return BuildNotEquals(BuildStringLiteral(strings.TrimSpace(githubExpressionWhitespaceReplacer.Replace(trimmed))), BuildStringLiteral(""))
+}
+
+// ifInvalidContextNames lists the GitHub Actions expression contexts that are not
+// available in step-level 'if:' conditions. GitHub Actions allows matrix in this
+// position, but still rejects secrets and jobs references.
+// See: https://docs.github.com/en/actions/writing-workflows/choosing-what-your-workflow-does/evaluate-expressions-in-workflows-and-actions#contexts
+var ifInvalidContextNames = map[string]struct{}{
+	"jobs":    {},
+	"secrets": {},
+}
+
+const (
+	ignoreIfMissingAppIDEnvVar      = "GH_AW_IGNORE_IF_MISSING_APP_ID"
+	ignoreIfMissingPrivateKeyEnvVar = "GH_AW_IGNORE_IF_MISSING_PRIVATE_KEY"
+)
+
+type stepEnvAssignment struct {
+	Name  string
+	Value string
+}
+
+type ignoreIfMissingGuard struct {
+	Condition      string
+	EnvAssignments []stepEnvAssignment
+}
+
+// isGitHubExpressionIdentifierChar reports whether a byte can appear in a GitHub
+// Actions expression identifier token (ASCII letter, digit, or underscore).
+func isGitHubExpressionIdentifierChar(ch byte) bool {
+	return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_'
+}
+
+// isGitHubExpressionIdentifierStart reports whether inner[i] begins an identifier
+// token rather than landing in the middle of one.
+func isGitHubExpressionIdentifierStart(inner string, i int) bool {
+	if i >= len(inner) {
+		return false
+	}
+	return isGitHubExpressionIdentifierChar(inner[i]) && (i == 0 || !isGitHubExpressionIdentifierChar(inner[i-1]))
+}
+
+// consumeSingleQuotedGitHubExpressionString skips over a single-quoted GitHub
+// expression string literal, honoring doubled single quotes as escapes. It returns
+// the first byte position after the closing quote, or len(inner) if unterminated.
+func consumeSingleQuotedGitHubExpressionString(inner string, start int) int {
+	i := start + 1
+	for i < len(inner) {
+		if inner[i] != '\'' {
+			i++
+			continue
+		}
+		if i+1 < len(inner) && inner[i+1] == '\'' {
+			i += 2
+			continue
+		}
+		return i + 1
+	}
+	return i
+}
+
+// containsInvalidIfContextReference returns true when the inner expression body
+// contains a jobs or secrets context token anywhere outside single-quoted string
+// literals, including bracket notation such as secrets['TOKEN'].
+func containsInvalidIfContextReference(inner string) bool {
+	for i := 0; i < len(inner); {
+		if inner[i] == '\'' {
+			i = consumeSingleQuotedGitHubExpressionString(inner, i)
+			continue
+		}
+
+		if !isGitHubExpressionIdentifierStart(inner, i) {
+			i++
+			continue
+		}
+
+		start := i
+		for i < len(inner) && isGitHubExpressionIdentifierChar(inner[i]) {
+			i++
+		}
+		name := inner[start:i]
+		if _, ok := ifInvalidContextNames[name]; !ok {
+			continue
+		}
+
+		j := i
+		for j < len(inner) && (inner[j] == ' ' || inner[j] == '\t' || inner[j] == '\n' || inner[j] == '\r') {
+			j++
+		}
+		if j < len(inner) && (inner[j] == '.' || inner[j] == '[') {
+			return true
+		}
+	}
+	return false
+}
+
+// combineGitHubIfExpressions accepts either wrapped `${{ ... }}` conditions or raw
+// inner expression fragments and normalizes them into one wrapped if-expression.
+func combineGitHubIfExpressions(expressions ...string) string {
+	var parts []string
+	for _, expression := range expressions {
+		trimmed := strings.TrimSpace(expression)
+		if trimmed == "" {
+			continue
+		}
+		if inner, ok := extractWrappedGitHubExpression(trimmed); ok {
+			parts = append(parts, inner)
+			continue
+		}
+		parts = append(parts, trimmed)
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	return wrapGitHubExpression(strings.Join(parts, " && "))
+}
+
+func appendStepEnvAssignments(steps []string, assignments []stepEnvAssignment) []string {
+	if len(assignments) == 0 {
+		return steps
+	}
+	steps = append(steps, "        env:\n")
+	for _, assignment := range assignments {
+		steps = append(steps, fmt.Sprintf("          %s: %s\n", assignment.Name, assignment.Value))
+	}
+	return steps
+}
+
+// buildIgnoreIfMissingCondition returns a GitHub Actions if-expression that requires
+// all GitHub App credential inputs that can be checked in an if: condition to be non-empty.
+// Values referencing the secrets or jobs contexts are routed through step-local env
+// aliases so the guard can still check them through the supported env context.
+func buildIgnoreIfMissingCondition(app *GitHubAppConfig) ignoreIfMissingGuard {
+	var checks []ConditionNode
+	guard := ignoreIfMissingGuard{}
+	for _, credential := range []struct {
+		value   string
+		envName string
+	}{
+		{value: app.AppID, envName: ignoreIfMissingAppIDEnvVar},
+		{value: app.PrivateKey, envName: ignoreIfMissingPrivateKeyEnvVar},
+	} {
+		trimmed := strings.TrimSpace(credential.value)
+		if inner, ok := extractWrappedGitHubExpression(trimmed); ok {
+			if containsInvalidIfContextReference(inner) {
+				safeOutputsAppLog.Printf("Rewriting %q in ignore-if-missing condition through env.%s: context not valid in if: expressions", inner, credential.envName)
+				guard.EnvAssignments = append(guard.EnvAssignments, stepEnvAssignment{
+					Name:  credential.envName,
+					Value: trimmed,
+				})
+				checks = append(checks, BuildNotEquals(&ExpressionNode{Expression: "env." + credential.envName}, BuildStringLiteral("")))
+				continue
+			}
+		}
+		checks = append(checks, buildGitHubExpressionNonEmptyCheck(credential.value))
+	}
+	if len(checks) == 0 {
+		return guard
+	}
+	condition := checks[0]
+	for i := 1; i < len(checks); i++ {
+		condition = BuildAnd(condition, checks[i])
+	}
+	guard.Condition = wrapGitHubExpression(RenderCondition(condition))
+	return guard
 }
 
 // ========================================
@@ -141,21 +364,34 @@ func (c *Compiler) mergeAppFromIncludedConfigs(topSafeOutputs *SafeOutputsConfig
 // workflow_call relay workflows so the token is scoped to the platform repo's NAME, not the full
 // owner/repo slug — actions/create-github-app-token expects repo names only when owner is also set).
 func (c *Compiler) buildGitHubAppTokenMintStep(app *GitHubAppConfig, permissions *Permissions, fallbackRepoExpr string) []string {
+	return c.buildGitHubAppTokenMintStepWithMeta(app, permissions, fallbackRepoExpr, "", "Generate GitHub App token", "safe-outputs-app-token")
+}
+
+func (c *Compiler) buildGitHubAppTokenMintStepForRepository(app *GitHubAppConfig, permissions *Permissions, fallbackRepoExpr string, ownerSourceRepository string) []string {
+	return c.buildGitHubAppTokenMintStepWithMeta(app, permissions, fallbackRepoExpr, ownerSourceRepository, "Generate GitHub App token", "safe-outputs-app-token")
+}
+
+func (c *Compiler) buildGitHubAppTokenMintStepWithMeta(app *GitHubAppConfig, permissions *Permissions, fallbackRepoExpr string, ownerSourceRepository string, stepName string, stepID string) []string {
 	safeOutputsAppLog.Printf("Building GitHub App token mint step: owner=%s, repos=%d", app.Owner, len(app.Repositories))
 	var steps []string
 
-	steps = append(steps, "      - name: Generate GitHub App token\n")
-	steps = append(steps, "        id: safe-outputs-app-token\n")
-	steps = append(steps, fmt.Sprintf("        uses: %s\n", GetActionPin("actions/create-github-app-token")))
+	owner, ownerSteps := resolveGitHubAppOwner(app, ownerSourceRepository, stepName, stepID)
+	steps = append(steps, ownerSteps...)
+	steps = append(steps, fmt.Sprintf("      - name: %s\n", stepName))
+	steps = append(steps, fmt.Sprintf("        id: %s\n", stepID))
+	if app.shouldIgnoreMissingKey() {
+		guard := buildIgnoreIfMissingCondition(app)
+		steps = appendStepEnvAssignments(steps, guard.EnvAssignments)
+		if guard.Condition != "" {
+			steps = append(steps, fmt.Sprintf("        if: %s\n", guard.Condition))
+		}
+	}
+	steps = append(steps, fmt.Sprintf("        uses: %s\n", getActionPin("actions/create-github-app-token")))
 	steps = append(steps, "        with:\n")
-	steps = append(steps, fmt.Sprintf("          app-id: %s\n", app.AppID))
+	steps = append(steps, fmt.Sprintf("          client-id: %s\n", app.AppID))
 	steps = append(steps, fmt.Sprintf("          private-key: %s\n", app.PrivateKey))
 
-	// Add owner - default to current repository owner if not specified
-	owner := app.Owner
-	if owner == "" {
-		owner = "${{ github.repository_owner }}"
-	}
+	// Add owner - default to the derived checkout owner when available, otherwise current repository owner.
 	steps = append(steps, fmt.Sprintf("          owner: %s\n", owner))
 
 	// Add repositories - behavior depends on configuration:
@@ -191,17 +427,31 @@ func (c *Compiler) buildGitHubAppTokenMintStep(app *GitHubAppConfig, permissions
 	// Always add github-api-url from environment variable
 	steps = append(steps, "          github-api-url: ${{ github.api_url }}\n")
 
-	// Add permission-* fields automatically computed from job permissions
-	// Sort keys to ensure deterministic compilation order
+	// Add permission-* fields automatically computed from job permissions.
+	// Sort keys to ensure deterministic compilation order.
 	if permissions != nil {
 		permissionFields := convertPermissionsToAppTokenFields(permissions)
 
-		// Extract and sort keys for deterministic ordering
-		keys := make([]string, 0, len(permissionFields))
-		for key := range permissionFields {
-			keys = append(keys, key)
+		// Apply app.Permissions overrides on top of handler-computed permissions.
+		// This allows workflows to add GitHub App-only scopes (e.g. members: read,
+		// organization-administration: read) that are not expressible via standard
+		// safe-output handler declarations.  The override wins over the computed value
+		// for any scope it declares.
+		for key, val := range app.Permissions {
+			scope := convertStringToPermissionScope(key)
+			if scope == "" {
+				safeOutputsAppLog.Printf("Skipping unknown permission scope %q in github-app.permissions", key)
+				continue
+			}
+			level := strings.ToLower(strings.TrimSpace(val))
+			// Map the scope back to a permission-* field name by running it through
+			// a single-entry Permissions object so the same mapping logic applies.
+			tempPerms := NewPermissionsFromMap(map[PermissionScope]PermissionLevel{scope: PermissionLevel(level)})
+			maps.Copy(permissionFields, convertPermissionsToAppTokenFields(tempPerms))
 		}
-		sort.Strings(keys)
+
+		// Extract and sort keys for deterministic ordering
+		keys := sliceutil.SortedKeys(permissionFields)
 
 		// Add permissions in sorted order
 		for _, key := range keys {
@@ -261,6 +511,14 @@ func convertPermissionsToAppTokenFields(permissions *Permissions) map[string]str
 	if level, ok := permissions.Get(PermissionStatuses); ok {
 		fields["permission-statuses"] = string(level)
 	}
+	if level, ok := permissions.Get(PermissionVulnerabilityAlerts); ok {
+		fields["permission-vulnerability-alerts"] = string(level)
+	}
+	// "permission-discussions" is a declared input in actions/create-github-app-token v3+.
+	// Crucially, when ANY permission-* input is specified the action scopes the token to ONLY those
+	// permissions (returning undefined → inherit-all only when zero permission-* inputs are present).
+	// Since the compiler always emits other permission-* fields, omitting permission-discussions causes
+	// the minted token to lack discussions access even when the GitHub App installation has that permission.
 	if level, ok := permissions.Get(PermissionDiscussions); ok {
 		fields["permission-discussions"] = string(level)
 	}
@@ -277,9 +535,6 @@ func convertPermissionsToAppTokenFields(permissions *Permissions) map[string]str
 	}
 	if level, ok := permissions.GetExplicit(PermissionGitSigning); ok {
 		fields["permission-git-signing"] = string(level)
-	}
-	if level, ok := permissions.GetExplicit(PermissionVulnerabilityAlerts); ok {
-		fields["permission-vulnerability-alerts"] = string(level)
 	}
 	if level, ok := permissions.GetExplicit(PermissionWorkflows); ok {
 		fields["permission-workflows"] = string(level)
@@ -376,29 +631,6 @@ func convertPermissionsToAppTokenFields(permissions *Permissions) map[string]str
 	return fields
 }
 
-// buildGitHubAppTokenInvalidationStep generates the step to invalidate the GitHub App token
-// This step always runs (even on failure) to ensure tokens are properly cleaned up
-// Only runs if a token was successfully minted
-func (c *Compiler) buildGitHubAppTokenInvalidationStep() []string {
-	var steps []string
-
-	steps = append(steps, "      - name: Invalidate GitHub App token\n")
-	steps = append(steps, "        if: always() && steps.safe-outputs-app-token.outputs.token != ''\n")
-	steps = append(steps, "        env:\n")
-	steps = append(steps, "          TOKEN: ${{ steps.safe-outputs-app-token.outputs.token }}\n")
-	steps = append(steps, "        run: |\n")
-	steps = append(steps, "          echo \"Revoking GitHub App installation token...\"\n")
-	steps = append(steps, "          # GitHub CLI will auth with the token being revoked.\n")
-	steps = append(steps, "          gh api \\\n")
-	steps = append(steps, "            --method DELETE \\\n")
-	steps = append(steps, "            -H \"Authorization: token $TOKEN\" \\\n")
-	steps = append(steps, "            /installation/token || echo \"Token revoke may already be expired.\"\n")
-	steps = append(steps, "          \n")
-	steps = append(steps, "          echo \"Token invalidation step complete.\"\n")
-
-	return steps
-}
-
 // ========================================
 // Activation Token Steps Generation
 // ========================================
@@ -411,9 +643,16 @@ func (c *Compiler) buildActivationAppTokenMintStep(app *GitHubAppConfig, permiss
 
 	steps = append(steps, "      - name: Generate GitHub App token for activation\n")
 	steps = append(steps, "        id: activation-app-token\n")
-	steps = append(steps, fmt.Sprintf("        uses: %s\n", GetActionPin("actions/create-github-app-token")))
+	if app.shouldIgnoreMissingKey() {
+		guard := buildIgnoreIfMissingCondition(app)
+		steps = appendStepEnvAssignments(steps, guard.EnvAssignments)
+		if guard.Condition != "" {
+			steps = append(steps, fmt.Sprintf("        if: %s\n", guard.Condition))
+		}
+	}
+	steps = append(steps, fmt.Sprintf("        uses: %s\n", getActionPin("actions/create-github-app-token")))
 	steps = append(steps, "        with:\n")
-	steps = append(steps, fmt.Sprintf("          app-id: %s\n", app.AppID))
+	steps = append(steps, fmt.Sprintf("          client-id: %s\n", app.AppID))
 	steps = append(steps, fmt.Sprintf("          private-key: %s\n", app.PrivateKey))
 
 	// Add owner - default to current repository owner if not specified
@@ -423,8 +662,24 @@ func (c *Compiler) buildActivationAppTokenMintStep(app *GitHubAppConfig, permiss
 	}
 	steps = append(steps, fmt.Sprintf("          owner: %s\n", owner))
 
-	// Default to current repository
-	steps = append(steps, "          repositories: ${{ github.event.repository.name }}\n")
+	// Add repositories - behavior depends on configuration:
+	// - If repositories is ["*"], omit the field to allow org-wide access
+	// - If repositories is a single value, use inline format
+	// - If repositories has multiple values, use block scalar format (newline-separated)
+	// - If repositories is empty/not specified, default to the current repository
+	if len(app.Repositories) == 1 && app.Repositories[0] == "*" {
+		// Org-wide access: omit repositories field entirely
+		safeOutputsAppLog.Print("Using org-wide GitHub App token for activation (repositories: *)")
+	} else if len(app.Repositories) == 1 {
+		steps = append(steps, fmt.Sprintf("          repositories: %s\n", app.Repositories[0]))
+	} else if len(app.Repositories) > 1 {
+		steps = append(steps, "          repositories: |-\n")
+		for _, repo := range app.Repositories {
+			steps = append(steps, fmt.Sprintf("            %s\n", repo))
+		}
+	} else {
+		steps = append(steps, "          repositories: ${{ github.event.repository.name }}\n")
+	}
 
 	// Always add github-api-url from environment variable
 	steps = append(steps, "          github-api-url: ${{ github.api_url }}\n")
@@ -433,11 +688,7 @@ func (c *Compiler) buildActivationAppTokenMintStep(app *GitHubAppConfig, permiss
 	if permissions != nil {
 		permissionFields := convertPermissionsToAppTokenFields(permissions)
 
-		keys := make([]string, 0, len(permissionFields))
-		for key := range permissionFields {
-			keys = append(keys, key)
-		}
-		sort.Strings(keys)
+		keys := sliceutil.SortedKeys(permissionFields)
 
 		for _, key := range keys {
 			steps = append(steps, fmt.Sprintf("          %s: %s\n", key, permissionFields[key]))
@@ -455,6 +706,9 @@ func (c *Compiler) buildActivationAppTokenMintStep(app *GitHubAppConfig, permiss
 // a reference to that step's output (${{ steps.activation-app-token.outputs.token }}).
 func (c *Compiler) resolveActivationToken(data *WorkflowData) string {
 	if data.ActivationGitHubApp != nil {
+		if data.ActivationGitHubApp.shouldIgnoreMissingKey() {
+			return combineTokenExpressions("${{ steps.activation-app-token.outputs.token }}", "${{ secrets.GITHUB_TOKEN }}")
+		}
 		return "${{ steps.activation-app-token.outputs.token }}"
 	}
 	if data.ActivationGitHubToken != "" {

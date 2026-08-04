@@ -103,6 +103,9 @@ func TestDeriveWriteSinkGuardPolicyFromWorkflow(t *testing.T) {
 			} else {
 				require.NotNil(t, result, "Expected non-nil result for: %s", tt.description)
 				assert.Contains(t, result, tt.expectedKey, "Expected write-sink key in policies for: %s", tt.description)
+				writeSink, ok := result[tt.expectedKey].(map[string]any)
+				require.True(t, ok, "Expected write-sink policy map for: %s", tt.description)
+				assert.Equal(t, sinkVisibilityExpr, writeSink["sink-visibility"], "Expected runtime expression for sink-visibility: %s", tt.description)
 			}
 		})
 	}
@@ -201,7 +204,7 @@ func TestPlaywrightMCPWithGuardPoliciesJSON(t *testing.T) {
 	}
 
 	var output strings.Builder
-	renderPlaywrightMCPConfigWithOptions(&output, nil, true, false, false, guardPolicies)
+	renderPlaywrightMCPConfigWithOptions(&output, nil, true, false, false, guardPolicies, nil)
 
 	result := output.String()
 	assert.Contains(t, result, "\"guard-policies\"", "playwright should have guard-policies in JSON")
@@ -211,7 +214,7 @@ func TestPlaywrightMCPWithGuardPoliciesJSON(t *testing.T) {
 // TestPlaywrightMCPWithoutGuardPoliciesJSON tests that playwright without guard policies is unchanged
 func TestPlaywrightMCPWithoutGuardPoliciesJSON(t *testing.T) {
 	var output strings.Builder
-	renderPlaywrightMCPConfigWithOptions(&output, nil, true, false, false, nil)
+	renderPlaywrightMCPConfigWithOptions(&output, nil, true, false, false, nil, nil)
 
 	result := output.String()
 	assert.NotContains(t, result, "guard-policies", "playwright without guard policies should not have guard-policies")
@@ -244,7 +247,7 @@ func TestAgenticWorkflowsMCPWithGuardPoliciesJSON(t *testing.T) {
 	}
 
 	var output strings.Builder
-	renderAgenticWorkflowsMCPConfigWithOptions(&output, true, false, ActionModeRelease, guardPolicies)
+	renderAgenticWorkflowsMCPConfigWithOptions(&output, true, false, ActionModeRelease, guardPolicies, nil)
 
 	result := output.String()
 	assert.Contains(t, result, "\"guard-policies\"", "agentic-workflows should have guard-policies in JSON")
@@ -323,7 +326,8 @@ func TestNonGitHubMCPServersGetGuardPoliciesFromAutoLockdown(t *testing.T) {
 
 	expectedPolicies := map[string]any{
 		"write-sink": map[string]any{
-			"accept": []string{"*"},
+			"accept":          []string{"*"},
+			"sink-visibility": sinkVisibilityExpr,
 		},
 	}
 	assert.Equal(t, expectedPolicies, policies, "auto-lockdown should produce write-sink with accept=*")
@@ -425,6 +429,7 @@ func TestAllNonGitHubMCPServersGetWriteSinkWhenGitHubHasAllowOnly(t *testing.T) 
 			writeSink, ok := policies["write-sink"].(map[string]any)
 			require.True(t, ok, "write-sink should be a map: %s", tt.description)
 			assert.Equal(t, tt.expectedAccept, writeSink["accept"], "accept list should match: %s", tt.description)
+			assert.Equal(t, sinkVisibilityExpr, writeSink["sink-visibility"], "sink-visibility should be the runtime expression: %s", tt.description)
 
 			// Verify every non-GitHub MCP server type gets the guard policies via the renderer
 			serverChecks := []struct {
@@ -474,6 +479,12 @@ func TestAllNonGitHubMCPServersGetWriteSinkWhenGitHubHasAllowOnly(t *testing.T) 
 						"%s should have write-sink policy: %s", check.serverName, tt.description)
 					assert.Contains(t, result, "\"accept\"",
 						"%s should have accept field: %s", check.serverName, tt.description)
+					assert.Contains(t, result, "\"sink-visibility\"",
+						"%s should have sink-visibility field: %s", check.serverName, tt.description)
+					// The sink-visibility value is a shell env var reference (not a raw GHA expression)
+					// so that no ${{ }} expression appears in the run: heredoc.
+					assert.Contains(t, result, "${"+sinkVisibilityEnvVar+"}",
+						"%s should render sink-visibility as shell env var reference: %s", check.serverName, tt.description)
 				})
 			}
 
@@ -499,7 +510,8 @@ func TestNonGitHubMCPServersGetGuardPoliciesWhenGitHubConfigured(t *testing.T) {
 
 	expectedPolicies := map[string]any{
 		"write-sink": map[string]any{
-			"accept": []string{"*"},
+			"accept":          []string{"*"},
+			"sink-visibility": sinkVisibilityExpr,
 		},
 	}
 	assert.Equal(t, expectedPolicies, policies, "policies should match expected write-sink with accept=*")

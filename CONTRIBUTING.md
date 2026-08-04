@@ -149,7 +149,7 @@ When a core team member implements your plan, the coding agent they use will:
 - **Follow code organization patterns** (see [scratchpad/code-organization.md](scratchpad/code-organization.md))
 - **Implement validation** following the architecture in [scratchpad/validation-architecture.md](scratchpad/validation-architecture.md)
 - **Use console formatting** from `pkg/console` for CLI output
-- **Write error messages** following the [Error Message Style Guide](.github/instructions/error-messages.instructions.md)
+- **Write error messages** following the [Error Message Style Guide](.github/skills/error-messages/SKILL.md) and [docs guide](docs/src/content/docs/contributing/error-messages.md)
 - **Run all quality checks**: `make agent-finish` (build, test, recompile, format, lint)
 - **Update documentation** for new features
 - **Create tests** for new functionality
@@ -172,7 +172,7 @@ For workflow failures, use this prompt with your agent:
 Please debug this workflow failure:
 https://github.com/owner/repo/actions/runs/RUN_ID
 
-Load [https://github.com/github/gh-aw/.github/agents/agentic-workflows.agent.md and](https://github.com/github/gh-aw/blob/main/.github/agents/agentic-workflows.agent.md) investigate:
+Load [https://github.com/github/gh-aw/.github/skills/agentic-workflows/SKILL.md](https://github.com/github/gh-aw/blob/main/.github/skills/agentic-workflows/SKILL.md) and investigate:
 - Why the workflow failed
 - What tools were missing
 - How to fix the configuration
@@ -343,6 +343,16 @@ All community-sourced pull requests are created and managed by core team members
    - Agent-assisted revisions are made as needed
    - Once approved, PR is merged
 
+### PR Lifecycle Tip (Core Team)
+
+When implementing community contributions using an agent:
+
+- Create the pull request as **draft**.
+- Move it to **Ready for review** and approve required CI workflows.
+- Run the `pr-finisher` skill (automates final review/check/mergeability hardening) to get to green.
+- For features that deeply impact the engine, add the `smoke` label and approve workflows.
+- If no smoke run is queued after setting `smoke`, or additional changes require another smoke run, toggle the `smoke` label (remove and re-add) and approve workflows again.
+
 **Remember: As a community contributor, you don't create the PR yourself.** You create an issue with a detailed plan, discuss it with the team, and a core team member creates the PR using agents.
 
 ### What Gets Validated
@@ -352,7 +362,7 @@ Every agent-created PR automatically runs:
 - `make build` - Ensures Go code compiles
 - `make test` - Runs all unit and integration tests
 - `make lint` - Checks code quality and style
-- `make recompile` - Recompiles all workflows to ensure compatibility
+- `make recompile` - Recompiles all workflows to ensure compatibility. If you edit `.github/workflows/*.md`, run this before committing so the paired `.lock.yml` files stay in sync with CI.
 - `make fmt` - Formats Go code
 - `make lint-errors` - Validates error message quality
 
@@ -543,9 +553,11 @@ This project follows the GitHub Community Guidelines. Please be respectful and i
 
 > **For core team maintainers only.** Community members do not participate in releasing.
 
-Releases are triggered manually by a core team member using the GitHub Actions release workflow.
+Releases are defined in `.github/workflows/release.md` and triggered from the compiled GitHub Actions workflow.
 
-> **Note:** The release workflow publishes the new version as a **prerelease** on GitHub. Once the release is verified, a maintainer must **manually promote it to a full release and move the `latest` tag** so that users installing with `version: latest` receive the new version.
+The team follows a **weekly or bi-weekly minor release cadence**, similar to VS Code's release practices. Version numbers increment the minor component on each release cycle — not on the basis of change scope. Patch releases are reserved for urgent fixes between cycles; major releases are used for significant breaking changes only.
+
+> **Note:** The release workflow publishes the new version as a **prerelease** on GitHub with `latest=false`. Prereleases are floated for a few days. On Monday, maintainers promote the last known good prerelease to stable so `latest` resolves to that release. Immediately after promotion, a new minor pre-release is kicked off to start the next cycle.
 
 ### Steps
 
@@ -557,7 +569,7 @@ Releases are triggered manually by a core team member using the GitHub Actions r
 
 2. **Complete the sync in `github/gh-aw-actions`**
 
-   While the workflow is paused at the `gh-aw-actions-release` environment gate, complete the following steps in the [`github/gh-aw-actions`](https://github.com/github/gh-aw-actions) repository:
+   While the workflow is paused at the `gh-aw-actions-release` environment gate, complete the required handoff in [`github/gh-aw-actions`](https://github.com/github/gh-aw-actions/actions/workflows/sync-actions.yml):
 
    a. **Run the sync-actions workflow** — go to [Actions → sync-actions](https://github.com/github/gh-aw-actions/actions/workflows/sync-actions.yml) and trigger it with the new release tag (e.g. `v1.2.3`).
 
@@ -567,20 +579,27 @@ Releases are triggered manually by a core team member using the GitHub Actions r
 
    Return to the paused release run in [`github/gh-aw`](https://github.com/github/gh-aw/actions). Approve the **`gh-aw-actions-release`** environment gate. The workflow will verify that the new tag exists in `github/gh-aw-actions` and then publish the GitHub release as a **prerelease**.
 
-4. **Promote to latest** _(manual step)_
+4. **Promote to latest on Monday** _(manual step)_
 
-   After verifying the prerelease is working correctly:
+   After floating prereleases for a few days and confirming stability, on Monday:
 
    a. **Edit the GitHub release** — go to the [Releases page](https://github.com/github/gh-aw/releases), open the new prerelease, uncheck **This is a pre-release**, and save. This promotes the release to a stable full release.
 
-   b. **Move the `latest` tag** — GitHub's release API resolves `latest` to the most recent non-prerelease release. Promoting the release in step (a) is sufficient for the `latest` resolution to update automatically.
+   b. **Move `latest` to the promoted release** — GitHub resolves `latest` to the most recent non-prerelease release. Promoting the selected prerelease in step (a) updates `latest` automatically.
 
    Users who install with `version: latest` (the default) will now receive the new release.
+
+5. **Start the next release cycle** _(immediately after promotion)_
+
+   Following the weekly/bi-weekly cadence, kick off a new `minor` release right after promoting the previous one to stable. Repeat steps 1–3 to publish it as a prerelease. This prerelease then floats until the next Monday, when it becomes the new stable release.
+
+   > [!TIP]
+   > Always select `minor` when starting a new cycle. Use `patch` only for urgent fixes within a cycle, and `major` only for significant breaking changes.
 
 ### Summary
 
 ```
-Launch release action
+Launch release action (minor)
         │
         ▼
 Workflow pushes tag & pauses
@@ -597,11 +616,14 @@ Approve the gh-aw-actions-release environment gate
         ▼
 Release published as prerelease 🎉
         │
-        ▼  (manual)
+        ▼  (Monday — manual)
 Promote prerelease → full release on GitHub Releases page
         │
         ▼
 'latest' now resolves to the new version ✅
+        │
+        ▼  (same day — start next cycle)
+Launch next minor release action → new prerelease published
 ```
 
 ## 🎯 Why This Contribution Model?
@@ -619,3 +641,14 @@ Community members contribute by crafting detailed agentic plans that the core te
 The [Development Guide](DEVGUIDE.md) is the reference guide used by core team members and their agents.
 
 Thank you for contributing to GitHub Agentic Workflows! 🤖🎉
+
+
+## Repository Topics (Maintainer Note)
+
+To improve discoverability in GitHub search and AI assistant recommendations, the repository should have these topics set (via repository Settings → Topics — must be done by a maintainer with admin access):
+
+```
+github-actions  ai-agents  claude  copilot  automation  openai  gemini  agentic-workflows  continuous-ai  safe-outputs
+```
+
+These map to the most common search queries the project serves: "claude code github actions", "ai agents github", "copilot automation", "automated pr review ai", etc.

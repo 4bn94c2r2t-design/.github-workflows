@@ -8,9 +8,11 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 
 	lipgloss "charm.land/lipgloss/v2"
 	"charm.land/lipgloss/v2/table"
+	"github.com/github/gh-aw/pkg/colorwriter"
 	"github.com/github/gh-aw/pkg/logger"
 	"github.com/github/gh-aw/pkg/styles"
 	"github.com/github/gh-aw/pkg/tty"
@@ -18,14 +20,52 @@ import (
 
 var consoleLog = logger.New("console:console")
 
+// stdoutEnviron caches the process environment on first use so stdout styling
+// helpers do not repeatedly copy and re-parse it while rendering output.
+var stdoutEnviron = sync.OnceValue(os.Environ)
+var stderrEnviron = sync.OnceValue(os.Environ)
+
 // isTTY checks if stdout is a terminal
 func isTTY() bool {
 	return tty.IsStdoutTerminal()
 }
 
-// applyStyle conditionally applies styling based on TTY status
+// isStderrTTY checks if stderr is a terminal
+func isStderrTTY() bool {
+	return tty.IsStderrTerminal()
+}
+
+// applyStyle conditionally applies styling based on TTY status and color profile.
+// When stdout is a TTY the rendered ANSI is downgraded through the colorprofile
+// writer so that NO_COLOR, COLORTERM, and TERM are honored.
 func applyStyle(style lipgloss.Style, text string) string {
-	if isTTY() {
+	return applyStdoutStyleWithTTY(style, text, isTTY, stdoutEnviron())
+}
+
+func applyStdoutStyleWithTTY(style lipgloss.Style, text string, ttyCheck func() bool, environ []string) string {
+	if !ttyCheck() {
+		return text
+	}
+	return colorwriter.Degrade(style.Render(text), environ)
+}
+
+func applyStderrStyle(style lipgloss.Style, text string) string {
+	return applyStderrStyleWithTTY(style, text, isStderrTTY, stderrEnviron())
+}
+
+func applyStderrStyleWithTTY(style lipgloss.Style, text string, ttyCheck func() bool, environ []string) string {
+	if !ttyCheck() {
+		return text
+	}
+	return colorwriter.Degrade(style.Render(text), environ)
+}
+
+// applyStyleWithTTY conditionally renders raw ANSI based on a provided TTY check.
+// Use this only for strings that will later be written through a color-profile-
+// aware writer (for example stderrWriter); stdout-facing helpers should use
+// applyStdoutStyleWithTTY so environment-based degradation happens here.
+func applyStyleWithTTY(style lipgloss.Style, text string, ttyCheck func() bool) string {
+	if ttyCheck() {
 		return style.Render(text)
 	}
 	return text
@@ -33,6 +73,21 @@ func applyStyle(style lipgloss.Style, text string) string {
 
 // FormatError formats a CompilerError with Rust-like rendering
 func FormatError(err CompilerError) string {
+	return formatErrorWithStyle(err, applyStyle)
+}
+
+// FormatErrorStderr formats a CompilerError for stderr with stderr TTY detection.
+func FormatErrorStderr(err CompilerError) string {
+	return formatErrorStderrWithTTY(err, isStderrTTY, stderrEnviron())
+}
+
+func formatErrorStderrWithTTY(err CompilerError, ttyCheck func() bool, environ []string) string {
+	return formatErrorWithStyle(err, func(style lipgloss.Style, text string) string {
+		return applyStderrStyleWithTTY(style, text, ttyCheck, environ)
+	})
+}
+
+func formatErrorWithStyle(err CompilerError, styleText func(lipgloss.Style, string) string) string {
 	consoleLog.Printf("Formatting error: type=%s, file=%s, line=%d", err.Type, err.Position.File, err.Position.Line)
 	var output strings.Builder
 
@@ -64,19 +119,19 @@ func FormatError(err CompilerError) string {
 		} else {
 			location = relativePath + ":"
 		}
-		output.WriteString(applyStyle(styles.FilePath, location))
+		output.WriteString(styleText(styles.FilePath, location))
 		output.WriteString(" ")
 	}
 
 	// Error type and message
-	output.WriteString(applyStyle(typeStyle, prefix+":"))
+	output.WriteString(styleText(typeStyle, prefix+":"))
 	output.WriteString(" ")
 	output.WriteString(err.Message)
 	output.WriteString("\n")
 
 	// Context lines (Rust-like error rendering)
 	if len(err.Context) > 0 && err.Position.Line > 0 {
-		output.WriteString(renderContext(err))
+		output.WriteString(renderContext(err, styleText))
 	}
 
 	// Hint for fixing the error
@@ -84,7 +139,7 @@ func FormatError(err CompilerError) string {
 	// dedicated Hint style; Info is visually distinct and non-alarming, which is
 	// appropriate for actionable guidance.
 	if err.Hint != "" {
-		output.WriteString(applyStyle(styles.Info, "hint: "))
+		output.WriteString(styleText(styles.Info, "hint: "))
 		output.WriteString(err.Hint)
 		output.WriteString("\n")
 	}
@@ -93,7 +148,7 @@ func FormatError(err CompilerError) string {
 }
 
 // renderContext renders source code context with line numbers and highlighting
-func renderContext(err CompilerError) string {
+func renderContext(err CompilerError, styleText func(lipgloss.Style, string) string) string {
 	var output strings.Builder
 
 	maxLineNum := err.Position.Line + len(err.Context)/2
@@ -106,7 +161,7 @@ func renderContext(err CompilerError) string {
 		}
 
 		lineNumStr := fmt.Sprintf("%*d", lineNumWidth, lineNum)
-		output.WriteString(applyStyle(styles.LineNumber, lineNumStr))
+		output.WriteString(styleText(styles.LineNumber, lineNumStr))
 		output.WriteString(" | ")
 
 		if lineNum == err.Position.Line {
@@ -118,14 +173,14 @@ func renderContext(err CompilerError) string {
 				if wordEnd < len(line) {
 					after = line[wordEnd:]
 				}
-				output.WriteString(applyStyle(styles.ContextLine, before))
-				output.WriteString(applyStyle(styles.Highlight, highlightedPart))
-				output.WriteString(applyStyle(styles.ContextLine, after))
+				output.WriteString(styleText(styles.ContextLine, before))
+				output.WriteString(styleText(styles.Highlight, highlightedPart))
+				output.WriteString(styleText(styles.ContextLine, after))
 			} else {
-				output.WriteString(applyStyle(styles.Highlight, line))
+				output.WriteString(styleText(styles.Highlight, line))
 			}
 		} else {
-			output.WriteString(applyStyle(styles.ContextLine, line))
+			output.WriteString(styleText(styles.ContextLine, line))
 		}
 		output.WriteString("\n")
 
@@ -133,7 +188,7 @@ func renderContext(err CompilerError) string {
 			wordEnd := findWordEnd(line, err.Position.Column-1)
 			wordLength := wordEnd - (err.Position.Column - 1)
 			padding := strings.Repeat(" ", lineNumWidth+3+err.Position.Column-1)
-			pointer := applyStyle(styles.Error, strings.Repeat("^", wordLength))
+			pointer := styleText(styles.Error, strings.Repeat("^", wordLength))
 			output.WriteString(padding)
 			output.WriteString(pointer)
 			output.WriteString("\n")
@@ -145,17 +200,45 @@ func renderContext(err CompilerError) string {
 
 // FormatSuccessMessage formats a success message with styling
 func FormatSuccessMessage(message string) string {
-	return applyStyle(styles.Success, "✓ ") + message
+	return formatSuccessMessageWithTTY(message, isTTY, stdoutEnviron())
+}
+
+// FormatSuccessMessageStderr formats a success message for stderr output.
+func FormatSuccessMessageStderr(message string) string {
+	return applyStderrStyle(styles.Success, "✓ ") + message
+}
+
+func formatSuccessMessageWithTTY(message string, ttyCheck func() bool, environ []string) string {
+	return applyStdoutStyleWithTTY(styles.Success, "✓ ", ttyCheck, environ) + message
 }
 
 // FormatInfoMessage formats an informational message
 func FormatInfoMessage(message string) string {
-	return applyStyle(styles.Info, "ℹ ") + message
+	return formatInfoMessageWithTTY(message, isTTY, stdoutEnviron())
+}
+
+// FormatInfoMessageStderr formats an informational message for stderr output.
+func FormatInfoMessageStderr(message string) string {
+	return applyStderrStyle(styles.Info, "i ") + message
+}
+
+func formatInfoMessageWithTTY(message string, ttyCheck func() bool, environ []string) string {
+	return applyStdoutStyleWithTTY(styles.Info, "i ", ttyCheck, environ) + message
+}
+
+// FormatTableHeaderStderr formats table header text for stderr output.
+func FormatTableHeaderStderr(text string) string {
+	return applyStderrStyle(styles.TableHeader, text)
 }
 
 // FormatWarningMessage formats a warning message
 func FormatWarningMessage(message string) string {
 	return applyStyle(styles.Warning, "⚠ ") + message
+}
+
+// FormatWarningMessageStderr formats a warning message for stderr output.
+func FormatWarningMessageStderr(message string) string {
+	return applyStderrStyle(styles.Warning, "⚠ ") + message
 }
 
 // RenderTable renders a formatted table using lipgloss/table package
@@ -166,10 +249,55 @@ func RenderTable(config TableConfig) string {
 	}
 
 	consoleLog.Printf("Rendering table: title=%s, columns=%d, rows=%d", config.Title, len(config.Headers), len(config.Rows))
+
+	// Use caller-supplied TTY detector when provided (e.g. tty.IsStderrTerminal
+	// for tables written to stderr), otherwise fall back to stdout detection.
+	ttyCheck := isTTY
+	stdoutOutput := true
+	if config.TTYFunc != nil {
+		ttyCheck = config.TTYFunc
+		stdoutOutput = false
+	}
+	return renderTableWithTTY(config, ttyCheck, stdoutEnviron(), stdoutOutput)
+}
+
+// buildTableStyleFunc returns the lipgloss style function used by RenderTable.
+// config supplies the ShowTotal/TotalRow flags; ttyCheck detects terminal output;
+// dataRowCount is the number of data rows (excluding any total row).
+func buildTableStyleFunc(config TableConfig, ttyCheck func() bool, dataRowCount int) func(int, int) lipgloss.Style {
+	return func(row, col int) lipgloss.Style {
+		if !ttyCheck() {
+			return lipgloss.NewStyle()
+		}
+		if row == table.HeaderRow {
+			return styles.TableHeader.PaddingLeft(1).PaddingRight(1)
+		}
+		if config.ShowTotal && len(config.TotalRow) > 0 && row == dataRowCount {
+			return styles.TableTotal.PaddingLeft(1).PaddingRight(1)
+		}
+		if row%2 == 0 {
+			return styles.TableCell.PaddingLeft(1).PaddingRight(1)
+		}
+		return lipgloss.NewStyle().
+			Foreground(styles.ColorForeground).
+			Background(styles.ColorTableAltRow).
+			PaddingLeft(1).
+			PaddingRight(1)
+	}
+}
+
+func renderTableWithTTY(config TableConfig, ttyCheck func() bool, environ []string, degradeStdout bool) string {
 	var output strings.Builder
 
+	titleStyle := applyStyleWithTTY
+	if degradeStdout {
+		titleStyle = func(style lipgloss.Style, text string, ttyCheck func() bool) string {
+			return applyStdoutStyleWithTTY(style, text, ttyCheck, environ)
+		}
+	}
+
 	if config.Title != "" {
-		output.WriteString(applyStyle(styles.TableTitle, config.Title))
+		output.WriteString(titleStyle(styles.TableTitle, config.Title, ttyCheck))
 		output.WriteString("\n")
 	}
 
@@ -179,32 +307,10 @@ func RenderTable(config TableConfig) string {
 	}
 
 	dataRowCount := len(config.Rows)
-
-	styleFunc := func(row, col int) lipgloss.Style {
-		if !isTTY() {
-			return lipgloss.NewStyle()
-		}
-		if row == table.HeaderRow {
-			headerStyle := styles.TableHeader
-			return headerStyle.PaddingLeft(1).PaddingRight(1)
-		}
-		if config.ShowTotal && len(config.TotalRow) > 0 && row == dataRowCount {
-			totalStyle := styles.TableTotal
-			return totalStyle.PaddingLeft(1).PaddingRight(1)
-		}
-		if row%2 == 0 {
-			cellStyle := styles.TableCell
-			return cellStyle.PaddingLeft(1).PaddingRight(1)
-		}
-		return lipgloss.NewStyle().
-			Foreground(styles.ColorForeground).
-			Background(styles.ColorTableAltRow).
-			PaddingLeft(1).
-			PaddingRight(1)
-	}
+	styleFunc := buildTableStyleFunc(config, ttyCheck, dataRowCount)
 
 	borderStyle := lipgloss.NewStyle()
-	if isTTY() {
+	if ttyCheck() {
 		borderStyle = styles.TableBorder
 	}
 
@@ -218,37 +324,65 @@ func RenderTable(config TableConfig) string {
 	output.WriteString(t.String())
 	output.WriteString("\n")
 
+	if degradeStdout && ttyCheck() {
+		return colorwriter.Degrade(output.String(), environ)
+	}
+
 	return output.String()
 }
 
 // FormatCommandMessage formats a command execution message
 func FormatCommandMessage(command string) string {
-	return applyStyle(styles.Command, "⚡ ") + command
+	return applyStyle(styles.Command, "$ ") + command
+}
+
+// FormatCommandMessageStderr formats a command execution message for stderr output.
+func FormatCommandMessageStderr(command string) string {
+	return applyStderrStyle(styles.Command, "$ ") + command
 }
 
 // FormatProgressMessage formats a progress/activity message
 func FormatProgressMessage(message string) string {
-	return applyStyle(styles.Progress, "🔨 ") + message
+	return applyStyle(styles.Progress, "▸ ") + message
+}
+
+// FormatProgressMessageStderr formats a progress message for stderr output.
+func FormatProgressMessageStderr(message string) string {
+	return applyStderrStyle(styles.Progress, "▸ ") + message
 }
 
 // FormatPromptMessage formats a user prompt message
 func FormatPromptMessage(message string) string {
-	return applyStyle(styles.Prompt, "❓ ") + message
+	return applyStyle(styles.Prompt, "? ") + message
 }
 
 // FormatVerboseMessage formats verbose debugging output
 func FormatVerboseMessage(message string) string {
-	return applyStyle(styles.Verbose, "🔍 ") + message
+	return applyStyle(styles.Verbose, "» ") + message
 }
 
 // FormatListItem formats an item in a list
 func FormatListItem(item string) string {
-	return applyStyle(styles.ListItem, "  • "+item)
+	return formatListItemWithTTY(item, isTTY, stdoutEnviron())
+}
+
+// FormatListItemStderr formats a list item for stderr output.
+func FormatListItemStderr(item string) string {
+	return applyStderrStyle(styles.ListItem, "  • "+item)
+}
+
+func formatListItemWithTTY(item string, ttyCheck func() bool, environ []string) string {
+	return applyStdoutStyleWithTTY(styles.ListItem, "  • "+item, ttyCheck, environ)
 }
 
 // FormatErrorMessage formats a simple error message (for stderr output)
 func FormatErrorMessage(message string) string {
-	return applyStyle(styles.Error, "✗ ") + message
+	return applyStderrStyle(styles.Error, "✗ ") + message
+}
+
+// FormatErrorTextStderr formats plain error-styled text for stderr output.
+func FormatErrorTextStderr(text string) string {
+	return applyStderrStyle(styles.Error, text)
 }
 
 // FormatErrorChain formats an error and its full unwrapped chain in a reading-friendly way.
@@ -333,10 +467,16 @@ func formatMultilineError(msg string) string {
 
 // FormatSectionHeader formats a section header with proper styling
 func FormatSectionHeader(header string) string {
-	if isTTY() {
-		return applyStyle(styles.Header, header)
-	}
-	return header
+	return formatSectionHeaderWithTTY(header, isTTY, stdoutEnviron())
+}
+
+// FormatSectionHeaderStderr formats a section header for stderr output.
+func FormatSectionHeaderStderr(header string) string {
+	return applyStderrStyle(styles.Header, header)
+}
+
+func formatSectionHeaderWithTTY(header string, ttyCheck func() bool, environ []string) string {
+	return applyStdoutStyleWithTTY(styles.Header, header, ttyCheck, environ)
 }
 
 // RenderTitleBox renders a title with a double border box in TTY mode
@@ -395,16 +535,17 @@ func RenderInfoSection(content string) []string {
 
 // RenderComposedSections composes and outputs a slice of sections to stderr
 func RenderComposedSections(sections []string) {
+	out := stderrWriter()
 	if tty.IsStderrTerminal() {
 		plan := lipgloss.JoinVertical(lipgloss.Left, sections...)
-		fmt.Fprintln(os.Stderr, "")
-		fmt.Fprintln(os.Stderr, plan)
-		fmt.Fprintln(os.Stderr, "")
+		fmt.Fprintln(out, "")
+		fmt.Fprintln(out, plan)
+		fmt.Fprintln(out, "")
 	} else {
-		fmt.Fprintln(os.Stderr, "")
+		fmt.Fprintln(out, "")
 		for _, section := range sections {
-			fmt.Fprintln(os.Stderr, section)
+			fmt.Fprintln(out, section)
 		}
-		fmt.Fprintln(os.Stderr, "")
+		fmt.Fprintln(out, "")
 	}
 }

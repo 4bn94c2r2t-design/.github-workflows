@@ -14,10 +14,10 @@ import (
 
 // TestParseDispatchRepositoryConfig_SingleTool tests parsing a single dispatch_repository tool
 func TestParseDispatchRepositoryConfig_SingleTool(t *testing.T) {
-	compiler := NewCompilerWithVersion("1.0.0")
+	compiler := NewCompiler(WithVersion("1.0.0"))
 
 	outputMap := map[string]any{
-		"dispatch_repository": map[string]any{
+		"dispatch-repository": map[string]any{
 			"trigger_ci": map[string]any{
 				"description": "Trigger CI in another repository",
 				"workflow":    "ci.yml",
@@ -43,10 +43,10 @@ func TestParseDispatchRepositoryConfig_SingleTool(t *testing.T) {
 
 // TestParseDispatchRepositoryConfig_MultipleTools tests parsing multiple tools
 func TestParseDispatchRepositoryConfig_MultipleTools(t *testing.T) {
-	compiler := NewCompilerWithVersion("1.0.0")
+	compiler := NewCompiler(WithVersion("1.0.0"))
 
 	outputMap := map[string]any{
-		"dispatch_repository": map[string]any{
+		"dispatch-repository": map[string]any{
 			"trigger_ci": map[string]any{
 				"workflow":   "ci.yml",
 				"event_type": "ci_trigger",
@@ -90,12 +90,12 @@ func TestParseDispatchRepositoryConfig_MultipleTools(t *testing.T) {
 	assert.Equal(t, strPtr("2"), notifyService.Max)
 }
 
-// TestParseDispatchRepositoryConfig_DashAlias tests that "dispatch-repository" (dash) also works
-func TestParseDispatchRepositoryConfig_DashAlias(t *testing.T) {
-	compiler := NewCompilerWithVersion("1.0.0")
+// TestParseDispatchRepositoryConfig_UnderscoreAlias tests that "dispatch_repository" (underscore) remains supported.
+func TestParseDispatchRepositoryConfig_UnderscoreAlias(t *testing.T) {
+	compiler := NewCompiler(WithVersion("1.0.0"))
 
 	outputMap := map[string]any{
-		"dispatch-repository": map[string]any{
+		"dispatch_repository": map[string]any{
 			"trigger_ci": map[string]any{
 				"workflow":   "ci.yml",
 				"event_type": "ci_trigger",
@@ -105,13 +105,13 @@ func TestParseDispatchRepositoryConfig_DashAlias(t *testing.T) {
 	}
 
 	config := compiler.parseDispatchRepositoryConfig(outputMap)
-	require.NotNil(t, config, "Config should be parsed from dash form")
+	require.NotNil(t, config, "Config should be parsed from underscore alias")
 	require.Len(t, config.Tools, 1, "Should have 1 tool")
 }
 
 // TestParseDispatchRepositoryConfig_Absent tests that nil is returned when key is absent
 func TestParseDispatchRepositoryConfig_Absent(t *testing.T) {
-	compiler := NewCompilerWithVersion("1.0.0")
+	compiler := NewCompiler(WithVersion("1.0.0"))
 
 	outputMap := map[string]any{
 		"create_issue": map[string]any{},
@@ -121,9 +121,39 @@ func TestParseDispatchRepositoryConfig_Absent(t *testing.T) {
 	assert.Nil(t, config, "Config should be nil when dispatch_repository is absent")
 }
 
+// TestParseDispatchRepositoryConfig_DashPrecedenceOverUnderscore tests that dispatch-repository (dashed)
+// takes precedence over dispatch_repository (underscore) when both keys are present.
+func TestParseDispatchRepositoryConfig_DashPrecedenceOverUnderscore(t *testing.T) {
+	compiler := NewCompiler(WithVersion("1.0.0"))
+
+	outputMap := map[string]any{
+		"dispatch-repository": map[string]any{
+			"dash_tool": map[string]any{
+				"workflow":   "dash.yml",
+				"event_type": "dash_event",
+				"repository": "github/canonical",
+			},
+		},
+		"dispatch_repository": map[string]any{
+			"underscore_tool": map[string]any{
+				"workflow":   "underscore.yml",
+				"event_type": "underscore_event",
+				"repository": "github/alias",
+			},
+		},
+	}
+
+	config := compiler.parseDispatchRepositoryConfig(outputMap)
+	require.NotNil(t, config)
+	_, hasDashTool := config.Tools["dash_tool"]
+	assert.True(t, hasDashTool, "dashed form should take precedence")
+	_, hasUnderscoreTool := config.Tools["underscore_tool"]
+	assert.False(t, hasUnderscoreTool, "underscore form should be shadowed by dashed form")
+}
+
 // TestParseDispatchRepositoryConfig_MaxCap tests that max is capped at 50
 func TestParseDispatchRepositoryConfig_MaxCap(t *testing.T) {
-	compiler := NewCompilerWithVersion("1.0.0")
+	compiler := NewCompiler(WithVersion("1.0.0"))
 
 	outputMap := map[string]any{
 		"dispatch_repository": map[string]any{
@@ -143,7 +173,7 @@ func TestParseDispatchRepositoryConfig_MaxCap(t *testing.T) {
 
 // TestValidateDispatchRepository_Valid tests that valid config passes validation
 func TestValidateDispatchRepository_Valid(t *testing.T) {
-	compiler := NewCompilerWithVersion("1.0.0")
+	compiler := NewCompiler(WithVersion("1.0.0"))
 
 	tmpDir := t.TempDir()
 	awDir := filepath.Join(tmpDir, ".github", "aw")
@@ -174,7 +204,7 @@ func TestValidateDispatchRepository_Valid(t *testing.T) {
 
 // TestValidateDispatchRepository_MissingWorkflow tests error when workflow field is missing
 func TestValidateDispatchRepository_MissingWorkflow(t *testing.T) {
-	compiler := NewCompilerWithVersion("1.0.0")
+	compiler := NewCompiler(WithVersion("1.0.0"))
 
 	tmpDir := t.TempDir()
 	awDir := filepath.Join(tmpDir, ".github", "aw")
@@ -201,12 +231,12 @@ func TestValidateDispatchRepository_MissingWorkflow(t *testing.T) {
 
 	err = compiler.validateDispatchRepository(workflowData, workflowPath)
 	require.Error(t, err, "Validation should fail when workflow is missing")
-	assert.Contains(t, err.Error(), "workflow", "Error should mention workflow field")
+	require.ErrorContains(t, err, "workflow", "Error should mention workflow field")
 }
 
 // TestValidateDispatchRepository_MissingEventType tests error when event_type field is missing
 func TestValidateDispatchRepository_MissingEventType(t *testing.T) {
-	compiler := NewCompilerWithVersion("1.0.0")
+	compiler := NewCompiler(WithVersion("1.0.0"))
 
 	tmpDir := t.TempDir()
 	awDir := filepath.Join(tmpDir, ".github", "aw")
@@ -233,12 +263,12 @@ func TestValidateDispatchRepository_MissingEventType(t *testing.T) {
 
 	err = compiler.validateDispatchRepository(workflowData, workflowPath)
 	require.Error(t, err, "Validation should fail when event_type is missing")
-	assert.Contains(t, err.Error(), "event_type", "Error should mention event_type field")
+	require.ErrorContains(t, err, "event_type", "Error should mention event_type field")
 }
 
 // TestValidateDispatchRepository_MissingRepository tests error when no repository is specified
 func TestValidateDispatchRepository_MissingRepository(t *testing.T) {
-	compiler := NewCompilerWithVersion("1.0.0")
+	compiler := NewCompiler(WithVersion("1.0.0"))
 
 	tmpDir := t.TempDir()
 	awDir := filepath.Join(tmpDir, ".github", "aw")
@@ -265,12 +295,12 @@ func TestValidateDispatchRepository_MissingRepository(t *testing.T) {
 
 	err = compiler.validateDispatchRepository(workflowData, workflowPath)
 	require.Error(t, err, "Validation should fail when no repository is specified")
-	assert.Contains(t, err.Error(), "repository", "Error should mention repository")
+	require.ErrorContains(t, err, "repository", "Error should mention repository")
 }
 
 // TestValidateDispatchRepository_AllowedRepositories tests valid config with allowed_repositories
 func TestValidateDispatchRepository_AllowedRepositories(t *testing.T) {
-	compiler := NewCompilerWithVersion("1.0.0")
+	compiler := NewCompiler(WithVersion("1.0.0"))
 
 	tmpDir := t.TempDir()
 	awDir := filepath.Join(tmpDir, ".github", "aw")
@@ -301,7 +331,7 @@ func TestValidateDispatchRepository_AllowedRepositories(t *testing.T) {
 
 // TestValidateDispatchRepository_InvalidRepoFormat tests error for malformed repository slug
 func TestValidateDispatchRepository_InvalidRepoFormat(t *testing.T) {
-	compiler := NewCompilerWithVersion("1.0.0")
+	compiler := NewCompiler(WithVersion("1.0.0"))
 
 	tmpDir := t.TempDir()
 	awDir := filepath.Join(tmpDir, ".github", "aw")
@@ -328,12 +358,12 @@ func TestValidateDispatchRepository_InvalidRepoFormat(t *testing.T) {
 
 	err = compiler.validateDispatchRepository(workflowData, workflowPath)
 	require.Error(t, err, "Validation should fail for invalid repository format")
-	assert.Contains(t, err.Error(), "invalid", "Error should mention invalid format")
+	require.ErrorContains(t, err, "invalid", "Error should mention invalid format")
 }
 
 // TestValidateDispatchRepository_GitHubExpression tests that GitHub Actions expressions are accepted
 func TestValidateDispatchRepository_GitHubExpression(t *testing.T) {
-	compiler := NewCompilerWithVersion("1.0.0")
+	compiler := NewCompiler(WithVersion("1.0.0"))
 
 	tmpDir := t.TempDir()
 	awDir := filepath.Join(tmpDir, ".github", "aw")
@@ -362,9 +392,45 @@ func TestValidateDispatchRepository_GitHubExpression(t *testing.T) {
 	assert.NoError(t, err, "GitHub Actions expressions should be accepted without format validation")
 }
 
+// TestValidateDispatchRepository_PartialExpressionMarker tests that values with only
+// the opening expression marker are still treated as dynamic values.
+func TestValidateDispatchRepository_PartialExpressionMarker(t *testing.T) {
+	compiler := NewCompiler(WithVersion("1.0.0"))
+
+	tmpDir := t.TempDir()
+	awDir := filepath.Join(tmpDir, ".github", "aw")
+	err := os.MkdirAll(awDir, 0755)
+	require.NoError(t, err)
+
+	workflowPath := filepath.Join(awDir, "dispatcher.md")
+	err = os.WriteFile(workflowPath, []byte("---\non: issues\n---\ntest"), 0644)
+	require.NoError(t, err)
+
+	workflowData := &WorkflowData{
+		SafeOutputs: &SafeOutputsConfig{
+			DispatchRepository: &DispatchRepositoryConfig{
+				Tools: map[string]*DispatchRepositoryToolConfig{
+					"trigger_ci": {
+						Workflow:  "ci.yml",
+						EventType: "ci_trigger",
+						// Intentionally incomplete expressions: gh-aw should treat marker-based
+						// values as dynamic and skip static slug validation. GitHub Actions will
+						// still fail later if the expression itself is malformed at runtime.
+						Repository:          "${{ vars.TARGET_REPOSITORY",
+						AllowedRepositories: []string{"${{ vars.ALLOWED_REPOSITORY", "org/static-repo"},
+					},
+				},
+			},
+		},
+	}
+
+	err = compiler.validateDispatchRepository(workflowData, workflowPath)
+	assert.NoError(t, err, "Repository values with expression markers should bypass static slug validation")
+}
+
 // TestValidateDispatchRepository_EmptyTools tests error when no tools are defined
 func TestValidateDispatchRepository_EmptyTools(t *testing.T) {
-	compiler := NewCompilerWithVersion("1.0.0")
+	compiler := NewCompiler(WithVersion("1.0.0"))
 
 	tmpDir := t.TempDir()
 	workflowPath := filepath.Join(tmpDir, "dispatcher.md")
@@ -381,12 +447,12 @@ func TestValidateDispatchRepository_EmptyTools(t *testing.T) {
 
 	err = compiler.validateDispatchRepository(workflowData, workflowPath)
 	require.Error(t, err, "Validation should fail with empty tools map")
-	assert.Contains(t, err.Error(), "at least one dispatch tool", "Error should mention tools requirement")
+	require.ErrorContains(t, err, "at least one dispatch tool", "Error should mention tools requirement")
 }
 
 // TestValidateDispatchRepository_NilConfig tests that nil config is OK (no-op)
 func TestValidateDispatchRepository_NilConfig(t *testing.T) {
-	compiler := NewCompilerWithVersion("1.0.0")
+	compiler := NewCompiler(WithVersion("1.0.0"))
 
 	workflowData := &WorkflowData{
 		SafeOutputs: &SafeOutputsConfig{
@@ -478,11 +544,12 @@ func TestDispatchRepositoryConfigSerialization(t *testing.T) {
 		},
 	}
 
-	configJSON := generateSafeOutputsConfig(workflowData)
+	configJSON, err := generateSafeOutputsConfig(workflowData)
+	require.NoError(t, err, "generateSafeOutputsConfig should not return an error")
 	require.NotEmpty(t, configJSON, "Config JSON should not be empty")
 
 	var config map[string]any
-	err := json.Unmarshal([]byte(configJSON), &config)
+	err = json.Unmarshal([]byte(configJSON), &config)
 	require.NoError(t, err, "Config JSON should be valid")
 
 	dispatchRepo, ok := config["dispatch_repository"].(map[string]any)
@@ -510,7 +577,7 @@ func TestDispatchRepositoryConfigSerialization(t *testing.T) {
 
 // TestDispatchRepositoryInWorkflowCompilation tests end-to-end compilation
 func TestDispatchRepositoryInWorkflowCompilation(t *testing.T) {
-	compiler := NewCompilerWithVersion("1.0.0")
+	compiler := NewCompiler(WithVersion("1.0.0"))
 
 	tmpDir := t.TempDir()
 	awDir := filepath.Join(tmpDir, ".github", "aw")
@@ -563,7 +630,7 @@ This workflow dispatches repository events.
 
 // TestDispatchRepositoryValidation_InCompiler tests validation runs during compilation
 func TestDispatchRepositoryValidation_InCompiler(t *testing.T) {
-	compiler := NewCompilerWithVersion("1.0.0")
+	compiler := NewCompiler(WithVersion("1.0.0"))
 
 	tmpDir := t.TempDir()
 	awDir := filepath.Join(tmpDir, ".github", "aw")
@@ -597,6 +664,6 @@ safe-outputs:
 
 	err = compiler.CompileWorkflow(workflowFile)
 	require.Error(t, err, "Compilation should fail due to missing workflow field")
-	assert.Contains(t, err.Error(), "dispatch_repository", "Error should mention dispatch_repository")
-	assert.Contains(t, err.Error(), "workflow", "Error should mention workflow field")
+	require.ErrorContains(t, err, "dispatch_repository", "Error should mention dispatch_repository")
+	require.ErrorContains(t, err, "workflow", "Error should mention workflow field")
 }

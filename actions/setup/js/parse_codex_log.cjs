@@ -1,7 +1,7 @@
 // @ts-check
 /// <reference types="@actions/github-script" />
 
-const { createEngineLogParser, truncateString, estimateTokens, formatToolCallAsDetails } = require("./log_parser_shared.cjs");
+const { createEngineLogParser, truncateString, estimateTokens, formatToolCallAsDetails, buildStepSummaryDetailsSection, convertLegacyLogEntriesToCopilotEvents } = require("./log_parser_shared.cjs");
 
 const main = createEngineLogParser({
   parserName: "Codex",
@@ -29,7 +29,7 @@ function extractMCPInitialization(lines) {
     // Match: Found N MCP servers in configuration
     const countMatch = line.match(/Found (\d+) MCP servers? in configuration/i);
     if (countMatch) {
-      serverCount = parseInt(countMatch[1]);
+      serverCount = parseInt(countMatch[1], 10);
     }
 
     // Match: Connecting to MCP server: <name>
@@ -142,8 +142,8 @@ function extractCodexErrorMessages(lines) {
     // Match: Reconnecting... N/M (error message) - reconnect attempts with error details
     const reconnectMatch = line.match(/^Reconnecting\.\.\.\s+(\d+)\/(\d+)\s*\((.+)\)$/);
     if (reconnectMatch) {
-      const attempt = parseInt(reconnectMatch[1]);
-      const total = parseInt(reconnectMatch[2]);
+      const attempt = parseInt(reconnectMatch[1], 10);
+      const total = parseInt(reconnectMatch[2], 10);
       if (attempt > reconnectCount) reconnectCount = attempt;
       if (total > maxReconnects) maxReconnects = total;
       messages.add(reconnectMatch[3].trim());
@@ -168,7 +168,20 @@ function convertToLogEntries(parsedData) {
 
   for (const item of parsedData) {
     if (item.type === "thinking") {
-      // Add thinking as assistant text content
+      // Add thinking as assistant reasoning content (distinct from regular text)
+      logEntries.push({
+        type: "assistant",
+        message: {
+          content: [
+            {
+              type: "thinking",
+              thinking: item.content,
+            },
+          ],
+        },
+      });
+    } else if (item.type === "text") {
+      // Add a plain agent message as assistant text content
       logEntries.push({
         type: "assistant",
         message: {
@@ -185,6 +198,7 @@ function convertToLogEntries(parsedData) {
       const toolUseId = `tool_${logEntries.length}`;
 
       // Parse params - it might be a plain JSON string or need parsing
+      /** @type {any} */
       let inputObj = {};
       if (item.params) {
         try {
@@ -268,7 +282,202 @@ function convertToLogEntries(parsedData) {
  */
 function extractCodexModel(logContent) {
   const match = logContent.match(/^model:\s*(.+)$/m);
-  return match ? match[1].trim() : null;
+  if (match) {
+    return match[1].trim();
+  }
+  // Fallback for the experimental JSONL format, which has no "model:" header line.
+  // The codex harness logs the resolved spawn command, e.g.
+  //   [codex-harness] ... spawning: codex exec --model gpt-5.4 -c ...
+  const spawnMatch = logContent.match(/spawning:\s*codex\s+exec\s+--model\s+(\S+)/);
+  if (spawnMatch) {
+    return spawnMatch[1].trim();
+  }
+  return null;
+}
+
+/**
+ * Detects whether the log is in the Codex experimental JSONL event format.
+ * Newer Codex CLI versions (e.g. 0.141+) emit a stream of JSON objects such as
+ * `{"type":"thread.started",...}`, `{"type":"turn.completed",...}` and
+ * `{"type":"item.completed","item":{"type":"agent_message",...}}` instead of the
+ * legacy pretty-printed "thinking"/"tool server.method(...)" lines.
+ * @param {string[]} lines - The log split into lines
+ * @returns {boolean} True if at least one Codex JSONL event line is present
+ */
+function isCodexJsonlFormat(lines) {
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (!trimmed.startsWith("{")) continue;
+    let event;
+    try {
+      event = JSON.parse(trimmed);
+    } catch {
+      continue;
+    }
+    if (event && typeof event === "object" && typeof event.type === "string" && /^(thread|turn|item)\./.test(event.type)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Parse the Codex experimental JSONL event stream into the shared logEntries model.
+ * Maps `item.completed` items (agent_message, reasoning, mcp_tool_call,
+ * command_execution) and `turn.completed` usage onto the same `parsedData`
+ * structure used by the legacy parser, so the common renderer is reused.
+ * @param {string} logContent - The raw log content
+ * @returns {{markdown: string, logEntries: Array, mcpFailures: Array<string>, maxTurnsHit: boolean}} Parsed log data
+ */
+function parseCodexJsonl(logContent) {
+  const DEFAULT_STATUS_ICON = "🔧";
+
+  const lines = logContent.split("\n");
+  const parsedData = [];
+  /** @type {any} */
+  let usage = null;
+  let turnCount = 0;
+
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (!trimmed.startsWith("{")) continue;
+    let event;
+    try {
+      event = JSON.parse(trimmed);
+    } catch {
+      continue;
+    }
+    if (!event || typeof event !== "object") continue;
+
+    if (event.type === "turn.completed") {
+      turnCount++;
+      if (event.usage && typeof event.usage === "object") {
+        usage = event.usage;
+      }
+      continue;
+    }
+
+    // Only render completed items; `item.started` entries are interim duplicates.
+    if (event.type !== "item.completed" || !event.item || typeof event.item !== "object") {
+      continue;
+    }
+
+    const item = event.item;
+    switch (item.type) {
+      case "agent_message": {
+        if (typeof item.text === "string" && item.text.trim()) {
+          parsedData.push({ type: "text", content: item.text });
+        }
+        break;
+      }
+      case "reasoning": {
+        const reasoning = typeof item.text === "string" ? item.text : typeof item.summary === "string" ? item.summary : "";
+        if (reasoning.trim()) {
+          parsedData.push({ type: "thinking", content: reasoning });
+        }
+        break;
+      }
+      case "mcp_tool_call": {
+        const server = item.server || "mcp";
+        const toolName = item.tool || "tool";
+        const params = item.arguments != null ? JSON.stringify(item.arguments) : "";
+        let response = "";
+        if (item.error != null) {
+          response = typeof item.error === "string" ? item.error : JSON.stringify(item.error);
+        } else if (item.result != null) {
+          response = typeof item.result === "string" ? item.result : JSON.stringify(item.result);
+        }
+        const isError = item.status === "failed" || item.error != null;
+        parsedData.push({
+          type: "tool",
+          toolName: `${server}__${toolName}`,
+          params,
+          response,
+          statusIcon: isError ? "❌" : "✅",
+        });
+        break;
+      }
+      case "command_execution": {
+        const command = typeof item.command === "string" ? item.command : "";
+        const response = typeof item.aggregated_output === "string" ? item.aggregated_output : "";
+        const isError = item.status === "failed" || (typeof item.exit_code === "number" && item.exit_code !== 0);
+        parsedData.push({
+          type: "bash",
+          content: command,
+          response,
+          statusIcon: isError ? "❌" : "✅",
+        });
+        break;
+      }
+      default:
+        break;
+    }
+  }
+
+  // Build markdown so the parser returns a truthy result and core.info has a
+  // readable fallback. The step summary itself is rendered from logEntries.
+  let markdown = "<details>\n<summary>Reasoning</summary>\n\n";
+  for (const item of parsedData) {
+    if (item.type === "text") {
+      markdown += `${item.content}\n\n`;
+    } else if (item.type === "thinking") {
+      markdown += `<sub><em>${item.content}</em></sub>\n\n`;
+    }
+  }
+  markdown += "</details>\n\n<details>\n<summary>Commands and Tools</summary>\n\n";
+  for (const item of parsedData) {
+    if (item.type === "tool") {
+      const toolNameValue = item.toolName || "unknown-server__unknown-tool";
+      const [server, toolName] = toolNameValue.split("__", 2);
+      markdown += formatCodexToolCall(server, toolName, item.params || "", item.response || "", item.statusIcon || DEFAULT_STATUS_ICON);
+    } else if (item.type === "bash") {
+      markdown += formatCodexBashCall(item.content || "", item.response || "", item.statusIcon || DEFAULT_STATUS_ICON);
+    }
+  }
+  markdown += "</details>\n\n<details>\n<summary>Information</summary>\n\n";
+  if (usage) {
+    const inputTokens = typeof usage.input_tokens === "number" ? usage.input_tokens : 0;
+    const outputTokens = typeof usage.output_tokens === "number" ? usage.output_tokens : 0;
+    const totalTokens = inputTokens + outputTokens;
+    if (totalTokens > 0) {
+      markdown += `**Total Tokens Used:** ${totalTokens.toLocaleString()}\n\n`;
+    }
+  }
+  markdown += "</details>\n\n";
+
+  const logEntries = convertToLogEntries(parsedData);
+
+  // Prepend a system init entry so the session preview renders (matches the
+  // legacy path and the Claude/Copilot/Gemini parsers).
+  const model = extractCodexModel(logContent);
+  logEntries.unshift({
+    type: "system",
+    subtype: "init",
+    model: model || undefined,
+  });
+
+  // Surface token usage and turn count via a result entry so Statistics and the
+  // OTEL telemetry enrichment (agent-stdio.log result line) are populated.
+  if (usage) {
+    logEntries.push({
+      type: "result",
+      num_turns: turnCount > 0 ? turnCount : undefined,
+      usage: {
+        input_tokens: typeof usage.input_tokens === "number" ? usage.input_tokens : undefined,
+        output_tokens: typeof usage.output_tokens === "number" ? usage.output_tokens : undefined,
+        cache_read_input_tokens: typeof usage.cached_input_tokens === "number" ? usage.cached_input_tokens : undefined,
+      },
+    });
+  }
+
+  const canonicalLogEntries = convertLegacyLogEntriesToCopilotEvents(logEntries, { sourceEngine: "codex" });
+
+  return {
+    markdown,
+    logEntries: canonicalLogEntries,
+    mcpFailures: [],
+    maxTurnsHit: false,
+  };
 }
 
 /**
@@ -277,9 +486,14 @@ function extractCodexModel(logContent) {
  * @returns {{markdown: string, logEntries: Array, mcpFailures: Array<string>, maxTurnsHit: boolean}} Parsed log data
  */
 function parseCodexLog(logContent) {
+  // Newer Codex CLI versions emit a structured JSONL event stream rather than the
+  // legacy pretty-printed format. Route those to the dedicated JSONL parser.
+  if (logContent && isCodexJsonlFormat(logContent.split("\n"))) {
+    return parseCodexJsonl(logContent);
+  }
   if (!logContent) {
     return {
-      markdown: "## 🤖 Commands and Tools\n\nNo log content provided.\n\n## 🤖 Reasoning\n\nUnable to parse reasoning from log.\n\n",
+      markdown: buildStepSummaryDetailsSection("Commands and Tools", "No log content provided.") + buildStepSummaryDetailsSection("Reasoning", "Unable to parse reasoning from log."),
       logEntries: [],
       mcpFailures: [],
       maxTurnsHit: false,
@@ -298,23 +512,23 @@ function parseCodexLog(logContent) {
   // Extract MCP initialization information
   const mcpInfo = extractMCPInitialization(lines);
   if (mcpInfo.hasInfo) {
-    markdown += "## 🚀 Initialization\n\n";
-    markdown += mcpInfo.markdown;
+    markdown += buildStepSummaryDetailsSection("Initialization", mcpInfo.markdown);
   }
 
   // Extract error messages (e.g., model access blocked, cyber_policy_violation)
   const errorInfo = extractCodexErrorMessages(lines);
   if (errorInfo.hasErrors) {
-    markdown += "## ⚠️ Errors\n\n";
+    markdown += "<details>\n<summary>Errors</summary>\n\n";
     for (const message of errorInfo.messages) {
       markdown += `> ${message}\n\n`;
     }
     if (errorInfo.reconnectCount > 0) {
       markdown += `> Reconnect attempts: ${errorInfo.reconnectCount}/${errorInfo.maxReconnects}\n\n`;
     }
+    markdown += "</details>\n\n";
   }
 
-  markdown += "## 🤖 Reasoning\n\n";
+  markdown += "<details>\n<summary>Reasoning</summary>\n\n";
 
   // Second pass: process full conversation flow with interleaved reasoning and tools
   let inThinkingSection = false;
@@ -436,8 +650,8 @@ function parseCodexLog(logContent) {
     if (inThinkingSection && line.trim().length > 20 && !line.match(/^\d{4}-\d{2}-\d{2}T/)) {
       const trimmed = line.trim();
       thinkingContent.push(trimmed);
-      // Add thinking content directly to markdown
-      markdown += `${trimmed}\n\n`;
+      // Add thinking content directly to markdown with open circle icon and italic styling
+      markdown += `<sub><em>${trimmed}</em></sub>\n\n`;
     }
   }
 
@@ -449,7 +663,7 @@ function parseCodexLog(logContent) {
     });
   }
 
-  markdown += "## 🤖 Commands and Tools\n\n";
+  markdown += "</details>\n\n<details>\n<summary>Commands and Tools</summary>\n\n";
 
   // First pass: collect tool calls with details
   for (let i = 0; i < lines.length; i++) {
@@ -576,7 +790,7 @@ function parseCodexLog(logContent) {
   }
 
   // Add Information section
-  markdown += "\n## 📊 Information\n\n";
+  markdown += "</details>\n\n<details>\n<summary>Information</summary>\n\n";
 
   // Extract metadata from Codex logs
   let totalTokens = 0;
@@ -584,7 +798,7 @@ function parseCodexLog(logContent) {
   // TokenCount(TokenCountEvent { ... total_tokens: 13281 ...
   const tokenCountMatches = logContent.matchAll(/total_tokens:\s*(\d+)/g);
   for (const match of tokenCountMatches) {
-    const tokens = parseInt(match[1]);
+    const tokens = parseInt(match[1], 10);
     totalTokens = Math.max(totalTokens, tokens); // Use the highest value (final total)
   }
 
@@ -592,7 +806,7 @@ function parseCodexLog(logContent) {
   const finalTokensMatch = logContent.match(/tokens used\n([\d,]+)/);
   if (finalTokensMatch) {
     // Remove commas before parsing
-    totalTokens = parseInt(finalTokensMatch[1].replace(/,/g, ""));
+    totalTokens = parseInt(finalTokensMatch[1].replace(/,/g, ""), 10);
   }
 
   if (totalTokens > 0) {
@@ -605,6 +819,7 @@ function parseCodexLog(logContent) {
   if (toolCalls > 0) {
     markdown += `**Tool Calls:** ${toolCalls}\n\n`;
   }
+  markdown += "</details>\n\n";
 
   // Convert parsed data to logEntries format
   const logEntries = convertToLogEntries(parsedData);
@@ -643,9 +858,11 @@ function parseCodexLog(logContent) {
   // Check for MCP failures
   const mcpFailures = mcpInfo.servers.filter(server => server.status === "failed").map(server => server.name);
 
+  const canonicalLogEntries = convertLegacyLogEntriesToCopilotEvents(logEntries, { sourceEngine: "codex" });
+
   return {
     markdown,
-    logEntries,
+    logEntries: canonicalLogEntries,
     mcpFailures,
     maxTurnsHit: false, // Codex doesn't have max-turns concept in logs
   };
@@ -749,6 +966,8 @@ if (typeof module !== "undefined" && module.exports) {
   module.exports = {
     main,
     parseCodexLog,
+    parseCodexJsonl,
+    isCodexJsonlFormat,
     formatCodexToolCall,
     formatCodexBashCall,
     extractMCPInitialization,

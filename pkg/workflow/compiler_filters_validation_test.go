@@ -3,6 +3,7 @@
 package workflow
 
 import (
+	"errors"
 	"strings"
 	"testing"
 )
@@ -328,6 +329,189 @@ func TestValidateFilterExclusivity(t *testing.T) {
 	}
 }
 
+func TestValidateEventFilters_ReturnsValidationErrorWithSuggestion(t *testing.T) {
+	err := ValidateEventFilters(map[string]any{
+		"on": map[string]any{
+			"push": map[string]any{
+				"branches":        []string{"main"},
+				"branches-ignore": []string{"release/**"},
+			},
+		},
+	})
+	if err == nil {
+		t.Fatal("expected error for conflicting branch filters")
+	}
+
+	var validationErr *WorkflowValidationError
+	if !errors.As(err, &validationErr) {
+		t.Fatalf("expected WorkflowValidationError, got %T", err)
+	}
+	if validationErr.Suggestion == "" {
+		t.Fatal("expected non-empty suggestion")
+	}
+	if !strings.Contains(validationErr.Suggestion, "on:") || !strings.Contains(validationErr.Suggestion, "branches:") {
+		t.Fatalf("expected YAML suggestion, got: %s", validationErr.Suggestion)
+	}
+}
+
+func TestValidatePushBranchScope(t *testing.T) {
+	tests := []struct {
+		name        string
+		frontmatter map[string]any
+		wantErr     bool
+		errContains string
+	}{
+		// Valid configurations
+		{
+			name: "push with branches filter",
+			frontmatter: map[string]any{
+				"on": map[string]any{
+					"push": map[string]any{
+						"branches": []string{"main"},
+					},
+				},
+			},
+			wantErr: false,
+		},
+		{
+			name: "push with branches-ignore filter",
+			frontmatter: map[string]any{
+				"on": map[string]any{
+					"push": map[string]any{
+						"branches-ignore": []string{"release/**"},
+					},
+				},
+			},
+			wantErr: false,
+		},
+		{
+			name: "push with tags filter",
+			frontmatter: map[string]any{
+				"on": map[string]any{
+					"push": map[string]any{
+						"tags": []string{"v*.*.*"},
+					},
+				},
+			},
+			wantErr: false,
+		},
+		{
+			name: "push with tags-ignore filter",
+			frontmatter: map[string]any{
+				"on": map[string]any{
+					"push": map[string]any{
+						"tags-ignore": []string{"nightly-*"},
+					},
+				},
+			},
+			wantErr: false,
+		},
+		{
+			name: "push with branches and paths filter",
+			frontmatter: map[string]any{
+				"on": map[string]any{
+					"push": map[string]any{
+						"branches": []string{"main"},
+						"paths":    []string{"src/**"},
+					},
+				},
+			},
+			wantErr: false,
+		},
+		{
+			name:        "no on section",
+			frontmatter: map[string]any{},
+			wantErr:     false,
+		},
+		{
+			name: "on section without push",
+			frontmatter: map[string]any{
+				"on": map[string]any{
+					"workflow_dispatch": nil,
+				},
+			},
+			wantErr: false,
+		},
+		{
+			name: "on is not a map (scalar string)",
+			frontmatter: map[string]any{
+				"on": "workflow_dispatch",
+			},
+			wantErr: false,
+		},
+		// Invalid configurations
+		{
+			name: "push with no filters (nil push value)",
+			frontmatter: map[string]any{
+				"on": map[string]any{
+					"push": nil,
+				},
+			},
+			wantErr:     true,
+			errContains: "branches",
+		},
+		{
+			name: "push map with no branch filter (paths only)",
+			frontmatter: map[string]any{
+				"on": map[string]any{
+					"push": map[string]any{
+						"paths": []string{"src/**"},
+					},
+				},
+			},
+			wantErr:     true,
+			errContains: "branches",
+		},
+		{
+			name: "push map with no filters at all (empty map)",
+			frontmatter: map[string]any{
+				"on": map[string]any{
+					"push": map[string]any{},
+				},
+			},
+			wantErr:     true,
+			errContains: "branches",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := ValidatePushBranchScope(tt.frontmatter)
+			if (err != nil) != tt.wantErr {
+				t.Errorf("ValidatePushBranchScope() error = %v, wantErr %v", err, tt.wantErr)
+				return
+			}
+			if tt.wantErr && tt.errContains != "" {
+				if !strings.Contains(err.Error(), tt.errContains) {
+					t.Errorf("ValidatePushBranchScope() error = %v, want error containing %q", err, tt.errContains)
+				}
+			}
+		})
+	}
+}
+
+func TestValidatePushBranchScope_ReturnsValidationErrorWithSuggestion(t *testing.T) {
+	err := ValidatePushBranchScope(map[string]any{
+		"on": map[string]any{
+			"push": nil,
+		},
+	})
+	if err == nil {
+		t.Fatal("expected error for unscoped push trigger")
+	}
+
+	var validationErr *WorkflowValidationError
+	if !errors.As(err, &validationErr) {
+		t.Fatalf("expected WorkflowValidationError, got %T", err)
+	}
+	if validationErr.Suggestion == "" {
+		t.Fatal("expected non-empty suggestion")
+	}
+	if !strings.Contains(validationErr.Suggestion, "branches:") {
+		t.Fatalf("expected suggestion to contain 'branches:', got: %s", validationErr.Suggestion)
+	}
+}
+
 func TestValidateGlobPatterns(t *testing.T) {
 	tests := []struct {
 		name        string
@@ -541,6 +725,30 @@ func TestValidateGlobPatterns(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestValidateGlobPatterns_ReturnsValidationErrorWithSuggestion(t *testing.T) {
+	err := ValidateGlobPatterns(map[string]any{
+		"on": map[string]any{
+			"push": map[string]any{
+				"paths": []string{"./bad/**"},
+			},
+		},
+	})
+	if err == nil {
+		t.Fatal("expected error for invalid glob pattern")
+	}
+
+	var validationErr *WorkflowValidationError
+	if !errors.As(err, &validationErr) {
+		t.Fatalf("expected WorkflowValidationError, got %T", err)
+	}
+	if validationErr.Suggestion == "" {
+		t.Fatal("expected non-empty suggestion")
+	}
+	if !strings.Contains(validationErr.Suggestion, "on:") || !strings.Contains(validationErr.Suggestion, "paths:") {
+		t.Fatalf("expected YAML suggestion, got: %s", validationErr.Suggestion)
 	}
 }
 
@@ -804,40 +1012,33 @@ func TestValidatePathGlob(t *testing.T) {
 	}
 }
 
-// TestToStringSlice tests the toStringSlice conversion helper.
-func TestToStringSlice(t *testing.T) {
+// TestParseStringSliceAnyStringScalar verifies the behaviour of parseStringSliceAny,
+// the canonical any→[]string helper (formerly covered by TestToStringSlice for toStringSlice).
+func TestParseStringSliceAnyStringScalar(t *testing.T) {
 	tests := []struct {
-		name    string
-		input   any
-		want    []string
-		wantErr bool
+		name  string
+		input any
+		want  []string
 	}{
-		{name: "[]string", input: []string{"a", "b"}, want: []string{"a", "b"}, wantErr: false},
-		{name: "[]any strings", input: []any{"a", "b"}, want: []string{"a", "b"}, wantErr: false},
-		{name: "single string", input: "hello", want: []string{"hello"}, wantErr: false},
-		{name: "[]any with int", input: []any{"a", 42}, wantErr: true},
-		{name: "integer type", input: 123, wantErr: true},
-		{name: "nil", input: nil, wantErr: true},
-		{name: "empty []string", input: []string{}, want: []string{}, wantErr: false},
-		{name: "empty []any", input: []any{}, want: []string{}, wantErr: false},
+		{name: "[]string", input: []string{"a", "b"}, want: []string{"a", "b"}},
+		{name: "[]any strings", input: []any{"a", "b"}, want: []string{"a", "b"}},
+		{name: "[]any skips int", input: []any{"a", 42}, want: []string{"a"}},
+		{name: "nil returns nil", input: nil, want: nil},
+		{name: "unknown type returns nil", input: 123, want: nil},
+		{name: "empty []string", input: []string{}, want: []string{}},
+		{name: "empty []any", input: []any{}, want: []string{}},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, err := toStringSlice(tt.input)
-			if (err != nil) != tt.wantErr {
-				t.Errorf("toStringSlice(%v): err = %v, wantErr %v", tt.input, err, tt.wantErr)
+			got := parseStringSliceAny(tt.input, nil)
+			if len(got) != len(tt.want) {
+				t.Errorf("parseStringSliceAny(%v): got %v, want %v", tt.input, got, tt.want)
 				return
 			}
-			if !tt.wantErr {
-				if len(got) != len(tt.want) {
-					t.Errorf("toStringSlice(%v): got %v, want %v", tt.input, got, tt.want)
-					return
-				}
-				for i := range got {
-					if got[i] != tt.want[i] {
-						t.Errorf("toStringSlice(%v)[%d]: got %q, want %q", tt.input, i, got[i], tt.want[i])
-					}
+			for i := range got {
+				if got[i] != tt.want[i] {
+					t.Errorf("parseStringSliceAny(%v)[%d]: got %q, want %q", tt.input, i, got[i], tt.want[i])
 				}
 			}
 		})

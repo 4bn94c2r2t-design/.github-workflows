@@ -4,6 +4,7 @@ package workflow
 
 import (
 	"fmt"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -216,7 +217,7 @@ func TestSchedulePreprocessingShorthandOnString(t *testing.T) {
 			frontmatter: map[string]any{
 				"on": "every 10 minutes",
 			},
-			expectedCron:           "*/10 * * * *",
+			checkScattered:         true, // Scattered minute-interval schedule
 			expectWorkflowDispatch: true,
 		},
 		{
@@ -342,6 +343,20 @@ func TestSchedulePreprocessingShorthandOnString(t *testing.T) {
 				fields := strings.Fields(actualCron)
 				if len(fields) != 5 {
 					t.Errorf("expected 5 fields in cron expression, got %d: %s", len(fields), actualCron)
+					return
+				}
+				// If the minute field uses M/N start/step syntax, verify that the
+				// offset is a valid integer in [0, N-1]. A non-integer offset (e.g.
+				// "*" from an unscattered "*/N") is itself a failure.
+				minuteField := fields[0]
+				if parts := strings.SplitN(minuteField, "/", 2); len(parts) == 2 {
+					offset, offsetErr := strconv.Atoi(parts[0])
+					interval, intervalErr := strconv.Atoi(parts[1])
+					if offsetErr != nil || intervalErr != nil {
+						t.Errorf("minute field %q is not a valid M/N expression: %s", minuteField, actualCron)
+					} else if offset < 0 || offset >= interval {
+						t.Errorf("offset %d is not in [0, %d): %s", offset, interval, actualCron)
+					}
 				}
 				t.Logf("Successfully scattered schedule to: %s", actualCron)
 			} else if tt.expectedCron != "" {
@@ -355,11 +370,13 @@ func TestSchedulePreprocessingShorthandOnString(t *testing.T) {
 
 func TestSchedulePreprocessing(t *testing.T) {
 	tests := []struct {
-		name           string
-		frontmatter    map[string]any
-		expectedCron   string
-		expectedError  bool
-		errorSubstring string
+		name               string
+		frontmatter        map[string]any
+		workflowIdentifier string
+		expectedCron       string
+		checkScattered     bool
+		expectedError      bool
+		errorSubstring     string
 	}{
 		{
 			name: "daily schedule",
@@ -398,7 +415,8 @@ func TestSchedulePreprocessing(t *testing.T) {
 					},
 				},
 			},
-			expectedCron: "*/10 * * * *",
+			workflowIdentifier: "test-workflow.md",
+			checkScattered:     true,
 		},
 		{
 			name: "existing cron expression unchanged",
@@ -469,7 +487,8 @@ func TestSchedulePreprocessing(t *testing.T) {
 					"schedule": "every 10 minutes",
 				},
 			},
-			expectedCron: "*/10 * * * *",
+			workflowIdentifier: "test-workflow.md",
+			checkScattered:     true,
 		},
 		{
 			name: "shorthand string format - existing cron",
@@ -495,6 +514,9 @@ func TestSchedulePreprocessing(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			compiler := NewCompiler()
+			if tt.workflowIdentifier != "" {
+				compiler.SetWorkflowIdentifier(tt.workflowIdentifier)
+			}
 			err := compiler.preprocessScheduleFields(tt.frontmatter, "", "")
 
 			if tt.expectedError {
@@ -519,8 +541,35 @@ func TestSchedulePreprocessing(t *testing.T) {
 			firstSchedule := scheduleArray[0].(map[string]any)
 			actualCron := firstSchedule["cron"].(string)
 
-			if actualCron != tt.expectedCron {
-				t.Errorf("expected cron '%s', got '%s'", tt.expectedCron, actualCron)
+			if tt.checkScattered {
+				// Should be scattered to a valid cron (not fuzzy)
+				if strings.HasPrefix(actualCron, "FUZZY:") {
+					t.Errorf("expected scattered cron, got fuzzy: %s", actualCron)
+				}
+				fields := strings.Fields(actualCron)
+				if len(fields) != 5 {
+					t.Errorf("expected 5 fields in cron expression, got %d: %s", len(fields), actualCron)
+					return
+				}
+				// If the minute field uses the M/N start/step syntax, verify
+				// that the offset is a valid integer in [0, N-1] so the period
+				// is preserved. A non-integer offset (e.g. "*" from an
+				// unscattered "*/N") is itself a failure.
+				minuteField := fields[0]
+				if parts := strings.SplitN(minuteField, "/", 2); len(parts) == 2 {
+					offset, offsetErr := strconv.Atoi(parts[0])
+					interval, intervalErr := strconv.Atoi(parts[1])
+					if offsetErr != nil || intervalErr != nil {
+						t.Errorf("minute field %q is not a valid M/N expression: %s", minuteField, actualCron)
+					} else if offset < 0 || offset >= interval {
+						t.Errorf("offset %d is not in [0, %d): %s", offset, interval, actualCron)
+					}
+				}
+				t.Logf("Successfully scattered schedule to: %s", actualCron)
+			} else if tt.expectedCron != "" {
+				if actualCron != tt.expectedCron {
+					t.Errorf("expected cron '%s', got '%s'", tt.expectedCron, actualCron)
+				}
 			}
 		})
 	}
@@ -1902,4 +1951,127 @@ func TestScheduleTimezoneField(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestTriggerShorthandConditionPropagation verifies that job-level conditions from trigger
+// shorthands (e.g. deployment state filtering) are propagated into the frontmatter if: field.
+func TestTriggerShorthandConditionPropagation(t *testing.T) {
+	tests := []struct {
+		name        string
+		frontmatter map[string]any
+		wantEvent   string // expected event in on map (empty = check wantIf only)
+		wantIf      string // expected if condition (bare expression, no ${{ }})
+		wantErr     bool
+	}{
+		{
+			name: "deployment failed sets if condition",
+			frontmatter: map[string]any{
+				"on": "deployment failed",
+			},
+			wantEvent: "deployment_status",
+			wantIf:    "github.event_name != 'deployment_status' || (github.event.deployment_status.state == 'failure')",
+		},
+		{
+			name: "deployment error sets if condition",
+			frontmatter: map[string]any{
+				"on": "deployment error",
+			},
+			wantEvent: "deployment_status",
+			wantIf:    "github.event_name != 'deployment_status' || (github.event.deployment_status.state == 'error')",
+		},
+		{
+			name: "deployment failed or error sets combined if condition",
+			frontmatter: map[string]any{
+				"on": "deployment failed or error",
+			},
+			wantEvent: "deployment_status",
+			wantIf:    "github.event_name != 'deployment_status' || (github.event.deployment_status.state == 'failure' || github.event.deployment_status.state == 'error')",
+		},
+		{
+			name: "deployment failed merges with existing bare if condition",
+			frontmatter: map[string]any{
+				"on": "deployment failed",
+				"if": "github.actor != 'bot'",
+			},
+			wantEvent: "deployment_status",
+			wantIf:    "(github.actor != 'bot') && (github.event_name != 'deployment_status' || (github.event.deployment_status.state == 'failure'))",
+		},
+		{
+			name: "deployment failed merges with wrapped ${{ }} if condition",
+			frontmatter: map[string]any{
+				"on": "deployment failed",
+				"if": "${{ github.actor != 'bot' }}",
+			},
+			wantEvent: "deployment_status",
+			wantIf:    "(github.actor != 'bot') && (github.event_name != 'deployment_status' || (github.event.deployment_status.state == 'failure'))",
+		},
+		{
+			name: "deployment failed merges with if: prefix condition",
+			frontmatter: map[string]any{
+				"on": "deployment failed",
+				"if": "if: github.actor != 'bot'",
+			},
+			wantEvent: "deployment_status",
+			// if: prefix is not stripped in schedule_preprocessing, only in extractIfCondition
+			// the merge wraps the raw existing value (after wrapper strip)
+			wantIf: "(if: github.actor != 'bot') && (github.event_name != 'deployment_status' || (github.event.deployment_status.state == 'failure'))",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			compiler := NewCompiler()
+			compiler.SetWorkflowIdentifier("test-workflow.md")
+
+			err := compiler.preprocessScheduleFields(tt.frontmatter, "", "")
+			if tt.wantErr {
+				if err == nil {
+					t.Error("expected error but got none")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+
+			// Verify event is set in on map
+			if tt.wantEvent != "" {
+				onValue, exists := tt.frontmatter["on"]
+				if !exists {
+					t.Fatal("expected 'on' field to exist")
+				}
+				onMap, ok := onValue.(map[string]any)
+				if !ok {
+					t.Fatalf("expected 'on' to be a map, got %T", onValue)
+				}
+				if _, hasEvent := onMap[tt.wantEvent]; !hasEvent {
+					t.Errorf("expected event %q in on map, got keys: %v", tt.wantEvent, mapKeys(onMap))
+				}
+			}
+
+			// Verify if condition
+			if tt.wantIf != "" {
+				ifValue, exists := tt.frontmatter["if"]
+				if !exists {
+					t.Fatal("expected 'if' field to exist in frontmatter")
+				}
+				ifStr, ok := ifValue.(string)
+				if !ok {
+					t.Fatalf("expected 'if' to be string, got %T", ifValue)
+				}
+				if ifStr != tt.wantIf {
+					t.Errorf("if condition mismatch:\n  got  %q\n  want %q", ifStr, tt.wantIf)
+				}
+			}
+		})
+	}
+}
+
+// mapKeys returns the keys of a map for use in error messages
+func mapKeys(m map[string]any) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	return keys
 }

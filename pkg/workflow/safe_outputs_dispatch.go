@@ -2,10 +2,9 @@ package workflow
 
 import (
 	"fmt"
-	"sort"
+	"strings"
 
 	"github.com/github/gh-aw/pkg/logger"
-	"github.com/github/gh-aw/pkg/stringutil"
 )
 
 var safeOutputsDispatchWorkflowLog = logger.New("workflow:safe_outputs_dispatch")
@@ -51,15 +50,8 @@ func populateDispatchWorkflowFiles(data *WorkflowData, markdownPath string) {
 		}
 
 		// Determine which file to use - priority: .lock.yml > .yml > .md (batch target)
-		var extension string
-		if fileResult.lockExists {
-			extension = ".lock.yml"
-		} else if fileResult.ymlExists {
-			extension = ".yml"
-		} else if fileResult.mdExists {
-			// .md-only: the workflow is a same-batch compilation target that will produce a .lock.yml
-			extension = ".lock.yml"
-		} else {
+		extension, found := resolveWorkflowExtension(fileResult)
+		if !found {
 			safeOutputsConfigLog.Printf("Warning: no workflow file found for %s (checked .lock.yml, .yml, .md)", workflowName)
 			continue
 		}
@@ -105,101 +97,44 @@ func workflowHasAwContextInput(fileResult *findWorkflowFileResult, workflowName 
 // generateDispatchWorkflowTool generates an MCP tool definition for a specific workflow.
 // The tool will be named after the workflow (normalized to underscores) and accept
 // the workflow's defined workflow_dispatch inputs as parameters.
-func generateDispatchWorkflowTool(workflowName string, workflowInputs map[string]any) map[string]any {
-	safeOutputsDispatchWorkflowLog.Printf("Generating dispatch-workflow tool: workflow=%s, inputs=%d", workflowName, len(workflowInputs))
+// When allowedRefs is non-empty, a 'ref' parameter is added to let the agent
+// specify which branch/tag/SHA to dispatch to, validated against the configured globs.
+func generateDispatchWorkflowTool(workflowName string, workflowInputs map[string]any, allowedRefs []string) map[string]any {
+	safeOutputsDispatchWorkflowLog.Printf("Generating dispatch-workflow tool: workflow=%s, inputs=%d, allowedRefs=%d", workflowName, len(workflowInputs), len(allowedRefs))
 
-	// Normalize workflow name to use underscores for tool name
-	toolName := stringutil.NormalizeSafeOutputIdentifier(workflowName)
+	descriptionFormat := "Dispatch the '%s' workflow with workflow_dispatch trigger. This workflow must support workflow_dispatch and be in .github/workflows/ directory in the same repository."
 
-	// Build the description
-	description := fmt.Sprintf("Dispatch the '%s' workflow with workflow_dispatch trigger. This workflow must support workflow_dispatch and be in .github/workflows/ directory in the same repository.", workflowName)
+	tool := generateWorkflowToolDefinition(workflowToolDefinitionOptions{
+		workflowName:      workflowName,
+		workflowInputs:    workflowInputs,
+		descriptionFormat: descriptionFormat,
+		metadataKey:       "_workflow_name",
+	})
 
-	// Build input schema properties
-	properties := make(map[string]any)
-	required := []string{} // No required fields by default
+	// When allowed-refs is configured, inject a 'ref' property so the agent can
+	// specify the target branch/tag/SHA. The runtime handler validates the value
+	// against the configured glob patterns before dispatching.
+	if len(allowedRefs) > 0 {
+		inputSchema, _ := tool["inputSchema"].(map[string]any)
+		properties, _ := inputSchema["properties"].(map[string]any)
+		allowedRefsDesc := strings.Join(allowedRefs, ", ")
 
-	// Convert GitHub Actions workflow_dispatch inputs to MCP tool schema
-	for inputName, inputDef := range workflowInputs {
-		inputDefMap, ok := inputDef.(map[string]any)
-		if !ok {
-			continue
+		refDesc := fmt.Sprintf("The git ref (branch, tag, or SHA) to dispatch the workflow on. Must match one of the configured allowed ref patterns: %s. If omitted, the dispatching workflow's ref is used.", allowedRefsDesc)
+		properties["ref"] = map[string]any{
+			"type":        "string",
+			"description": refDesc,
 		}
 
-		// Extract input properties
-		inputType := "string" // Default type
-		inputDescription := fmt.Sprintf("Input parameter '%s' for workflow %s", inputName, workflowName)
-		inputRequired := false
-
-		if desc, ok := inputDefMap["description"].(string); ok && desc != "" {
-			inputDescription = desc
-		}
-
-		if req, ok := inputDefMap["required"].(bool); ok {
-			inputRequired = req
-		}
-
-		// GitHub Actions workflow_dispatch supports: string, number, boolean, choice, environment
-		// Map these to JSON schema types
-		if typeStr, ok := inputDefMap["type"].(string); ok {
-			switch typeStr {
-			case "number":
-				inputType = "number"
-			case "boolean":
-				inputType = "boolean"
-			case "choice":
-				inputType = "string"
-				// Add enum if options are provided
-				if options, ok := inputDefMap["options"].([]any); ok && len(options) > 0 {
-					properties[inputName] = map[string]any{
-						"type":        inputType,
-						"description": inputDescription,
-						"enum":        options,
-					}
-					if inputRequired {
-						required = append(required, inputName)
-					}
-					continue
-				}
-			case "environment":
-				inputType = "string"
-			}
-		}
-
-		properties[inputName] = map[string]any{
-			"type":        inputType,
-			"description": inputDescription,
-		}
-
-		// Add default value if provided
-		if defaultVal, ok := inputDefMap["default"]; ok {
-			properties[inputName].(map[string]any)["default"] = defaultVal
-		}
-
-		if inputRequired {
-			required = append(required, inputName)
-		}
+		desc, _ := tool["description"].(string)
+		tool["description"] = desc + fmt.Sprintf(" Use the 'ref' parameter to target a specific branch or tag (allowed patterns: %s).", allowedRefsDesc)
 	}
 
-	// Add internal workflow_name parameter (hidden from description but used internally)
-	// This will be injected by the safe output handler
-
-	// Build the complete tool definition
-	tool := map[string]any{
-		"name":           toolName,
-		"description":    description,
-		"_workflow_name": workflowName, // Internal metadata for handler routing
-		"inputSchema": map[string]any{
-			"type":                 "object",
-			"properties":           properties,
-			"additionalProperties": false,
-		},
+	inputSchema, _ := tool["inputSchema"].(map[string]any)
+	properties, _ := inputSchema["properties"].(map[string]any)
+	requiredCount := 0
+	if required, ok := inputSchema["required"].([]string); ok {
+		requiredCount = len(required)
 	}
-
-	if len(required) > 0 {
-		sort.Strings(required)
-		tool["inputSchema"].(map[string]any)["required"] = required
-	}
-
-	safeOutputsDispatchWorkflowLog.Printf("Generated dispatch-workflow tool: name=%s, properties=%d, required=%d", toolName, len(properties), len(required))
+	safeOutputsDispatchWorkflowLog.Printf("Generated dispatch-workflow tool: name=%s, properties=%d, required=%d", tool["name"], len(properties), requiredCount)
 	return tool
 }

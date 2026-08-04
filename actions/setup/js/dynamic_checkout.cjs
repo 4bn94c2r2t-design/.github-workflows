@@ -3,6 +3,8 @@
 
 const { validateTargetRepo, parseAllowedRepos, getDefaultTargetRepo } = require("./repo_helpers.cjs");
 const { ERR_VALIDATION } = require("./error_codes.cjs");
+const { getErrorMessage } = require("./error_helpers.cjs");
+const { checkoutHasPersistedExtraheader } = require("./git_auth_helpers.cjs");
 
 /**
  * Dynamic repository checkout utilities for multi-repo scenarios
@@ -20,6 +22,7 @@ async function getCurrentCheckoutRepo() {
 
     // Extract repo slug from URL
     // Handle HTTPS and SSH formats
+    /** @type {any} */
     let slug = null;
 
     // Remove .git suffix if present
@@ -86,18 +89,33 @@ async function checkoutRepo(repoSlug, token, options = {}) {
     // Get GitHub server URL (for GHES support)
     const serverUrl = process.env.GITHUB_SERVER_URL || "https://github.com";
 
-    // Configure the new remote URL
-    // Use token in URL for authentication since we're not using credential helper
+    // Configure the new remote URL (no embedded credentials). Authentication is
+    // provided by the http.<serverUrl>/.extraheader credential that the safe_outputs
+    // checkout persisted into .git/config (persist-credentials: true with the resolved
+    // push token). That extraheader applies to every <serverUrl> URL, so it already
+    // authenticates the repository we are switching to.
     const remoteUrl = `${serverUrl}/${repoSlug}.git`;
 
-    // Change remote origin to the new repo
+    // Change remote origin to the new repo. Replacing the URL also drops any
+    // embedded-credential URL configure_git_credentials.sh may have set, leaving the
+    // persisted extraheader as the single source of auth.
     core.info(`Configuring remote origin to: ${repoSlug}`);
     await exec.exec("git", ["remote", "set-url", "origin", remoteUrl]);
 
-    // Configure token for authentication
-    // Use extraheader to pass token without embedding in URL (more secure)
-    const tokenBase64 = Buffer.from(`x-access-token:${token}`).toString("base64");
-    await exec.exec("git", ["config", `http.${serverUrl}/.extraheader`, `Authorization: basic ${tokenBase64}`]);
+    // Trust the persisted credential rather than injecting a second one. git treats
+    // http.<url>.extraheader as multi-valued, so adding our own header on top of the
+    // checkout's persisted header would put two Authorization headers on the wire,
+    // which GitHub rejects with "Duplicate header: 'Authorization'" (HTTP 400). Only
+    // configure an extraheader when the checkout did not already persist one (e.g. a
+    // caller that runs without persist-credentials).
+    const hasPersistedAuth = await checkoutHasPersistedExtraheader(serverUrl);
+    if (!hasPersistedAuth) {
+      // Use extraheader to pass the token without embedding it in the URL (more secure).
+      const tokenBase64 = Buffer.from(`x-access-token:${token}`).toString("base64");
+      await exec.exec("git", ["config", `http.${serverUrl}/.extraheader`, `Authorization: basic ${tokenBase64}`]);
+    } else {
+      core.info("Reusing persisted git credential for authentication (skipping extraheader injection)");
+    }
 
     // Fetch the new repo
     core.info(`Fetching repository: ${repoSlug}`);
@@ -122,7 +140,7 @@ async function checkoutRepo(repoSlug, token, options = {}) {
       repoSlug: repoSlug,
     };
   } catch (error) {
-    const errorMsg = error instanceof Error ? error.message : String(error);
+    const errorMsg = getErrorMessage(error);
     core.error(`Failed to checkout repository ${repoSlug}: ${errorMsg}`);
     return {
       success: false,
@@ -141,6 +159,7 @@ async function checkoutRepo(repoSlug, token, options = {}) {
  * @returns {Object} Checkout manager with switchTo method
  */
 function createCheckoutManager(token, options = {}) {
+  /** @type {any} */
   let currentRepo = null;
   const defaultBaseBranch = options.defaultBaseBranch || "main";
 

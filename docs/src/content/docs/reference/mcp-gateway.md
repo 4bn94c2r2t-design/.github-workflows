@@ -7,7 +7,7 @@ sidebar:
 
 # MCP Gateway Specification
 
-**Version**: 1.11.0  
+**Version**: 1.15.0  
 **Status**: Draft Specification  
 **Latest Version**: [mcp-gateway](/gh-aw/reference/mcp-gateway/)  
 **JSON Schema**: [mcp-gateway-config.schema.json](/gh-aw/schemas/mcp-gateway-config.schema.json)  
@@ -36,7 +36,8 @@ This document is governed by the GitHub Agentic Workflows project specifications
 7. [Authentication](#7-authentication)
 8. [Health Monitoring](#8-health-monitoring)
 9. [Error Handling](#9-error-handling)
-10. [Compliance Testing](#10-compliance-testing)
+10. [Guard Policy](#10-guard-policy)
+11. [Compliance Testing](#11-compliance-testing)
 
 ---
 
@@ -251,7 +252,10 @@ The `gateway` section is required and configures gateway-specific behavior:
 | `payloadSizeThreshold` | integer | No | Size threshold in bytes for storing payloads to disk (default: 524288 = 512KB) |
 | `trustedBots` | array[string] | No | Additional GitHub bot identity strings (e.g., `github-actions[bot]`) passed to the gateway and merged with its built-in trusted identity list. This field is additive — it extends the internal list but cannot remove built-in entries. |
 | `keepaliveInterval` | integer | No | Keepalive ping interval in seconds for HTTP MCP backends. Prevents session expiry during long-running tasks. Use `-1` to disable, `0` or unset for gateway default (1500s = 25 min), or a positive integer for a custom interval. |
-| `opentelemetry` | object | No | OpenTelemetry configuration for emitting distributed tracing events for MCP calls. See Section 4.1.3.6 for details. |
+| `sessionTimeout` | string | No | Session timeout for MCP gateway sessions as a Go duration string (e.g. `"30m"`, `"4h"`, `"24h"`). Empty or omitted uses the gateway default (6h). Must be at least 5m when set by the workflow compiler (no upper bound; infrastructure operators may override via `MCP_GATEWAY_SESSION_TIMEOUT` env var). |
+| `opentelemetry` | object | No | OpenTelemetry configuration for emitting distributed tracing events for MCP calls. See Section 4.1.3.7 for details. |
+| `forcePublicRepos` | boolean | No | When `true` (default), forces the allow-only policy to `repos="public"` at runtime if the gateway detects it is running in a public repository. When `false`, disables this override — set by the compiler when `private-to-public-flows: allow` is declared in workflow frontmatter. See Section 4.1.3.8 for details. |
+| `sinkVisibilityExemptServers` | array[string] | No | List of server IDs exempt from the default `sink-visibility="public"` enforcement. Use `["*"]` to exempt all servers. Set by the compiler when `private-to-public-flows` lists specific server IDs in workflow frontmatter. See Section 10.9 for details. |
 
 #### 4.1.3.1 Payload Directory Path Validation
 
@@ -373,7 +377,7 @@ payload_size_threshold = 262144   # 256KB - more aggressive disk storage
 
 #### 4.1.3.4 Trusted Bot Identity Configuration
 
-The optional `trustedBots` field in the gateway configuration passes an additional list of GitHub bot identity strings to the gateway. The gateway merges this list with its own built-in trusted identity list to form the effective set of identities it recognises.
+The optional `trustedBots` field in the gateway configuration passes an additional list of GitHub bot identity strings to the gateway. The gateway merges this list with its own built-in trusted identity list to form the effective set of identities it recognizes.
 
 > **Important**: `trustedBots` is **additive**. The gateway maintains its own internal list of trusted bot identities. The `trustedBots` field extends that internal list with additional identities; it cannot remove or override the gateway's built-in trusted identities.
 
@@ -449,7 +453,47 @@ sandbox:
 - A value of `-1` disables keepalive pings entirely
 - Any positive integer sets the keepalive interval in seconds
 
-#### 4.1.3.6 OpenTelemetry Configuration
+#### 4.1.3.6 Session Timeout Configuration
+
+The optional `sessionTimeout` field in the gateway configuration controls how long stateful MCP sessions survive in both unified and routed modes.
+
+| Value | Behavior |
+|-------|----------|
+| Unset / `""` | Gateway default: 6 hours (or `MCP_GATEWAY_SESSION_TIMEOUT` env var) |
+| Go duration string | Custom session lifetime (e.g. `"30m"`, `"4h"`, `"6h"`, `"12h"`) |
+
+**Precedence**: `sessionTimeout` in the stdin config JSON **>** `MCP_GATEWAY_SESSION_TIMEOUT` environment variable **>** gateway built-in default (6h).
+
+**Configuration example (JSON)**:
+
+```json
+{
+  "gateway": {
+    "port": 8080,
+    "domain": "localhost",
+    "apiKey": "${MCP_GATEWAY_API_KEY}",
+    "sessionTimeout": "4h"
+  }
+}
+```
+
+**Workflow frontmatter** (via `engine.mcp.session-timeout`):
+
+```yaml
+engine:
+  id: copilot
+  mcp:
+    session-timeout: 4h   # 4-hour sessions for long-running migrations
+```
+
+**Compliance rules**:
+
+- `sessionTimeout` MUST be a valid Go duration string when present (e.g. `"30m"`, `"4h"`)
+- The workflow compiler enforces a minimum of `5m` for author-specified values (no upper bound)
+- Infrastructure operators may set `MCP_GATEWAY_SESSION_TIMEOUT` on the gateway container to override the default for all workflows; a per-workflow `sessionTimeout` in the stdin config takes precedence
+- When unset, the gateway uses its built-in default (6h)
+
+#### 4.1.3.7 OpenTelemetry Configuration
 
 The optional `opentelemetry` object in the gateway configuration enables the gateway to emit distributed tracing events for MCP calls using the [OpenTelemetry](https://opentelemetry.io/) standard. When configured, the gateway creates spans for each MCP tool invocation and exports them to the designated collector endpoint.
 
@@ -458,10 +502,12 @@ The optional `opentelemetry` object in the gateway configuration enables the gat
 | Field | Type | Required | Description |
 |-------|------|----------|-------------|
 | `endpoint` | string | Yes (when `opentelemetry` is present) | OTLP/HTTP endpoint URL for the OpenTelemetry collector (e.g., `https://collector.example.com:4318/v1/traces`). MUST use HTTPS. Supports variable expressions. |
-| `headers` | object | No | Additional HTTP headers sent with every export request to the collector endpoint. Commonly used for authentication (e.g., `Authorization: "Bearer ${OTEL_TOKEN}"`). Values MAY contain variable expressions. |
 | `traceId` | string | No | Parent trace ID for context propagation. When set, the gateway attaches all emitted spans as children of this trace, enabling correlation with an existing distributed trace. MUST be a 32-character lowercase hex string (128-bit W3C trace ID format). Supports variable expressions. |
 | `spanId` | string | No | Parent span ID for context propagation. When set together with `traceId`, the gateway sets this span as the direct parent of its root span. MUST be a 16-character lowercase hex string (64-bit W3C span ID format). Ignored when `traceId` is not set. Supports variable expressions. |
 | `serviceName` | string | No | Logical service name reported in the `service.name` resource attribute of all emitted spans. Identifies the gateway in the tracing backend. Defaults to `"mcp-gateway"` when not specified. |
+
+> [!NOTE]
+> Authentication headers (e.g., `Authorization: Bearer <token>`) for the OTLP collector MUST be provided via the `OTEL_EXPORTER_OTLP_HEADERS` environment variable, not through the JSON config. This follows the standard [OTel SDK environment variable convention](https://opentelemetry.io/docs/specs/otel/protocol/exporter/#configuration-options) and keeps credentials out of the stdin config pipe. The format is a comma-separated list of `key=value` pairs (e.g., `Authorization=Bearer my-token,X-Custom=value`) as defined by the [OpenTelemetry OTLP exporter specification](https://opentelemetry.io/docs/specs/otel/protocol/exporter/#configuration-options). When gh-aw compiles a workflow with `observability.otlp.headers`, the value is automatically forwarded to the gateway container via `-e OTEL_EXPORTER_OTLP_HEADERS`.
 
 **Configuration Example**:
 
@@ -473,11 +519,6 @@ The optional `opentelemetry` object in the gateway configuration enables the gat
     "apiKey": "${MCP_GATEWAY_API_KEY}",
     "opentelemetry": {
       "endpoint": "https://collector.example.com:4318/v1/traces",
-      "headers": {
-        "Authorization": "Bearer ${OTEL_TOKEN}"
-      },
-      "traceId": "${PARENT_TRACE_ID}",
-      "spanId": "${PARENT_SPAN_ID}",
       "serviceName": "my-mcp-gateway"
     }
   }
@@ -496,7 +537,7 @@ When `opentelemetry` is configured, the gateway MUST:
    - `http.status_code`: the HTTP status code of the proxied response
 3. Record span start and end timestamps accurately
 4. Export completed spans to the configured `endpoint` using the OTLP/HTTP protocol
-5. Apply any configured `headers` to every export request
+5. Apply any headers from `OTEL_EXPORTER_OTLP_HEADERS` (when set) to every export request
 6. Propagate W3C `traceparent` context when `traceId` and `spanId` are provided
 
 When `traceId` is supplied, the gateway MUST construct a valid W3C `traceparent` header and use it as the parent context for the root span. The trace flags field SHOULD be set to `01` (sampled) when the gateway has no upstream sampling decision available; implementations MAY propagate upstream sampling flags when they are available. When only `traceId` is supplied without `spanId`, the gateway MUST generate a random `spanId` for the `traceparent` header.
@@ -513,8 +554,45 @@ The gateway MUST NOT fail to start if the OpenTelemetry collector endpoint is un
 - `spanId`, when provided, MUST be a 16-character lowercase hex string
 - `spanId` SHOULD only be set when `traceId` is also set; if `spanId` is provided without `traceId` the gateway SHOULD log a warning and ignore `spanId`
 - Export failures MUST NOT propagate errors to MCP clients
+- Authentication headers MUST be provided via `OTEL_EXPORTER_OTLP_HEADERS` env var; the `headers` field is no longer accepted in the JSON config
 
-**Compliance Test**: T-OTEL-001 through T-OTEL-009 (Section 10.1.10)
+**Compliance Test**: T-OTEL-001 through T-OTEL-010 (Section 11.1.10)
+
+#### 4.1.3.8 `forcePublicRepos` Configuration
+
+When `forcePublicRepos` is `true` (the default), the gateway overrides the compiled allow-only policy to `repos="public"` at startup if it detects the workflow is running in a public repository. This prevents agents from accumulating private-data secrecy tags in the first place — even when the compiled config grants broader access.
+
+**Applies to both modes**: This runtime check applies to both the MCP gateway (unified/routed mode, via `gateway.forcePublicRepos` config) and the CLI proxy (`awmg proxy`, via the `--force-public-repos` flag, which defaults from `MCP_GATEWAY_FORCE_PUBLIC_REPOS`). In proxy mode, the override modifies the `--policy` JSON before passing it to the WASM guard.
+
+**Detection mechanism**: The gateway reads `GITHUB_REPOSITORY` and calls `GET /repos/{owner}/{repo}` at startup to determine repository visibility. Proxy mode uses the same check only when the launcher forwards `GITHUB_REPOSITORY` and a GitHub token into the proxy process/container. If the repository is public and `forcePublicRepos` is `true`, the override is applied — subject to those inputs and a successful API response (see Precedence rules below).
+
+**Scope of the override**: Only the allow-only policy is affected. Guard policies, tool permissions, and other configuration are unchanged.
+
+**Precedence rules**:
+- Configured `repos="public"` (explicit in the allow-only policy) is always preserved — the gateway never relaxes an explicit public constraint.
+- Runtime detection of a public repo with `forcePublicRepos: true` **adds** the public restriction; it does not relax any existing constraint.
+- `forcePublicRepos: false` disables the runtime override entirely — the compiled allow-only policy is used as-is.
+- This override is **skipped** when `GITHUB_REPOSITORY` or the GitHub token is unavailable.
+- API errors during visibility detection result in a non-fatal warning; the gateway/proxy falls back to the compiled policy.
+
+**Opt-out**: Workflow authors who intentionally allow private→public data flows set `private-to-public-flows: allow` in frontmatter (Section 10.9). The compiler translates this to `gateway.forcePublicRepos: false` in the generated gateway JSON stdin config. For proxy mode, launchers should pass `--force-public-repos=false` when they need equivalent opt-out behavior.
+
+**Environment variable override**: `MCP_GATEWAY_FORCE_PUBLIC_REPOS=false` disables the override without requiring a config change. The `--force-public-repos` flag defaults to the value of this environment variable (defaulting to `true` when unset).
+
+**Configuration Example**:
+
+```json
+{
+  "gateway": {
+    "port": 8080,
+    "domain": "localhost",
+    "apiKey": "${MCP_GATEWAY_API_KEY}",
+    "forcePublicRepos": false
+  }
+}
+```
+
+**Compliance Test**: T-WS-004 (Section 11.1.12)
 
 #### 4.1.3a Top-Level Configuration Fields
 
@@ -1054,6 +1132,9 @@ The MCP Gateway uses a simple API key authentication scheme. When `gateway.apiKe
 - Implementations MAY use different formats (e.g., direct value or Bearer scheme)
 - The specific format is implementation-dependent
 
+> [!WARNING]
+> The gateway API key should not be treated as a secure lock against code already running inside the agent container. A sufficiently capable agent may extract it from in-memory process state or other runtime channels. Treat this key as leaked by design and rely on container isolation, network controls, and staged permission boundaries for defense in depth.
+
 **Example formats**:
 
 ```http
@@ -1272,7 +1353,7 @@ The gateway SHOULD:
 5. Update readiness based on critical server status
 
 > [!TIP]
-> To inspect MCP server health for a specific workflow run at runtime, use `gh aw audit <run-id>`. The **MCP Server Health** section of the audit report shows connection failures, timeout errors, tool call counts, and error rates per server — providing a post-run view of gateway behavior. For recurring MCP failures, `gh aw audit diff` compares MCP tool usage between two runs to identify regressions. See [Audit Commands](/gh-aw/reference/audit/).
+> To inspect MCP server health for a specific workflow run at runtime, use `gh aw audit <run-id>`. The **MCP Server Health** section of the audit report shows connection failures, timeout errors, tool call counts, and error rates per server — providing a post-run view of gateway behavior. For recurring MCP failures, pass two run IDs to `gh aw audit` (e.g. `gh aw audit <base-id> <compare-id>`) to compare MCP tool usage between runs and identify regressions. See [Audit Commands](/gh-aw/reference/audit/).
 
 ---
 
@@ -1342,13 +1423,322 @@ The gateway SHOULD:
 
 ---
 
-## 10. Compliance Testing
+## 10. Guard Policy
 
-### 10.1 Test Suite Requirements
+### 10.1 Overview
+
+The guard policy controls which GitHub content the gateway exposes to the agent based on **integrity** — a trust level derived from the content author's association with the repository and the content's merge status. Guard policy configuration is specific to the GitHub MCP server and is passed to the gateway alongside the standard server configuration.
+
+This section specifies the guard policy fields supported by the gateway, their semantics, and the algorithm used to compute effective integrity for each item. For user-facing configuration documentation, see the [GitHub Integrity Filtering Reference](/gh-aw/reference/integrity/).
+
+### 10.2 Integrity Levels
+
+The gateway recognizes the following integrity levels, ordered from highest to lowest:
+
+```text
+merged > approved > unapproved > none > blocked
+```
+
+| Level | Meaning |
+|-------|---------|
+| `merged` | Pull requests merged into the target branch; commits reachable from the default branch |
+| `approved` | Content from `OWNER`, `MEMBER`, or `COLLABORATOR`; non-fork PRs on public repos; all items in private repos; recognized platform bots; users in `trusted-users` |
+| `unapproved` | Content from `CONTRIBUTOR` or `FIRST_TIME_CONTRIBUTOR` |
+| `none` | All other content, including `FIRST_TIMER` and users with no association |
+| `blocked` | Content from users in `blocked-users` — always denied, cannot be promoted |
+
+`blocked` is not a configurable `min-integrity` value. It is assigned automatically to items from users in `blocked-users` and is always denied regardless of the configured threshold.
+
+### 10.3 Guard Policy Fields
+
+Guard policy fields are passed to the gateway as part of the GitHub MCP server configuration under a dedicated guard policy object. The following fields are supported:
+
+| Field | Type | Required | Default | Description |
+|-------|------|----------|---------|-------------|
+| `min-integrity` | string | Conditional | `approved` (public repos) | Minimum integrity threshold: `merged`, `approved`, `unapproved`, or `none`. Required when any other guard policy field is used. |
+| `allowed-repos` | string or array | No | `"all"` | Repository scope: `"all"`, `"public"`, or array of patterns (e.g., `["myorg/*"]`) |
+| `blocked-users` | array or expression | No | `[]` | GitHub usernames unconditionally denied, regardless of any other policy |
+| `trusted-users` | array or expression | No | `[]` | GitHub usernames elevated to `approved` integrity regardless of their author association |
+| `approval-labels` | array or expression | No | `[]` | GitHub label names that promote items to `approved` integrity |
+| `refusal-labels` | array or expression | No | `[]` | GitHub label names that downgrade items to `none` integrity, overriding any promotion |
+
+Compiler-emitted gateway shape for the built-in GitHub server:
+
+```json
+{
+  "mcpServers": {
+    "github": {
+      "guard-policies": {
+        "allow-only": {
+          "repos": "all",
+          "min-integrity": "approved",
+          "blocked-users": "${{ steps.parse-guard-vars.outputs.blocked_users }}",
+          "trusted-users": "${{ steps.parse-guard-vars.outputs.trusted_users }}",
+          "approval-labels": "${{ steps.parse-guard-vars.outputs.approval_labels }}"
+        }
+      }
+    }
+  }
+}
+```
+
+:::caution
+When `tools.github.lockdown: true` is set, guard-policy fields (`allowed-repos`, `min-integrity`, `blocked-users`, `trusted-users`, `approval-labels`) are ignored at runtime. Lockdown takes precedence and the compiler emits a warning for this combination.
+:::
+
+### 10.4 Effective Integrity Computation
+
+The gateway MUST compute each item's effective integrity in the following order:
+
+1. **Base integrity**: Derived from GitHub metadata (author association, merge status, repository visibility).
+2. **`blocked-users` check**: If the content author is listed in `blocked-users`, effective integrity → `blocked` (unconditionally denied; skip remaining steps).
+3. **`refusal-labels` check**: If the item carries any label present in `refusal-labels`, effective integrity → `none` (overrides any promotion from steps 4–5).
+4. **`trusted-users` check**: If the content author is listed in `trusted-users`, effective integrity → `max(base, approved)`.
+5. **`approval-labels` check**: If the item carries any label present in `approval-labels`, effective integrity → `max(base, approved)`.
+6. **Default**: effective integrity → base.
+
+The `min-integrity` threshold check is applied after step 6. Items whose effective integrity is below the threshold MUST be removed before the response is returned to the agent.
+
+**Key constraints**:
+
+- `blocked-users` MUST take precedence over all other policy fields. Blocked items MUST be denied even if they carry an `approval-labels` label or the author is in `trusted-users`.
+- `refusal-labels` MUST override promotion from `trusted-users` and `approval-labels`. An item bearing a refusal label and an approval label simultaneously MUST have effective integrity `none`.
+- `trusted-users` and `approval-labels` are **promotion only** — they MUST NOT lower integrity. `max(base, approved)` ensures existing higher integrity (`merged`) is preserved.
+- `refusal-labels` is **demotion only** — it sets integrity to `none` and MUST NOT affect `blocked` items.
+
+### 10.5 `approval-labels` Field
+
+`approval-labels` lists GitHub labels that promote matching items to `approved` integrity. When an item has one of these labels, its effective integrity becomes `max(base, approved)`, so `merged` items stay `merged`. `blocked-users` still takes precedence, and `refusal-labels` still wins if both kinds of label are present.
+
+**Use case**: Human-review gate workflows where a trusted reviewer adds a label to signal that an external contribution is safe for the agent.
+
+**Configuration Example**:
+
+```yaml
+tools:
+  github:
+    min-integrity: approved
+    approval-labels:
+      - "human-reviewed"
+      - "safe-for-agent"
+```
+
+**Compliance Test**: T-GP-003 — Approval label promotion
+
+### 10.6 `refusal-labels` Field
+
+`refusal-labels` is the inverse of `approval-labels`: any matching label downgrades an item to `none`, regardless of author association or promotion from `trusted-users` or `approval-labels`. It overrides both promotion paths, while `blocked-users` still takes precedence and remains `blocked`.
+
+**Use case**: Suppressing specific items from the agent — for example, issues flagged for security review or pull requests pending a manual compliance check — even when the workflow's `min-integrity` would otherwise allow them.
+
+**Configuration Example**:
+
+```yaml
+tools:
+  github:
+    min-integrity: approved
+    refusal-labels:
+      - "needs-security-review"
+      - "do-not-automate"
+```
+
+**Combined Example** (approval and refusal labels together):
+
+```yaml
+tools:
+  github:
+    min-integrity: approved
+    approval-labels:
+      - "human-reviewed"
+    refusal-labels:
+      - "needs-security-review"
+```
+
+In this configuration, `human-reviewed` promotes items to `approved` unless `needs-security-review` is also present, in which case the item is downgraded to `none`.
+
+**Requirements**:
+
+- The gateway MUST apply `refusal-labels` checks before `trusted-users` and `approval-labels` checks in the effective integrity computation.
+- The gateway MUST set effective integrity to `none` for any item bearing a label present in `refusal-labels`.
+- The `refusal-labels` value MUST support both a literal array of strings and a GitHub Actions expression resolving to a comma- or newline-separated list.
+- The gateway MUST treat an empty `refusal-labels` list as a no-op.
+
+**Compliance Tests**: T-GP-004 through T-GP-008
+
+### 10.7 Centralized Management via GitHub Variables
+
+Each guard policy list field (`blocked-users`, `trusted-users`, `approval-labels`, `refusal-labels`) MAY be extended centrally using GitHub repository or organization variables. The runtime MUST union the per-workflow values with the corresponding variable at runtime.
+
+| Workflow field | GitHub variable |
+|----------------|----------------|
+| `blocked-users` | `GH_AW_GITHUB_BLOCKED_USERS` |
+| `trusted-users` | `GH_AW_GITHUB_TRUSTED_USERS` |
+| `approval-labels` | `GH_AW_GITHUB_APPROVAL_LABELS` |
+| `refusal-labels` | `GH_AW_GITHUB_REFUSAL_LABELS` |
+
+Variables are split on commas and newlines, trimmed of whitespace, and deduplicated. The union of workflow-declared values and variable values forms the effective list used at runtime.
+
+### 10.8 Write-Sink Guard Policy (`sink-visibility`)
+
+The write-sink guard policy controls whether an agent may write to the safe-outputs sink based on **DIFC secrecy** — a data-flow integrity property that prevents private-origin data from leaking into public repositories. This addresses the GitLost vulnerability class, where an agent accumulates private-data secrecy tags by reading private repositories and then writes that tainted content to a public output.
+
+#### 10.8.1 Overview
+
+The write-sink guard policy applies at the **output side**: it is checked immediately before the safe-outputs MCP server accepts a write operation. Unlike the integrity guard policy (Section 10), which filters *inputs* to the agent, the write-sink guard filters *outputs* from the agent.
+
+**Key assumption**: The safe-outputs target is always the workflow's own repository (`GITHUB_REPOSITORY`). Under this assumption, "sink visibility" and "workflow repository visibility" are the same value. The runtime determines sink visibility by reading `GITHUB_REPOSITORY` and calling `GET /repos/{owner}/{repo}` at startup.
+
+#### 10.8.2 `sink-visibility` Field
+
+The `write-sink` object inside `guard-policies` for a safe-outputs (or equivalent) MCP server accepts the following fields:
+
+| Field | Type | Required | Default | Description |
+|-------|------|----------|---------|-------------|
+| `accept` | array[string] | Yes | — | Secrecy tag patterns that are permitted to write to this sink. Use `["*"]` to accept all secrecy levels. |
+| `sink-visibility` | string | No | (omitted) | Declares the visibility of the safe-outputs target repository. Values: `"public"`, `"private"`, `"internal"`. When `"public"`, any agent with non-empty secrecy is blocked. |
+
+**Values**:
+
+| Value | Enforcement |
+|-------|-------------|
+| `"public"` | Target is a public repo; agents with **non-empty secrecy** are BLOCKED. Resource secrecy is unconditionally set to empty (`{}`), overriding `accept` patterns. |
+| `"private"` | Target is a private repo; standard `accept`-pattern matching applies. |
+| `"internal"` | Target is an org-internal repo; semantically equivalent to `"private"` — standard `accept`-pattern matching applies. |
+| (omitted) | Backward-compatible default; standard `accept`-pattern matching applies. |
+
+**Enforcement model**: Only `"public"` alters DIFC enforcement. Both `"private"` and `"internal"` are semantically equivalent to each other and to the omitted case. The `"internal"` value exists for configuration fidelity (matching GitHub's three-tier visibility model) rather than distinct enforcement behavior. Implementations MUST treat any non-`"public"` value or an omitted `sink-visibility` as "use accept patterns normally."
+
+#### 10.8.3 Interaction with `accept`
+
+When `sink-visibility` is `"public"`, the `accept` array is ignored for enforcement: resource secrecy is set to empty (`{}`), so the DIFC write check (`agentSecrecy ⊆ resourceSecrecy`) fails for any agent with non-empty secrecy. `accept` remains syntactically required but has no runtime effect. When `sink-visibility` is `"private"`, `"internal"`, or omitted, `accept` alone determines resource secrecy and write eligibility.
+
+**Precedence**: `sink-visibility: "public"` is a hard override that trumps `accept`.
+
+#### 10.8.4 Runtime Verification (Defense-in-Depth)
+
+The gateway performs a runtime visibility check at startup as defense-in-depth:
+
+1. Reads `GITHUB_REPOSITORY` and calls `GET /repos/{owner}/{repo}` to verify actual visibility.
+2. If the repo is public but `sink-visibility` is set to `"private"` or `"internal"` → overrides `sink-visibility` to `"public"` with a warning.
+3. **Skipped** when `sink-visibility` is omitted (preserves backward compatibility by skipping this runtime verification step; defaulting behavior is defined in Sections 10.8.6 and 10.8.7).
+4. **Skipped** when `GITHUB_REPOSITORY` or the GitHub token is unavailable.
+5. Falls back to the configured value on API errors (non-fatal); this is logged as a warning. When `sink-visibility` is omitted, fallback means enforcement remains skipped.
+6. Never relaxes: a configured `"public"` stays `"public"` even if the repo is actually private.
+
+#### 10.8.5 Compiler Behavior
+
+The gh-aw compiler automatically sets `sink-visibility` as a runtime expression in the generated gateway config when the GitHub tool is configured with safe-outputs:
+
+```
+"sink-visibility": ${{ toJSON(steps.determine-automatic-lockdown.outputs.visibility) }}
+```
+
+This runtime expression resolves to the actual repository visibility at workflow execution time (as determined by the automatic lockdown detection step). Workflow authors do not need to set `sink-visibility` manually — it is derived from the repository context automatically.
+
+**Configuration Example** (resolved runtime value — `"public"` shown as an example after the expression is evaluated):
+
+```json
+{
+  "mcpServers": {
+    "safe-outputs": {
+      "container": "ghcr.io/github/safe-outputs:latest",
+      "guard-policies": {
+        "write-sink": {
+          "accept": ["*"],
+          "sink-visibility": "public"
+        }
+      }
+    }
+  }
+}
+```
+
+**Compliance Tests**: T-WS-001 through T-WS-003 (Section 11.1.12)
+
+#### 10.8.6 Default Sink Visibility (Security-by-Default)
+
+Non-safe-outputs write-sink servers default to `sink-visibility="public"` when no explicit value is configured. This assumes external sinks such as Playwright, Slack, or third-party services release data publicly unless proven otherwise.
+
+The default applies only when the server is not `safe-outputs` (or legacy `safeoutputs`), the server is not listed in `gateway.sinkVisibilityExemptServers`, that exemption list does not contain `"*"`, and `forcePublicRepos` is not `false`.
+
+**Rationale**: Treating external sinks as public by default helps prevent accidental data exfiltration through channels outside the workflow author's control.
+
+#### 10.8.7 Safe-Outputs Runtime Safety Net
+
+As a defense-in-depth measure, the gateway forces `sink-visibility="public"` for `safe-outputs` (or legacy `safeoutputs`) when no `sink-visibility` is configured, `GITHUB_REPOSITORY` and a GitHub token are available, and the GitHub API confirms the workflow repository is public. This keeps the gateway self-defending when the compiler omits the setting for legacy workflows or misconfiguration.
+
+**Note**: This safety net does NOT fire when `sink-visibility` is explicitly set to `"private"` or `"internal"`; Section 10.8.4 handles that case.
+
+### 10.9 Cross-Visibility Opt-Out (`private-to-public-flows`)
+
+Workflow authors who intentionally allow private→public data flows can opt out of cross-visibility protections by declaring `private-to-public-flows` under `tools.github` in workflow frontmatter. It accepts either `allow` for a blanket opt-out that disables both `forcePublicRepos` and sink-visibility enforcement, or a list of server IDs to exempt only those servers from default sink-visibility enforcement.
+
+#### 10.9.1 Workflow Frontmatter
+
+**Blanket opt-out:**
+```yaml
+---
+tools:
+  github:
+    private-to-public-flows: allow
+---
+```
+
+**Targeted opt-out (list form):**
+```yaml
+---
+tools:
+  github:
+    private-to-public-flows:
+      - github
+      - my-custom-server
+mcp-servers:
+  my-custom-server:
+    type: http
+    url: "http://localhost:9000/mcp"
+---
+```
+
+#### 10.9.2 Constraints
+
+Blanket `allow` is incompatible with `guards_mode: strict`, so the compiler MUST reject that combination at compile time. The list form remains compatible with `strict` because it relaxes only the default sink-visibility for named servers while leaving other protections in place. In list form, every server ID MUST map to an actual MCP server declared in the workflow's `tools` or `mcp-servers` list; unknown IDs MUST be rejected at compile time. With non-strict mode (`filter` or `propagate`), the blanket form disables both the forced `repos="public"` override (Section 4.1.3.8) and the `sink-visibility` runtime-verification override (Section 10.8.4).
+
+#### 10.9.3 Compiler Responsibilities
+
+When the compiler encounters `private-to-public-flows`, it MUST validate the chosen form, emit the matching gateway configuration, and record the opt-out in the audit trail.
+
+For blanket `allow`, the compiler MUST reject `guards_mode: strict`, set `gateway.forcePublicRepos: false` in the generated JSON stdin config, and skip setting `sink-visibility` in write-sink guard policies even if the target repo is public at compile time.
+
+For list form, the compiler MUST verify that every listed server ID exists in the workflow's declared `tools` or `mcp-servers` list, set `gateway.sinkVisibilityExemptServers` to that list in the generated JSON stdin config, and leave `forcePublicRepos` unchanged.
+
+#### 10.9.4 Interaction Matrix
+
+| `guards_mode` | `private-to-public-flows` | Forced `repos="public"` | Default `sink-visibility` enforced | Strict-mode compatible |
+|---|---|---|---|---|
+| `strict` | `allow` | ❌ **Rejected** (compile error) | — | ❌ |
+| `strict` | `[servers...]` | ✅ Yes | ✅ Yes (except listed servers) | ✅ |
+| `strict` | *(omitted)* | ✅ Yes | ✅ Yes | ✅ |
+| `filter` / `propagate` | `allow` | ❌ Disabled | ❌ Disabled | N/A |
+| `filter` / `propagate` | `[servers...]` | ✅ Yes | ✅ Yes (except listed servers) | N/A |
+| `filter` / `propagate` | *(omitted)* | ✅ Yes | ✅ Yes | N/A |
+
+#### 10.9.5 Security Rationale
+
+This opt-out exists for workflows that legitimately need to read from private repos and post summaries to public issue trackers, aggregate private data into public dashboards, or cross-post between private and public repos.
+
+The strict-mode incompatibility ensures organizations requiring maximum security cannot accidentally enable this escape hatch.
+
+**Compliance Test**: T-WS-005 (Section 11.1.12)
+
+---
+
+## 11. Compliance Testing
+
+### 11.1 Test Suite Requirements
 
 A conforming implementation MUST pass the following test categories:
 
-#### 10.1.1 Configuration Tests
+#### 11.1.1 Configuration Tests
 
 - **T-CFG-001**: Valid stdio server configuration
 - **T-CFG-002**: Valid HTTP server configuration
@@ -1370,7 +1760,7 @@ A conforming implementation MUST pass the following test categories:
 - **T-CFG-018**: Multiple mounts for single stdio server
 - **T-CFG-019**: Reject mounts for HTTP servers (stdio only)
 
-#### 10.1.2 Protocol Translation Tests
+#### 11.1.2 Protocol Translation Tests
 
 - **T-PTL-001**: Stdio request/response cycle
 - **T-PTL-002**: HTTP passthrough
@@ -1381,7 +1771,7 @@ A conforming implementation MUST pass the following test categories:
 - **T-PTL-007**: HTTP connection failure error response
 - **T-PTL-008**: HTTP connection failure is not silently ignored
 
-#### 10.1.3 Isolation Tests
+#### 11.1.3 Isolation Tests
 
 - **T-ISO-001**: Container isolation verification
 - **T-ISO-002**: Environment isolation verification
@@ -1392,7 +1782,7 @@ A conforming implementation MUST pass the following test categories:
 - **T-ISO-007**: Volume mount access mode enforcement (ro vs rw)
 - **T-ISO-008**: Volume mount path independence between containers
 
-#### 10.1.4 Authentication Tests
+#### 11.1.4 Authentication Tests
 
 - **T-AUTH-001**: Valid token acceptance
 - **T-AUTH-002**: Invalid token rejection
@@ -1401,7 +1791,7 @@ A conforming implementation MUST pass the following test categories:
 - **T-AUTH-005**: Token rotation support
 - **T-AUTH-006**: Trusted bot identity configuration — `trustedBots` entries are present in the generated gateway config and merged with the gateway's built-in list
 
-#### 10.1.5 Timeout Tests
+#### 11.1.5 Timeout Tests
 
 - **T-TMO-001**: Startup timeout enforcement
 - **T-TMO-002**: Tool timeout enforcement
@@ -1409,7 +1799,7 @@ A conforming implementation MUST pass the following test categories:
 - **T-TMO-004**: Partial response timeout
 - **T-TMO-005**: Concurrent timeout handling
 
-#### 10.1.6 Health Monitoring Tests
+#### 11.1.6 Health Monitoring Tests
 
 - **T-HLT-001**: Health endpoint availability
 - **T-HLT-002**: Liveness probe accuracy
@@ -1421,7 +1811,7 @@ A conforming implementation MUST pass the following test categories:
 - **T-HLT-008**: specVersion uses semantic versioning format
 - **T-HLT-009**: gatewayVersion uses semantic versioning format
 
-#### 10.1.7 Configuration Output Tests
+#### 11.1.7 Configuration Output Tests
 
 - **T-OUT-001**: Gateway outputs valid JSON configuration to stdout
 - **T-OUT-002**: Output configuration includes all configured servers
@@ -1431,7 +1821,7 @@ A conforming implementation MUST pass the following test categories:
 - **T-OUT-006**: Authorization header is present when authentication is configured
 - **T-OUT-007**: Output configuration is complete before health endpoint becomes available
 
-#### 10.1.8 Error Handling Tests
+#### 11.1.8 Error Handling Tests
 
 - **T-ERR-001**: Startup failure reporting
 - **T-ERR-002**: Runtime error handling
@@ -1439,7 +1829,7 @@ A conforming implementation MUST pass the following test categories:
 - **T-ERR-004**: Server crash recovery
 - **T-ERR-005**: Error message quality
 
-#### 10.1.9 Gateway Lifecycle Tests
+#### 11.1.9 Gateway Lifecycle Tests
 
 - **T-LIFE-001**: Close endpoint authentication
 - **T-LIFE-002**: Close endpoint success response
@@ -1449,20 +1839,44 @@ A conforming implementation MUST pass the following test categories:
 - **T-LIFE-006**: In-flight request handling during shutdown
 - **T-LIFE-007**: New requests rejected after close initiated
 
-#### 10.1.10 OpenTelemetry Tests
+#### 11.1.10 OpenTelemetry Tests
 
 - **T-OTEL-001**: Gateway starts successfully when `opentelemetry` is omitted
 - **T-OTEL-002**: Gateway starts successfully when `opentelemetry` is configured with a valid endpoint
 - **T-OTEL-003**: Reject `opentelemetry` configuration with missing `endpoint` field
 - **T-OTEL-004**: Reject `opentelemetry` configuration with a non-HTTPS endpoint
 - **T-OTEL-005**: Span emitted for each MCP tool invocation with required attributes (`mcp.server`, `mcp.method`, `mcp.tool`, `http.status_code`)
-- **T-OTEL-006**: Configured `headers` are sent with every OTLP export request
+- **T-OTEL-006**: When `OTEL_EXPORTER_OTLP_HEADERS` env var is set, headers are sent with every OTLP export request
 - **T-OTEL-007**: W3C `traceparent` context propagated when both `traceId` and `spanId` are configured
 - **T-OTEL-008**: Gateway generates random `spanId` in `traceparent` when only `traceId` is provided
 - **T-OTEL-009**: Export failure does not affect MCP request processing or gateway availability
 - **T-OTEL-010**: `serviceName` is reflected in `service.name` resource attribute of emitted spans
 
-### 10.2 Compliance Checklist
+#### 11.1.11 Guard Policy Tests
+
+- **T-GP-001**: Items from `blocked-users` are denied regardless of `min-integrity` setting
+- **T-GP-002**: Items from `trusted-users` receive effective integrity `approved` when base is lower
+- **T-GP-003**: Items bearing an `approval-labels` label receive effective integrity `approved` when base is lower
+- **T-GP-004**: Items bearing a `refusal-labels` label receive effective integrity `none`
+- **T-GP-005**: `refusal-labels` overrides `approval-labels` — an item with both a refusal label and an approval label has effective integrity `none`
+- **T-GP-006**: `refusal-labels` overrides `trusted-users` — an item from a trusted user with a refusal label has effective integrity `none`
+- **T-GP-007**: `blocked-users` takes precedence over `refusal-labels` — blocked items remain `blocked`
+- **T-GP-008**: Empty `refusal-labels` list results in no items being downgraded
+- **T-GP-009**: `refusal-labels` accepts a GitHub Actions expression (comma- or newline-separated list)
+- **T-GP-010**: `min-integrity: none` allows items at `none` integrity through; items downgraded by `refusal-labels` to `none` are visible when `min-integrity: none`
+
+#### 11.1.12 Write-Sink Guard Policy Tests
+
+- **T-WS-001**: Agent with non-empty secrecy is blocked when `sink-visibility` is `"public"` — DIFC write check fails regardless of `accept` patterns
+- **T-WS-002**: Agent with empty secrecy is allowed when `sink-visibility` is `"public"` — DIFC write check passes
+- **T-WS-003**: `accept` patterns are used normally when `sink-visibility` is `"private"`, `"internal"`, or omitted
+- **T-WS-004**: Gateway overrides allow-only policy to `repos="public"` at startup when repository is public and `forcePublicRepos` is `true`
+- **T-WS-005**: `forcePublicRepos: false` disables the runtime override — compiled allow-only policy is used as-is
+- **T-WS-006**: Runtime verification overrides `sink-visibility` to `"public"` when configured value is `"private"` or `"internal"` but actual repo is public
+- **T-WS-007**: Runtime verification is skipped when `sink-visibility` is omitted (backward compatibility)
+- **T-WS-008**: Configured `"public"` is never relaxed by runtime verification even if API returns private visibility
+
+### 11.2 Compliance Checklist
 
 | Requirement | Test ID | Level | Status |
 |-------------|---------|-------|--------|
@@ -1478,8 +1892,10 @@ A conforming implementation MUST pass the following test categories:
 | Error handling | T-ERR-* | 1 | Required |
 | Gateway lifecycle | T-LIFE-* | 2 | Standard |
 | OpenTelemetry | T-OTEL-* | 3 | Optional |
+| Guard policy | T-GP-* | 2 | Standard |
+| Write-sink guard policy | T-WS-* | 2 | Standard |
 
-### 10.3 Test Execution
+### 11.3 Test Execution
 
 Implementations SHOULD provide:
 
@@ -1632,6 +2048,8 @@ The `registry` field documents the MCP server's installation location in an MCP 
 
 #### A.6 Gateway with OpenTelemetry Tracing
 
+The following example configures the gateway to export traces to an OTLP collector. Authentication headers (e.g., `Authorization: Bearer <token>`) are provided via the `OTEL_EXPORTER_OTLP_HEADERS` environment variable, not in the JSON config.
+
 ```json
 {
   "mcpServers": {
@@ -1648,14 +2066,13 @@ The `registry` field documents the MCP server's installation location in an MCP 
     "apiKey": "${MCP_GATEWAY_API_KEY}",
     "opentelemetry": {
       "endpoint": "https://collector.example.com:4318/v1/traces",
-      "headers": {
-        "Authorization": "Bearer ${OTEL_TOKEN}"
-      },
       "serviceName": "my-workflow-gateway"
     }
   }
 }
 ```
+
+Set `OTEL_EXPORTER_OTLP_HEADERS=Authorization=Bearer ${OTEL_TOKEN}` as an environment variable on the gateway container to authenticate with the collector.
 
 #### A.7 Gateway with OpenTelemetry and Parent Trace Context
 
@@ -1677,9 +2094,6 @@ The following example propagates an existing distributed trace into the gateway,
     "apiKey": "${MCP_GATEWAY_API_KEY}",
     "opentelemetry": {
       "endpoint": "https://collector.example.com:4318/v1/traces",
-      "headers": {
-        "Authorization": "Bearer ${OTEL_TOKEN}"
-      },
       "traceId": "${PARENT_TRACE_ID}",
       "spanId": "${PARENT_SPAN_ID}",
       "serviceName": "my-workflow-gateway"
@@ -1817,6 +2231,84 @@ Content-Type: application/json
 
 ## Change Log
 
+### Version 1.15.0 (Draft)
+
+- **Added**: Section 4.1.3.8 — `forcePublicRepos` Configuration
+  - New optional boolean gateway config field (default: `true`) that forces the allow-only policy to `repos="public"` at runtime when the gateway detects it is running in a public repository
+  - Prevents agents from accumulating private-data secrecy tags by restricting repository access at the input side
+  - Set to `false` by the compiler when `private-to-public-flows: allow` is declared in workflow frontmatter
+  - Can also be overridden via `MCP_GATEWAY_FORCE_PUBLIC_REPOS=false` environment variable
+- **Added**: `forcePublicRepos` field to the gateway configuration fields table (Section 4.1.3)
+- **Added**: Section 10.8 — Write-Sink Guard Policy (`sink-visibility`)
+  - Formal specification of the `write-sink` guard policy for DIFC-based output filtering
+  - Section 10.8.1 — Overview: describes the write-sink guard as output-side filtering complementary to input-side integrity filtering
+  - Section 10.8.2 — `sink-visibility` field reference: values `"public"`, `"private"`, `"internal"`, and omitted; enforcement model per value
+  - Section 10.8.3 — Interaction with `accept`: `"public"` unconditionally overrides accept patterns; non-public values delegate to accept patterns
+  - Section 10.8.4 — Runtime Verification (defense-in-depth): gateway reads `GITHUB_REPOSITORY` at startup and overrides misconfigured `sink-visibility` when the actual repo is public; skipped when `sink-visibility` is omitted
+  - Section 10.8.5 — Compiler Behavior: documents the runtime expression emitted for `sink-visibility` using `determine-automatic-lockdown` step output
+- **Added**: Section 10.9 — Cross-Visibility Opt-Out (`private-to-public-flows: allow`)
+  - Workflow frontmatter field that disables both `forcePublicRepos` override and `sink-visibility` runtime verification
+  - Section 10.9.2 — Constraints: incompatible with `guards_mode: strict` (compile error); only allowed with `filter`/`propagate`
+  - Section 10.9.3 — Compiler Responsibilities: validate, emit `forcePublicRepos: false`, skip `sink-visibility` override, and log opt-out
+  - Section 10.9.4 — Interaction Matrix: defines enforced/disabled combinations per `guards_mode` and `private-to-public-flows` setting
+  - Section 10.9.5 — Security Rationale: documents legitimate use cases for cross-visibility flows
+- **Added**: Compliance test category 11.1.12 — Write-Sink Guard Policy Tests (T-WS-001 through T-WS-008)
+- **Updated**: Compliance Checklist (Section 11.2) — added Write-Sink Guard Policy row (T-WS-*, Level 2, Standard)
+- **Updated**: JSON Schema — added typed `write-sink` property to `guard-policies` in both `stdioServerConfig` and `httpServerConfig`; added `forcePublicRepos` property to `gatewayConfig`
+
+### Version 1.14.0 (Draft)
+
+- **Added**: Section 10 — Guard Policy
+  - Formal specification of the guard policy mechanism for integrity-based content filtering on the GitHub MCP server
+  - Section 10.1 — Overview: describes the purpose and relationship to the integrity filtering reference
+  - Section 10.2 — Integrity Levels: defines `merged`, `approved`, `unapproved`, `none`, and `blocked` levels
+  - Section 10.3 — Guard Policy Fields: field reference table covering `min-integrity`, `allowed-repos`, `blocked-users`, `trusted-users`, `approval-labels`, and `refusal-labels`
+  - Section 10.4 — Effective Integrity Computation: normative 6-step algorithm with precedence rules
+  - Section 10.5 — `approval-labels` Field: semantics, constraints, and configuration example
+  - Section 10.6 — `refusal-labels` Field: new field; semantics, constraints, combined example, and requirements
+  - Section 10.7 — Centralized Management via GitHub Variables: `GH_AW_GITHUB_REFUSAL_LABELS` variable added
+- **Added**: `refusal-labels` guard policy field (Section 10.6)
+  - The inverse of `approval-labels`: items bearing any listed label have effective integrity downgraded to `none`
+  - Overrides `trusted-users` and `approval-labels` promotion; `blocked-users` still takes precedence
+  - Accepts a literal array or a GitHub Actions expression (comma- or newline-separated list)
+  - Empty list is a no-op
+- **Added**: Compliance test category 11.1.11 — Guard Policy Tests (T-GP-001 through T-GP-010)
+  - T-GP-004 through T-GP-008 specifically cover `refusal-labels` behavior
+- **Updated**: Compliance Checklist (Section 11.2) — added Guard Policy row (T-GP-*, Level 2, Standard)
+- **Renumbered**: Former Section 10 (Compliance Testing) is now Section 11; all subsection references updated accordingly
+- **Added**: `GH_AW_GITHUB_REFUSAL_LABELS` to the centralized management variables table (Section 10.7)
+
+### Version 1.14.0 (Draft)
+
+- **Breaking**: `headers` field removed from `opentelemetry` configuration in JSON schema and gateway config spec (Section 4.1.3.7)
+  - Authentication headers MUST now be provided via the `OTEL_EXPORTER_OTLP_HEADERS` environment variable (standard OTel convention)
+  - gh-aw automatically forwards `OTEL_EXPORTER_OTLP_HEADERS` to the mcpg container when `observability.otlp` is configured
+  - This keeps credentials out of the stdin JSON config pipe and follows the [OTel SDK environment variable spec](https://opentelemetry.io/docs/specs/otel/protocol/exporter/#configuration-options)
+- **Updated**: T-OTEL-006 — now verifies `OTEL_EXPORTER_OTLP_HEADERS` env var is read and applied (instead of `headers` JSON field)
+- **Updated**: JSON Schema — removed `headers` property from `opentelemetryConfig` definition
+- **Updated**: Appendix A.6 and A.7 examples to remove `headers` from JSON config and document env var usage
+
+### Version 1.13.0 (Draft)
+
+- **Breaking**: `headers` field in `opentelemetry` configuration is now exclusively a string; object form is no longer supported (Section 4.1.3.6)
+  - The value MUST be a raw string provided by the user and passed through without parsing
+  - Removed Section 4.1.3.6.1 (Headers String Format) — no parsing rules apply; the string is used as-is
+- **Removed**: Compliance tests T-OTEL-011 and T-OTEL-012 (string-form parsing); replaced T-OTEL-006 with a string pass-through test
+- **Updated**: JSON Schema `opentelemetryConfig.headers` changed from `oneOf [object, string]` to `string` only
+- **Updated**: Appendix A.6 and A.7 examples to use string form for `headers`
+
+### Version 1.12.0 (Draft)
+
+- **Changed**: `headers` field in `opentelemetry` configuration now accepts two forms (Section 4.1.3.6)
+  - **Object form** (existing): keys are header names, values are header values — fully backward-compatible
+  - **String form** (new): a multi-line string where each line uses `name=value` syntax, providing a concise alternative for simple header lists
+- **Added**: Section 4.1.3.6.1 — Headers String Format
+  - Parsing rules for `name=value` lines: split on first `=`, trim whitespace, skip lines without `=` or with empty name, last occurrence wins for duplicate names
+  - Equivalence example showing string form vs object form
+  - Notes on case sensitivity and duplicate name handling
+- **Added**: Compliance tests T-OTEL-011 and T-OTEL-012 for string-form header parsing
+- **Updated**: JSON Schema `opentelemetryConfig.headers` changed from a plain `object` type to `oneOf [object, string]`
+
 ### Version 1.11.0 (Draft)
 
 - **Added**: `opentelemetry` field to gateway configuration (Section 4.1.3, 4.1.3.6)
@@ -1834,6 +2326,16 @@ Content-Type: application/json
 - **Added**: OpenTelemetry example configurations (Appendix A.6, A.7)
 - **Added**: Normative references for W3C Trace Context and OTLP
 - **Updated**: JSON Schema with `opentelemetry` property and `opentelemetryConfig` definition in `gatewayConfig`
+
+### Version 1.11.0 (Draft)
+
+- **Added**: `sessionTimeout` field to gateway configuration (Section 4.1.3, 4.1.3.6)
+  - Optional Go duration string for controlling MCP session lifetime (e.g. `"4h"`, `"30m"`)
+  - Precedence: stdin config `sessionTimeout` > `MCP_GATEWAY_SESSION_TIMEOUT` env var > gateway default (6h)
+  - Workflow authors configure via `engine.mcp.session-timeout` in frontmatter; the compiler validates (min 5m, no upper bound) and emits it into the gateway config JSON
+- **Added**: Section 4.1.3.6 — Session Timeout Configuration
+- **Renumbered**: Former Section 4.1.3.6 (OpenTelemetry) to 4.1.3.7
+- **Updated**: JSON Schema with `sessionTimeout` property in `gatewayConfig` definition
 
 ### Version 1.10.0 (Draft)
 

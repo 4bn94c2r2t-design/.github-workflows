@@ -1,4 +1,6 @@
 ---
+private: true
+emoji: "🧹"
 name: Draft PR Cleanup
 description: Automated cleanup policy for stale draft pull requests to reduce clutter and improve triage efficiency
 on:
@@ -8,10 +10,23 @@ permissions:
   contents: read
   pull-requests: read
   # Note: PR write operations handled via safe-outputs
-engine: copilot
+  copilot-requests: write
+
+sandbox:
+  agent:
+    sudo: false
+
+engine:
+  id: copilot
+  copilot-sdk: true
+max-tool-denials: 3
 strict: true
+imports:
+  - shared/otlp.md
 tools:
+  cli-proxy: true
   github:
+    mode: gh-proxy
     toolsets: [pull_requests, repos]
   bash:
     - "jq *"
@@ -28,8 +43,11 @@ safe-outputs:
     run-success: "✅ Draft PR cleanup complete! [{workflow_name}]({run_url}) has reviewed and processed stale drafts."
     run-failure: "❌ Draft PR cleanup failed! [{workflow_name}]({run_url}) {status}. Some draft PRs may not be processed."
 timeout-minutes: 20
-features:
-  copilot-requests: true
+evals:
+  - id: stale-drafts-triaged
+    question: Did the workflow review open draft pull requests and classify stale drafts according to the warning and cleanup policy?
+  - id: warnings-or-closures-applied
+    question: Were the expected labels, comments, and closures applied to stale draft pull requests when appropriate?
 ---
 
 # Draft PR Cleanup Agent 🧹
@@ -201,7 +219,7 @@ Create a summary of actions taken:
 *Draft PR Cleanup workflow run: ${{ github.run_id }}*
 ```
 
-## Important Guidelines
+### Important Guidelines
 
 ### Fair and Transparent
 - Calculate inactivity objectively based on measurable activity
@@ -227,7 +245,7 @@ Create a summary of actions taken:
 - **PR with `stale-draft` but recent activity**: Remove `stale-draft` label if activity < 10 days
 - **Bot-created PRs**: Apply same rules, but consider if bot is still active
 
-## Success Metrics
+### Success Metrics
 
 Effectiveness measured by:
 - **Draft PR rate**: Reduce from 9.6% to <5% over time
@@ -260,9 +278,3 @@ PRs closed:
 ```
 
 Execute the cleanup policy systematically and maintain consistency in how you calculate inactivity and apply actions.
-
-**Important**: If no action is needed after completing your analysis, you **MUST** call the `noop` safe-output tool with a brief explanation. Failing to call any safe-output tool is the most common cause of safe-output workflow failures.
-
-```json
-{"noop": {"message": "No action needed: [brief explanation of what was analyzed and why]"}}
-```

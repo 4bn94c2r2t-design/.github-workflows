@@ -1,4 +1,5 @@
 ---
+emoji: "🔧"
 name: Daily Workflow Updater
 description: Automatically updates GitHub Actions versions and creates a PR if changes are detected
 on:
@@ -12,8 +13,17 @@ permissions:
   pull-requests: read
   issues: read
 
+  copilot-requests: write
+
+sandbox:
+  agent:
+    sudo: false
+
 tracker-id: daily-workflow-updater
-engine: copilot
+engine:
+  id: copilot
+  copilot-sdk: true
+max-tool-denials: 3
 strict: true
 
 network:
@@ -31,16 +41,21 @@ safe-outputs:
     protected-files: allowed
 
 tools:
+  cli-proxy: true
   github:
+    mode: gh-proxy
     toolsets: [default]
   bash: true
 
 timeout-minutes: 15
 
-features:
-  copilot-requests: true
 imports:
-  - shared/observability-otlp.md
+  - shared/otlp.md
+evals:
+  - id: action_versions_checked
+    question: Did the agent check GitHub Actions versions for available updates?
+  - id: update_pr_created_or_noop
+    question: Did the agent create a pull request for required updates, or report that no changes were needed?
 ---
 
 {{#runtime-import? .github/shared-instructions.md}}
@@ -207,8 +222,7 @@ git status
 
 Good luck keeping our GitHub Actions up to date!
 
-**Important**: If no action is needed after completing your analysis, you **MUST** call the `noop` safe-output tool with a brief explanation. Failing to call any safe-output tool is the most common cause of safe-output workflow failures.
 
-```json
-{"noop": {"message": "No action needed: [brief explanation of what was analyzed and why]"}}
-```
+### Output Format
+
+Structure reports as: overview → key metrics/issues → collapsible detail → next actions.

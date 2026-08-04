@@ -3,9 +3,9 @@ package workflow
 import (
 	"encoding/json"
 	"fmt"
-	"maps"
-	"sort"
+	"path/filepath"
 
+	"github.com/github/gh-aw/pkg/sliceutil"
 	"github.com/github/gh-aw/pkg/stringutil"
 )
 
@@ -19,468 +19,11 @@ import (
 // SafeOutputsConfig. Dynamic tools (dispatch-workflow, custom jobs) are also
 // generated here.
 //
-// There are two generation strategies:
-//
-//  1. generateFilteredToolsJSON: Legacy approach that loads the embedded
-//     safe_outputs_tools.json, filters and enhances it in Go, then returns the
-//     full JSON to be inlined directly into the compiled workflow YAML as a
-//     heredoc. Used by tests and kept for backward compatibility.
-//
-//  2. generateToolsMetaJSON: New approach that generates a small "meta" JSON
-//     (description suffixes, repo params, dynamic tools) to be written at
-//     compile time. At runtime, generate_safe_outputs_tools.cjs reads the
-//     source safe_outputs_tools.json from the actions folder, applies the meta
-//     overrides, and writes the final tools.json—avoiding inlining the entire
-//     file into the compiled workflow YAML.
-
-// generateFilteredToolsJSON filters the ALL_TOOLS array based on enabled safe outputs.
-// Returns a JSON string containing only the tools that are enabled in the workflow.
-func generateFilteredToolsJSON(data *WorkflowData, markdownPath string) (string, error) {
-	if data.SafeOutputs == nil {
-		return "[]", nil
-	}
-
-	safeOutputsConfigLog.Print("Generating filtered tools JSON for workflow")
-
-	// Load the full tools JSON
-	allToolsJSON := GetSafeOutputsToolsJSON()
-
-	// Parse the JSON to get all tools
-	var allTools []map[string]any
-	if err := json.Unmarshal([]byte(allToolsJSON), &allTools); err != nil {
-		safeOutputsConfigLog.Printf("Failed to parse safe outputs tools JSON: %v", err)
-		return "", fmt.Errorf("failed to parse safe outputs tools JSON: %w", err)
-	}
-
-	// Create a set of enabled tool names
-	enabledTools := make(map[string]bool)
-
-	// Check which safe outputs are enabled and add their corresponding tool names
-	if data.SafeOutputs.CreateIssues != nil {
-		enabledTools["create_issue"] = true
-	}
-	if data.SafeOutputs.CreateAgentSessions != nil {
-		enabledTools["create_agent_session"] = true
-	}
-	if data.SafeOutputs.CreateDiscussions != nil {
-		enabledTools["create_discussion"] = true
-	}
-	if data.SafeOutputs.UpdateDiscussions != nil {
-		enabledTools["update_discussion"] = true
-	}
-	if data.SafeOutputs.CloseDiscussions != nil {
-		enabledTools["close_discussion"] = true
-	}
-	if data.SafeOutputs.CloseIssues != nil {
-		enabledTools["close_issue"] = true
-	}
-	if data.SafeOutputs.ClosePullRequests != nil {
-		enabledTools["close_pull_request"] = true
-	}
-	if data.SafeOutputs.MarkPullRequestAsReadyForReview != nil {
-		enabledTools["mark_pull_request_as_ready_for_review"] = true
-	}
-	if data.SafeOutputs.AddComments != nil {
-		enabledTools["add_comment"] = true
-	}
-	if data.SafeOutputs.CreatePullRequests != nil {
-		enabledTools["create_pull_request"] = true
-	}
-	if data.SafeOutputs.CreatePullRequestReviewComments != nil {
-		enabledTools["create_pull_request_review_comment"] = true
-	}
-	if data.SafeOutputs.SubmitPullRequestReview != nil {
-		enabledTools["submit_pull_request_review"] = true
-	}
-	if data.SafeOutputs.ReplyToPullRequestReviewComment != nil {
-		enabledTools["reply_to_pull_request_review_comment"] = true
-	}
-	if data.SafeOutputs.ResolvePullRequestReviewThread != nil {
-		enabledTools["resolve_pull_request_review_thread"] = true
-	}
-	if data.SafeOutputs.CreateCodeScanningAlerts != nil {
-		enabledTools["create_code_scanning_alert"] = true
-	}
-	if data.SafeOutputs.AutofixCodeScanningAlert != nil {
-		enabledTools["autofix_code_scanning_alert"] = true
-	}
-	if data.SafeOutputs.AddLabels != nil {
-		enabledTools["add_labels"] = true
-	}
-	if data.SafeOutputs.RemoveLabels != nil {
-		enabledTools["remove_labels"] = true
-	}
-	if data.SafeOutputs.AddReviewer != nil {
-		enabledTools["add_reviewer"] = true
-	}
-	if data.SafeOutputs.AssignMilestone != nil {
-		enabledTools["assign_milestone"] = true
-	}
-	if data.SafeOutputs.AssignToAgent != nil {
-		enabledTools["assign_to_agent"] = true
-	}
-	if data.SafeOutputs.AssignToUser != nil {
-		enabledTools["assign_to_user"] = true
-	}
-	if data.SafeOutputs.UnassignFromUser != nil {
-		enabledTools["unassign_from_user"] = true
-	}
-	if data.SafeOutputs.UpdateIssues != nil {
-		enabledTools["update_issue"] = true
-	}
-	if data.SafeOutputs.UpdatePullRequests != nil {
-		enabledTools["update_pull_request"] = true
-	}
-	if data.SafeOutputs.PushToPullRequestBranch != nil {
-		enabledTools["push_to_pull_request_branch"] = true
-	}
-	if data.SafeOutputs.UploadAssets != nil {
-		enabledTools["upload_asset"] = true
-	}
-	if data.SafeOutputs.MissingTool != nil {
-		enabledTools["missing_tool"] = true
-	}
-	if data.SafeOutputs.MissingData != nil {
-		enabledTools["missing_data"] = true
-	}
-	if data.SafeOutputs.UpdateRelease != nil {
-		enabledTools["update_release"] = true
-	}
-	if data.SafeOutputs.NoOp != nil {
-		enabledTools["noop"] = true
-	}
-	if data.SafeOutputs.LinkSubIssue != nil {
-		enabledTools["link_sub_issue"] = true
-	}
-	if data.SafeOutputs.HideComment != nil {
-		enabledTools["hide_comment"] = true
-	}
-	if data.SafeOutputs.SetIssueType != nil {
-		enabledTools["set_issue_type"] = true
-	}
-	if data.SafeOutputs.UpdateProjects != nil {
-		enabledTools["update_project"] = true
-	}
-	if data.SafeOutputs.CreateProjectStatusUpdates != nil {
-		enabledTools["create_project_status_update"] = true
-	}
-	if data.SafeOutputs.CreateProjects != nil {
-		enabledTools["create_project"] = true
-	}
-	// Note: dispatch_workflow tools are generated dynamically below, not from the static tools list
-
-	// Add push_repo_memory tool if repo-memory is configured
-	// This tool enables early size validation during the agent session
-	if data.RepoMemoryConfig != nil && len(data.RepoMemoryConfig.Memories) > 0 {
-		enabledTools["push_repo_memory"] = true
-	}
-
-	// Filter tools to only include enabled ones and enhance descriptions
-	var filteredTools []map[string]any
-	for _, tool := range allTools {
-		toolName, ok := tool["name"].(string)
-		if !ok {
-			continue
-		}
-		if enabledTools[toolName] {
-			// Create a copy of the tool to avoid modifying the original
-			enhancedTool := make(map[string]any)
-			maps.Copy(enhancedTool, tool)
-
-			// Enhance the description with configuration details
-			if description, ok := enhancedTool["description"].(string); ok {
-				enhancedDescription := enhanceToolDescription(toolName, description, data.SafeOutputs)
-				enhancedTool["description"] = enhancedDescription
-			}
-
-			// Filter schema fields based on what is configured as allowed
-			filterToolSchemaFields(enhancedTool, toolName, data.SafeOutputs)
-
-			// Add repo parameter to inputSchema if allowed-repos has entries
-			addRepoParameterIfNeeded(enhancedTool, toolName, data.SafeOutputs)
-
-			filteredTools = append(filteredTools, enhancedTool)
-		}
-	}
-
-	// Verify all registered safe-outputs are present in the static tools JSON.
-	// Dispatch-workflow and custom-job tools are excluded because they are generated dynamically.
-	if err := checkAllEnabledToolsPresent(enabledTools, filteredTools); err != nil {
-		return "", err
-	}
-
-	// Add custom job tools from SafeOutputs.Jobs
-	if len(data.SafeOutputs.Jobs) > 0 {
-		safeOutputsConfigLog.Printf("Adding %d custom job tools", len(data.SafeOutputs.Jobs))
-
-		// Sort job names for deterministic output
-		// This ensures compiled workflows have consistent tool ordering
-		jobNames := make([]string, 0, len(data.SafeOutputs.Jobs))
-		for jobName := range data.SafeOutputs.Jobs {
-			jobNames = append(jobNames, jobName)
-		}
-		sort.Strings(jobNames)
-
-		// Iterate over jobs in sorted order
-		for _, jobName := range jobNames {
-			jobConfig := data.SafeOutputs.Jobs[jobName]
-			// Normalize job name to use underscores for consistency
-			normalizedJobName := stringutil.NormalizeSafeOutputIdentifier(jobName)
-
-			// Create the tool definition for this custom job
-			customTool := generateCustomJobToolDefinition(normalizedJobName, jobConfig)
-			filteredTools = append(filteredTools, customTool)
-		}
-	}
-
-	// Add custom script tools from SafeOutputs.Scripts
-	if len(data.SafeOutputs.Scripts) > 0 {
-		safeOutputsConfigLog.Printf("Adding %d custom script tools", len(data.SafeOutputs.Scripts))
-
-		// Sort script names for deterministic output
-		scriptNames := make([]string, 0, len(data.SafeOutputs.Scripts))
-		for scriptName := range data.SafeOutputs.Scripts {
-			scriptNames = append(scriptNames, scriptName)
-		}
-		sort.Strings(scriptNames)
-
-		for _, scriptName := range scriptNames {
-			scriptConfig := data.SafeOutputs.Scripts[scriptName]
-			normalizedScriptName := stringutil.NormalizeSafeOutputIdentifier(scriptName)
-			customTool := generateCustomScriptToolDefinition(normalizedScriptName, scriptConfig)
-			filteredTools = append(filteredTools, customTool)
-		}
-	}
-
-	// Add custom action tools from SafeOutputs.Actions.
-	// Action resolution (action.yml fetch + pinning) is done once in buildJobs before
-	// generateToolsMetaJSON/generateFilteredToolsJSON are called, so Inputs and
-	// ActionDescription are already populated here.
-	if len(data.SafeOutputs.Actions) > 0 {
-		safeOutputsConfigLog.Printf("Adding %d custom action tools", len(data.SafeOutputs.Actions))
-
-		actionNames := make([]string, 0, len(data.SafeOutputs.Actions))
-		for actionName := range data.SafeOutputs.Actions {
-			actionNames = append(actionNames, actionName)
-		}
-		sort.Strings(actionNames)
-
-		for _, actionName := range actionNames {
-			actionConfig := data.SafeOutputs.Actions[actionName]
-			customTool := generateActionToolDefinition(actionName, actionConfig)
-			filteredTools = append(filteredTools, customTool)
-		}
-	}
-
-	if safeOutputsConfigLog.Enabled() {
-		safeOutputsConfigLog.Printf("Filtered %d tools from %d total tools (including %d custom jobs, %d custom scripts, %d custom actions)", len(filteredTools), len(allTools), len(data.SafeOutputs.Jobs), len(data.SafeOutputs.Scripts), len(data.SafeOutputs.Actions))
-	}
-
-	// Add dynamic dispatch_workflow tools
-	if data.SafeOutputs.DispatchWorkflow != nil && len(data.SafeOutputs.DispatchWorkflow.Workflows) > 0 {
-		safeOutputsConfigLog.Printf("Adding %d dispatch_workflow tools", len(data.SafeOutputs.DispatchWorkflow.Workflows))
-
-		// Initialize WorkflowFiles map if not already initialized
-		if data.SafeOutputs.DispatchWorkflow.WorkflowFiles == nil {
-			data.SafeOutputs.DispatchWorkflow.WorkflowFiles = make(map[string]string)
-		}
-
-		for _, workflowName := range data.SafeOutputs.DispatchWorkflow.Workflows {
-			// Find the workflow file in multiple locations
-			fileResult, err := findWorkflowFile(workflowName, markdownPath)
-			if err != nil {
-				safeOutputsConfigLog.Printf("Warning: error finding workflow %s: %v", workflowName, err)
-				// Continue with empty inputs
-				tool := generateDispatchWorkflowTool(workflowName, make(map[string]any))
-				filteredTools = append(filteredTools, tool)
-				continue
-			}
-
-			// Determine which file to use - priority: .lock.yml > .yml > .md (batch target)
-			var workflowPath string
-			var extension string
-			var useMD bool
-			if fileResult.lockExists {
-				workflowPath = fileResult.lockPath
-				extension = ".lock.yml"
-			} else if fileResult.ymlExists {
-				workflowPath = fileResult.ymlPath
-				extension = ".yml"
-			} else if fileResult.mdExists {
-				// .md-only: the workflow is a same-batch compilation target that will produce a .lock.yml
-				workflowPath = fileResult.mdPath
-				extension = ".lock.yml"
-				useMD = true
-			} else {
-				safeOutputsConfigLog.Printf("Warning: no workflow file found for %s (checked .lock.yml, .yml, .md)", workflowName)
-				// Continue with empty inputs
-				tool := generateDispatchWorkflowTool(workflowName, make(map[string]any))
-				filteredTools = append(filteredTools, tool)
-				continue
-			}
-
-			// Store the file extension for runtime use
-			data.SafeOutputs.DispatchWorkflow.WorkflowFiles[workflowName] = extension
-
-			// Extract workflow_dispatch inputs
-			var workflowInputs map[string]any
-			var inputsErr error
-			if useMD {
-				workflowInputs, inputsErr = extractMDWorkflowDispatchInputs(workflowPath)
-			} else {
-				workflowInputs, inputsErr = extractWorkflowDispatchInputs(workflowPath)
-			}
-			if inputsErr != nil {
-				safeOutputsConfigLog.Printf("Warning: failed to extract inputs for workflow %s from %s: %v", workflowName, workflowPath, inputsErr)
-				// Continue with empty inputs
-				workflowInputs = make(map[string]any)
-			}
-
-			// Generate tool schema
-			tool := generateDispatchWorkflowTool(workflowName, workflowInputs)
-			filteredTools = append(filteredTools, tool)
-		}
-	}
-
-	// Add dynamic dispatch_repository tools
-	if data.SafeOutputs.DispatchRepository != nil && len(data.SafeOutputs.DispatchRepository.Tools) > 0 {
-		safeOutputsConfigLog.Printf("Adding %d dispatch_repository tools", len(data.SafeOutputs.DispatchRepository.Tools))
-
-		// Sort tool keys for deterministic output
-		toolKeys := make([]string, 0, len(data.SafeOutputs.DispatchRepository.Tools))
-		for toolKey := range data.SafeOutputs.DispatchRepository.Tools {
-			toolKeys = append(toolKeys, toolKey)
-		}
-		sort.Strings(toolKeys)
-
-		for _, toolKey := range toolKeys {
-			toolConfig := data.SafeOutputs.DispatchRepository.Tools[toolKey]
-			tool := generateDispatchRepositoryTool(toolKey, toolConfig)
-			filteredTools = append(filteredTools, tool)
-		}
-	}
-
-	// Add dynamic call_workflow tools
-	if data.SafeOutputs.CallWorkflow != nil && len(data.SafeOutputs.CallWorkflow.Workflows) > 0 {
-		safeOutputsConfigLog.Printf("Adding %d call_workflow tools", len(data.SafeOutputs.CallWorkflow.Workflows))
-
-		// Initialize WorkflowFiles map if not already initialized
-		if data.SafeOutputs.CallWorkflow.WorkflowFiles == nil {
-			data.SafeOutputs.CallWorkflow.WorkflowFiles = make(map[string]string)
-		}
-
-		for _, workflowName := range data.SafeOutputs.CallWorkflow.Workflows {
-			// Find the workflow file in multiple locations
-			fileResult, err := findWorkflowFile(workflowName, markdownPath)
-			if err != nil {
-				safeOutputsConfigLog.Printf("Warning: error finding workflow %s: %v", workflowName, err)
-				tool := generateCallWorkflowTool(workflowName, make(map[string]any))
-				filteredTools = append(filteredTools, tool)
-				continue
-			}
-
-			// Determine which file to use - priority: .lock.yml > .yml > .md (batch target)
-			var workflowPath string
-			var extension string
-			var useMD bool
-			if fileResult.lockExists {
-				workflowPath = fileResult.lockPath
-				extension = ".lock.yml"
-			} else if fileResult.ymlExists {
-				workflowPath = fileResult.ymlPath
-				extension = ".yml"
-			} else if fileResult.mdExists {
-				workflowPath = fileResult.mdPath
-				extension = ".lock.yml"
-				useMD = true
-			} else {
-				safeOutputsConfigLog.Printf("Warning: no workflow file found for %s (checked .lock.yml, .yml, .md)", workflowName)
-				tool := generateCallWorkflowTool(workflowName, make(map[string]any))
-				filteredTools = append(filteredTools, tool)
-				continue
-			}
-
-			// Store the relative path for compile-time use
-			relativePath := fmt.Sprintf("./.github/workflows/%s%s", workflowName, extension)
-			data.SafeOutputs.CallWorkflow.WorkflowFiles[workflowName] = relativePath
-
-			// Extract workflow_call inputs
-			var workflowInputs map[string]any
-			var inputsErr error
-			if useMD {
-				workflowInputs, inputsErr = extractMDWorkflowCallInputs(workflowPath)
-			} else {
-				workflowInputs, inputsErr = extractWorkflowCallInputs(workflowPath)
-			}
-			if inputsErr != nil {
-				safeOutputsConfigLog.Printf("Warning: failed to extract inputs for workflow %s from %s: %v", workflowName, workflowPath, inputsErr)
-				workflowInputs = make(map[string]any)
-			}
-
-			// Generate tool schema
-			tool := generateCallWorkflowTool(workflowName, workflowInputs)
-			filteredTools = append(filteredTools, tool)
-		}
-	}
-
-	// Marshal the filtered tools back to JSON with indentation for better readability
-	// and to reduce merge conflicts in generated lockfiles
-	filteredJSON, err := json.MarshalIndent(filteredTools, "", "  ")
-	if err != nil {
-		safeOutputsConfigLog.Printf("Failed to marshal filtered tools: %v", err)
-		return "", fmt.Errorf("failed to marshal filtered tools: %w", err)
-	}
-
-	safeOutputsConfigLog.Printf("Successfully generated filtered tools JSON with %d tools", len(filteredTools))
-	return string(filteredJSON), nil
-}
-
-// filterToolSchemaFields removes fields from a tool's inputSchema properties
-// that are not enabled by the safe output configuration. This prevents the AI
-// from attempting to use fields that would be rejected at runtime.
-func filterToolSchemaFields(tool map[string]any, toolName string, safeOutputs *SafeOutputsConfig) {
-	if safeOutputs == nil {
-		return
-	}
-
-	switch toolName {
-	case "update_discussion":
-		config := safeOutputs.UpdateDiscussions
-		if config == nil {
-			return
-		}
-		// Deep-copy the inputSchema so we don't modify the shared original
-		inputSchema, ok := tool["inputSchema"].(map[string]any)
-		if !ok {
-			return
-		}
-		properties, ok := inputSchema["properties"].(map[string]any)
-		if !ok {
-			return
-		}
-		// Clone properties and remove fields that are not configured as allowed (nil or false).
-		// This aligns with the runtime check in update_discussion.cjs which requires
-		// allow_title/allow_body/allow_labels to be explicitly true.
-		newProps := make(map[string]any, len(properties))
-		maps.Copy(newProps, properties)
-		if config.Title == nil || !*config.Title {
-			delete(newProps, "title")
-		}
-		if config.Body == nil || !*config.Body {
-			delete(newProps, "body")
-		}
-		if config.Labels == nil || !*config.Labels {
-			delete(newProps, "labels")
-		}
-		// Clone inputSchema with new properties
-		newSchema := make(map[string]any, len(inputSchema))
-		maps.Copy(newSchema, inputSchema)
-		newSchema["properties"] = newProps
-		tool["inputSchema"] = newSchema
-		safeOutputsConfigLog.Printf("Filtered update_discussion schema fields: title=%v, body=%v, labels=%v",
-			config.Title != nil && *config.Title, config.Body != nil && *config.Body, config.Labels != nil && *config.Labels)
-	}
-}
+// generateToolsMetaJSON generates a small "meta" JSON (description suffixes,
+// repo params, dynamic tools) to be written at compile time. At runtime,
+// generate_safe_outputs_tools.cjs reads the source safe_outputs_tools.json
+// from the actions folder, applies the meta overrides, and writes the final
+// tools.json—avoiding inlining the entire file into the compiled workflow YAML.
 
 // generateDynamicTools generates MCP tool definitions for dynamic tools:
 // custom safe-jobs, dispatch_workflow targets, and call_workflow targets.
@@ -494,11 +37,7 @@ func generateDynamicTools(data *WorkflowData, markdownPath string) ([]map[string
 		safeOutputsConfigLog.Printf("Adding %d custom job tools", len(data.SafeOutputs.Jobs))
 
 		// Sort job names for deterministic output
-		jobNames := make([]string, 0, len(data.SafeOutputs.Jobs))
-		for jobName := range data.SafeOutputs.Jobs {
-			jobNames = append(jobNames, jobName)
-		}
-		sort.Strings(jobNames)
+		jobNames := sliceutil.SortedKeys(data.SafeOutputs.Jobs)
 
 		for _, jobName := range jobNames {
 			jobConfig := data.SafeOutputs.Jobs[jobName]
@@ -512,11 +51,7 @@ func generateDynamicTools(data *WorkflowData, markdownPath string) ([]map[string
 	if len(data.SafeOutputs.Scripts) > 0 {
 		safeOutputsConfigLog.Printf("Adding %d custom script tools to dynamic tools", len(data.SafeOutputs.Scripts))
 
-		scriptNames := make([]string, 0, len(data.SafeOutputs.Scripts))
-		for scriptName := range data.SafeOutputs.Scripts {
-			scriptNames = append(scriptNames, scriptName)
-		}
-		sort.Strings(scriptNames)
+		scriptNames := sliceutil.SortedKeys(data.SafeOutputs.Scripts)
 
 		for _, scriptName := range scriptNames {
 			scriptConfig := data.SafeOutputs.Scripts[scriptName]
@@ -533,11 +68,7 @@ func generateDynamicTools(data *WorkflowData, markdownPath string) ([]map[string
 	if len(data.SafeOutputs.Actions) > 0 {
 		safeOutputsConfigLog.Printf("Adding %d custom action tools to dynamic tools", len(data.SafeOutputs.Actions))
 
-		actionNames := make([]string, 0, len(data.SafeOutputs.Actions))
-		for actionName := range data.SafeOutputs.Actions {
-			actionNames = append(actionNames, actionName)
-		}
-		sort.Strings(actionNames)
+		actionNames := sliceutil.SortedKeys(data.SafeOutputs.Actions)
 
 		for _, actionName := range actionNames {
 			actionConfig := data.SafeOutputs.Actions[actionName]
@@ -558,7 +89,7 @@ func generateDynamicTools(data *WorkflowData, markdownPath string) ([]map[string
 			fileResult, err := findWorkflowFile(workflowName, markdownPath)
 			if err != nil {
 				safeOutputsConfigLog.Printf("Warning: error finding workflow %s: %v", workflowName, err)
-				dynamicTools = append(dynamicTools, generateDispatchWorkflowTool(workflowName, make(map[string]any)))
+				dynamicTools = append(dynamicTools, generateDispatchWorkflowTool(workflowName, make(map[string]any), data.SafeOutputs.DispatchWorkflow.AllowedRefs))
 				continue
 			}
 
@@ -570,14 +101,14 @@ func generateDynamicTools(data *WorkflowData, markdownPath string) ([]map[string
 				extension = ".lock.yml"
 			} else if fileResult.ymlExists {
 				workflowPath = fileResult.ymlPath
-				extension = ".yml"
+				extension = filepath.Ext(fileResult.ymlPath)
 			} else if fileResult.mdExists {
 				workflowPath = fileResult.mdPath
 				extension = ".lock.yml"
 				useMD = true
 			} else {
 				safeOutputsConfigLog.Printf("Warning: no workflow file found for %s (checked .lock.yml, .yml, .md)", workflowName)
-				dynamicTools = append(dynamicTools, generateDispatchWorkflowTool(workflowName, make(map[string]any)))
+				dynamicTools = append(dynamicTools, generateDispatchWorkflowTool(workflowName, make(map[string]any), data.SafeOutputs.DispatchWorkflow.AllowedRefs))
 				continue
 			}
 
@@ -595,7 +126,7 @@ func generateDynamicTools(data *WorkflowData, markdownPath string) ([]map[string
 				workflowInputs = make(map[string]any)
 			}
 
-			dynamicTools = append(dynamicTools, generateDispatchWorkflowTool(workflowName, workflowInputs))
+			dynamicTools = append(dynamicTools, generateDispatchWorkflowTool(workflowName, workflowInputs, data.SafeOutputs.DispatchWorkflow.AllowedRefs))
 		}
 	}
 
@@ -604,11 +135,7 @@ func generateDynamicTools(data *WorkflowData, markdownPath string) ([]map[string
 		safeOutputsConfigLog.Printf("Adding %d dispatch_repository tools to dynamic tools", len(data.SafeOutputs.DispatchRepository.Tools))
 
 		// Sort tool keys for deterministic output
-		toolKeys := make([]string, 0, len(data.SafeOutputs.DispatchRepository.Tools))
-		for toolKey := range data.SafeOutputs.DispatchRepository.Tools {
-			toolKeys = append(toolKeys, toolKey)
-		}
-		sort.Strings(toolKeys)
+		toolKeys := sliceutil.SortedKeys(data.SafeOutputs.DispatchRepository.Tools)
 
 		for _, toolKey := range toolKeys {
 			toolConfig := data.SafeOutputs.DispatchRepository.Tools[toolKey]
@@ -640,7 +167,7 @@ func generateDynamicTools(data *WorkflowData, markdownPath string) ([]map[string
 				extension = ".lock.yml"
 			} else if fileResult.ymlExists {
 				workflowPath = fileResult.ymlPath
-				extension = ".yml"
+				extension = filepath.Ext(fileResult.ymlPath)
 			} else if fileResult.mdExists {
 				workflowPath = fileResult.mdPath
 				extension = ".lock.yml"
@@ -687,6 +214,147 @@ type ToolsMeta struct {
 	// targets, and call_workflow targets. These are workflow-specific and cannot be
 	// derived from the static safe_outputs_tools.json at runtime.
 	DynamicTools []map[string]any `json:"dynamic_tools"`
+	// RequiredFieldRemovals maps tool name → list of field names to remove from the
+	// inputSchema.required array. Used when a field that is required in the static
+	// safe_outputs_tools.json should be optional for this specific workflow (e.g. when
+	// allow-body: false is configured for close_discussion or close_issue).
+	RequiredFieldRemovals map[string][]string `json:"required_field_removals,omitempty"`
+	// RequiredFieldAdditions maps tool name → list of field names to add to the
+	// inputSchema.required array. Used when a field that is optional in the static
+	// safe_outputs_tools.json should be required for this specific workflow.
+	RequiredFieldAdditions map[string][]string `json:"required_field_additions,omitempty"`
+	// PropertyInjections maps tool name → property name → full JSON Schema property definition.
+	// Used when a property should be injected into a tool's inputSchema at runtime based on
+	// workflow configuration (e.g., a state_reason enum restricted to configured values).
+	// If the property already exists in the static schema its definition is replaced;
+	// otherwise it is added as a new optional property.
+	PropertyInjections map[string]map[string]any `json:"property_injections,omitempty"`
+}
+
+// computeRequiredFieldRemovals returns a map of tool name → required fields to remove
+// based on the safe-outputs configuration. Currently handles allow-body: false for
+// close_discussion and close_issue.
+func computeRequiredFieldRemovals(safeOutputs *SafeOutputsConfig) map[string][]string {
+	removals := make(map[string][]string)
+	if safeOutputs == nil {
+		return removals
+	}
+	if safeOutputs.CloseDiscussions != nil && safeOutputs.CloseDiscussions.AllowBody != nil && !*safeOutputs.CloseDiscussions.AllowBody {
+		removals["close_discussion"] = []string{"body"}
+	}
+	if safeOutputs.CloseIssues != nil && safeOutputs.CloseIssues.AllowBody != nil && !*safeOutputs.CloseIssues.AllowBody {
+		removals["close_issue"] = []string{"body"}
+	}
+	return removals
+}
+
+// computeRequiredFieldAdditions returns a map of tool name → required fields to add
+// based on the safe-outputs configuration.
+func computeRequiredFieldAdditions(safeOutputs *SafeOutputsConfig) map[string][]string {
+	additions := make(map[string][]string)
+	if safeOutputs == nil {
+		return additions
+	}
+	if safeOutputs.CreateIssues != nil && safeOutputs.CreateIssues.RequireTemporaryID {
+		additions["create_issue"] = []string{"temporary_id"}
+	}
+	if safeOutputs.CreatePullRequests != nil && safeOutputs.CreatePullRequests.RequireTemporaryID {
+		additions["create_pull_request"] = []string{"temporary_id"}
+	}
+	issueIntentRequiredFields := []string{"rationale", "confidence"}
+	if safeOutputs.SetIssueType != nil && issueIntentRequired(safeOutputs.SetIssueType.IssueIntent) {
+		additions["set_issue_type"] = issueIntentRequiredFields
+	}
+	if safeOutputs.SetIssueField != nil && issueIntentRequired(safeOutputs.SetIssueField.IssueIntent) {
+		additions["set_issue_field"] = issueIntentRequiredFields
+	}
+	if safeOutputs.CloseIssues != nil && issueIntentRequired(safeOutputs.CloseIssues.IssueIntent) {
+		additions["close_issue"] = issueIntentRequiredFields
+	}
+	if safeOutputs.AssignToUser != nil && issueIntentRequired(safeOutputs.AssignToUser.IssueIntent) {
+		additions["assign_to_user"] = issueIntentRequiredFields
+	}
+	if safeOutputs.AssignToAgent != nil && issueIntentRequired(safeOutputs.AssignToAgent.IssueIntent) {
+		additions["assign_to_agent"] = issueIntentRequiredFields
+	}
+	return additions
+}
+
+func issueIntentRequired(issueIntent *bool) bool {
+	return issueIntent != nil && *issueIntent
+}
+
+// closeIssueStateReasonValues is the full set of supported state reasons for close_issue.
+var closeIssueStateReasonValues = []string{"completed", "not_planned", "duplicate"}
+
+// computePropertyInjections returns a map of tool name → property name → property schema
+// for properties that must be injected into the tool schema based on workflow configuration.
+//
+// Currently handles close_issue state_reason:
+//   - Omitted config (no state-reason): inject state_reason with all three supported values.
+//   - List config (state-reason: [...]): inject state_reason with the configured subset.
+//   - Scalar config (state-reason: "..."): no injection (fixed reason, agent cannot choose).
+func computePropertyInjections(safeOutputs *SafeOutputsConfig) map[string]map[string]any {
+	injections := make(map[string]map[string]any)
+	if safeOutputs == nil {
+		return injections
+	}
+	if safeOutputs.CloseIssues != nil {
+		c := safeOutputs.CloseIssues
+		// Scalar config: agent cannot change state_reason; do not expose the field.
+		if c.StateReason == "" {
+			// List or omitted: expose state_reason with the permitted enum.
+			enumValues := c.AllowedStateReason
+			if len(enumValues) == 0 {
+				enumValues = closeIssueStateReasonValues
+			} else {
+				// Validate each configured value against the supported API values so that
+				// invalid strings (e.g. "done", "wontfix") are caught at compile time rather
+				// than producing a GitHub API 422 at runtime.
+				supported := make(map[string]struct{}, len(closeIssueStateReasonValues))
+				for _, v := range closeIssueStateReasonValues {
+					supported[v] = struct{}{}
+				}
+				valid := make([]string, 0, len(enumValues))
+				for _, v := range enumValues {
+					if _, ok := supported[v]; ok {
+						valid = append(valid, v)
+					} else {
+						safeOutputsConfigLog.Printf("Warning: allowed-state-reason value %q is not a supported GitHub API value; valid values: %v", v, closeIssueStateReasonValues)
+					}
+				}
+				if len(valid) == 0 {
+					// All values were invalid; fall back to the full set so that compilation
+					// succeeds, relying on schema validation to have already warned the author.
+					safeOutputsConfigLog.Printf("Warning: all allowed-state-reason values were invalid; falling back to full supported set")
+					valid = closeIssueStateReasonValues
+				}
+				enumValues = valid
+			}
+			injections["close_issue"] = map[string]any{
+				"state_reason": map[string]any{
+					"type":        "string",
+					"enum":        enumValues,
+					"description": "Optional closing state reason. Omit to use the configured default. Select 'duplicate' together with 'duplicate_of' to mark a native duplicate relationship.",
+				},
+			}
+		}
+	}
+
+	if safeOutputs.DataEnabled {
+		dataProperty := map[string]any{"$ref": "#/0/inputSchema/$defs/structured_data"}
+		if safeOutputs.NormalizedDataSchema != nil {
+			dataProperty = safeOutputs.NormalizedDataSchema
+		}
+		for _, typeName := range dataSchemaBodyTypes {
+			if injections[typeName] == nil {
+				injections[typeName] = make(map[string]any)
+			}
+			injections[typeName]["data"] = dataProperty
+		}
+	}
+
+	return injections
 }
 
 // generateToolsMetaJSON generates the content for tools_meta.json: a compact file
@@ -744,10 +412,20 @@ func generateToolsMetaJSON(data *WorkflowData, markdownPath string) (string, err
 		dynamicTools = []map[string]any{}
 	}
 
+	// Compute required field removals (e.g. body when allow-body: false).
+	requiredFieldRemovals := computeRequiredFieldRemovals(data.SafeOutputs)
+	requiredFieldAdditions := computeRequiredFieldAdditions(data.SafeOutputs)
+
+	// Compute property injections (e.g. state_reason enum for close_issue).
+	propertyInjections := computePropertyInjections(data.SafeOutputs)
+
 	meta := ToolsMeta{
-		DescriptionSuffixes: descriptionSuffixes,
-		RepoParams:          repoParams,
-		DynamicTools:        dynamicTools,
+		DescriptionSuffixes:    descriptionSuffixes,
+		RepoParams:             repoParams,
+		DynamicTools:           dynamicTools,
+		RequiredFieldRemovals:  requiredFieldRemovals,
+		RequiredFieldAdditions: requiredFieldAdditions,
+		PropertyInjections:     propertyInjections,
 	}
 
 	result, err := json.MarshalIndent(meta, "", "  ")

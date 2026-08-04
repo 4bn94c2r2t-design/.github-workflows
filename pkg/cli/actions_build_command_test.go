@@ -24,7 +24,7 @@ func TestActionsBuildCommand_NoActionsDir(t *testing.T) {
 	// Test with non-existent actions directory
 	err = ActionsBuildCommand()
 	require.Error(t, err, "Should error when actions/ directory does not exist")
-	assert.Contains(t, err.Error(), "actions/ directory does not exist", "Error should mention missing directory")
+	require.ErrorContains(t, err, "actions/ directory does not exist", "Error should mention missing directory")
 }
 
 func TestActionsValidateCommand_NoActionsDir(t *testing.T) {
@@ -233,7 +233,7 @@ runs:
 			if tt.expectError {
 				require.Error(t, err, "Expected an error")
 				if tt.errorContains != "" {
-					assert.Contains(t, err.Error(), tt.errorContains, "Error should contain expected message")
+					require.ErrorContains(t, err, tt.errorContains, "Error should contain expected message")
 				}
 			} else {
 				require.NoError(t, err, "Should not error for valid action.yml")
@@ -284,7 +284,7 @@ func TestActionsBuildCommand_EmptyActionsDir(t *testing.T) {
 
 	// Test with empty actions directory
 	err = ActionsBuildCommand()
-	assert.NoError(t, err, "Should not error with empty actions directory")
+	require.NoError(t, err, "Should not error with empty actions directory")
 }
 
 func TestActionsValidateCommand_EmptyActionsDir(t *testing.T) {
@@ -303,7 +303,7 @@ func TestActionsValidateCommand_EmptyActionsDir(t *testing.T) {
 
 	// Test with empty actions directory
 	err = ActionsValidateCommand()
-	assert.NoError(t, err, "Should not error with empty actions directory")
+	require.NoError(t, err, "Should not error with empty actions directory")
 }
 
 func TestActionsCleanCommand_EmptyActionsDir(t *testing.T) {
@@ -322,7 +322,7 @@ func TestActionsCleanCommand_EmptyActionsDir(t *testing.T) {
 
 	// Test with empty actions directory
 	err = ActionsCleanCommand()
-	assert.NoError(t, err, "Should not error with empty actions directory")
+	require.NoError(t, err, "Should not error with empty actions directory")
 }
 
 func TestIsCompositeAction(t *testing.T) {

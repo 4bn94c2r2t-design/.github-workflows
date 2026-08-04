@@ -49,7 +49,10 @@ function findFiles(dir, extensions) {
 const BUILT_IN_PATTERNS = [
   // GitHub tokens
   { name: "GitHub Personal Access Token (classic)", pattern: /ghp_[0-9a-zA-Z]{36}/g },
-  { name: "GitHub Server-to-Server Token", pattern: /ghs_[0-9a-zA-Z]{36}/g },
+  // New stateless ghs_ token format allows dots, underscores, and dashes
+  // and uses variable length (minimum 36 chars after prefix).
+  // https://github.blog/changelog/2026-05-15-github-app-installation-tokens-per-request-override-header/
+  { name: "GitHub Server-to-Server Token", pattern: /ghs_[0-9A-Za-z._-]{36,}/g },
   { name: "GitHub OAuth Access Token", pattern: /gho_[0-9a-zA-Z]{36}/g },
   { name: "GitHub User Access Token", pattern: /ghu_[0-9a-zA-Z]{36}/g },
   { name: "GitHub Fine-grained PAT", pattern: /github_pat_[0-9a-zA-Z_]{82}/g },
@@ -73,6 +76,54 @@ const BUILT_IN_PATTERNS = [
   // Anthropic tokens
   { name: "Anthropic API Key", pattern: /sk-ant-api03-[a-zA-Z0-9_-]{95}/g },
 ];
+
+/**
+ * MCP gateway configuration files that may contain bearer tokens.
+ * These are the canonical paths produced by the gateway setup scripts.
+ * The list is defined as a module-level constant so tests can replace entries.
+ */
+const MCP_GATEWAY_CONFIG_PATHS = [path.join(process.env.RUNNER_TEMP || "/tmp", "gh-aw/mcp-config/gateway-output.json"), path.join(process.env.RUNNER_TEMP || "/tmp", "gh-aw/mcp-config/mcp-servers.json")];
+
+/**
+ * Extracts MCP gateway bearer tokens from known configuration files.
+ * The gateway token is dynamically minted and has no recognisable prefix,
+ * so it cannot be caught by the built-in regex patterns.  We read the
+ * gateway config files directly and treat every Authorization header value
+ * as a secret to be redacted.
+ * @param {string[]} configPaths - Paths to MCP gateway config JSON files
+ * @returns {string[]} Unique token values extracted from the files
+ */
+function extractMCPGatewayTokens(configPaths) {
+  /** @type {Set<string>} */
+  const tokens = new Set();
+  for (const configPath of configPaths) {
+    try {
+      if (!fs.existsSync(configPath)) continue;
+      const raw = fs.readFileSync(configPath, "utf8");
+      const config = /** @type {Record<string, any>} */ JSON.parse(raw);
+      const servers = /** @type {Record<string, any>} */ config.mcpServers || {};
+      for (const server of Object.values(servers)) {
+        const auth = /** @type {string|undefined} */ server?.headers?.Authorization;
+        if (typeof auth === "string" && auth.trim().length >= 6) {
+          const trimmed = auth.trim();
+          tokens.add(trimmed);
+          // Also add just the credential portion when the value is a "Bearer <token>" header
+          // so the bare token is redacted even when it appears without the "Bearer " prefix.
+          if (/^[Bb]earer /.test(trimmed)) {
+            const tokenPart = trimmed.slice(7).trim();
+            if (tokenPart.length >= 6) {
+              tokens.add(tokenPart);
+            }
+          }
+        }
+      }
+    } catch {
+      // Silently skip unreadable or malformed files — absence of the gateway
+      // config is normal when the MCP gateway is not used by a workflow.
+    }
+  }
+  return [...tokens];
+}
 
 /**
  * Detects and redacts secrets matching built-in patterns
@@ -193,6 +244,15 @@ async function main() {
       core.info(`Found ${secretValues.length} custom secret(s) to redact`);
     }
 
+    // Extract MCP gateway bearer tokens from known config files and add them to
+    // the redaction list.  The gateway token has no fixed prefix so it cannot be
+    // matched by the built-in regex patterns; we must read it from the config.
+    const gatewayTokens = extractMCPGatewayTokens(MCP_GATEWAY_CONFIG_PATHS);
+    if (gatewayTokens.length > 0) {
+      core.info(`Found ${gatewayTokens.length} MCP gateway token(s) to redact`);
+      secretValues.push(...gatewayTokens);
+    }
+
     // Always scan for built-in patterns, even if there are no custom secrets
     core.info("Scanning for built-in credential patterns and custom secrets");
 
@@ -222,4 +282,4 @@ async function main() {
   }
 }
 
-module.exports = { main, redactSecrets, redactBuiltInPatterns, BUILT_IN_PATTERNS };
+module.exports = { main, redactSecrets, redactBuiltInPatterns, extractMCPGatewayTokens, BUILT_IN_PATTERNS, MCP_GATEWAY_CONFIG_PATHS };

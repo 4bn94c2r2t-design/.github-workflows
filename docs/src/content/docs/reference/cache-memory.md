@@ -16,7 +16,7 @@ tools:
 ---
 ```
 
-Stores files at `/tmp/gh-aw/cache-memory/` using default key `memory-${{ github.workflow }}-${{ github.run_id }}`. Use standard file operations to store/retrieve JSON/YAML, text files, or subdirectories.
+Stores files at `/tmp/gh-aw/cache-memory/` using a workflow-scoped cache key. Use standard file operations to store/retrieve JSON/YAML, text files, or subdirectories.
 
 ## Advanced Configuration
 
@@ -24,11 +24,14 @@ Stores files at `/tmp/gh-aw/cache-memory/` using default key `memory-${{ github.
 ---
 tools:
   cache-memory:
-    key: custom-memory-${{ github.workflow }}-${{ github.run_id }}
+    key: custom-memory-${{ github.repository_owner }}
     retention-days: 30  # 1-90 days, extends access beyond cache expiration
     allowed-extensions: [".json", ".txt", ".md"]  # Restrict file types (default: empty/all files allowed)
 ---
 ```
+
+> [!NOTE]
+> Do not include `${{ github.run_id }}` in a user-supplied key — the compiler appends it automatically to the save key and generates stable restore-keys from the prefix.
 
 ### File Type Restrictions
 
@@ -43,6 +46,8 @@ tools:
 ```
 
 If files with disallowed extensions are found, the workflow will report validation failures.
+
+When a cache is restored for agent execution, gh-aw also strips execute bits from restored working-tree files and removes disallowed file types before the agent can read them. See [ADR-26587](https://github.com/github/gh-aw/blob/main/docs/adr/26587-pre-agent-cache-memory-working-tree-sanitization.md) for the pre-agent sanitization contract behind `allowed-extensions`.
 
 ## Multiple Configurations
 
@@ -59,7 +64,7 @@ tools:
 ---
 ```
 
-Mounts at `/tmp/gh-aw/cache-memory/` (default) or `/tmp/gh-aw/cache-memory-{id}/`. The `id` determines folder name; `key` defaults to `memory-{id}-${{ github.workflow }}-${{ github.run_id }}`.
+Mounts at `/tmp/gh-aw/cache-memory/` (default) or `/tmp/gh-aw/cache-memory-{id}/`. The `id` determines the folder name; `key` defaults to a workflow-scoped prefix derived from the sanitized workflow name.
 
 ## Merging from Shared Workflows
 
@@ -67,6 +72,7 @@ Mounts at `/tmp/gh-aw/cache-memory/` (default) or `/tmp/gh-aw/cache-memory-{id}/
 ---
 imports:
   - shared/mcp/server-memory.md
+
 tools:
   cache-memory: true
 ---
@@ -76,13 +82,15 @@ Merge rules: **Single→Single** (local overrides), **Single→Multiple** (local
 
 ## Behavior
 
-GitHub Actions cache: 7-day retention, 10GB per repo, LRU eviction. Add `retention-days` to upload artifacts (1-90 days) for extended access.
+GitHub Actions cache provides 7-day retention, a 10GB per-repository limit, and LRU eviction. Add `retention-days` to upload artifacts (1-90 days) when you need access beyond normal cache expiration.
 
-Caches accessible across branches with unique per-run keys. Custom keys auto-append `-${{ github.run_id }}`. Progressive restore splits on dashes: `custom-memory-project-v1-${{ github.run_id }}` tries `custom-memory-project-v1-`, `custom-memory-project-`, `custom-memory-`, `custom-`.
+Cache memory is branch-scoped. Runs restore from caches on the same branch and can also fall back to the default branch. On a non-default branch, the first restore often comes from the default branch; later saves then create a branch-local cache lineage.
+
+The compiler strips `${{ github.run_id }}` from restore keys so each run can fall back to earlier runs, and for `scope: repo` it adds a broader restore key for cross-workflow sharing within the same branch scope. Custom user-supplied keys automatically append `-${{ github.run_id }}` when needed.
 
 ## Best Practices
 
-Use descriptive file/directory names, hierarchical cache keys (`project-${{ github.repository_owner }}-${{ github.workflow }}`), and appropriate scope (workflow-specific default or repository/user-wide). Monitor growth within 10GB limit.
+Use cache-memory for short-lived, branch-local state. Prefer scheduled runs on the default branch when a workflow depends on warmed caches, and use descriptive file names, hierarchical keys such as `project-${{ github.repository_owner }}-${{ github.workflow }}`, and the narrowest practical scope. Monitor total cache growth within the 10GB repository limit.
 
 ## Comparison with Repo Memory
 
@@ -97,11 +105,15 @@ Use descriptive file/directory names, hierarchical cache keys (`project-${{ gith
 
 For unlimited retention with version control, see [Repo Memory](/gh-aw/reference/repo-memory/).
 
+## Automatic Cleanup
+
+The [agentic maintenance](/gh-aw/reference/ephemerals/#cache-memory-cleanup) workflow automatically removes outdated cache-memory entries on a schedule by grouping caches by key prefix (everything before the run ID) and keeping only the latest entry in each group. You can also trigger the same cleanup manually from the GitHub Actions UI by running the `Agentic Maintenance` workflow with the `clean_cache_memories` operation.
+
 ## Troubleshooting
 
-- **Files not persisting**: Check cache key consistency and logs for restore/save messages.
-- **File access issues**: Create subdirectories first, verify permissions, use absolute paths.
-- **Cache size issues**: Track growth, clear periodically, or use time-based keys for auto-expiration.
+If files are not persisting, check cache key consistency and the restore/save log messages. For file access issues, create subdirectories first, verify permissions, and use absolute paths. If cache growth becomes a problem, clear old entries periodically or use time-based keys for auto-expiration.
+
+When an agent calls `missing_data` with `reason: `cache_memory_miss``, the conclusion handler automatically opens a failure issue that points to a likely cache path problem. Verify that the prompt uses the correct path (`/tmp/gh-aw/cache-memory/` by default or `/tmp/gh-aw/cache-memory-{id}/` for named caches) and that the cache key stays consistent across runs.
 
 ## Integrity-Aware Caching
 
@@ -125,9 +137,7 @@ This prevents a lower-integrity agent from poisoning data that a higher-integrit
 
 ## Security
 
-Don't store sensitive data in cache memory. Cache memory follows repository permissions.
-
-Logs access. With [threat detection](/gh-aw/reference/threat-detection/), cache saves only after validation succeeds (restore→modify→upload artifact→validate→save).
+Do not store sensitive data in cache memory. It follows repository permissions, and with [threat detection](/gh-aw/reference/threat-detection/) enabled, caches save only after validation succeeds (`restore → modify → upload artifact → validate → save`).
 
 ## Examples
 

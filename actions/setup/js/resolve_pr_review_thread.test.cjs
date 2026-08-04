@@ -52,9 +52,11 @@ function mockGraphqlForThread(lookupPRNumber, lookupRepo = "test-owner/test-repo
         },
       });
     }
-    // Lookup query
+    // Lookup query — isResolved: false means the thread is still open and needs resolving
     return Promise.resolve({
       node: {
+        __typename: "PullRequestReviewThread",
+        isResolved: false,
         pullRequest: {
           number: lookupPRNumber,
           repository: { nameWithOwner: lookupRepo },
@@ -125,12 +127,12 @@ describe("resolve_pr_review_thread", () => {
     expect(result.error).toContain("triggering PR #42");
   });
 
-  it("should reject when thread is not found", async () => {
+  it("should succeed as a no-op when thread is not found (stale or already resolved)", async () => {
     mockGraphql.mockImplementation(query => {
       if (query.includes("resolveReviewThread")) {
         return Promise.resolve({});
       }
-      // Lookup returns null node
+      // Lookup returns null node — stale thread ID
       return Promise.resolve({ node: null });
     });
 
@@ -144,11 +146,94 @@ describe("resolve_pr_review_thread", () => {
 
     const result = await freshHandler(message, {});
 
-    expect(result.success).toBe(false);
-    expect(result.error).toContain("not found");
+    expect(result.success).toBe(true);
+    expect(result.skipped).toBe(true);
+    expect(result.is_resolved).toBe(true);
+    // Should not have called the resolve mutation
+    expect(mockGraphql).toHaveBeenCalledTimes(1);
   });
 
-  it("should reject when not in a pull request context", async () => {
+  it("should reject non-thread node IDs instead of treating them as resolved", async () => {
+    mockGraphql.mockResolvedValue({
+      node: {
+        __typename: "PullRequestReviewComment",
+      },
+    });
+
+    const { main } = require("./resolve_pr_review_thread.cjs");
+    const freshHandler = await main({ max: 10 });
+
+    const result = await freshHandler({
+      type: "resolve_pull_request_review_thread",
+      thread_id: "PRRC_kwDOComment123",
+    });
+
+    expect(result.success).toBe(false);
+    expect(result.error).toContain("PullRequestReviewThread");
+    expect(result.error).toContain("PullRequestReviewComment");
+  });
+
+  it("should still reject already resolved threads from a different PR", async () => {
+    mockGraphql.mockResolvedValue({
+      node: {
+        __typename: "PullRequestReviewThread",
+        isResolved: true,
+        pullRequest: {
+          number: 99,
+          repository: { nameWithOwner: "test-owner/test-repo" },
+        },
+      },
+    });
+
+    const { main } = require("./resolve_pr_review_thread.cjs");
+    const freshHandler = await main({ max: 10 });
+
+    const result = await freshHandler({
+      type: "resolve_pull_request_review_thread",
+      thread_id: "PRRT_kwDOResolvedOtherPR",
+    });
+
+    expect(result.success).toBe(false);
+    expect(result.error).toContain("PR #99");
+    expect(result.error).toContain("triggering PR #42");
+  });
+
+  it("should succeed as a no-op when thread is already resolved", async () => {
+    mockGraphql.mockImplementation(query => {
+      if (query.includes("resolveReviewThread")) {
+        return Promise.resolve({});
+      }
+      // Lookup returns thread with isResolved: true
+      return Promise.resolve({
+        node: {
+          __typename: "PullRequestReviewThread",
+          isResolved: true,
+          pullRequest: {
+            number: 42,
+            repository: { nameWithOwner: "test-owner/test-repo" },
+          },
+        },
+      });
+    });
+
+    const { main } = require("./resolve_pr_review_thread.cjs");
+    const freshHandler = await main({ max: 10 });
+
+    const message = {
+      type: "resolve_pull_request_review_thread",
+      thread_id: "PRRT_kwDOAlreadyResolved",
+    };
+
+    const result = await freshHandler(message, {});
+
+    expect(result.success).toBe(true);
+    expect(result.skipped).toBe(true);
+    expect(result.is_resolved).toBe(true);
+    // Should not have called the resolve mutation
+    expect(mockGraphql).toHaveBeenCalledTimes(1);
+  });
+
+  it("should succeed when not in a pull request context but explicit thread_id is provided", async () => {
     // Override context to non-PR event (afterEach restores the original payload)
     global.context.payload = {
       repository: { html_url: "https://github.com/test-owner/test-repo" },
@@ -164,8 +249,83 @@ describe("resolve_pr_review_thread", () => {
 
     const result = await freshHandler(message, {});
 
+    // Should succeed: thread_id was explicitly provided and resolved to a PR via the API
+    expect(result.success).toBe(true);
+    expect(result.thread_id).toBe("PRRT_kwDOABCD123456");
+    expect(result.is_resolved).toBe(true);
+  });
+
+  it("should succeed when triggered by a schedule event (no PR context) with explicit thread_id", async () => {
+    // Simulate a schedule-triggered workflow (no pull_request in payload)
+    global.context.payload = {};
+
+    mockGraphqlForThread(77);
+
+    const { main } = require("./resolve_pr_review_thread.cjs");
+    const freshHandler = await main({ max: 10 });
+
+    const message = {
+      type: "resolve_pull_request_review_thread",
+      thread_id: "PRRT_kwDOSchedule77",
+    };
+
+    const result = await freshHandler(message, {});
+
+    expect(result.success).toBe(true);
+    expect(result.thread_id).toBe("PRRT_kwDOSchedule77");
+    expect(result.is_resolved).toBe(true);
+    // Should have made two GraphQL calls: thread lookup + resolve mutation
+    expect(mockGraphql).toHaveBeenCalledTimes(2);
+    expect(mockGraphql).toHaveBeenCalledWith(expect.stringContaining("resolveReviewThread"), expect.objectContaining({ threadId: "PRRT_kwDOSchedule77" }));
+  });
+
+  it("should fail in legacy mode when schedule-triggered and thread repo cannot be determined", async () => {
+    // Simulate a schedule-triggered workflow (no pull_request in payload)
+    global.context.payload = {};
+
+    // GraphQL returns thread with no repository info
+    mockGraphql.mockImplementation(query => {
+      if (query.includes("resolveReviewThread")) {
+        return Promise.resolve({ resolveReviewThread: { thread: { id: "PRRT_x", isResolved: true } } });
+      }
+      return Promise.resolve({
+        node: { __typename: "PullRequestReviewThread", pullRequest: { number: 10, repository: null } },
+      });
+    });
+
+    const { main } = require("./resolve_pr_review_thread.cjs");
+    const freshHandler = await main({ max: 10 });
+
+    const message = {
+      type: "resolve_pull_request_review_thread",
+      thread_id: "PRRT_kwDONoRepo",
+    };
+
+    const result = await freshHandler(message, {});
+
     expect(result.success).toBe(false);
-    expect(result.error).toContain("pull request context");
+    expect(result.error).toContain("Unable to determine repository");
+  });
+
+  it("should fail in legacy mode when schedule-triggered and thread belongs to a different repo", async () => {
+    // Simulate a schedule-triggered workflow (no pull_request in payload)
+    global.context.payload = {};
+
+    // Thread belongs to a different repo, not the default context repo
+    mockGraphqlForThread(10, "other-owner/other-repo");
+
+    const { main } = require("./resolve_pr_review_thread.cjs");
+    const freshHandler = await main({ max: 10 });
+
+    const message = {
+      type: "resolve_pull_request_review_thread",
+      thread_id: "PRRT_kwDOOtherRepo",
+    };
+
+    const result = await freshHandler(message, {});
+
+    expect(result.success).toBe(false);
+    expect(result.error).toContain("other-owner/other-repo");
   });
 
   it("should fail when thread_id is missing", async () => {
@@ -248,6 +408,32 @@ describe("resolve_pr_review_thread", () => {
     expect(result.error).toContain("Could not resolve");
   });
 
+  it("should soft-skip when resolve mutation returns integration access error", async () => {
+    mockGraphql.mockImplementation(query => {
+      if (query.includes("resolveReviewThread")) {
+        return Promise.reject(new Error("Request failed due to following response errors:\n - Resource not accessible by integration"));
+      }
+      return Promise.resolve({
+        node: { __typename: "PullRequestReviewThread", pullRequest: { number: 42, repository: { nameWithOwner: "test-owner/test-repo" } } },
+      });
+    });
+
+    const { main } = require("./resolve_pr_review_thread.cjs");
+    const freshHandler = await main({ max: 10 });
+
+    const message = {
+      type: "resolve_pull_request_review_thread",
+      thread_id: "PRRT_kwDOABCD123456",
+    };
+
+    const result = await freshHandler(message, {});
+
+    expect(result.success).toBe(false);
+    expect(result.skipped).toBe(true);
+    expect(result.error).toContain("configuration mismatch");
+    expect(result.error).toContain("github-token");
+  });
+
   it("should handle unexpected resolve failure", async () => {
     mockGraphql.mockImplementation(query => {
       if (query.includes("resolveReviewThread")) {
@@ -260,9 +446,9 @@ describe("resolve_pr_review_thread", () => {
           },
         });
       }
-      // Lookup succeeds - thread is on triggering PR
+      // Lookup succeeds - thread is on triggering PR in the default repo
       return Promise.resolve({
-        node: { pullRequest: { number: 42 } },
+        node: { __typename: "PullRequestReviewThread", pullRequest: { number: 42, repository: { nameWithOwner: "test-owner/test-repo" } } },
       });
     });
 
@@ -536,7 +722,7 @@ describe("resolve_pr_review_thread - cross-repo support", () => {
         return Promise.resolve({ resolveReviewThread: { thread: { id: "PRRT_x", isResolved: true } } });
       }
       return Promise.resolve({
-        node: { pullRequest: { number: 10, repository: null } },
+        node: { __typename: "PullRequestReviewThread", pullRequest: { number: 10, repository: null } },
       });
     });
 

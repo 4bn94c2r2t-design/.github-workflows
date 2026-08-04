@@ -63,6 +63,67 @@ func TestCustomAWFConfiguration(t *testing.T) {
 			t.Error("Should contain reference to install_awf_binary.sh script for standard installation")
 		}
 	})
+
+	t.Run("sudo: false agent config passes --rootless to install script", func(t *testing.T) {
+		agentConfig := &AgentSandboxConfig{
+			ID:               "awf",
+			NetworkIsolation: true,
+		}
+
+		step := generateAWFInstallationStep("", agentConfig)
+		stepStr := strings.Join(step, "\n")
+
+		if len(step) == 0 {
+			t.Error("Expected installation step to be generated when sudo is false (network isolation mode)")
+		}
+
+		if !strings.Contains(stepStr, "install_awf_binary.sh") {
+			t.Error("Should contain reference to install_awf_binary.sh script")
+		}
+
+		if !strings.Contains(stepStr, "--rootless") {
+			t.Error("Should contain --rootless flag when sudo is false (network isolation mode)")
+		}
+	})
+
+	t.Run("non-isolation agent config does not pass --rootless", func(t *testing.T) {
+		agentConfig := &AgentSandboxConfig{
+			ID:               "awf",
+			NetworkIsolation: false,
+		}
+
+		step := generateAWFInstallationStep("", agentConfig)
+		stepStr := strings.Join(step, "\n")
+
+		if strings.Contains(stepStr, "--rootless") {
+			t.Error("Should not contain --rootless flag when sudo is true (normal mode)")
+		}
+	})
+
+	t.Run("legacy-security: enable with NetworkIsolation does not pass --rootless", func(t *testing.T) {
+		// NetworkIsolation defaults to true, but legacy-security mode uses `sudo -E awf`
+		// which requires awf to be in /usr/local/bin (non-rootless install path).
+		agentConfig := &AgentSandboxConfig{
+			ID:               "awf",
+			NetworkIsolation: true,
+			LegacySecurity:   true,
+		}
+
+		step := generateAWFInstallationStep("", agentConfig)
+		stepStr := strings.Join(step, "\n")
+
+		if len(step) == 0 {
+			t.Error("Expected installation step to be generated for legacy-security mode")
+		}
+
+		if !strings.Contains(stepStr, "install_awf_binary.sh") {
+			t.Error("Should contain reference to install_awf_binary.sh script")
+		}
+
+		if strings.Contains(stepStr, "--rootless") {
+			t.Error("Should not contain --rootless flag when legacy-security: enable is set (awf must be in /usr/local/bin for sudo)")
+		}
+	})
 }
 
 func TestGetAgentType(t *testing.T) {
@@ -127,7 +188,6 @@ strict: false
 network:
   allowed:
     - "example.com"
-  firewall: true
 sandbox:
   agent:
     id: awf
@@ -202,7 +262,6 @@ strict: false
 network:
   allowed:
     - "example.com"
-  firewall: true
 sandbox:
   agent:
     type: awf
@@ -231,9 +290,12 @@ sandbox:
 		}
 		lockStr := string(lockContent)
 
-		// Verify standard AWF command is used
-		if !strings.Contains(lockStr, "sudo -E awf") {
-			t.Error("Expected standard AWF command 'sudo -E awf' with legacy type field")
+		// Verify standard AWF command is used (rootless mode - no sudo -E awf)
+		if strings.Contains(lockStr, "sudo -E awf") {
+			t.Error("Expected no sudo -E awf with legacy type field (network isolation is the default)")
+		}
+		if !strings.Contains(lockStr, "awf --config") {
+			t.Error("Expected rootless AWF invocation with legacy type field")
 		}
 
 		// Verify installation step is present

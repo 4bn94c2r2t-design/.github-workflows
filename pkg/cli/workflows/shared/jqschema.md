@@ -1,5 +1,19 @@
-# jqschema utility
+---
+name: jqschema
+description: JSON schema discovery utility that extracts structure and type information from JSON data
+tools:
+  bash:
+    - "jq *"
+    - "./.github/skills/jqschema/jqschema.sh"
+    - "git"
+---
 
-This is a placeholder for the jqschema utility import.
+## jqschema - JSON Schema Discovery
 
-The jqschema.sh script should be used to extract JSON structure and type information.
+A utility script is available directly in the repository skill folder at `./.github/skills/jqschema/jqschema.sh` to help you discover the structure of complex JSON responses.
+
+### Usage
+
+```bash
+cat data.json | ./.github/skills/jqschema/jqschema.sh
+```

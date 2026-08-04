@@ -1,1 +1,9 @@
-To add this workflow in your repository, run `gh aw add {workflow_source}`. See [usage guide](https://github.github.com/gh-aw/guides/packaging-imports/).
+<details>
+<summary><sub>Add this agentic workflow to your repo</sub></summary>
+
+To install this agentic workflow, run
+
+```
+gh aw add {workflow_source}
+```
+</details>

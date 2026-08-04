@@ -84,7 +84,7 @@ The GitHub MCP Server Access Control extensions are designed to achieve:
 
 1. **Least Privilege Access**: Agents receive only the minimum GitHub access required for their task
 2. **Explicit Repository Scoping**: No implicit or default repository access without configuration
-3. **Flexible Pattern Matching**: Wildcard patterns support both narrow and broad repository scoping
+3. **Wildcard Pattern Matching**: Wildcard patterns support both narrow and broad repository scoping
 4. **Role-Based Restrictions**: Operations restricted based on user's permission level in repositories
 5. **Private Data Protection**: Configurable controls to prevent private repository access
 6. **Integrity-Level Enforcement**: Content items evaluated against a trust hierarchy; items below the minimum integrity threshold are blocked
@@ -105,7 +105,7 @@ GitHub MCP Server Access Control follows similar integration patterns as Safe In
 - **Configuration Location**: Both extend MCP Gateway server configurations
 - **Validation Timing**: Both validate during workflow compilation
 - **Runtime Enforcement**: Both enforce restrictions at the gateway layer
-- **Schema Extension**: Both leverage MCP Gateway's extensible configuration format
+- **Schema Extension**: Both use MCP Gateway's extensible configuration format
 
 Unlike Safe Inputs (which enables inline tool definition), GitHub MCP Server Access Control restricts access to an existing MCP server (GitHub MCP server) through declarative configuration.
 
@@ -121,17 +121,17 @@ This specification defines two conformance classes:
 
 A **Basic Conforming Implementation** MUST:
 
-- Parse and validate `repos` configuration field
+- Parse and validate `allowed-repos` configuration field
 - Support exact repository name matching (e.g., `owner/repo`)
 - Reject invalid repository name patterns with clear error messages
-- Block access attempts to repositories not in `repos` list
+- Block access attempts to repositories not in `allowed-repos` list
 - Return standardized error responses for unauthorized repository access
 
 #### 2.1.2 Complete Conformance
 
 A **Complete Conforming Implementation** MUST satisfy Basic Conformance and:
 
-- Support wildcard patterns in `repos` (e.g., `owner/*`, `*/repo-name`)
+- Support wildcard patterns in `allowed-repos` (e.g., `owner/*`, `*/repo-name`)
 - Parse and validate `roles` configuration field
 - Enforce role-based filtering for repository operations
 - Parse and validate `private-repos` configuration flag
@@ -404,7 +404,7 @@ tools:
 The `read-only` field restricts the GitHub MCP server to read-only operations, preventing write operations like creating issues, PRs, or modifying repository content.
 
 **Values**:
-- `true` (default) - Only read operations allowed (enhanced security)
+- `true` (default) - Only read operations allowed (write operations rejected)
 - `false` - Both read and write operations allowed
 
 **Security Note**: The default is `true` to prevent accidental write operations. Explicitly set to `false` only when write operations are required and authorized.
@@ -505,7 +505,7 @@ tools:
 The `lockdown` field restricts GitHub MCP server to **only the triggering repository**, preventing access to other repositories even if the token has permissions.
 
 **Values**:
-- `true` - Only triggering repository accessible (enhanced security)
+- `true` - Only triggering repository accessible (cross-repo access rejected)
 - `false` - All token-accessible repositories available
 - **Omitted** - Automatically set based on repository visibility (private repos → `true`, public repos → `false`)
 
@@ -582,13 +582,13 @@ tools:
 
 This section defines the three new access control fields introduced by this specification:
 
-#### 4.4.1 repos
+#### 4.4.1 repos (gateway field; frontmatter: `allowed-repos`)
 
 **Type**: Array of strings  
 **Required**: No  
 **Default**: Not specified (all accessible repositories allowed)
 
-The `repos` field restricts GitHub MCP server access to specified repositories. When defined, the GitHub MCP server can ONLY access repositories matching at least one pattern in the list.
+The `repos` field is the gateway-internal repository scope field derived from the workflow frontmatter key `allowed-repos` (with `repos` retained as a deprecated frontmatter alias for backward compatibility). When defined, the GitHub MCP server can ONLY access repositories matching at least one pattern in the list.
 
 **Syntax**:
 - Exact match: `"owner/repo-name"` - matches single repository
@@ -1803,13 +1803,46 @@ Implementations MUST log all access control decisions with the following informa
 
 - Permission queries count against GitHub API rate limits
 - Implementations SHOULD implement caching to reduce API calls
-- Rate limit errors SHOULD be handled gracefully with retries
+- On `403` or `429` responses that indicate GitHub rate limiting, implementations MUST fail closed for the current access-control decision and MUST NOT bypass repository, role, visibility, or integrity checks using stale "allow" results.
+- On `403` or `429` rate-limit responses, implementations MUST either serve a still-valid cached authorization decision whose scope exactly matches the current repository/tool request or return a retryable denial/error; they MUST NOT silently downgrade enforcement.
+- A cached authorization decision is still valid only if its TTL has not expired, it was computed for the same caller identity, repository target, tool/action, and required permission scope, and no invalidation trigger (for example token rotation, membership/role change, repository visibility change, or integrity-policy change) has been observed since it was stored.
+- On `5xx` responses from the GitHub MCP server or the underlying GitHub API during an authorization check, implementations MUST treat the authorization state as indeterminate and deny the request until a successful re-check completes.
+- Retry logic for `403`/`429` and `5xx` responses MUST use bounded exponential backoff and MUST NOT continue retrying past the workflow or request deadline.
 
 #### 9.4.3 Error Message Information Disclosure
 
 - Error messages MUST NOT reveal repository existence for unauthorized repos
 - Error messages SHOULD be generic: "Access denied" rather than "Repository is private"
 - Detailed access denials logged separately for administrators
+
+### 9.5 Lockdown Override
+
+This subsection documents how the `lockdown` field (§4.2.8) interacts with guard policy fields (`allowed-repos`, `min-integrity`) when both are present in the same workflow. This relates to the decision recorded in guard-policies-specification.md Open Question #3.
+
+#### 9.5.1 Precedence Rule
+
+**`lockdown: true` MUST take absolute precedence over all guard policy configuration.** When `lockdown` is active, the GitHub MCP server is restricted to the triggering repository exclusively; `allowed-repos` and `min-integrity` fields are not evaluated.
+
+- Implementations MUST NOT permit `allowed-repos` or `min-integrity` to widen access beyond the single triggering repository when `lockdown: true` is in effect.
+- Implementations MUST NOT require `allowed-repos` to be set when `lockdown: true` is present; the lockdown restriction supersedes any explicit repository allowlist.
+- Implementations MUST apply the `lockdown` restriction at the gateway middleware layer before evaluating any guard policy fields.
+
+#### 9.5.2 Compilation-Time Warning
+
+The compiler SHOULD emit a warning when both `lockdown: true` and one or more guard policy fields (`allowed-repos`, `min-integrity`, `blocked-users`, `trusted-users`, `approval-labels`) are present in the same workflow frontmatter, because the combination is likely a misconfiguration: guard policy fields have no effect under lockdown.
+
+**Example warning message:**
+
+```
+warning: 'tools.github.lockdown: true' is set; GitHub guard policy fields ('allowed-repos', 'min-integrity', 'blocked-users', 'trusted-users', 'approval-labels') will be ignored.
+Guard policies are only evaluated when lockdown is not active.
+```
+
+#### 9.5.3 Rationale
+
+Lockdown is an emergency or security stop that MUST NOT be weakened by other configuration. Guard policies narrow access within an otherwise-open tool session; they do not grant access that lockdown has revoked. This design ensures that `lockdown: true` can always be relied upon as a simple, unconditional safety switch without hidden interactions.
+
+See also: guard-policies-specification.md §Open Questions, decision record for question #3.
 
 ---
 
@@ -2045,10 +2078,21 @@ Conforming implementations MUST pass the following test categories:
 
 #### 11.1.8 Blocked-User Tests
 
-- **T-GH-047**: Deny content when author is in `blocked-users`
-- **T-GH-048**: Allow content when author is not in `blocked-users`
-- **T-GH-049**: Blocked user cannot be promoted by `approval-labels`
-- **T-GH-050**: Blocked-user check occurs before label evaluation
+Implementation file: `pkg/workflow/tools_validation_test.go` — function `TestValidateGitHubGuardPolicy`
+
+| Test ID | Description | Go Test Name (subtest) |
+|---|---|---|
+| **T-GH-047** | Deny content when author is in `blocked-users` | `TestValidateGitHubGuardPolicy/"valid guard policy with blocked-users"` |
+| **T-GH-048** | Allow content when author is not in `blocked-users` | `TestValidateGitHubGuardPolicy/"valid guard policy with both blocked-users and approval-labels"` |
+| **T-GH-049** | Blocked user cannot be promoted by `approval-labels` | `TestValidateGitHubGuardPolicy/"blocked-users expression without min-integrity fails"` |
+| **T-GH-050** | Blocked-user check occurs before label evaluation | `TestValidateGitHubGuardPolicy/"blocked-users without min-integrity fails"` |
+
+Additional blocked-user validation tests in `TestValidateGitHubGuardPolicy`:
+- `"blocked-users with empty string entry fails"` — validates that empty-string usernames are rejected
+- `"blocked-users with allowed-repos but without min-integrity fails"` — validates required co-field
+- `"blocked-users as GitHub Actions expression is valid"` — validates expression-valued field
+- `"blocked-users as comma-separated static string is valid"` — validates multi-value string syntax
+- `"blocked-users as newline-separated static string is valid"` — validates newline-delimited syntax
 
 #### 11.1.9 Integrity Level Tests
 
@@ -2058,6 +2102,12 @@ Conforming implementations MUST pass the following test categories:
 - **T-GH-058**: Promotion does not lower effective integrity (merged stays merged)
 - **T-GH-059**: No `min-integrity` configured → all non-blocked items pass integrity check
 - **T-GH-060**: Integrity ordinal order: none < unapproved < approved < merged
+
+#### 11.1.10 Combined P5+P6 Evaluation Tests
+
+- **T-GH-091**: When both `blocked-users` and `min-integrity` are configured, access is the conjunction of P5_NotBlocked AND P6_IntegrityMet; a non-blocked user with content at or above the threshold is allowed
+- **T-GH-092**: Non-blocked user with content exceeding the configured threshold is allowed; P5 and P6 both pass
+- **T-GH-093**: Blocked user whose content also fails the integrity threshold is denied with `-32005` (P5_NotBlocked fires before P6_IntegrityMet per §8.5 combined evaluation order), not `-32006`
 
 ### 11.2 Compliance Checklist
 
@@ -2095,6 +2145,21 @@ make test-github-mcp-integrity-levels
 make test-github-mcp-blocked-users
 make test-github-mcp-approval-labels
 ```
+
+### 11.4 Compliance Fixture Stubs
+
+The following fixture files in [`specs/github-mcp-access-control-compliance/`](../../specs/github-mcp-access-control-compliance/) define normative test scenarios for the five core access-control categories. Each fixture is a YAML document specifying an input tool configuration, a simulated access request, and the required access-control decision. Implementations MUST produce the `expected.decision` outcome for every scenario in each fixture.
+
+| Fixture File | Scenario | Test IDs |
+|---|---|---|
+| [`exact-match-allow.yaml`](../../specs/github-mcp-access-control-compliance/exact-match-allow.yaml) | Exact repository pattern allows matching repo; denies non-matching | T-GH-011, T-GH-012 |
+| [`wildcard-deny.yaml`](../../specs/github-mcp-access-control-compliance/wildcard-deny.yaml) | Owner-wildcard allows same-owner repos; denies different-owner repos | T-GH-013, T-GH-014 |
+| [`role-deny.yaml`](../../specs/github-mcp-access-control-compliance/role-deny.yaml) | Role filter allows matching role; denies insufficient role | T-GH-019, T-GH-020, T-GH-023 |
+| [`private-repo-block.yaml`](../../specs/github-mcp-access-control-compliance/private-repo-block.yaml) | `private-repos: false` blocks private repo; allows public repo | T-GH-024, T-GH-025, T-GH-026 |
+| [`integrity-level-block.yaml`](../../specs/github-mcp-access-control-compliance/integrity-level-block.yaml) | `min-integrity` allows content at/above threshold; blocks content below | T-GH-051, T-GH-052, T-GH-054 |
+| [`combined-blocked-integrity.yaml`](../../specs/github-mcp-access-control-compliance/combined-blocked-integrity.yaml) | Combined P5+P6: blocked user denied with `-32005` even when P6 would also fail; non-blocked user with sufficient integrity allowed | T-GH-091, T-GH-092, T-GH-093 |
+
+See [`specs/github-mcp-access-control-compliance/README.md`](../../specs/github-mcp-access-control-compliance/README.md) for fixture schema documentation and instructions for adding new scenarios.
 
 ---
 
@@ -2338,7 +2403,7 @@ tools:
     private-repos: true
 ```
 
-**Use Case**: Multi-repository automation with fine-grained permissions, enhanced security posture
+**Use Case**: Multi-repository automation with fine-grained permissions and short-lived tokens
 
 **GitHub App Benefits**:
 - Short-lived tokens (auto-expire)
@@ -2608,6 +2673,69 @@ GitHub API rate limits apply to:
 
 ---
 
+## Sync Notes
+
+This section maps all seven §4.4 access control extension fields to their implementation files, enabling traceability between specification and code.
+
+| §4.4 Field | Description | Implementation File(s) |
+|---|---|---|
+| §4.4.1 `repos` | Repository scope — wildcard and exact patterns | `pkg/workflow/tools_types.go` (`GitHubReposScope`), `pkg/workflow/tools_parser.go` (`parseGitHubTool()`), `pkg/workflow/tools_validation_github.go` (`validateReposScope()`, `validateRepoPattern()`) |
+| §4.4.2 `roles` | Role-based filtering (`read`, `write`, `admin`, `maintain`, `triage`) | `pkg/workflow/tools_types.go` (`GitHubRoles`), `pkg/workflow/tools_validation_github.go` |
+| §4.4.3 `private-repos` | Private repository visibility control | `pkg/workflow/tools_types.go` (`GitHubToolConfig.PrivateRepos`), `pkg/workflow/tools_parser.go` |
+| §4.4.4 `min-integrity` | Minimum content integrity level (`none`/`unapproved`/`approved`/`merged`) | `pkg/workflow/tools_types.go` (`GitHubIntegrityLevel`), `pkg/workflow/tools_validation_github.go` (`validateGitHubGuardPolicy()`), `pkg/workflow/tools_validation_github_integrity_reactions.go` |
+| §4.4.5 `blocked-users` | Unconditional block list for specific GitHub usernames | `pkg/workflow/tools_types.go` (`GitHubToolConfig.BlockedUsers`), `pkg/workflow/tools_validation_github.go` (`validateGitHubGuardPolicy()`) |
+| §4.4.6 `trusted-users` | Trusted users promoted above `author_association` baseline | `pkg/workflow/tools_types.go` (`GitHubToolConfig.TrustedUsers`), `pkg/workflow/tools_validation_github.go` |
+| §4.4.7 `approval-labels` | Labels that promote item integrity to `approved` | `pkg/workflow/tools_types.go` (`GitHubToolConfig.ApprovalLabels`), `pkg/workflow/tools_validation_github.go` (`validateGitHubGuardPolicy()`) |
+
+Sync procedure:
+1. Update this specification when changing any of the above files (`tools_types.go`, `tools_parser.go`, `tools_validation_github.go`, `tools_validation_github_integrity_reactions.go`).
+2. Update the §4.4 field definitions and §11 compliance test references in the same change.
+3. Re-run validation tests: `go test ./pkg/workflow/ -run TestValidateGitHub`.
+
+### Divergence Audit (2026-06-21)
+
+Cross-reference of `scratchpad/github-mcp-access-control-specification.md` and `scratchpad/guard-policies-specification.md` against `pkg/workflow/tools_validation_github.go` and `pkg/workflow/mcp_github_config.go`:
+
+| Topic | Spec says | Implementation in code | Status |
+|---|---|---|---|
+| Frontmatter field name for repository scope | `allowed-repos` (§4.4.1 of this spec uses `repos` as the access-control field name, but §4.1 configuration structure example and guard-policies-spec use `allowed-repos` as the frontmatter key) | `pkg/workflow/mcp_github_config.go` reads `allowed-repos` (preferred) with `repos` as deprecated alias; compiled gateway config uses `repos` internally (line ~323) | **Resolved** — frontmatter uses `allowed-repos`; `repos` is a deprecated alias supported for backwards compatibility. Compliance tests in `pkg/workflow/tools_validation_test.go` SHOULD use `allowed-repos`. |
+| `min-integrity` required when `allowed-repos` present | guard-policies-spec §Conformance GP-02 and GP-11 | `pkg/workflow/tools_validation_github.go` (`validateGitHubGuardPolicy()`) validates `min-integrity` enum values | **Consistent** |
+| Empty `allowed-repos` array rejected | guard-policies-spec §Conformance GP-04 | `pkg/workflow/tools_validation_github.go` rejects empty arrays | **Consistent** |
+| Derived safe-outputs `write-sink` policy | guard-policies-spec §5 normative requirements | `pkg/workflow/mcp_github_config.go` `deriveSafeOutputsGuardPolicyFromGitHub()` | **Consistent** |
+| `lockdown: true` takes precedence over guard policies | §9.5.1 (this spec) and guard-policies-spec Open Question #3 decision | `pkg/workflow/tools_validation_github.go` now emits a compile-time warning when `lockdown: true` co-exists with guard-policy fields while preserving runtime precedence | **Resolved** |
+
+**Heading alignment note**: §4.4.1 now names `repos` as the gateway-internal field and `allowed-repos` as the frontmatter key. Consumers SHOULD use `allowed-repos` in workflow frontmatter; `repos` remains the internal gateway field name and a deprecated frontmatter alias.
+
+---
+
+## Sync Follow-ups
+
+This section lists the files that **MUST** be reviewed and updated whenever a normative section of this specification changes, especially §8.5 (combined evaluation order), §4.4 (field definitions), and §11 (compliance tests).
+
+### After Changing §8.5 Combined Evaluation Order
+
+When the relative order of P5_NotBlocked and P6_IntegrityMet (or any other guard predicates in §4.6.3) changes:
+
+1. **Gateway runtime implementation** — The production P1–P6 guard-chain evaluator lives in the gateway implementation (not in this repository). Locate the six-predicate evaluation loop in the gateway and update the ordering and first-failing-guard error-code selection logic accordingly. (The local formal model in `pkg/workflow/github_mcp_access_control_formal_test.go` — function `formalEvaluateAccess` — mirrors the spec ordering for test purposes only; update it in parallel.)
+
+2. **`specs/github-mcp-access-control-compliance/README.md`** — Update the Formal Model section (`ALLOW(r, c) ≜ …`) and the Behavioral Coverage Map table to reflect the new predicate order. Regenerate `TestFormal_BlockedUserSafetyProperty` and `TestFormal_ErrorCodeFirstFailingGuard` test cases to match.
+
+3. **`specs/github-mcp-access-control-compliance/combined-blocked-integrity.yaml`** — Review the `combined-blocked-integrity-C` scenario whose expected error code (`-32005`) depends on P5_NotBlocked firing before P6_IntegrityMet. Update the expected `error_code` if the predicate order changes. (Scenario D is unaffected: the user is blocked AND integrity is `merged` ≥ `approved` threshold, so P6 already passes regardless of evaluation order.)
+
+### After Adding or Removing §4.4 Extension Fields
+
+When a new access-control field is added (e.g., `trusted-users`, `approval-labels`) or an existing field is removed:
+
+1. **`pkg/workflow/tools_types.go`** — Add or remove the corresponding `GitHubToolConfig` struct field and YAML tag.
+
+2. **`pkg/workflow/tools_validation_github.go`** — Add validation logic for the new field. Remove validation for any removed field.
+
+3. **`pkg/workflow/github_mcp_access_control_formal_test.go`** — Add a predicate-mapped `TestFormal_*` test function for the new field; remove obsolete tests for removed fields.
+
+4. **`specs/github-mcp-access-control-compliance/README.md`** — Update the Behavioral Coverage Map table and the Fixture Files table. Regenerate or create the corresponding YAML fixture file.
+
+---
+
 ## References
 
 ### Normative References
@@ -2664,7 +2792,7 @@ GitHub API rate limits apply to:
 - **Added**: Conformance requirements (Basic and Complete)
 - **Added**: Security model and threat analysis
 - **Added**: Integration patterns with MCP Gateway
-- **Added**: Comprehensive compliance test suite
+- **Added**: Compliance test suite
 - **Added**: Configuration examples and error message reference
 - **Added**: Security considerations and best practices
 

@@ -14,7 +14,7 @@
  *   2. global github          — step-level token set in the github-script with.github-token
  *
  * The step-level token itself follows (as set by the Go compiler):
- *   project token > global safe-outputs.github-token > magic secrets
+ *   global safe-outputs.github-token > magic secrets
  */
 
 /**
@@ -46,8 +46,7 @@ async function createAuthenticatedGitHubClient(config) {
     return github;
   }
   core.info("Using per-handler github-token for cross-repository authentication");
-  const { getOctokit } = await import("@actions/github");
-  return getOctokit(token);
+  return global.getOctokit(token);
 }
 
 module.exports = { createAuthenticatedGitHubClient };

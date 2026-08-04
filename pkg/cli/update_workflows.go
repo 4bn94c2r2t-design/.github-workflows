@@ -2,12 +2,19 @@ package cli
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"time"
+
+	"github.com/github/gh-aw/pkg/constants"
 
 	"github.com/github/gh-aw/pkg/console"
 	"github.com/github/gh-aw/pkg/gitutil"
@@ -16,17 +23,94 @@ import (
 	"github.com/github/gh-aw/pkg/workflow"
 )
 
+var defaultBranchCache sync.Map
+var branchCommitCache sync.Map
+var updateNoticeCache sync.Map
+
+// updatePublicAPIClient is a shared HTTP client used for unauthenticated GitHub
+// API fallback calls in the update workflow path. It carries a timeout to
+// prevent indefinite hangs on slow or unresponsive hosts.
+var updatePublicAPIClient = &http.Client{Timeout: constants.DefaultHTTPClientTimeout}
+
+// repoBranchKey is a composite cache key for branch commit SHA lookups.
+type repoBranchKey struct {
+	repo   string
+	branch string
+}
+
+type latestBranchCommitInfo struct {
+	SHA         string
+	CommittedAt time.Time
+}
+
+type cachedDefaultBranch struct {
+	branch string
+	err    error
+}
+
+type cachedBranchCommit struct {
+	info latestBranchCommitInfo
+	err  error
+}
+
+// clearUpdateResolutionCaches clears per-run ref-resolution caches so update
+// operations always start from fresh repository state.
+func clearUpdateResolutionCaches() {
+	defaultBranchCache.Range(func(key, value any) bool {
+		defaultBranchCache.Delete(key)
+		return true
+	})
+	branchCommitCache.Range(func(key, value any) bool {
+		branchCommitCache.Delete(key)
+		return true
+	})
+	updateNoticeCache.Range(func(key, value any) bool {
+		updateNoticeCache.Delete(key)
+		return true
+	})
+	clearVersionLabelCache()
+}
+
+func printUpdateInfoOnce(message string) {
+	if _, loaded := updateNoticeCache.LoadOrStore(message, struct{}{}); loaded {
+		return
+	}
+	fmt.Fprintln(os.Stderr, console.FormatInfoMessage(message))
+}
+
+// UpdateWorkflowsOptions configures workflow update behavior.
+type UpdateWorkflowsOptions struct {
+	WorkflowNames          []string
+	AllowMajor             bool
+	Force                  bool
+	Yes                    bool
+	Verbose                bool
+	EngineOverride         string
+	WorkflowsDir           string
+	NoStopAfter            bool
+	StopAfter              string
+	NoMerge                bool
+	DisableReleaseBump     bool
+	DisableSecurityScanner bool
+	NoCompile              bool
+	NoRedirect             bool
+	CoolDown               time.Duration
+	Approve                bool
+}
+
 // UpdateWorkflows updates workflows from their source repositories
-func UpdateWorkflows(workflowNames []string, allowMajor, force, verbose bool, engineOverride string, workflowsDir string, noStopAfter bool, stopAfter string, noMerge bool, noCompile bool) error {
-	updateLog.Printf("Scanning for workflows with source field: dir=%s, filter=%v, noMerge=%v, noCompile=%v", workflowsDir, workflowNames, noMerge, noCompile)
+func UpdateWorkflows(ctx context.Context, opts UpdateWorkflowsOptions) error {
+	clearUpdateResolutionCaches()
+	updateLog.Printf("Scanning for workflows with source field: dir=%s, filter=%v, noMerge=%v, noCompile=%v, noRedirect=%v, disableSecurityScanner=%v, coolDown=%v", opts.WorkflowsDir, opts.WorkflowNames, opts.NoMerge, opts.NoCompile, opts.NoRedirect, opts.DisableSecurityScanner, opts.CoolDown)
 
 	// Use provided workflows directory or default
+	workflowsDir := opts.WorkflowsDir
 	if workflowsDir == "" {
 		workflowsDir = getWorkflowsDir()
 	}
 
 	// Find all workflows with source field
-	workflows, err := findWorkflowsWithSource(workflowsDir, workflowNames, verbose)
+	workflows, err := findWorkflowsWithSource(workflowsDir, opts.WorkflowNames, opts.Verbose)
 	if err != nil {
 		return err
 	}
@@ -34,7 +118,7 @@ func UpdateWorkflows(workflowNames []string, allowMajor, force, verbose bool, en
 	updateLog.Printf("Found %d workflows with source field", len(workflows))
 
 	if len(workflows) == 0 {
-		if len(workflowNames) > 0 {
+		if len(opts.WorkflowNames) > 0 {
 			return errors.New("no workflows found matching the specified names with source field")
 		}
 		fmt.Fprintln(os.Stderr, console.FormatInfoMessage("no workflows found with source field"))
@@ -47,10 +131,26 @@ func UpdateWorkflows(workflowNames []string, allowMajor, force, verbose bool, en
 	var successfulUpdates []string
 	var failedUpdates []updateFailure
 
-	// Update each workflow
+	manifestGroups := make(map[string][]*workflowWithSource)
+	var directWorkflows []*workflowWithSource
 	for _, wf := range workflows {
+		if _, ok, err := parseManifestSourceSpec(wf.SourceSpec); err != nil {
+			failedUpdates = append(failedUpdates, updateFailure{
+				Name:  wf.Name,
+				Error: err.Error(),
+			})
+			continue
+		} else if ok {
+			manifestGroups[strings.TrimSpace(wf.SourceSpec)] = append(manifestGroups[strings.TrimSpace(wf.SourceSpec)], wf)
+			continue
+		}
+		directWorkflows = append(directWorkflows, wf)
+	}
+
+	// Update each workflow
+	for _, wf := range directWorkflows {
 		updateLog.Printf("Updating workflow: %s (source: %s)", wf.Name, wf.SourceSpec)
-		if err := updateWorkflow(wf, allowMajor, force, verbose, engineOverride, noStopAfter, stopAfter, noMerge, noCompile); err != nil {
+		if err := updateWorkflow(ctx, wf, opts); err != nil {
 			updateLog.Printf("Failed to update workflow %s: %v", wf.Name, err)
 			failedUpdates = append(failedUpdates, updateFailure{
 				Name:  wf.Name,
@@ -61,15 +161,19 @@ func UpdateWorkflows(workflowNames []string, allowMajor, force, verbose bool, en
 		updateLog.Printf("Successfully updated workflow: %s", wf.Name)
 		successfulUpdates = append(successfulUpdates, wf.Name)
 	}
+	for source, grouped := range manifestGroups {
+		groupSuccesses, groupFailures := updateManifestWorkflowGroup(ctx, source, grouped, opts)
+		successfulUpdates = append(successfulUpdates, groupSuccesses...)
+		failedUpdates = append(failedUpdates, groupFailures...)
+	}
 
 	// Show summary
-	showUpdateSummary(successfulUpdates, failedUpdates)
+	showUpdateSummary(successfulUpdates, failedUpdates, opts.NoCompile)
 
 	if len(successfulUpdates) == 0 {
 		// If all failures were due to GitHub API rate limiting, treat as non-fatal.
 		// Rate limiting is a transient infrastructure condition, not a code error.
 		if len(failedUpdates) > 0 && allFailuresAreRateLimited(failedUpdates) {
-			fmt.Fprintln(os.Stderr, console.FormatWarningMessage("All workflow updates skipped due to GitHub API rate limiting"))
 			return nil
 		}
 		return errors.New("no workflows were successfully updated")
@@ -177,7 +281,24 @@ func findWorkflowsWithSource(workflowsDir string, filterNames []string, verbose 
 }
 
 // resolveLatestRef resolves the latest ref for a workflow source
-func resolveLatestRef(repo, currentRef string, allowMajor, verbose bool) (string, error) {
+type latestRefResolution struct {
+	Ref             string
+	CoolDownBlocked bool
+}
+
+func resolveLatestRef(ctx context.Context, repo, currentRef string, allowMajor, verbose bool, coolDown time.Duration) (string, error) {
+	result, err := resolveLatestRefWithDeps(ctx, defaultWorkflowUpdateDeps(), repo, currentRef, allowMajor, verbose, coolDown)
+	if err != nil {
+		return "", err
+	}
+	return result.Ref, nil
+}
+
+func resolveLatestRefWithResult(ctx context.Context, repo, currentRef string, allowMajor, verbose bool, coolDown time.Duration) (latestRefResolution, error) {
+	return resolveLatestRefWithDeps(ctx, defaultWorkflowUpdateDeps(), repo, currentRef, allowMajor, verbose, coolDown)
+}
+
+func resolveLatestRefWithDeps(ctx context.Context, deps workflowUpdateDeps, repo, currentRef string, allowMajor, verbose bool, coolDown time.Duration) (latestRefResolution, error) {
 	updateLog.Printf("Resolving latest ref: repo=%s, currentRef=%s, allowMajor=%v", repo, currentRef, allowMajor)
 
 	if verbose {
@@ -187,7 +308,8 @@ func resolveLatestRef(repo, currentRef string, allowMajor, verbose bool) (string
 	// Check if current ref is a tag (looks like a semantic version)
 	if isSemanticVersionTag(currentRef) {
 		updateLog.Print("Current ref is semantic version tag, resolving latest release")
-		return resolveLatestRelease(repo, currentRef, allowMajor, verbose)
+		ref, err := resolveLatestReleaseWithDeps(ctx, deps, repo, currentRef, allowMajor, verbose, coolDown)
+		return latestRefResolution{Ref: ref}, err
 	}
 
 	// Check if current ref is a commit SHA (40-character hex string)
@@ -195,7 +317,7 @@ func resolveLatestRef(repo, currentRef string, allowMajor, verbose bool) (string
 		updateLog.Printf("Current ref is a commit SHA: %s, fetching latest from default branch", currentRef)
 		// The source field only contains a pinned SHA with no branch information.
 		// Fetch the latest commit from the default branch to check for updates.
-		return resolveLatestCommitFromDefaultBranch(repo, currentRef, verbose)
+		return resolveLatestCommitFromDefaultBranchWithDeps(ctx, deps, repo, currentRef, verbose, effectiveCommitCoolDown(coolDown))
 	}
 
 	// Otherwise, treat as branch and get latest commit
@@ -204,50 +326,169 @@ func resolveLatestRef(repo, currentRef string, allowMajor, verbose bool) (string
 	}
 
 	// Get the latest commit SHA for the branch
-	latestSHA, err := getLatestBranchCommitSHA(repo, currentRef)
+	latestCommit, err := deps.getLatestBranchCommit(ctx, repo, currentRef)
 	if err != nil {
-		return "", fmt.Errorf("failed to get latest commit for branch %s: %w", currentRef, err)
+		return latestRefResolution{}, fmt.Errorf("failed to get latest commit for branch %s: %w", currentRef, err)
 	}
 
-	updateLog.Printf("Latest commit for branch %s: %s", currentRef, latestSHA)
+	updateLog.Printf("Latest commit for branch %s: %s", currentRef, latestCommit.SHA)
+
+	commitCoolDown := effectiveCommitCoolDown(coolDown)
+	if !isExemptFromCoolDown(repo) && commitCoolDown > 0 {
+		if result := checkCommitCoolDownWithDate(repo, currentRef, latestCommit.CommittedAt, commitCoolDown); result.InCoolDown {
+			cooldownLog.Printf("Workflow source %s branch %s: %s", repo, currentRef, result.Message)
+			printUpdateInfoOnce(fmt.Sprintf("Skipping commit candidate %s@%s: %s", repo, currentRef, result.Message))
+			return latestRefResolution{Ref: currentRef, CoolDownBlocked: true}, nil
+		}
+	}
 
 	// Return the SHA for comparison so we can detect upstream changes.
 	// The caller (updateWorkflow) preserves the branch name in the source
 	// field to avoid SHA-pinning — see isBranchRef() usage there.
-	return latestSHA, nil
+	return latestRefResolution{Ref: latestCommit.SHA}, nil
 }
 
-// resolveLatestCommitFromDefaultBranch fetches the latest commit SHA from
+// resolveLatestCommitFromDefaultBranchWithDeps fetches the latest commit SHA from
 // the default branch of a repo. This is used when the source field is pinned
 // to a commit SHA with no branch information — in that case we can only
 // logically track the default branch.
-func resolveLatestCommitFromDefaultBranch(repo, currentSHA string, verbose bool) (string, error) {
+func resolveLatestCommitFromDefaultBranchWithDeps(ctx context.Context, deps workflowUpdateDeps, repo, currentSHA string, verbose bool, coolDown time.Duration) (latestRefResolution, error) {
 	// Get the default branch name
-	defaultBranch, err := getRepoDefaultBranch(context.Background(), repo)
+	defaultBranch, err := deps.getRepoDefaultBranch(ctx, repo)
 	if err != nil {
-		return "", fmt.Errorf("failed to get default branch for %s: %w", repo, err)
+		return latestRefResolution{}, fmt.Errorf("failed to get default branch for %s: %w", repo, err)
 	}
 
 	updateLog.Printf("Source is pinned to commit SHA, tracking default branch %q of %s", defaultBranch, repo)
 	if verbose {
-		fmt.Fprintln(os.Stderr, console.FormatVerboseMessage(fmt.Sprintf("Source is pinned to commit SHA, checking default branch %q for updates", defaultBranch)))
+		fmt.Fprintln(os.Stderr, console.FormatVerboseMessage(fmt.Sprintf("Source has no branch ref, tracking default branch %q", defaultBranch)))
 	}
-	fmt.Fprintln(os.Stderr, console.FormatInfoMessage(fmt.Sprintf("Source has no branch ref, tracking default branch %q", defaultBranch)))
 
 	// Get the latest commit SHA from the default branch
-	latestSHA, err := getLatestBranchCommitSHA(repo, defaultBranch)
+	latestCommit, err := deps.getLatestBranchCommit(ctx, repo, defaultBranch)
 	if err != nil {
-		return "", fmt.Errorf("failed to get latest commit for default branch %s: %w", defaultBranch, err)
+		return latestRefResolution{}, fmt.Errorf("failed to get latest commit for default branch %s: %w", defaultBranch, err)
 	}
 
-	updateLog.Printf("Latest commit on default branch %s: %s (current: %s)", defaultBranch, latestSHA, currentSHA)
+	updateLog.Printf("Latest commit on default branch %s: %s (current: %s)", defaultBranch, latestCommit.SHA, currentSHA)
+	if !isExemptFromCoolDown(repo) && coolDown > 0 {
+		if result := checkCommitCoolDownWithDate(repo, defaultBranch, latestCommit.CommittedAt, coolDown); result.InCoolDown {
+			cooldownLog.Printf("Workflow source %s default branch %s: %s", repo, defaultBranch, result.Message)
+			printUpdateInfoOnce(fmt.Sprintf("Skipping commit candidate %s@%s: %s", repo, defaultBranch, result.Message))
+			return latestRefResolution{Ref: currentSHA, CoolDownBlocked: true}, nil
+		}
+	}
 
-	return latestSHA, nil
+	return latestRefResolution{Ref: latestCommit.SHA}, nil
+}
+
+// getRepoDefaultBranchCached wraps getRepoDefaultBranch with a cache to avoid
+// repeating identical GitHub API calls during batched update runs.
+func getRepoDefaultBranchCached(ctx context.Context, repo string) (string, error) {
+	if cached, ok := defaultBranchCache.Load(repo); ok {
+		if result, ok := cached.(cachedDefaultBranch); ok {
+			return result.branch, result.err
+		}
+	}
+
+	branch, err := getRepoDefaultBranch(ctx, repo)
+	defaultBranchCache.Store(repo, cachedDefaultBranch{branch: branch, err: err})
+	return branch, err
+}
+
+// getLatestBranchCommitInfoCached wraps getLatestBranchCommitInfo with a cache
+// keyed by repo+branch to reduce repeated branch-head API lookups.
+func getLatestBranchCommitInfoCached(ctx context.Context, repo, branch string) (latestBranchCommitInfo, error) {
+	key := repoBranchKey{repo: repo, branch: branch}
+	if cached, ok := branchCommitCache.Load(key); ok {
+		if result, ok := cached.(cachedBranchCommit); ok {
+			return result.info, result.err
+		}
+	}
+
+	info, err := getLatestBranchCommitInfo(ctx, repo, branch)
+	branchCommitCache.Store(key, cachedBranchCommit{info: info, err: err})
+	return info, err
+}
+
+// fetchPublicGitHubAPI makes an unauthenticated GET request to the GitHub public
+// REST API. This is used as a fallback when the current token (e.g. an enterprise
+// SAML-enforced token) cannot access cross-organization public repositories.
+// Unauthenticated requests are subject to a lower rate limit (60 req/hour) but
+// are sufficient for the handful of calls needed during update resolution.
+func fetchPublicGitHubAPI(ctx context.Context, endpoint string) ([]byte, error) {
+	apiURL := "https://api.github.com" + endpoint
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, apiURL, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Accept", "application/vnd.github+json")
+
+	resp, err := updatePublicAPIClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("GitHub API returned %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+	return body, nil
+}
+
+func fetchPublicReleaseTagsPaginated(ctx context.Context, repo string) ([]string, error) {
+	var tags []string
+	for page := 1; ; page++ {
+		endpoint := fmt.Sprintf("/repos/%s/releases?per_page=100&page=%d", repo, page)
+		body, err := fetchPublicGitHubAPI(ctx, endpoint)
+		if err != nil {
+			return nil, err
+		}
+		var releases []struct {
+			TagName string `json:"tag_name"`
+		}
+		if err := json.Unmarshal(body, &releases); err != nil {
+			return nil, fmt.Errorf("failed to parse releases response: %w", err)
+		}
+		if len(releases) == 0 {
+			break
+		}
+		for _, r := range releases {
+			if r.TagName != "" {
+				tags = append(tags, r.TagName)
+			}
+		}
+		if len(releases) < 100 {
+			break
+		}
+	}
+	return tags, nil
 }
 
 // getRepoDefaultBranch fetches the default branch name for a repository.
 func getRepoDefaultBranch(ctx context.Context, repo string) (string, error) {
 	output, err := workflow.RunGHContext(ctx, "Fetching repo info...", "api", "/repos/"+repo, "--jq", ".default_branch")
+	if err != nil && gitutil.IsAuthError(err.Error()) {
+		updateLog.Printf("GitHub API auth failed for %s, retrying without token", repo)
+		body, fallbackErr := fetchPublicGitHubAPI(ctx, "/repos/"+repo)
+		if fallbackErr != nil {
+			return "", fmt.Errorf("failed (with token: %w; without token: %w)", err, fallbackErr)
+		}
+		var result struct {
+			DefaultBranch string `json:"default_branch"`
+		}
+		if fallbackErr = json.Unmarshal(body, &result); fallbackErr != nil {
+			return "", fmt.Errorf("failed to parse repo response: %w", fallbackErr)
+		}
+		if result.DefaultBranch == "" {
+			return "", fmt.Errorf("empty default branch returned for %s", repo)
+		}
+		return result.DefaultBranch, nil
+	}
 	if err != nil {
 		return "", err
 	}
@@ -260,31 +501,83 @@ func getRepoDefaultBranch(ctx context.Context, repo string) (string, error) {
 	return branch, nil
 }
 
-// getLatestBranchCommitSHA fetches the latest commit SHA for a given branch.
-func getLatestBranchCommitSHA(repo, branch string) (string, error) {
+// getLatestBranchCommitInfo fetches the latest commit SHA and commit date for a given branch.
+func getLatestBranchCommitInfo(ctx context.Context, repo, branch string) (latestBranchCommitInfo, error) {
 	// URL-encode the branch name since it may contain slashes (e.g. "feature/foo")
-	output, err := workflow.RunGH("Fetching branch info...", "api", fmt.Sprintf("/repos/%s/branches/%s", repo, url.PathEscape(branch)), "--jq", ".commit.sha")
+	endpoint := fmt.Sprintf("/repos/%s/commits/%s", repo, url.PathEscape(branch))
+	output, err := workflow.RunGHContext(ctx, "Fetching commit info...", "api", endpoint)
+	if err != nil && gitutil.IsAuthError(err.Error()) {
+		updateLog.Printf("GitHub API auth failed for branch %s of %s, retrying without token", branch, repo)
+		body, fallbackErr := fetchPublicGitHubAPI(ctx, endpoint)
+		if fallbackErr != nil {
+			return latestBranchCommitInfo{}, fmt.Errorf("failed (with token: %w; without token: %w)", err, fallbackErr)
+		}
+		return parseLatestBranchCommitInfo(branch, body)
+	}
 	if err != nil {
-		return "", err
+		return latestBranchCommitInfo{}, err
 	}
-
-	sha := strings.TrimSpace(string(output))
-	if sha == "" {
-		return "", fmt.Errorf("empty commit SHA returned for branch %s", branch)
-	}
-
-	return sha, nil
+	return parseLatestBranchCommitInfo(branch, output)
 }
 
-// runWorkflowReleasesAPIFn calls the GitHub Releases API for the given repository and
-// returns the newline-delimited tag names. It is a package-level variable so that
-// tests can replace it without spawning real gh CLI processes.
-var runWorkflowReleasesAPIFn = func(repo string) ([]byte, error) {
-	return workflow.RunGH("Fetching releases...", "api", fmt.Sprintf("/repos/%s/releases", repo), "--jq", ".[].tag_name")
+func parseLatestBranchCommitInfo(branch string, data []byte) (latestBranchCommitInfo, error) {
+	var result struct {
+		SHA    string `json:"sha"`
+		Commit struct {
+			Committer struct {
+				Date string `json:"date"`
+			} `json:"committer"`
+			Author struct {
+				Date string `json:"date"`
+			} `json:"author"`
+		} `json:"commit"`
+	}
+	if err := json.Unmarshal(data, &result); err != nil {
+		return latestBranchCommitInfo{}, fmt.Errorf("failed to parse commit response: %w", err)
+	}
+	if result.SHA == "" {
+		return latestBranchCommitInfo{}, fmt.Errorf("empty commit SHA returned for branch %s", branch)
+	}
+	dateStr := result.Commit.Committer.Date
+	if dateStr == "" {
+		return latestBranchCommitInfo{SHA: result.SHA}, nil
+	}
+	committedAt, err := time.Parse(time.RFC3339, dateStr)
+	if err != nil {
+		return latestBranchCommitInfo{}, fmt.Errorf("invalid commit date for branch %s: %w", branch, err)
+	}
+	return latestBranchCommitInfo{SHA: result.SHA, CommittedAt: committedAt}, nil
 }
 
-// resolveLatestRelease resolves the latest compatible release for a workflow source
-func resolveLatestRelease(repo, currentRef string, allowMajor, verbose bool) (string, error) {
+type workflowUpdateDeps struct {
+	runReleasesAPI        func(ctx context.Context, repo string) ([]byte, error)
+	checkCoolDown         func(ctx context.Context, repo, tag string, coolDown time.Duration) coolDownCheckResult
+	getRepoDefaultBranch  func(ctx context.Context, repo string) (string, error)
+	getLatestBranchCommit func(ctx context.Context, repo, branch string) (latestBranchCommitInfo, error)
+}
+
+func defaultWorkflowUpdateDeps() workflowUpdateDeps {
+	return workflowUpdateDeps{
+		checkCoolDown:         checkReleaseCoolDown,
+		getRepoDefaultBranch:  getRepoDefaultBranchCached,
+		getLatestBranchCommit: getLatestBranchCommitInfoCached,
+		runReleasesAPI: func(ctx context.Context, repo string) ([]byte, error) {
+			endpoint := fmt.Sprintf("/repos/%s/releases", repo)
+			output, err := workflow.RunGHContext(ctx, "Fetching releases...", "api", "--paginate", endpoint, "--jq", ".[].tag_name")
+			if err != nil && gitutil.IsAuthError(err.Error()) {
+				updateLog.Printf("GitHub API auth failed for releases of %s, retrying without token", repo)
+				tags, fallbackErr := fetchPublicReleaseTagsPaginated(ctx, repo)
+				if fallbackErr != nil {
+					return nil, fmt.Errorf("failed (with token: %w; without token: %w)", err, fallbackErr)
+				}
+				return []byte(strings.Join(tags, "\n")), nil
+			}
+			return output, err
+		},
+	}
+}
+
+func resolveLatestReleaseWithDeps(ctx context.Context, deps workflowUpdateDeps, repo, currentRef string, allowMajor, verbose bool, coolDown time.Duration) (string, error) {
 	updateLog.Printf("Resolving latest release for repo %s (current: %s, allowMajor=%v)", repo, currentRef, allowMajor)
 
 	if verbose {
@@ -292,7 +585,7 @@ func resolveLatestRelease(repo, currentRef string, allowMajor, verbose bool) (st
 	}
 
 	// Get all releases using gh CLI
-	output, err := runWorkflowReleasesAPIFn(repo)
+	output, err := deps.runReleasesAPI(ctx, repo)
 	if err != nil {
 		return "", fmt.Errorf("failed to fetch releases: %w", err)
 	}
@@ -332,92 +625,105 @@ func resolveLatestRelease(repo, currentRef string, allowMajor, verbose bool) (st
 		return latestStable, nil
 	}
 
-	// Find the latest compatible non-prerelease release.
+	// Find all compatible non-prerelease releases.
 	// Per semver rules, v1.1.0-beta.1 > v1.0.0, so without this filter a prerelease
 	// of a higher base version could be incorrectly selected as the upgrade target.
-	var latestCompatible string
-	var latestCompatibleVersion *semverutil.SemanticVersion
+	compatibleReleases := sortedCompatibleReleaseCandidates(releases, currentVer, allowMajor)
 
-	for _, release := range releases {
-		releaseVer := parseVersion(release)
-		if releaseVer == nil || releaseVer.Pre != "" {
-			continue
-		}
-
-		// Check if compatible based on major version
-		if !allowMajor && releaseVer.Major != currentVer.Major {
-			continue
-		}
-
-		// Check if this is newer than what we have
-		if latestCompatibleVersion == nil || releaseVer.IsNewer(latestCompatibleVersion) {
-			latestCompatible = release
-			latestCompatibleVersion = releaseVer
-		}
-	}
-
-	if latestCompatible == "" {
+	if len(compatibleReleases) == 0 {
 		return "", errors.New("no compatible release found")
 	}
 
-	if verbose && latestCompatible != currentRef {
-		fmt.Fprintln(os.Stderr, console.FormatInfoMessage("Found newer release: "+latestCompatible))
+	// Collect upgrade candidates: releases strictly newer than current.
+	upgradeCandidates := newerReleaseCandidates(compatibleReleases, currentVer)
+
+	// No upgrade available – already at the latest compatible release.
+	if len(upgradeCandidates) == 0 {
+		return currentRef, nil
 	}
 
-	return latestCompatible, nil
+	// If the repo is exempt from cooldown, return the best (newest) upgrade candidate.
+	if isExemptFromCoolDown(repo) {
+		if verbose {
+			fmt.Fprintln(os.Stderr, console.FormatInfoMessage("Found newer release: "+upgradeCandidates[0].tag))
+		}
+		return upgradeCandidates[0].tag, nil
+	}
+
+	// Iterate from newest to oldest upgrade candidate, stopping at the first release
+	// that has passed the cooldown period.  This lets users receive the latest cooled
+	// release rather than being blocked on a single too-recent version.
+	loggedCandidateSkip := false
+	cooldownSkippedCount := 0
+	for _, c := range upgradeCandidates {
+		result := deps.checkCoolDown(ctx, repo, c.tag, coolDown)
+		if !result.InCoolDown {
+			if verbose {
+				fmt.Fprintln(os.Stderr, console.FormatInfoMessage("Found newer release: "+c.tag))
+			}
+			return c.tag, nil
+		}
+		cooldownSkippedCount++
+		cooldownLog.Printf("Workflow source %s: %s", repo, result.Message)
+		if !loggedCandidateSkip {
+			fmt.Fprintln(os.Stderr, console.FormatInfoMessage(fmt.Sprintf("Skipping release candidate %s@%s: %s", repo, c.tag, result.Message)))
+			loggedCandidateSkip = true
+		}
+	}
+	if cooldownSkippedCount > 1 {
+		fmt.Fprintln(os.Stderr, console.FormatInfoMessage(fmt.Sprintf("Evaluated %d release candidates for %s; all are still in cooldown", cooldownSkippedCount, repo)))
+	}
+
+	// All upgrade candidates are still within the cooldown window.
+	return currentRef, nil
 }
 
 // updateWorkflow updates a single workflow from its source
-func updateWorkflow(wf *workflowWithSource, allowMajor, force, verbose bool, engineOverride string, noStopAfter bool, stopAfter string, noMerge bool, noCompile bool) error {
-	updateLog.Printf("Updating workflow: name=%s, source=%s, force=%v, noMerge=%v", wf.Name, wf.SourceSpec, force, noMerge)
+func updateWorkflow(ctx context.Context, wf *workflowWithSource, opts UpdateWorkflowsOptions) error {
+	updateLog.Printf("Updating workflow: name=%s, source=%s, force=%v, noMerge=%v", wf.Name, wf.SourceSpec, opts.Force, opts.NoMerge)
 
-	if verbose {
+	if opts.Verbose {
 		fmt.Fprintln(os.Stderr, "")
 		fmt.Fprintln(os.Stderr, console.FormatInfoMessage("Updating workflow: "+wf.Name))
 		fmt.Fprintln(os.Stderr, console.FormatVerboseMessage("Source: "+wf.SourceSpec))
 	}
 
 	// Parse source spec
-	sourceSpec, err := parseSourceSpec(wf.SourceSpec)
+	initialSourceSpec, err := parseSourceSpec(wf.SourceSpec)
 	if err != nil {
 		updateLog.Printf("Failed to parse source spec: %v", err)
 		return fmt.Errorf("failed to parse source spec: %w", err)
 	}
 
-	// If no ref specified, use default branch
-	currentRef := sourceSpec.Ref
-	if currentRef == "" {
-		currentRef = "main"
-	}
-
-	// Resolve latest ref
-	latestRef, err := resolveLatestRef(sourceSpec.Repo, currentRef, allowMajor, verbose)
+	resolvedLocation, err := resolveRedirectedUpdateLocation(ctx, wf.Name, initialSourceSpec, opts.AllowMajor, opts.Verbose, opts.NoRedirect, opts.CoolDown)
 	if err != nil {
-		return fmt.Errorf("failed to resolve latest ref: %w", err)
+		return err
 	}
 
-	// For branch refs, resolveLatestRef returns the branch-head SHA so that
-	// we can detect upstream changes (currentRef != latestRef). However the
-	// source field must keep the branch *name* to avoid SHA-pinning.
-	sourceFieldRef := latestRef
-	if isBranchRef(currentRef) {
-		sourceFieldRef = currentRef
+	sourceSpec := resolvedLocation.sourceSpec
+	currentRef := resolvedLocation.currentRef
+	latestRef := resolvedLocation.latestRef
+	sourceFieldRef := resolvedLocation.sourceFieldRef
+	newContent := resolvedLocation.content
+
+	if resolvedLocation.coolDownBlocked {
+		return nil
 	}
 
-	if verbose {
+	if opts.Verbose {
 		fmt.Fprintln(os.Stderr, console.FormatVerboseMessage("Current ref: "+currentRef))
 		fmt.Fprintln(os.Stderr, console.FormatVerboseMessage("Latest ref: "+latestRef))
 	}
 
 	// Check if update is needed
-	if !force && currentRef == latestRef {
+	if !opts.Force && currentRef == latestRef && len(resolvedLocation.redirectHistory) == 0 {
 		updateLog.Printf("Workflow already at latest ref: %s, checking for local modifications", currentRef)
 
 		// Download the source content to check if local file has been modified
-		sourceContent, err := downloadWorkflowContent(sourceSpec.Repo, sourceSpec.Path, currentRef, verbose)
+		sourceContent, err := downloadWorkflowContentFn(ctx, sourceSpec.Repo, sourceSpec.Path, currentRef, opts.Verbose)
 		if err != nil {
 			// If we can't download for comparison, just show the up-to-date message
-			if verbose {
+			if opts.Verbose {
 				fmt.Fprintln(os.Stderr, console.FormatWarningMessage(fmt.Sprintf("Failed to download source for comparison: %v", err)))
 			}
 			fmt.Fprintln(os.Stderr, console.FormatInfoMessage(fmt.Sprintf("Workflow %s is already up to date (%s)", wf.Name, shortRef(currentRef))))
@@ -431,10 +737,10 @@ func updateWorkflow(wf *workflowWithSource, allowMajor, force, verbose bool, eng
 		}
 
 		// Check if local file differs from source
-		if hasLocalModifications(string(sourceContent), string(currentContent), wf.SourceSpec, filepath.Dir(wf.Path), verbose) {
+		if hasLocalModifications(string(sourceContent), string(currentContent), wf.SourceSpec, filepath.Dir(wf.Path), opts.Verbose) {
 			updateLog.Printf("Local modifications detected in workflow: %s", wf.Name)
 			fmt.Fprintln(os.Stderr, console.FormatInfoMessage(fmt.Sprintf("Workflow %s is already up to date (%s)", wf.Name, shortRef(currentRef))))
-			fmt.Fprintln(os.Stderr, console.FormatWarningMessage(fmt.Sprintf("⚠️  Local copy of %s has been modified from source", wf.Name)))
+			fmt.Fprintln(os.Stderr, console.FormatWarningMessage(fmt.Sprintf("Local copy of %s has been modified from source", wf.Name)))
 			return nil
 		}
 
@@ -443,28 +749,25 @@ func updateWorkflow(wf *workflowWithSource, allowMajor, force, verbose bool, eng
 		return nil
 	}
 
-	// Download the latest version
-	if verbose {
-		fmt.Fprintln(os.Stderr, console.FormatVerboseMessage(fmt.Sprintf("Downloading latest version from %s/%s@%s", sourceSpec.Repo, sourceSpec.Path, latestRef)))
-	}
-
-	newContent, err := downloadWorkflowContent(sourceSpec.Repo, sourceSpec.Path, latestRef, verbose)
-	if err != nil {
-		return fmt.Errorf("failed to download workflow: %w", err)
+	if len(resolvedLocation.redirectHistory) > 0 {
+		fmt.Fprintln(os.Stderr, console.FormatWarningMessage(fmt.Sprintf("Workflow %s source location changed; updating source to %s/%s@%s", wf.Name, sourceSpec.Repo, sourceSpec.Path, sourceFieldRef)))
 	}
 
 	// Determine merge mode. Merge is the default behaviour — it detects
 	// local modifications and performs a 3-way merge to preserve them.
 	// When --no-merge is used, local changes are overridden with upstream.
-	merge := !noMerge
+	merge := !opts.NoMerge
+	if len(resolvedLocation.redirectHistory) > 0 {
+		merge = false
+	}
 
 	// When merge mode is on, detect local modifications to confirm we
 	// actually need to merge (if no local mods, override is fine either way).
 	if merge {
-		baseContent, dlErr := downloadWorkflowContent(sourceSpec.Repo, sourceSpec.Path, currentRef, verbose)
+		baseContent, dlErr := downloadWorkflowContentFn(ctx, sourceSpec.Repo, sourceSpec.Path, currentRef, opts.Verbose)
 		if dlErr == nil {
 			localContent, readErr := os.ReadFile(wf.Path)
-			if readErr == nil && hasLocalModifications(string(baseContent), string(localContent), wf.SourceSpec, filepath.Dir(wf.Path), verbose) {
+			if readErr == nil && hasLocalModifications(string(baseContent), string(localContent), wf.SourceSpec, filepath.Dir(wf.Path), opts.Verbose) {
 				updateLog.Printf("Local modifications detected in %s, merging to preserve changes", wf.Name)
 				fmt.Fprintln(os.Stderr, console.FormatInfoMessage(fmt.Sprintf("Local modifications detected in %s, merging to preserve your changes", wf.Name)))
 			} else {
@@ -480,16 +783,16 @@ func updateWorkflow(wf *workflowWithSource, allowMajor, force, verbose bool, eng
 	// Decide whether to merge or override
 	if merge {
 		// Merge mode: perform 3-way merge to preserve local changes
-		if verbose {
+		if opts.Verbose {
 			fmt.Fprintln(os.Stderr, console.FormatVerboseMessage("Using merge mode to preserve local changes"))
 		}
 
 		// Download the base version (current ref from source)
-		if verbose {
+		if opts.Verbose {
 			fmt.Fprintln(os.Stderr, console.FormatVerboseMessage(fmt.Sprintf("Downloading base version from %s/%s@%s", sourceSpec.Repo, sourceSpec.Path, currentRef)))
 		}
 
-		baseContent, err := downloadWorkflowContent(sourceSpec.Repo, sourceSpec.Path, currentRef, verbose)
+		baseContent, err := downloadWorkflowContentFn(ctx, sourceSpec.Repo, sourceSpec.Path, currentRef, opts.Verbose)
 		if err != nil {
 			return fmt.Errorf("failed to download base workflow: %w", err)
 		}
@@ -502,7 +805,7 @@ func updateWorkflow(wf *workflowWithSource, allowMajor, force, verbose bool, eng
 
 		// Perform 3-way merge using git merge-file
 		updateLog.Printf("Performing 3-way merge for workflow: %s", wf.Name)
-		mergedContent, conflicts, err := MergeWorkflowContent(string(baseContent), string(currentContent), string(newContent), wf.SourceSpec, sourceFieldRef, wf.Path, verbose)
+		mergedContent, conflicts, err := MergeWorkflowContent(string(baseContent), string(currentContent), string(newContent), wf.SourceSpec, sourceSpecWithRef(sourceSpec, sourceFieldRef), wf.Path, opts.Verbose)
 		if err != nil {
 			updateLog.Printf("Merge failed for workflow %s: %v", wf.Name, err)
 			return fmt.Errorf("failed to merge workflow content: %w", err)
@@ -516,14 +819,14 @@ func updateWorkflow(wf *workflowWithSource, allowMajor, force, verbose bool, eng
 		}
 	} else {
 		// Override mode (default): replace local file with new content from source
-		if verbose {
+		if opts.Verbose {
 			fmt.Fprintln(os.Stderr, console.FormatVerboseMessage("Using override mode - local changes will be replaced"))
 		}
 
 		// Update the source field in the new content with the new ref
-		newWithUpdatedSource, err := UpdateFieldInFrontmatter(string(newContent), "source", fmt.Sprintf("%s/%s@%s", sourceSpec.Repo, sourceSpec.Path, sourceFieldRef))
+		newWithUpdatedSource, err := UpdateFieldInFrontmatter(string(newContent), "source", sourceSpecWithRef(sourceSpec, sourceFieldRef))
 		if err != nil {
-			if verbose {
+			if opts.Verbose {
 				fmt.Fprintln(os.Stderr, console.FormatWarningMessage(fmt.Sprintf("Failed to update source in new content: %v", err)))
 			}
 			// Continue with original new content
@@ -541,9 +844,9 @@ func updateWorkflow(wf *workflowWithSource, allowMajor, force, verbose bool, eng
 			WorkflowPath: sourceSpec.Path,
 		}
 
-		processedContent, err := processIncludesInContent(finalContent, workflow, latestRef, filepath.Dir(wf.Path), verbose)
+		processedContent, err := processIncludesInContent(finalContent, workflow, latestRef, filepath.Dir(wf.Path), opts.Verbose)
 		if err != nil {
-			if verbose {
+			if opts.Verbose {
 				fmt.Fprintln(os.Stderr, console.FormatWarningMessage(fmt.Sprintf("Failed to process includes: %v", err)))
 			}
 			// Continue with unprocessed content
@@ -553,36 +856,50 @@ func updateWorkflow(wf *workflowWithSource, allowMajor, force, verbose bool, eng
 	}
 
 	// Handle stop-after field modifications
-	if noStopAfter {
+	if opts.NoStopAfter {
 		// Remove stop-after field if requested
 		cleanedContent, err := RemoveFieldFromOnTrigger(finalContent, "stop-after")
 		if err != nil {
-			if verbose {
+			if opts.Verbose {
 				fmt.Fprintln(os.Stderr, console.FormatWarningMessage(fmt.Sprintf("Failed to remove stop-after field: %v", err)))
 			}
 		} else {
 			finalContent = cleanedContent
-			if verbose {
+			if opts.Verbose {
 				fmt.Fprintln(os.Stderr, console.FormatInfoMessage("Removed stop-after field from workflow"))
 			}
 		}
-	} else if stopAfter != "" {
+	} else if opts.StopAfter != "" {
 		// Set custom stop-after value if provided
-		updatedContent, err := SetFieldInOnTrigger(finalContent, "stop-after", stopAfter)
+		updatedContent, err := SetFieldInOnTrigger(finalContent, "stop-after", opts.StopAfter)
 		if err != nil {
-			if verbose {
+			if opts.Verbose {
 				fmt.Fprintln(os.Stderr, console.FormatWarningMessage(fmt.Sprintf("Failed to set stop-after field: %v", err)))
 			}
 		} else {
 			finalContent = updatedContent
-			if verbose {
-				fmt.Fprintln(os.Stderr, console.FormatInfoMessage("Set stop-after field to: "+stopAfter))
+			if opts.Verbose {
+				fmt.Fprintln(os.Stderr, console.FormatInfoMessage("Set stop-after field to: "+opts.StopAfter))
 			}
 		}
 	}
 
+	// Security scan: reject workflows containing malicious or dangerous content
+	if !opts.DisableSecurityScanner {
+		if findings := workflow.ScanMarkdownSecurity(finalContent); len(findings) > 0 {
+			fmt.Fprintln(os.Stderr, console.FormatErrorMessage("Security scan failed for workflow"))
+			fmt.Fprintln(os.Stderr, workflow.FormatSecurityFindings(findings, wf.Path))
+			return fmt.Errorf("workflow '%s' failed security scan: %d issue(s) detected", wf.Name, len(findings))
+		}
+		if opts.Verbose {
+			fmt.Fprintln(os.Stderr, console.FormatSuccessMessage("Security scan passed"))
+		}
+	} else if opts.Verbose {
+		fmt.Fprintln(os.Stderr, console.FormatWarningMessage("Security scanning disabled"))
+	}
+
 	// Write updated content
-	if err := os.WriteFile(wf.Path, []byte(finalContent), 0644); err != nil {
+	if err := os.WriteFile(wf.Path, []byte(finalContent), constants.FilePermPublic); err != nil {
 		return fmt.Errorf("failed to write updated workflow: %w", err)
 	}
 
@@ -594,10 +911,10 @@ func updateWorkflow(wf *workflowWithSource, allowMajor, force, verbose bool, eng
 	updateLog.Printf("Successfully updated workflow %s from %s to %s", wf.Name, currentRef, latestRef)
 	fmt.Fprintln(os.Stderr, console.FormatSuccessMessage(fmt.Sprintf("Updated %s from %s to %s", wf.Name, shortRef(currentRef), shortRef(latestRef))))
 
-	// Compile the updated workflow with refreshStopTime enabled (unless --no-compile is set)
-	if !noCompile {
+	// Compile the updated workflow using the same path as the compile command.
+	if !opts.NoCompile {
 		updateLog.Printf("Compiling updated workflow: %s", wf.Name)
-		if err := compileWorkflowWithRefresh(wf.Path, verbose, false, engineOverride, true); err != nil {
+		if err := compileWorkflowsForUpdate(ctx, []string{wf.Path}, opts.WorkflowsDir, opts.EngineOverride, opts.Verbose, opts.Approve); err != nil {
 			updateLog.Printf("Compilation failed for workflow %s: %v", wf.Name, err)
 			return fmt.Errorf("failed to compile updated workflow: %w", err)
 		}

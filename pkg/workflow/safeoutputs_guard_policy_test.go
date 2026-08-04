@@ -8,12 +8,15 @@ import (
 	"github.com/stretchr/testify/assert"
 )
 
+// sinkVisibilityExpr aliases the production runtime expression emitted for sink-visibility in guard policies.
+const sinkVisibilityExpr = sinkVisibilityRuntimeExpr
+
 // TestDeriveSafeOutputsGuardPolicyFromGitHub tests the guard-policy linking logic
 // that generates safeoutputs guard-policies from GitHub guard-policies
 func TestDeriveSafeOutputsGuardPolicyFromGitHub(t *testing.T) {
 	tests := []struct {
 		name             string
-		githubTool       any
+		githubTool       map[string]any
 		expectedPolicies map[string]any
 		expectNil        bool
 		description      string
@@ -26,7 +29,8 @@ func TestDeriveSafeOutputsGuardPolicyFromGitHub(t *testing.T) {
 			},
 			expectedPolicies: map[string]any{
 				"write-sink": map[string]any{
-					"accept": []string{"private:github/gh-aw"},
+					"accept":          []string{"private:github/gh-aw"},
+					"sink-visibility": sinkVisibilityExpr,
 				},
 			},
 			expectNil:   false,
@@ -40,7 +44,8 @@ func TestDeriveSafeOutputsGuardPolicyFromGitHub(t *testing.T) {
 			},
 			expectedPolicies: map[string]any{
 				"write-sink": map[string]any{
-					"accept": []string{"private:github"},
+					"accept":          []string{"private:github"},
+					"sink-visibility": sinkVisibilityExpr,
 				},
 			},
 			expectNil:   false,
@@ -54,7 +59,8 @@ func TestDeriveSafeOutputsGuardPolicyFromGitHub(t *testing.T) {
 			},
 			expectedPolicies: map[string]any{
 				"write-sink": map[string]any{
-					"accept": []string{"private:github/gh-aw*"},
+					"accept":          []string{"private:github/gh-aw*"},
+					"sink-visibility": sinkVisibilityExpr,
 				},
 			},
 			expectNil:   false,
@@ -68,7 +74,8 @@ func TestDeriveSafeOutputsGuardPolicyFromGitHub(t *testing.T) {
 			},
 			expectedPolicies: map[string]any{
 				"write-sink": map[string]any{
-					"accept": []string{"*"},
+					"accept":          []string{"*"},
+					"sink-visibility": sinkVisibilityExpr,
 				},
 			},
 			expectNil:   false,
@@ -82,11 +89,27 @@ func TestDeriveSafeOutputsGuardPolicyFromGitHub(t *testing.T) {
 			},
 			expectedPolicies: map[string]any{
 				"write-sink": map[string]any{
-					"accept": []string{"*"},
+					"accept":          []string{"*"},
+					"sink-visibility": sinkVisibilityExpr,
 				},
 			},
 			expectNil:   false,
 			description: "repos='public' should return accept=['*'] to allow all safe output operations",
+		},
+		{
+			name: "repos set to github.repository expression",
+			githubTool: map[string]any{
+				"allowed-repos": "${{ github.repository }}",
+				"min-integrity": "approved",
+			},
+			expectedPolicies: map[string]any{
+				"write-sink": map[string]any{
+					"accept":          []string{"private:${{ github.repository }}"},
+					"sink-visibility": sinkVisibilityExpr,
+				},
+			},
+			expectNil:   false,
+			description: "github.repository expression should map to runtime repository scope",
 		},
 		{
 			name: "multiple repo patterns as []any",
@@ -103,6 +126,7 @@ func TestDeriveSafeOutputsGuardPolicyFromGitHub(t *testing.T) {
 						"private:github/gh-aw*",
 						"private:github/copilot*",
 					},
+					"sink-visibility": sinkVisibilityExpr,
 				},
 			},
 			expectNil:   false,
@@ -123,6 +147,7 @@ func TestDeriveSafeOutputsGuardPolicyFromGitHub(t *testing.T) {
 						"private:github/gh-aw",
 						"private:github/copilot-cli",
 					},
+					"sink-visibility": sinkVisibilityExpr,
 				},
 			},
 			expectNil:   false,
@@ -143,6 +168,7 @@ func TestDeriveSafeOutputsGuardPolicyFromGitHub(t *testing.T) {
 						"private:github",
 						"private:microsoft/copilot",
 					},
+					"sink-visibility": sinkVisibilityExpr,
 				},
 			},
 			expectNil:   false,
@@ -165,6 +191,7 @@ func TestDeriveSafeOutputsGuardPolicyFromGitHub(t *testing.T) {
 						"private:microsoft/copilot*",
 						"private:google/gemini",
 					},
+					"sink-visibility": sinkVisibilityExpr,
 				},
 			},
 			expectNil:   false,
@@ -187,6 +214,7 @@ func TestDeriveSafeOutputsGuardPolicyFromGitHub(t *testing.T) {
 						"private:microsoft",
 						"private:google",
 					},
+					"sink-visibility": sinkVisibilityExpr,
 				},
 			},
 			expectNil:   false,
@@ -199,7 +227,8 @@ func TestDeriveSafeOutputsGuardPolicyFromGitHub(t *testing.T) {
 			},
 			expectedPolicies: map[string]any{
 				"write-sink": map[string]any{
-					"accept": []string{"*"},
+					"accept":          []string{"*"},
+					"sink-visibility": sinkVisibilityExpr,
 				},
 			},
 			expectNil:   false,
@@ -220,10 +249,10 @@ func TestDeriveSafeOutputsGuardPolicyFromGitHub(t *testing.T) {
 			description: "nil input should return nil",
 		},
 		{
-			name:        "non-map github tool",
-			githubTool:  "invalid",
+			name:        "empty github tool map",
+			githubTool:  map[string]any{},
 			expectNil:   true,
-			description: "non-map input should return nil",
+			description: "empty map input should return nil",
 		},
 	}
 

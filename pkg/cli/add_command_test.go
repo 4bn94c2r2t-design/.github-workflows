@@ -3,8 +3,16 @@
 package cli
 
 import (
+	"context"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
 	"testing"
 
+	"github.com/github/gh-aw/pkg/gitutil"
+	"github.com/github/gh-aw/pkg/testutil"
+	"github.com/github/gh-aw/pkg/workflow"
 	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -20,7 +28,7 @@ func TestNewAddCommand(t *testing.T) {
 
 	require.NotNil(t, cmd, "NewAddCommand should not return nil")
 	assert.Equal(t, "add <workflow>...", cmd.Use, "Command use should be 'add <workflow>...'")
-	assert.Equal(t, "Add agentic workflows from repositories to .github/workflows", cmd.Short, "Command short description should match")
+	assert.Equal(t, "Add agentic workflows from repositories, local files, or URLs to .github/workflows", cmd.Short, "Command short description should match")
 	assert.Contains(t, cmd.Long, "Add one or more agentic workflows", "Command long description should contain expected text")
 
 	// Verify Args validator is set
@@ -75,6 +83,15 @@ func TestNewAddCommand(t *testing.T) {
 	assert.NotNil(t, stopAfterFlag, "Should have 'stop-after' flag")
 }
 
+func TestNewAddCommand_MentionsEnterpriseSourceResolution(t *testing.T) {
+	cmd := NewAddCommand(validateEngineStub)
+	require.NotNil(t, cmd)
+
+	assert.Contains(t, cmd.Long, "Note: In GitHub Enterprise repos, shorthand source specs resolve on your enterprise host by default.")
+	assert.Contains(t, cmd.Long, "For github/*, githubnext/*, and microsoft/* sources, shorthand resolves on github.com.")
+	assert.Contains(t, cmd.Long, "Use full https://github.com/... source URLs for other public github.com workflows.")
+}
+
 func TestAddWorkflows(t *testing.T) {
 	tests := []struct {
 		name          string
@@ -89,25 +106,25 @@ func TestAddWorkflows(t *testing.T) {
 			errorContains: "at least one workflow",
 		},
 		{
-			name:          "repo-only spec (requires workflow path)",
-			workflows:     []string{"owner/repo"},
+			name:          "invalid repo spec missing repo name",
+			workflows:     []string{"owner"},
 			expectError:   true,
-			errorContains: "workflow specification must be in format",
+			errorContains: "not a valid workflow path or repository package",
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			opts := AddOptions{}
-			_, err := AddWorkflows(tt.workflows, opts)
+			_, err := AddWorkflows(context.Background(), tt.workflows, opts)
 
 			if tt.expectError {
 				require.Error(t, err, "Expected error for test case: %s", tt.name)
 				if tt.errorContains != "" {
-					assert.Contains(t, err.Error(), tt.errorContains, "Error should contain expected message")
+					require.ErrorContains(t, err, tt.errorContains, "Error should contain expected message")
 				}
 			} else {
-				assert.NoError(t, err, "Should not error for test case: %s", tt.name)
+				require.NoError(t, err, "Should not error for test case: %s", tt.name)
 			}
 		})
 	}
@@ -117,18 +134,26 @@ func TestAddWorkflows(t *testing.T) {
 
 func TestAddResolvedWorkflows(t *testing.T) {
 	tests := []struct {
-		name          string
-		expectError   bool
-		errorContains string
+		name string
 	}{
 		{
-			name:        "valid workflow",
-			expectError: true, // Will still error due to missing git repo, but validates basic flow
+			name: "valid workflow",
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			tmpDir := t.TempDir()
+			oldWd, err := os.Getwd()
+			require.NoError(t, err)
+			require.NoError(t, os.Chdir(tmpDir))
+			defer func() {
+				require.NoError(t, os.Chdir(oldWd))
+			}()
+			gitInit := exec.Command("git", "init")
+			gitInit.Dir = tmpDir
+			require.NoError(t, gitInit.Run())
+
 			// Create a minimal resolved workflow structure
 			resolved := &ResolvedWorkflows{
 				Workflows: []*ResolvedWorkflow{
@@ -145,20 +170,17 @@ func TestAddResolvedWorkflows(t *testing.T) {
 			}
 
 			opts := AddOptions{}
-			_, err := AddResolvedWorkflows(
+			_, err = AddResolvedWorkflows(
+				context.Background(),
 				[]string{"test/repo/test-workflow"},
 				resolved,
 				opts,
 			)
+			require.NoError(t, err, "Should not error for test case: %s", tt.name)
 
-			if tt.expectError {
-				require.Error(t, err, "Expected error for test case: %s", tt.name)
-				if tt.errorContains != "" {
-					assert.Contains(t, err.Error(), tt.errorContains, "Error should contain expected message")
-				}
-			} else {
-				assert.NoError(t, err, "Should not error for test case: %s", tt.name)
-			}
+			workflowPath := filepath.Join(tmpDir, ".github", "workflows", "test-workflow.md")
+			_, err = os.Stat(workflowPath)
+			require.NoError(t, err, "workflow should be written to the temporary workflows directory")
 		})
 	}
 }
@@ -335,4 +357,730 @@ func TestAddCommandArgs(t *testing.T) {
 
 	err = cmd.Args(cmd, []string{"workflow1", "workflow2"})
 	require.NoError(t, err, "Should not error with multiple arguments")
+}
+
+func TestRejectBootstrapProfileForRegularAdd(t *testing.T) {
+	profileWithConfig := &resolvedBootstrapProfile{
+		PackageID: "githubnext/central-agentic-ops",
+		Profile: &repositoryPackageBootstrap{
+			Config: []repositoryPackageBootstrapAction{
+				{Type: "repo-variable", Name: "EXAMPLE", Prompt: "Enter value"},
+			},
+		},
+	}
+
+	t.Run("rejects regular add for packages with manifest config", func(t *testing.T) {
+		err := rejectBootstrapProfileForRegularAdd([]string{"githubnext/central-agentic-ops"}, profileWithConfig)
+		require.Error(t, err)
+		require.ErrorContains(t, err, "package githubnext/central-agentic-ops declares aw.yml config")
+		require.ErrorContains(t, err, "gh aw add-wizard githubnext/central-agentic-ops")
+	})
+
+	t.Run("uses requested sources in the add-wizard guidance", func(t *testing.T) {
+		err := rejectBootstrapProfileForRegularAdd([]string{"githubnext/central-agentic-ops", "./local-workflow.md"}, profileWithConfig)
+		require.Error(t, err)
+		require.ErrorContains(t, err, "gh aw add-wizard githubnext/central-agentic-ops ./local-workflow.md")
+	})
+
+	t.Run("allows packages without manifest config", func(t *testing.T) {
+		err := rejectBootstrapProfileForRegularAdd([]string{"owner/pkg"}, nil)
+		require.NoError(t, err)
+
+		err = rejectBootstrapProfileForRegularAdd([]string{"owner/pkg"}, &resolvedBootstrapProfile{
+			PackageID: "owner/pkg",
+			Profile:   &repositoryPackageBootstrap{Config: nil},
+		})
+		require.NoError(t, err)
+	})
+}
+
+func TestEnsureAddRepositoryInitialized(t *testing.T) {
+	originalFindGitRoot := addFindGitRoot
+	originalInitRepository := addInitRepository
+	originalMissingInitMarkers := addMissingInitMarkers
+	t.Cleanup(func() {
+		addFindGitRoot = originalFindGitRoot
+		addInitRepository = originalInitRepository
+		addMissingInitMarkers = originalMissingInitMarkers
+	})
+
+	t.Run("skips initialization outside a git checkout", func(t *testing.T) {
+		addFindGitRoot = func() (string, error) { return "", gitutil.ErrNotGitRepository }
+		addMissingInitMarkers = func(string, string) ([]string, error) {
+			t.Fatal("missing init markers check should be skipped outside a git checkout")
+			return nil, nil
+		}
+		addInitRepository = func(InitOptions) error {
+			t.Fatal("InitRepository should not run outside a git checkout")
+			return nil
+		}
+
+		err := ensureAddRepositoryInitialized("", false, false)
+		require.NoError(t, err)
+	})
+
+	t.Run("runs init when required markers are missing", func(t *testing.T) {
+		repoDir := t.TempDir()
+		addFindGitRoot = func() (string, error) { return repoDir, nil }
+		addMissingInitMarkers = func(baseDir string, engineOverride string) ([]string, error) {
+			assert.Equal(t, ".", baseDir)
+			assert.Equal(t, "claude", engineOverride)
+			return []string{".gitattributes"}, nil
+		}
+
+		called := false
+		addInitRepository = func(opts InitOptions) error {
+			called = true
+			assert.True(t, opts.Verbose)
+			assert.Equal(t, "claude", opts.Engine)
+			assert.True(t, opts.NoGitattributes)
+			assert.True(t, opts.Skill)
+			assert.True(t, opts.Agent)
+			assert.True(t, opts.MCP)
+			assert.False(t, opts.CodespaceEnabled)
+			assert.False(t, opts.Completions)
+			assert.False(t, opts.CreatePR)
+			return nil
+		}
+
+		err := ensureAddRepositoryInitialized("claude", true, true)
+		require.NoError(t, err)
+		assert.True(t, called)
+	})
+
+	t.Run("does nothing when markers are already present", func(t *testing.T) {
+		repoDir := t.TempDir()
+		addFindGitRoot = func() (string, error) { return repoDir, nil }
+		addMissingInitMarkers = func(string, string) ([]string, error) { return nil, nil }
+		addInitRepository = func(InitOptions) error {
+			t.Fatal("InitRepository should not run when markers are already present")
+			return nil
+		}
+
+		err := ensureAddRepositoryInitialized("", false, false)
+		require.NoError(t, err)
+	})
+}
+
+func TestAddResolvedWorkflows_IgnoresBootstrapRequireOwnerTypeDuringInstall(t *testing.T) {
+	originalCheckOwnerType := bootstrapCheckOwnerType
+	t.Cleanup(func() {
+		bootstrapCheckOwnerType = originalCheckOwnerType
+	})
+
+	bootstrapCheckOwnerType = func(context.Context, string) (string, error) { return "User", nil }
+
+	resolved := &ResolvedWorkflows{
+		Workflows: nil,
+		BootstrapProfile: &resolvedBootstrapProfile{
+			PackageID: "githubnext/central-agentic-ops",
+			Profile: &repositoryPackageBootstrap{
+				Config: []repositoryPackageBootstrapAction{{Type: "require-owner-type", Value: "org"}},
+			},
+		},
+	}
+
+	_, err := AddResolvedWorkflows(context.Background(), []string{"githubnext/central-agentic-ops"}, resolved, AddOptions{NoGitattributes: true})
+	require.NoError(t, err)
+}
+
+func TestCompileDispatchWorkflowDependencies_FallsBackToRawFrontmatter(t *testing.T) {
+	tmpDir := testutil.TempDir(t, "dispatch-workflow-fallback-*")
+	workflowsDir := setupMinimalGitRepo(t, tmpDir)
+
+	mainPath := filepath.Join(workflowsDir, "dispatcher.md")
+	workerPath := filepath.Join(workflowsDir, "worker.md")
+
+	require.NoError(t, os.WriteFile(mainPath, []byte(`---
+name: Dispatcher
+on:
+  workflow_dispatch:
+safe-outputs:
+  dispatch-workflow:
+    workflows: [worker]
+imports:
+  - uses: shared/missing.md
+---
+
+# Dispatcher
+`), 0o644))
+	require.NoError(t, os.WriteFile(workerPath, []byte(`---
+name: Worker
+on:
+  workflow_dispatch:
+---
+
+# Worker
+`), 0o644))
+
+	compileDispatchWorkflowDependencies(context.Background(), mainPath, false, true, "", false, nil)
+
+	lockPath := filepath.Join(workflowsDir, "worker.lock.yml")
+	_, err := os.Stat(lockPath)
+	require.NoError(t, err, "dispatch dependency should still be compiled when merged parse fails")
+	lockContent, err := os.ReadFile(lockPath)
+	require.NoError(t, err)
+	assert.Contains(t, string(lockContent), "name: \"Worker\"", "compiled dispatch dependency should preserve its workflow name")
+}
+
+// TestCompileCallWorkflowDependencies_PropagatesError verifies that a worker compilation
+// failure causes compileCallWorkflowDependencies to return an error rather than silently
+// continuing. A bad worker .md that contains invalid content triggers this path.
+func TestCompileCallWorkflowDependencies_PropagatesError(t *testing.T) {
+	tmpDir := testutil.TempDir(t, "call-workflow-error-*")
+	workflowsDir := setupMinimalGitRepo(t, tmpDir)
+
+	mainPath := filepath.Join(workflowsDir, "orchestrator.md")
+	workerPath := filepath.Join(workflowsDir, "worker.md")
+
+	require.NoError(t, os.WriteFile(mainPath, []byte(`---
+name: Orchestrator
+on:
+  workflow_dispatch:
+safe-outputs:
+  call-workflow:
+    - worker
+---
+
+# Orchestrator
+`), 0o644))
+
+	// Write an intentionally broken worker file (no frontmatter — compile will fail).
+	require.NoError(t, os.WriteFile(workerPath, []byte(`not valid workflow content`), 0o644))
+
+	err := compileCallWorkflowDependencies(context.Background(), mainPath, false, true, "", false, nil)
+	require.Error(t, err, "worker compilation failure should propagate as an error")
+	require.ErrorContains(t, err, "worker", "error should mention the worker name")
+}
+
+// TestCompileCallWorkflowDependencies_ForceRecompilesStale verifies that when force=true,
+// a worker whose .lock.yml already exists is still recompiled.
+func TestCompileCallWorkflowDependencies_ForceRecompilesStale(t *testing.T) {
+	tmpDir := testutil.TempDir(t, "call-workflow-force-*")
+	workflowsDir := setupMinimalGitRepo(t, tmpDir)
+
+	mainPath := filepath.Join(workflowsDir, "orchestrator.md")
+	workerPath := filepath.Join(workflowsDir, "worker.md")
+	lockPath := filepath.Join(workflowsDir, "worker.lock.yml")
+
+	require.NoError(t, os.WriteFile(mainPath, []byte(`---
+name: Orchestrator
+on:
+  workflow_dispatch:
+safe-outputs:
+  call-workflow:
+    - worker
+---
+
+# Orchestrator
+`), 0o644))
+	require.NoError(t, os.WriteFile(workerPath, []byte(`---
+name: Worker
+on:
+  workflow_dispatch:
+---
+
+# Worker
+`), 0o644))
+
+	// Write a stale (empty) lock file.
+	require.NoError(t, os.WriteFile(lockPath, []byte("# stale lock"), 0o644))
+
+	// Without force: stale lock is preserved.
+	err := compileCallWorkflowDependencies(context.Background(), mainPath, false, true, "", false, nil)
+	require.NoError(t, err)
+	content, _ := os.ReadFile(lockPath)
+	assert.Equal(t, "# stale lock", string(content), "without force, stale lock should not be recompiled")
+
+	// With force: stale lock gets recompiled.
+	err = compileCallWorkflowDependencies(context.Background(), mainPath, false, true, "", true, nil)
+	require.NoError(t, err)
+	recompiled, _ := os.ReadFile(lockPath)
+	assert.NotEqual(t, "# stale lock", string(recompiled), "with force, stale lock should be recompiled")
+	assert.Contains(t, string(recompiled), "name: \"Worker\"", "recompiled lock should contain worker name")
+}
+
+func TestValidateWorkflowDestination_SkipsExistingWorkflowFromSameSource(t *testing.T) {
+	workflowsDir := t.TempDir()
+	existingPath := filepath.Join(workflowsDir, "dependabot.md")
+	require.NoError(t, os.WriteFile(existingPath, []byte(`---
+source: githubnext/central-agentic-ops/.github/workflows/dependabot.md@main
+---
+# Dependabot
+`), 0o644))
+
+	skip, err := validateWorkflowDestination(workflowsDir, "dependabot", "githubnext/central-agentic-ops", AddOptions{})
+	require.NoError(t, err)
+	assert.True(t, skip)
+}
+
+func TestValidateWorkflowDestination_ErrorsForExistingWorkflowFromDifferentSource(t *testing.T) {
+	workflowsDir := t.TempDir()
+	existingPath := filepath.Join(workflowsDir, "dependabot.md")
+	require.NoError(t, os.WriteFile(existingPath, []byte(`---
+source: octo/other/.github/workflows/dependabot.md@main
+---
+# Dependabot
+`), 0o644))
+
+	skip, err := validateWorkflowDestination(workflowsDir, "dependabot", "githubnext/central-agentic-ops", AddOptions{})
+	require.Error(t, err)
+	assert.False(t, skip)
+	require.ErrorContains(t, err, "workflow 'dependabot' already exists")
+}
+
+// TestAddMultipleWorkflowsNameFlag verifies that --name is not allowed when multiple workflows are specified.
+func TestAddMultipleWorkflowsNameFlag(t *testing.T) {
+	cmd := NewAddCommand(validateEngineStub)
+
+	// Simulate calling the command with --name and multiple workflow arguments
+	cmd.SetArgs([]string{"workflow1", "workflow2", "--name", "custom-name"})
+
+	err := cmd.Execute()
+	require.Error(t, err, "Should error when --name is used with multiple workflows")
+	require.ErrorContains(t, err, "--name flag cannot be used when adding multiple workflows", "Error should mention --name restriction")
+}
+
+// setupMinimalGitRepo initialises a bare-minimum git repo in dir and returns the
+// path to the .github/workflows directory so callers can write/read workflow files.
+func setupMinimalGitRepo(t *testing.T, dir string) string {
+	t.Helper()
+
+	t.Setenv("HOME", dir)
+	t.Chdir(dir)
+
+	initCmd := exec.Command("git", "init")
+	initCmd.Dir = dir
+	require.NoError(t, initCmd.Run(), "git init should succeed")
+
+	gitConfigName := exec.Command("git", "config", "user.name", "Test User")
+	gitConfigName.Dir = dir
+	_ = gitConfigName.Run()
+	gitConfigEmail := exec.Command("git", "config", "user.email", "test@example.com")
+	gitConfigEmail.Dir = dir
+	_ = gitConfigEmail.Run()
+
+	workflowsDir := filepath.Join(dir, ".github", "workflows")
+	require.NoError(t, os.MkdirAll(workflowsDir, 0755), "should create workflows dir")
+
+	return workflowsDir
+}
+
+// TestAddWorkflowWithTracking_SourceFieldVariants covers the main combinations of local /
+// remote specs and fallback-path resolution for the source: frontmatter field written by
+// addWorkflowWithTracking.
+func TestAddWorkflowWithTracking_SourceFieldVariants(t *testing.T) {
+	simpleContent := []byte("---\non: push\n---\n\n# Workflow\n")
+	const sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+	tests := []struct {
+		name            string
+		spec            *WorkflowSpec
+		sourceInfo      *FetchedWorkflow
+		wantContains    string
+		wantNotContains string
+	}{
+		{
+			// Local workflows must NOT get a source: field — the code guards on !sourceInfo.IsLocal.
+			name: "local workflow — no source field written",
+			spec: &WorkflowSpec{
+				RepoSpec:     RepoSpec{RepoSlug: ""},
+				WorkflowPath: "./local-workflow.md",
+				WorkflowName: "local-workflow",
+			},
+			sourceInfo: &FetchedWorkflow{
+				Content:    simpleContent,
+				CommitSHA:  "",
+				IsLocal:    true,
+				SourcePath: "./local-workflow.md",
+			},
+			wantContains:    "",
+			wantNotContains: "source:",
+		},
+		{
+			// Remote workflow where the parsed spec path already matches SourcePath
+			// (no fallback triggered).  The source: field must use the original path.
+			name: "remote workflow — no fallback, path matches SourcePath",
+			spec: &WorkflowSpec{
+				RepoSpec:     RepoSpec{RepoSlug: "owner/repo", Version: "main"},
+				WorkflowPath: ".github/workflows/my-workflow.md",
+				WorkflowName: "my-workflow",
+			},
+			sourceInfo: &FetchedWorkflow{
+				Content:    simpleContent,
+				CommitSHA:  sha,
+				IsLocal:    false,
+				SourcePath: ".github/workflows/my-workflow.md", // identical — no fallback
+			},
+			wantContains:    "source: owner/repo/.github/workflows/my-workflow.md@" + sha,
+			wantNotContains: "",
+		},
+		{
+			// Remote workflow from the *current* repository (self-referential) where
+			// the spec only carries the short name but the file lives under
+			// .github/workflows/.  Fallback resolution must be reflected in source:.
+			name: "self-referential remote — fallback path resolution",
+			spec: &WorkflowSpec{
+				RepoSpec:     RepoSpec{RepoSlug: "current-org/current-repo", Version: "main"},
+				WorkflowPath: "my-workflow.md", // short-form from parsed spec
+				WorkflowName: "my-workflow",
+			},
+			sourceInfo: &FetchedWorkflow{
+				Content:    simpleContent,
+				CommitSHA:  sha,
+				IsLocal:    false,
+				SourcePath: ".github/workflows/my-workflow.md", // resolved via fallback
+			},
+			wantContains:    "source: current-org/current-repo/.github/workflows/my-workflow.md@" + sha,
+			wantNotContains: "source: current-org/current-repo/my-workflow.md",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tempDir := testutil.TempDir(t, "test-source-field-variant-*")
+			workflowsDir := setupMinimalGitRepo(t, tempDir)
+
+			resolved := &ResolvedWorkflow{
+				Spec:       tt.spec,
+				Content:    tt.sourceInfo.Content,
+				SourceInfo: tt.sourceInfo,
+			}
+			opts := AddOptions{DisableSecurityScanner: true}
+
+			err := addWorkflowWithTracking(context.Background(), resolved, nil, opts)
+			require.NoError(t, err, "addWorkflowWithTracking should succeed")
+
+			written, err := os.ReadFile(filepath.Join(workflowsDir, tt.spec.WorkflowName+".md"))
+			require.NoError(t, err, "written file should be readable")
+			body := string(written)
+
+			if tt.wantContains != "" {
+				assert.Contains(t, body, tt.wantContains, "source field should contain expected path")
+			}
+			if tt.wantNotContains != "" {
+				assert.NotContains(t, body, tt.wantNotContains, "source field must not contain forbidden path")
+			}
+		})
+	}
+}
+
+// TestAddWorkflowWithTracking_UsesActualFetchedPath verifies that when a remote workflow is
+// fetched via a fallback path (e.g. .github/workflows/my-workflow.md instead of the
+// short-form my-workflow.md), the written source: field reflects the actual fetched path
+// so that gh aw update can later re-fetch from the correct location.
+func TestAddWorkflowWithTracking_UsesActualFetchedPath(t *testing.T) {
+	// Set up a temp git repo
+	tempDir := testutil.TempDir(t, "test-add-source-path-*")
+	workflowsDir := setupMinimalGitRepo(t, tempDir)
+
+	// Simple workflow content with no remote dependencies (avoids network calls)
+	content := []byte("---\non: push\n---\n\n# Test Workflow\n")
+
+	// Simulate: spec parsed from short-form "owner/repo/my-workflow.md@main"
+	// The file was actually found at .github/workflows/my-workflow.md via fallback.
+	spec := &WorkflowSpec{
+		RepoSpec: RepoSpec{
+			RepoSlug: "owner/repo",
+			Version:  "main",
+		},
+		WorkflowPath: "my-workflow.md", // short-form path from parsed spec
+		WorkflowName: "my-workflow",
+	}
+	sourceInfo := &FetchedWorkflow{
+		Content:    content,
+		CommitSHA:  "abc123def456789012345678901234567890abcd",
+		IsLocal:    false,
+		SourcePath: ".github/workflows/my-workflow.md", // actual path found via fallback
+	}
+	resolved := &ResolvedWorkflow{
+		Spec:       spec,
+		Content:    content,
+		SourceInfo: sourceInfo,
+	}
+
+	opts := AddOptions{
+		DisableSecurityScanner: true,
+	}
+	err := addWorkflowWithTracking(context.Background(), resolved, nil, opts)
+	require.NoError(t, err, "addWorkflowWithTracking should succeed")
+
+	// Read the written file
+	written, err := os.ReadFile(filepath.Join(workflowsDir, "my-workflow.md"))
+	require.NoError(t, err, "written file should be readable")
+
+	// The source: field must use the full path, not the short-form WorkflowPath
+	assert.Contains(t, string(written),
+		"source: owner/repo/.github/workflows/my-workflow.md@abc123def456789012345678901234567890abcd",
+		"source field should use the actual fetched path so gh aw update can find the file")
+	assert.NotContains(t, string(written),
+		"source: owner/repo/my-workflow.md",
+		"source field must NOT use the short-form path that causes 404 on gh aw update")
+}
+
+// TestAddWorkflowWithTracking_ActionWorkflow verifies that action workflow (.yml) files are
+// copied as-is to the target directory without frontmatter processing or compilation.
+func TestAddWorkflowWithTracking_ActionWorkflow(t *testing.T) {
+	tempDir := testutil.TempDir(t, "test-action-workflow-*")
+	workflowsDir := setupMinimalGitRepo(t, tempDir)
+
+	rawYML := []byte("name: CI\non: [push]\njobs:\n  build:\n    runs-on: ubuntu-latest\n    steps: []\n")
+
+	spec := &WorkflowSpec{
+		RepoSpec: RepoSpec{
+			RepoSlug: "owner/repo",
+			Version:  "main",
+		},
+		WorkflowPath: ".github/workflows/ci.yml",
+		WorkflowName: "ci",
+	}
+	sourceInfo := &FetchedWorkflow{
+		Content:    rawYML,
+		CommitSHA:  "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+		IsLocal:    false,
+		SourcePath: ".github/workflows/ci.yml",
+	}
+	resolved := &ResolvedWorkflow{
+		Spec:             spec,
+		Content:          rawYML,
+		SourceInfo:       sourceInfo,
+		IsActionWorkflow: true,
+	}
+
+	err := addWorkflowWithTracking(context.Background(), resolved, nil, AddOptions{})
+	require.NoError(t, err)
+
+	// The .yml file should be written verbatim
+	written, err := os.ReadFile(filepath.Join(workflowsDir, "ci.yml"))
+	require.NoError(t, err)
+	assert.YAMLEq(t, string(rawYML), string(written), "action workflow content should be copied verbatim")
+
+	// No .md or .lock.yml should be created
+	_, errMD := os.Stat(filepath.Join(workflowsDir, "ci.md"))
+	assert.True(t, os.IsNotExist(errMD), "no .md file should be created for action workflows")
+	_, errLock := os.Stat(filepath.Join(workflowsDir, "ci.lock.yml"))
+	assert.True(t, os.IsNotExist(errLock), "no .lock.yml should be created for action workflows")
+}
+
+// TestAddWorkflowWithTracking_ActionWorkflow_Force verifies that the --force flag overwrites
+// an existing action workflow file.
+func TestAddWorkflowWithTracking_ActionWorkflow_Force(t *testing.T) {
+	tempDir := testutil.TempDir(t, "test-action-workflow-force-*")
+	workflowsDir := setupMinimalGitRepo(t, tempDir)
+
+	oldContent := []byte("name: Old\n")
+	newContent := []byte("name: New\n")
+
+	destFile := filepath.Join(workflowsDir, "ci.yml")
+	require.NoError(t, os.WriteFile(destFile, oldContent, 0644))
+
+	spec := &WorkflowSpec{WorkflowPath: ".github/workflows/ci.yml", WorkflowName: "ci"}
+	resolved := &ResolvedWorkflow{
+		Spec:             spec,
+		Content:          newContent,
+		SourceInfo:       &FetchedWorkflow{Content: newContent, IsLocal: false, SourcePath: ".github/workflows/ci.yml"},
+		IsActionWorkflow: true,
+	}
+
+	// Without --force: should fail
+	err := addWorkflowWithTracking(context.Background(), resolved, nil, AddOptions{})
+	require.Error(t, err)
+	require.ErrorContains(t, err, "already exists")
+
+	// With --force: should overwrite
+	err = addWorkflowWithTracking(context.Background(), resolved, nil, AddOptions{Force: true})
+	require.NoError(t, err)
+	written, err := os.ReadFile(destFile)
+	require.NoError(t, err)
+	assert.Equal(t, newContent, written)
+}
+
+func TestAddWorkflowsWithTracking_RollsBackWrittenFilesOnWriteFailure(t *testing.T) {
+	tempDir := testutil.TempDir(t, "test-add-workflows-rollback-*")
+	workflowsDir := setupMinimalGitRepo(t, tempDir)
+
+	validContent := []byte("---\nengine: claude\n---\n\n# workflow\n")
+	// workflow name "nested/blocked" intentionally causes write failure because
+	// addWorkflowWithTracking does not create nested workflow directories.
+	workflows := []*ResolvedWorkflow{
+		{
+			Spec: &WorkflowSpec{
+				WorkflowPath: "workflows/ok.md",
+				WorkflowName: "ok",
+			},
+			Content: validContent,
+			SourceInfo: &FetchedWorkflow{
+				IsLocal: true,
+			},
+		},
+		{
+			Spec: &WorkflowSpec{
+				WorkflowPath: "workflows/blocked.md",
+				WorkflowName: "nested/blocked",
+			},
+			Content: validContent,
+			SourceInfo: &FetchedWorkflow{
+				IsLocal: true,
+			},
+		},
+	}
+
+	err := addWorkflowsWithTracking(context.Background(), workflows, NewFileTracker(), AddOptions{
+		NoGitattributes:        true,
+		DisableSecurityScanner: true,
+		Quiet:                  true,
+	})
+	require.Error(t, err)
+	require.ErrorContains(t, err, "failed to write destination file")
+
+	_, statErr := os.Stat(filepath.Join(workflowsDir, "ok.md"))
+	assert.True(t, os.IsNotExist(statErr), "successful writes from this operation should be rolled back on later write failure")
+
+	_, blockedStatErr := os.Stat(filepath.Join(workflowsDir, "nested", "blocked.md"))
+	assert.True(t, os.IsNotExist(blockedStatErr), "failing workflow should not leave partial output files")
+}
+
+func TestAddSkillFileWithTracking_PreservesPathFromSkillsRoot(t *testing.T) {
+	gitRoot := testutil.TempDir(t, "test-add-skill-path-*")
+	resolved := &ResolvedWorkflow{
+		Spec: &WorkflowSpec{
+			WorkflowPath: "vendor/foo/skills/foo/scripts/run.sh",
+		},
+		SkillName: "foo",
+		Content:   []byte("#!/usr/bin/env sh\necho ok\n"),
+	}
+
+	err := addSkillFileWithTracking(resolved, nil, AddOptions{Quiet: true}, gitRoot)
+	require.NoError(t, err)
+
+	skillRoot := filepath.Join(gitRoot, workflow.GetEngineSkillDir(""), "foo")
+	expectedFile := filepath.Join(skillRoot, "scripts", "run.sh")
+	unexpectedFile := filepath.Join(skillRoot, "skills", "foo", "scripts", "run.sh")
+
+	_, err = os.Stat(expectedFile)
+	require.NoError(t, err, "expected nested skill file should exist")
+	content, err := os.ReadFile(expectedFile)
+	require.NoError(t, err, "expected nested skill file should be readable")
+	assert.Equal(t, []byte("#!/usr/bin/env sh\necho ok\n"), content, "expected nested skill file content should match")
+	_, err = os.Stat(unexpectedFile)
+	assert.True(t, os.IsNotExist(err), "unexpected first-match path should not be created")
+}
+
+func TestAddSkillFileWithTracking_RejectsInvalidPaths(t *testing.T) {
+	t.Run("rejects path that escapes skill directory", func(t *testing.T) {
+		gitRoot := testutil.TempDir(t, "test-add-skill-traversal-*")
+		resolved := &ResolvedWorkflow{
+			Spec: &WorkflowSpec{
+				WorkflowPath: "skills/foo/../../.github/workflows/evil.yml",
+			},
+			SkillName: "foo",
+			Content:   []byte("malicious"),
+		}
+
+		err := addSkillFileWithTracking(resolved, nil, AddOptions{Quiet: true}, gitRoot)
+		require.Error(t, err)
+		require.ErrorContains(t, err, "escapes destination skill directory")
+	})
+
+	t.Run("rejects source path when skill root cannot be determined", func(t *testing.T) {
+		gitRoot := testutil.TempDir(t, "test-add-skill-missing-root-*")
+		resolved := &ResolvedWorkflow{
+			Spec: &WorkflowSpec{
+				WorkflowPath: "skills/bar/SKILL.md",
+			},
+			SkillName: "foo",
+			Content:   []byte("content"),
+		}
+
+		err := addSkillFileWithTracking(resolved, nil, AddOptions{Quiet: true}, gitRoot)
+		require.Error(t, err)
+		require.ErrorContains(t, err, "failed to determine relative path")
+	})
+}
+
+func TestAddCopilotRequestsPermissionToContent(t *testing.T) {
+	t.Run("adds permission to workflow without existing permissions block", func(t *testing.T) {
+		content := "---\nengine: copilot\n---\nDo the thing.\n"
+		result, err := addCopilotRequestsPermissionToContent(content)
+		require.NoError(t, err)
+		assert.Contains(t, result, "permissions:")
+		assert.Contains(t, result, "copilot-requests: write")
+	})
+
+	t.Run("adds permission to workflow with existing permissions block", func(t *testing.T) {
+		content := "---\nengine: copilot\npermissions:\n  contents: read\n---\nDo the thing.\n"
+		result, err := addCopilotRequestsPermissionToContent(content)
+		require.NoError(t, err)
+		assert.Contains(t, result, "copilot-requests: write")
+		assert.Contains(t, result, "contents: read")
+	})
+
+	t.Run("is idempotent when permission already present", func(t *testing.T) {
+		content := "---\nengine: copilot\npermissions:\n  copilot-requests: write\n---\nDo the thing.\n"
+		result, err := addCopilotRequestsPermissionToContent(content)
+		require.NoError(t, err)
+		count := strings.Count(result, "copilot-requests: write")
+		assert.Equal(t, 1, count, "copilot-requests: write should appear exactly once")
+	})
+
+	t.Run("returns error when permissions is a non-mapping scalar", func(t *testing.T) {
+		content := "---\nengine: copilot\npermissions: read-all\n---\nDo the thing.\n"
+		_, err := addCopilotRequestsPermissionToContent(content)
+		require.Error(t, err)
+		require.ErrorContains(t, err, "non-mapping scalar")
+	})
+}
+
+func TestAddWorkflowWithTracking_CopilotRequestsPermission(t *testing.T) {
+	t.Run("injects copilot-requests permission when option is set", func(t *testing.T) {
+		dir := testutil.TempDir(t, "test-copilot-requests-perm-*")
+		setupMinimalGitRepo(t, dir)
+
+		content := "---\nengine: copilot\n---\nDo the thing.\n"
+		resolved := &ResolvedWorkflow{
+			Spec:    &WorkflowSpec{WorkflowPath: "workflows/my-workflow.md", WorkflowName: "my-workflow"},
+			Content: []byte(content),
+			SourceInfo: &FetchedWorkflow{
+				IsLocal: true,
+			},
+		}
+
+		err := addWorkflowWithTracking(context.Background(), resolved, nil, AddOptions{
+			Quiet:                        true,
+			AddCopilotRequestsPermission: true,
+			DisableSecurityScanner:       true,
+		})
+		require.NoError(t, err)
+
+		workflowsDir := filepath.Join(dir, ".github", "workflows")
+		written, readErr := os.ReadFile(filepath.Join(workflowsDir, "my-workflow.md"))
+		require.NoError(t, readErr)
+		assert.Contains(t, string(written), "copilot-requests: write")
+	})
+
+	t.Run("does not inject permission when option is false", func(t *testing.T) {
+		dir := testutil.TempDir(t, "test-copilot-requests-noperm-*")
+		setupMinimalGitRepo(t, dir)
+
+		content := "---\nengine: copilot\n---\nDo the thing.\n"
+		resolved := &ResolvedWorkflow{
+			Spec:    &WorkflowSpec{WorkflowPath: "workflows/my-workflow2.md", WorkflowName: "my-workflow2"},
+			Content: []byte(content),
+			SourceInfo: &FetchedWorkflow{
+				IsLocal: true,
+			},
+		}
+
+		err := addWorkflowWithTracking(context.Background(), resolved, nil, AddOptions{
+			Quiet:                        true,
+			AddCopilotRequestsPermission: false,
+			DisableSecurityScanner:       true,
+		})
+		require.NoError(t, err)
+
+		workflowsDir := filepath.Join(dir, ".github", "workflows")
+		written, readErr := os.ReadFile(filepath.Join(workflowsDir, "my-workflow2.md"))
+		require.NoError(t, readErr)
+		assert.NotContains(t, string(written), "copilot-requests: write")
+	})
 }

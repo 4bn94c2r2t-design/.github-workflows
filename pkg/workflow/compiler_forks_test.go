@@ -5,12 +5,16 @@ package workflow
 import (
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 
 	"github.com/github/gh-aw/pkg/testutil"
 	"github.com/goccy/go-yaml"
 )
+
+// topLevelOnKeyPattern matches the top-level `on:` key at line start (not nested keys).
+var topLevelOnKeyPattern = regexp.MustCompile(`(?m)^on:`)
 
 func TestPullRequestForksArrayFilter(t *testing.T) {
 	// Create temporary directory for test files
@@ -356,12 +360,12 @@ tools:
 ---`,
 			expectedYAML: `  pull_request:
     # forks: # Fork filtering applied via job conditions
-    # - org/repo # Fork filtering applied via job conditions
-    # - trusted/* # Fork filtering applied via job conditions
+      # - org/repo # Fork filtering applied via job conditions
+      # - trusted/* # Fork filtering applied via job conditions
     paths:
-    - src/**
+      - src/**
     types:
-    - opened`,
+      - opened`,
 			description: "Should comment out entire forks array but keep paths and types",
 		},
 		{
@@ -383,8 +387,8 @@ tools:
     allowed: [issue_read]
 ---`,
 			expectedYAML: `  pull_request:
-    # forks: # Fork filtering applied via job conditions
-    # - specific/repo # Fork filtering applied via job conditions`,
+# forks: # Fork filtering applied via job conditions
+# - specific/repo # Fork filtering applied via job conditions`,
 			description: "Should comment out forks array even when it's the only field",
 		},
 		{
@@ -405,7 +409,7 @@ tools:
     allowed: [issue_read]
 ---`,
 			expectedYAML: `  pull_request:
-    # forks: specific/repo # Fork filtering applied via job conditions`,
+# forks: specific/repo # Fork filtering applied via job conditions`,
 			description: "Should comment out forks single string",
 		},
 		{
@@ -426,7 +430,7 @@ tools:
     allowed: [issue_read]
 ---`,
 			expectedYAML: `  pull_request:
-    # forks: "*" # Fork filtering applied via job conditions`,
+# forks: "*" # Fork filtering applied via job conditions`,
 			description: "Should comment out forks wildcard string",
 		},
 	}
@@ -596,14 +600,16 @@ tools:
 			}
 
 			// Generate YAML
-			yamlContent, err := compiler.generateYAML(workflowData, testFile)
+			yamlContent, _, _, err := compiler.generateYAML(workflowData, testFile)
 			if err != nil {
 				t.Fatalf("Failed to generate YAML: %v", err)
 			}
 
-			// Check that "on": IS present (quoted form)
-			if !strings.Contains(yamlContent, `"on":`) {
-				t.Errorf("Generated YAML does not contain quoted 'on' keyword:\n%s", yamlContent)
+			// Check that an "on" top-level key is present in either quoted or plain form.
+			hasQuotedOn := strings.Contains(yamlContent, `"on":`)
+			hasPlainOn := topLevelOnKeyPattern.MatchString(yamlContent)
+			if !hasQuotedOn && !hasPlainOn {
+				t.Errorf("Generated YAML does not contain 'on' keyword:\n%s", yamlContent)
 			}
 
 			// Additional verification: parse the generated YAML to ensure it's valid

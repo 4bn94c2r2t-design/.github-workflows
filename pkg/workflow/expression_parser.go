@@ -17,7 +17,7 @@ func stripExpressionWrapper(expression string) string {
 	// Trim whitespace
 	expr := strings.TrimSpace(expression)
 	// Check if it starts with ${{ and ends with }}
-	if strings.HasPrefix(expr, "${{") && strings.HasSuffix(expr, "}}") {
+	if isExpression(expr) {
 		// Remove the wrapper and trim inner whitespace
 		return strings.TrimSpace(expr[3 : len(expr)-2])
 	}
@@ -507,20 +507,4 @@ func escapeForYAMLDoubleQuoted(s string) string {
 		}
 	}
 	return b.String()
-}
-
-// NormalizeExpressionForComparison normalizes an expression by removing extra spaces and newlines
-// This is used for comparing multiline expressions with their single-line equivalents
-func NormalizeExpressionForComparison(expression string) string {
-	// Replace newlines and tabs with spaces
-	normalized := strings.ReplaceAll(expression, "\n", " ")
-	normalized = strings.ReplaceAll(normalized, "\t", " ")
-
-	// Replace multiple spaces with single spaces
-	for strings.Contains(normalized, "  ") {
-		normalized = strings.ReplaceAll(normalized, "  ", " ")
-	}
-
-	// Trim leading and trailing spaces
-	return strings.TrimSpace(normalized)
 }

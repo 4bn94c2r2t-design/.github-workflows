@@ -54,11 +54,160 @@ The specification defines **7 security guarantees (SG-01 to SG-07)**:
 
 **Note on SG-01**: This guarantee protects against template injection in GitHub Actions expressions. It does not prevent AI agents from accessing untrusted data at runtime through tools like GitHub MCP (which can return issue titles, PR bodies, etc.). Such data is subject to AI prompt injection risks, which are addressed through threat detection (Layer 6) and safe outputs isolation (Layer 2).
 
-### Formal Requirements
+### Formal Model
 
-- **130+ formal requirements** using RFC 2119 keywords (MUST, SHALL, SHOULD, MAY)
-- **70+ compliance tests** across 8 categories
-- **6 comprehensive appendices** with diagrams, examples, and best practices
+The seven security guarantees are encoded as a state-machine with invariants using TLA+, F* pre/post contracts, and Z3/SMT-LIB arithmetic bounds.
+
+**State space** (`WorkflowState`):
+
+```
+WorkflowState ≜ [
+  steps         : Seq(Step),
+  permissions   : PermissionScope → PermissionValue,
+  network       : NetworkPermissions,
+  sandboxConfig : SandboxConfig ∪ {nil},
+  threatDetect  : ThreatDetectionConfig ∪ {nil},
+  emitAllowed   : Bool
+]
+```
+
+**TLA+ invariants** (one per security guarantee):
+
+```tla
+SG01_InputSanitization ≜
+  ∀ step ∈ WorkflowState.steps :
+    step.run ≠ nil ∧ ContainsExpression(step.run) ⟹ step.env ≠ nil
+
+SG02_AgentReadOnly ≜
+  ∀ scope ∈ AllPermissionScopes \ {id-token, metadata} :
+    WorkflowState.permissions[scope] ≠ write
+
+SG03_NetworkAllowlist ≜
+  ∀ domain ∈ WorkflowState.network.blocked :
+    domain ∈ GetBlockedDomains(WorkflowState.network)
+
+SG04_LeastPrivilege ≜
+  ∀ scope ∈ DefaultPermissions :
+    WorkflowState.permissions[scope] = read
+
+SG05_SandboxIsolation ≜
+  isSandboxEnabled(sandboxConfig, network) ⟺
+    (sandboxConfig ≠ nil ∧ sandboxConfig.Agent ≠ nil ∧
+      sandboxConfig.Agent.Type = AWF ∧ ¬sandboxConfig.Agent.Disabled) ∨
+    (network ≠ nil ∧ network.Firewall ≠ nil ∧ network.Firewall.Enabled)
+
+SG06_Auditability ≜
+  WorkflowState.threatDetect ≠ nil ⟹
+    ∃ job ∈ CompiledJobs : job.name = "detection"
+
+SG07_FailSecure ≜
+  DangerousPermissions(WorkflowState) ⟹
+    CompileToYAML(WorkflowState) = ("", Error) ∧
+    WorkflowState.emitAllowed = false
+```
+
+**F* pre/post contracts** (selected):
+
+```fstar
+val parseThreatDetectionConfig :
+  outputMap:map string any →
+  Tot (option ThreatDetectionConfig)
+  (requires True)
+  (ensures fun td →
+    (not (Map.mem "threat-detection" outputMap) ⟹ Some? td) ∧
+    (Map.sel outputMap "threat-detection" = false ⟹ td = None))
+
+val IsContinueOnError :
+  td:ThreatDetectionConfig →
+  Tot bool
+  (requires True)
+  (ensures fun b → td.ContinueOnError = None ⟹ b = true)
+```
+
+**Z3/SMT-LIB bounds** (conformance level ordering):
+
+```smt2
+(declare-const basic    Int)
+(declare-const standard Int)
+(declare-const complete Int)
+(assert (= basic    1))
+(assert (= standard 2))
+(assert (= complete 3))
+(assert (>= complete standard))
+(assert (>= standard basic))
+(check-sat) ; sat — ordering is consistent
+```
+
+**Job pipeline topology** (Appendix A canonical order):
+
+```
+pre_activation → activation → agent → detection → safe_outputs → conclusion?
+```
+
+This ordering is enforced as an invariant:
+
+```tla
+JobTopologyOrder ≜
+  LET canonical == << "pre_activation", "activation", "agent",
+                      "detection", "safe_outputs", "conclusion" >>
+  IN ∀ i ∈ 1..(Len(canonical)-1) :
+       LET a == canonical[i]
+           b == canonical[i+1]
+       IN (a ∈ CompiledJobNames ∧ b ∈ CompiledJobNames) ⟹
+            IndexOf(a, CompiledJobNames) < IndexOf(b, CompiledJobNames)
+```
+
+### Behavioral Coverage Map
+
+| Predicate / Invariant | Test Function | Description |
+|---|---|---|
+| `SG01_InputSanitization` | `TestFormalSG01_InputSanitizationInvariant` | Verifies untrusted input is not interpolated without sanitization |
+| `SG02_AgentReadOnly` | `TestFormalSG02_AgentJobHasNoWritePermissions` | Agent jobs must carry zero write permission scopes |
+| `SG03_NetworkAllowlist` | `TestFormalSG03_NetworkAllowlistEnforcement` | Blocked domains always take precedence over allowed list |
+| `SG04_LeastPrivilege` | `TestFormalSG04_LeastPrivilegeBasePermissions` | Base activation permissions default to read-only scopes |
+| `SG05_SandboxIsolation` | `TestFormalSG05_SandboxIsolationPresence` | Agent job sandbox container configuration is present |
+| `SG06_Auditability` | `TestFormalSG06_ThreatDetectionAuditArtifact` | Threat detection produces auditable output when enabled |
+| `SG07_FailSecure` | `TestFormalSG07_FailSecureOnSecurityError` | Compiler does not emit output when security validation fails |
+| `T-CS-001 SchemaValidation` | `TestFormalCS001_SchemaValidationRejectsUnknownField` | Unknown frontmatter keys fail schema validation before compilation |
+| `T-CS-002 ExpressionSafety` | `TestFormalCS002_ExpressionSafetyRejectsUnauthorizedExpression` | Unauthorized GitHub Actions expressions are rejected at compile-time |
+| `BasicConformance` | `TestFormalBasicConformance_AllFourControls` | All four basic conformance controls are present in a compiled workflow |
+| `ThreatDetectionOrDefault` | `TestFormalThreatDetection_EnabledByDefault` | Threat detection auto-injected when safe-outputs configured without explicit disable |
+| `ThreatDetectionOrDefault` | `TestFormalThreatDetection_ExplicitDisable` | Threat detection returns nil when explicitly set to false |
+| `IsContinueOnError` | `TestFormalThreatDetection_ContinueOnErrorDefault` | IsContinueOnError defaults to true when field is nil |
+| `PM11_PreActivationMembership` | `TestFormalPM11_PreActivationContainsMembershipStep` | `pre_activation` job contains the runtime `check_membership` gate when RBAC is enabled |
+| `StagedHandlerNoWritePerms` | `TestFormalStaged_HandlerRequiresNoWritePerms` | Staged safe-output handlers do not require write permissions |
+| `IDTokenRequirement` | `TestFormalIDToken_OIDCVaultActionsRequireWriteScope` | OIDC vault actions trigger id-token:write requirement |
+| `T-RS-003 WorkflowRunRepoCheck` | `TestFormalRS003_WorkflowRunRepositoryValidation` | `workflow_run` triggers include repository-id safety checks |
+| `T-RS-004 RuntimeRoleValidation` | `TestFormalRS004_RuntimeRoleValidation` | Role-gated workflows enforce runtime membership checks |
+| `T-RS-005 RuntimeTokenValidation` | `TestFormalRS005_RuntimeTokenValidation` | Runtime role/token checks use `GITHUB_TOKEN` and exclude custom tokens |
+| `T-RS-006 AWFNetworkEnforcement` | `TestFormalRS006_AWFNetworkPolicyValidation` | Strict network validation rejects unrestricted wildcard access |
+| `T-RS-007 MCPNetworkEnforcement` | `TestFormalRS007_MCPNetworkPolicyValidation` | Containerized MCP servers require explicit top-level network policy |
+| `T-RS-008 OutputValidation` | `TestFormalRS008_OutputTargetValidation` | Invalid safe-output targets fail validation |
+| `getPushFallbackAsPullRequest` | `TestFormalPushFallback_DefaultsToTrue` | Push fallback-as-pull-request defaults to true when config is nil |
+| `JobTopologyOrder` | `TestFormalJobTopology_PipelineOrderEnforced` | Compiled job pipeline preserves pre_activation→activation→agent→detection→safe_outputs order |
+
+### Generated Test Suite
+
+The 24 test functions above are implemented in
+`pkg/workflow/security_architecture_sg_formal_test.go` using the Go
+`testify` library. All tests carry the `//go:build !integration` tag so they
+run in the default unit-test suite without any special flags.
+
+Each test function:
+
+- maps to exactly one predicate/invariant in the coverage map above;
+- calls production code directly (no stubs, no mocking);
+- uses `assert`/`require` calls whose failure messages quote the SG identifier
+  and the violated invariant clause;
+- is independently runnable with `go test -run <TestFunctionName>`.
+
+Run the full suite:
+
+```sh
+go test ./pkg/workflow/ -run 'TestFormalSG|TestFormalCS|TestFormalRS|TestFormalBasicConformance|TestFormalThreatDetection|TestFormalPM11|TestFormalStaged|TestFormalIDToken|TestFormalPushFallback|TestFormalJobTopology' -v
+```
+
+### Formal Requirements
 
 ### Test Categories
 
@@ -87,12 +236,12 @@ The specification defines **7 security guarantees (SG-01 to SG-07)**:
 | 10. Compilation Security | Schema, expressions, permissions, actions | 13 requirements |
 | 11. Runtime Security | Timestamp, repository, role, token validation | 15 requirements |
 | 12. Compliance Testing | Test suite, categories, procedures | 70+ tests |
-| Appendices A-F | Diagrams, examples, best practices | 6 appendices |
+| Appendices A-H | Diagrams, examples, best practices | 8 appendices |
 
 ## Appendices
 
 ### Appendix A: Security Architecture Diagram
-Complete visual representation of the security architecture with all layers.
+Complete visual representation of the security architecture with all layers, plus a concrete job dependency graph showing `pre_activation → activation → agent → detection → safe_outputs → conclusion`.
 
 ### Appendix B: Sanitization Examples
 Real-world examples of @mention, bot trigger, XML/HTML, and URI sanitization.
@@ -103,10 +252,16 @@ Sample configurations for default, selective, protocol-specific, and blocked dom
 ### Appendix D: Safe Output Configuration Examples
 Examples of basic, multi-output, and threat-detection-enabled configurations.
 
-### Appendix E: Strict Mode Violations
+### Appendix E: Concurrency Control Examples
+Examples of concurrency configuration patterns for PR workflows, issue workflows, scheduled workflows, and repository-wide locks.
+
+### Appendix F: Strict Mode Violations
 Common violations and error messages for write permissions, unpinned actions, and wildcards.
 
-### Appendix F: Security Best Practices
+### Appendix G: Lock File Validation Checklist
+Step-by-step checklist for verifying that a compiled `.lock.yml` file meets all security requirements, covering action pinning, permission separation, fork protection, input sanitization, threat detection, role-based access control, AWF sandbox, concurrency control, and runtime validation.
+
+### Appendix H: Security Best Practices
 Six key best practices with "Don't" and "Do" examples.
 
 ## Target Audience
@@ -155,6 +310,15 @@ Key implementation files referenced in the specification:
 - `pkg/workflow/compiler_types.go` - Core types
 - Actions in `actions/setup/js/*.cjs` and `actions/setup/sh/*.sh`
 
+### Spec-to-Lock Sync (v1.0.0)
+
+Summary version **1.0.0** corresponds to the minimum validated `.lock.yml` compiler behaviors recorded in `specs/security-architecture-spec-validation.md`:
+
+- Activation, agent, detection, and safe output jobs remain separated in compiled workflows
+- Agent jobs retain read-only permissions while write permissions remain isolated to safe output jobs
+- Runtime repository/fork validation, timestamp validation, and action pinning remain present in compiled output
+- Concurrency controls and threat-detection job placement are validated against current lock-file generation
+
 ## Next Steps
 
 ### For Security Review
@@ -177,6 +341,26 @@ Key implementation files referenced in the specification:
 4. Adapt network isolation to platform capabilities
 5. Validate against compliance tests
 
+### Spec Maintenance Tasks
+
+| Task | Status | Notes |
+|------|--------|-------|
+| Add job dependency diagram to Appendix A | ✅ Done (2026-05-10) | Added to `security-architecture-spec.md` Appendix A |
+| Add lock file validation checklist as Appendix G | ✅ Done (2026-05-10) | Added to `security-architecture-spec.md` as Appendix G; old Appendix G renamed to Appendix H |
+| Document the pre_activation pattern in Section 7.6 | ✅ Done (2026-05-10) | Added Section 7.6.1 "Pre-Activation Pattern" with normative requirements PM-10a through PM-10d |
+| Rerun validation report after Appendix A update | ✅ Done (2026-05-15) | Revalidated against `specs/security-architecture-spec-validation.md`; grade remains pass with job architecture, sanitization, permissions, and threat-detection mappings verified |
+| Update summary to reflect v1.0.2 CTR-012 work | ✅ Done (2026-05-10) | Appendix count updated; security architecture remains at version 1.0.0 |
+| Audit "Next Steps" for stale v1.0.0 tasks | ✅ Done (2026-05-10) | This table replaces the stale untracked list |
+| Add spec-to-lock sync note for security summary consumers | ✅ Done (2026-06-25) | Added "Spec-to-Lock Sync (v1.0.0)" section mapping summary version to validated `.lock.yml` behaviors |
+| Track pre_activation note from validation doc | ✅ Done (2026-07-06) | Added an explicit PM-11 note tying runtime membership validation to the separate `pre_activation` job in `specs/security-architecture-spec.md` |
+| Track detection job naming note from validation doc | ✅ Done (2026-07-06) | Appendix D now names the `detection` job explicitly as the runtime threat-detection layer |
+| Track conclusion job note from validation doc | ✅ Done (2026-07-06) | Documented the optional `conclusion` job as non-normative cleanup/reporting guidance |
+| Audit trusted-users runtime enforcement coverage | ✅ Done (2026-07-06) | Sections 8-9 now document runtime `trusted-users` enforcement scope directly in this spec summary (membership checks gate privileged runtime access) |
+| Add formal model and test suite for SG-01 through SG-07 | ✅ Done (2026-07-09) | Added "Formal Model" (TLA+/F*/Z3 invariants), "Behavioral Coverage Map" (15 predicates), and "Generated Test Suite" sections; 15 tests in `pkg/workflow/security_architecture_sg_formal_test.go` |
+| Sync PM-11 formal coverage into behavioral coverage map | ✅ Done (2026-07-15) | Added `TestFormalPM11_PreActivationContainsMembershipStep` to the behavioral coverage map and generated suite notes; formal suite now tracks 16 tests in `pkg/workflow/security_architecture_sg_formal_test.go` |
+| Sync §12 CS/RS coverage update from daily SPDD queue | ✅ Done (2026-07-28) | Added formal coverage map/test-suite entries for T-CS-001/002 and T-RS-003..008; synced to `specs/security-architecture-spec-validation.md` §12 matrix |
+| Add RS-05a for workflow_dispatch + aw_context PR checkout | ✅ Done (2026-08-01) | Security threat review cleared; added RS-05a to §11.3 (repository scope, actor trust, parse resilience, ref isolation); validation §7a added with 9-test unit evidence; §12 matrix updated; spec bumped to v1.0.1 |
+
 ## Versioning
 
 The specification follows **semantic versioning**:
@@ -185,7 +369,7 @@ The specification follows **semantic versioning**:
 - **Minor**: New features, backward-compatible additions
 - **Patch**: Bug fixes, clarifications, editorial changes
 
-Current version: **1.0.0** (Candidate Recommendation)
+Current version: **1.0.1** (Candidate Recommendation)
 
 ## Feedback
 

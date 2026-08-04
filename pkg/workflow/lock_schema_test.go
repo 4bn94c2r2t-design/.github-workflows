@@ -84,12 +84,12 @@ name: test
 			expectError:  false,
 		},
 		{
-			name: "future version (v4)",
-			content: `# gh-aw-metadata: {"schema_version":"v4","frontmatter_hash":"future"}
+			name: "v4 with body hash",
+			content: `# gh-aw-metadata: {"schema_version":"v4","frontmatter_hash":"future","body_hash":"bodyhash123"}
 name: test
 `,
 			expectMetadata: &LockMetadata{
-				SchemaVersion:   "v4",
+				SchemaVersion:   LockSchemaV4,
 				FrontmatterHash: "future",
 			},
 			expectLegacy: false,
@@ -176,13 +176,21 @@ name: test
 			expectError: false,
 		},
 		{
+			name: "valid v4 schema",
+			content: `# gh-aw-metadata: {"schema_version":"v4","frontmatter_hash":"abc","body_hash":"bodyhash"}
+name: test
+`,
+			lockPath:    "test-v4.lock.yml",
+			expectError: false,
+		},
+		{
 			name: "unsupported future version fails",
-			content: `# gh-aw-metadata: {"schema_version":"v4"}
+			content: `# gh-aw-metadata: {"schema_version":"v5"}
 name: test
 `,
 			lockPath:    "future.lock.yml",
 			expectError: true,
-			errorText:   "unsupported schema version 'v4'",
+			errorText:   "unsupported schema version 'v5'",
 		},
 		{
 			name: "missing metadata fails",
@@ -211,10 +219,10 @@ name: test
 			if tt.expectError {
 				require.Error(t, err, "Expected validation error")
 				if tt.errorText != "" {
-					assert.Contains(t, err.Error(), tt.errorText, "Error message should contain expected text")
+					require.ErrorContains(t, err, tt.errorText, "Error message should contain expected text")
 				}
 			} else {
-				assert.NoError(t, err, "Should not error on compatible schema")
+				require.NoError(t, err, "Should not error on compatible schema")
 			}
 		})
 	}
@@ -242,8 +250,13 @@ func TestIsSchemaVersionSupported(t *testing.T) {
 			supported: true,
 		},
 		{
-			name:      "v4 is not supported",
-			version:   "v4",
+			name:      "v4 is supported",
+			version:   LockSchemaV4,
+			supported: true,
+		},
+		{
+			name:      "v5 is not supported",
+			version:   "v5",
 			supported: false,
 		},
 		{
@@ -280,10 +293,10 @@ func TestGenerateLockMetadata(t *testing.T) {
 	SetVersion("dev")
 	hash := "abcd1234"
 	stopTime := "2026-02-17 20:00:00"
-	metadata := GenerateLockMetadata(hash, stopTime, false, AgentMetadataInfo{})
+	metadata := GenerateLockMetadata(LockHashInfo{FrontmatterHash: hash}, stopTime, false, AgentMetadataInfo{})
 
 	assert.NotNil(t, metadata, "Metadata should be created")
-	assert.Equal(t, LockSchemaV3, metadata.SchemaVersion, "Should use current schema version")
+	assert.Equal(t, LockSchemaV4, metadata.SchemaVersion, "Should use current schema version")
 	assert.Equal(t, hash, metadata.FrontmatterHash, "Should preserve frontmatter hash")
 	assert.Equal(t, stopTime, metadata.StopTime, "Should preserve stop time")
 	assert.Empty(t, metadata.CompilerVersion, "Dev builds should not include version")
@@ -293,10 +306,10 @@ func TestGenerateLockMetadata(t *testing.T) {
 func TestGenerateLockMetadataStrict(t *testing.T) {
 	hash := "abcd1234"
 	stopTime := "2026-02-17 20:00:00"
-	metadata := GenerateLockMetadata(hash, stopTime, true, AgentMetadataInfo{})
+	metadata := GenerateLockMetadata(LockHashInfo{FrontmatterHash: hash}, stopTime, true, AgentMetadataInfo{})
 
 	assert.NotNil(t, metadata, "Metadata should be created")
-	assert.Equal(t, LockSchemaV3, metadata.SchemaVersion, "Should use v3 schema version")
+	assert.Equal(t, LockSchemaV4, metadata.SchemaVersion, "Should use v4 schema version")
 	assert.Equal(t, hash, metadata.FrontmatterHash, "Should preserve frontmatter hash")
 	assert.Equal(t, stopTime, metadata.StopTime, "Should preserve stop time")
 	assert.True(t, metadata.Strict, "Strict build should have Strict=true")
@@ -316,10 +329,10 @@ func TestGenerateLockMetadataReleaseBuild(t *testing.T) {
 	SetVersion("v0.1.2")
 	hash := "abcd1234"
 	stopTime := "2026-02-17 20:00:00"
-	metadata := GenerateLockMetadata(hash, stopTime, false, AgentMetadataInfo{})
+	metadata := GenerateLockMetadata(LockHashInfo{FrontmatterHash: hash}, stopTime, false, AgentMetadataInfo{})
 
 	assert.NotNil(t, metadata, "Metadata should be created")
-	assert.Equal(t, LockSchemaV3, metadata.SchemaVersion, "Should use current schema version")
+	assert.Equal(t, LockSchemaV4, metadata.SchemaVersion, "Should use current schema version")
 	assert.Equal(t, hash, metadata.FrontmatterHash, "Should preserve frontmatter hash")
 	assert.Equal(t, stopTime, metadata.StopTime, "Should preserve stop time")
 	assert.Equal(t, "v0.1.2", metadata.CompilerVersion, "Release builds should include version")
@@ -327,10 +340,10 @@ func TestGenerateLockMetadataReleaseBuild(t *testing.T) {
 
 func TestGenerateLockMetadataWithoutStopTime(t *testing.T) {
 	hash := "abcd1234"
-	metadata := GenerateLockMetadata(hash, "", false, AgentMetadataInfo{})
+	metadata := GenerateLockMetadata(LockHashInfo{FrontmatterHash: hash}, "", false, AgentMetadataInfo{})
 
 	assert.NotNil(t, metadata, "Metadata should be created")
-	assert.Equal(t, LockSchemaV3, metadata.SchemaVersion, "Should use current schema version")
+	assert.Equal(t, LockSchemaV4, metadata.SchemaVersion, "Should use current schema version")
 	assert.Equal(t, hash, metadata.FrontmatterHash, "Should preserve frontmatter hash")
 	assert.Empty(t, metadata.StopTime, "Stop time should be empty")
 }
@@ -538,6 +551,7 @@ func TestFormatSupportedVersions(t *testing.T) {
 	assert.Contains(t, formatted, "v1", "Should include v1")
 	assert.Contains(t, formatted, "v2", "Should include v2")
 	assert.Contains(t, formatted, "v3", "Should include v3")
+	assert.Contains(t, formatted, "v4", "Should include v4")
 }
 
 func TestLockMetadataJSONCompact(t *testing.T) {
@@ -558,6 +572,7 @@ func TestSchemaVersionAsString(t *testing.T) {
 	assert.Equal(t, "v1", string(LockSchemaV1))
 	assert.Equal(t, "v2", string(LockSchemaV2))
 	assert.Equal(t, "v3", string(LockSchemaV3))
+	assert.Equal(t, "v4", string(LockSchemaV4))
 }
 
 func TestExtractMetadataWithStopTime(t *testing.T) {
@@ -610,24 +625,33 @@ func TestLockMetadataToJSONWithoutStopTime(t *testing.T) {
 func TestGenerateLockMetadataWithAgentInfo(t *testing.T) {
 	hash := "abcd1234"
 	agentInfo := AgentMetadataInfo{
-		AgentID:             "copilot",
-		AgentModel:          "gpt-5",
-		DetectionAgentID:    "copilot",
-		DetectionAgentModel: "gpt-5.1-codex-mini",
+		AgentID:                 "copilot",
+		AgentModel:              "gpt-5",
+		DetectionAgentID:        "copilot",
+		DetectionAgentModel:     "gpt-5.1-codex-mini",
+		EngineBaseURLCustomized: true,
+		EngineVersions: map[string]string{
+			"copilot": "1.0.57",
+			"claude":  "2.1.160",
+		},
+		AgentImageRunner: "ubuntu-latest",
 	}
-	metadata := GenerateLockMetadata(hash, "", false, agentInfo)
+	metadata := GenerateLockMetadata(LockHashInfo{FrontmatterHash: hash}, "", false, agentInfo)
 
 	assert.NotNil(t, metadata, "Metadata should be created")
-	assert.Equal(t, LockSchemaV3, metadata.SchemaVersion, "Should use v3 schema version")
+	assert.Equal(t, LockSchemaV4, metadata.SchemaVersion, "Should use v4 schema version")
 	assert.Equal(t, "copilot", metadata.AgentID, "Should preserve agent ID")
 	assert.Equal(t, "gpt-5", metadata.AgentModel, "Should preserve agent model")
 	assert.Equal(t, "copilot", metadata.DetectionAgentID, "Should preserve detection agent ID")
 	assert.Equal(t, "gpt-5.1-codex-mini", metadata.DetectionAgentModel, "Should preserve detection agent model")
+	assert.True(t, metadata.EngineBaseURLCustomized, "Should preserve Copilot custom base URL signal")
+	assert.Equal(t, "1.0.57", metadata.EngineVersions["copilot"], "Should preserve engine versions")
+	assert.Equal(t, "ubuntu-latest", metadata.AgentImageRunner, "Should preserve agent image runner")
 }
 
 func TestGenerateLockMetadataAgentFieldsOmittedWhenEmpty(t *testing.T) {
 	hash := "abcd1234"
-	metadata := GenerateLockMetadata(hash, "", false, AgentMetadataInfo{})
+	metadata := GenerateLockMetadata(LockHashInfo{FrontmatterHash: hash}, "", false, AgentMetadataInfo{})
 
 	json, err := metadata.ToJSON()
 	require.NoError(t, err)
@@ -635,17 +659,25 @@ func TestGenerateLockMetadataAgentFieldsOmittedWhenEmpty(t *testing.T) {
 	assert.NotContains(t, json, `"agent_model"`, "Empty agent_model should be omitted")
 	assert.NotContains(t, json, `"detection_agent_id"`, "Empty detection_agent_id should be omitted")
 	assert.NotContains(t, json, `"detection_agent_model"`, "Empty detection_agent_model should be omitted")
+	assert.NotContains(t, json, `"engine_base_url_customized"`, "Empty engine_base_url_customized should be omitted")
 }
 
 func TestLockMetadataToJSONWithAgentFields(t *testing.T) {
 	metadata := &LockMetadata{
-		SchemaVersion:       LockSchemaV3,
-		FrontmatterHash:     "test123",
-		Strict:              true,
-		AgentID:             "claude",
-		AgentModel:          "claude-sonnet-4.5",
-		DetectionAgentID:    "copilot",
-		DetectionAgentModel: "gpt-5.1-codex-mini",
+		SchemaVersion:           LockSchemaV3,
+		FrontmatterHash:         "test123",
+		Strict:                  true,
+		EngineBaseURLCustomized: true,
+		AgentID:                 "claude",
+		AgentModel:              "claude-sonnet-4.5",
+		DetectionAgentID:        "copilot",
+		DetectionAgentModel:     "gpt-5.1-codex-mini",
+		EngineVersions: map[string]string{
+			"claude":      "2.1.160",
+			"copilot":     "1.0.57",
+			"copilot-sdk": "1.0.0",
+		},
+		AgentImageRunner: `["self-hosted","linux"]`,
 	}
 
 	json, err := metadata.ToJSON()
@@ -653,14 +685,17 @@ func TestLockMetadataToJSONWithAgentFields(t *testing.T) {
 	assert.Contains(t, json, `"schema_version":"v3"`)
 	assert.Contains(t, json, `"frontmatter_hash":"test123"`)
 	assert.Contains(t, json, `"strict":true`)
+	assert.Contains(t, json, `"engine_base_url_customized":true`)
 	assert.Contains(t, json, `"agent_id":"claude"`)
 	assert.Contains(t, json, `"agent_model":"claude-sonnet-4.5"`)
 	assert.Contains(t, json, `"detection_agent_id":"copilot"`)
 	assert.Contains(t, json, `"detection_agent_model":"gpt-5.1-codex-mini"`)
+	assert.Contains(t, json, `"engine_versions":{"claude":"2.1.160","copilot":"1.0.57","copilot-sdk":"1.0.0"}`)
+	assert.Contains(t, json, `"agent_image_runner":"[\"self-hosted\",\"linux\"]"`)
 }
 
 func TestExtractMetadataWithAgentFields(t *testing.T) {
-	content := `# gh-aw-metadata: {"schema_version":"v3","frontmatter_hash":"abc123","strict":true,"agent_id":"copilot","agent_model":"gpt-5","detection_agent_id":"copilot","detection_agent_model":"gpt-5.1-codex-mini"}
+	content := `# gh-aw-metadata: {"schema_version":"v3","frontmatter_hash":"abc123","strict":true,"agent_id":"copilot","agent_model":"gpt-5","detection_agent_id":"copilot","detection_agent_model":"gpt-5.1-codex-mini","engine_versions":{"copilot":"1.0.57","claude":"2.1.160","copilot-sdk":"1.0.0"},"agent_image_runner":"[\"self-hosted\",\"linux\"]"}
 name: test
 `
 	metadata, isLegacy, err := ExtractMetadataFromLockFile(content)
@@ -674,4 +709,8 @@ name: test
 	assert.Equal(t, "gpt-5", metadata.AgentModel, "Should extract agent model")
 	assert.Equal(t, "copilot", metadata.DetectionAgentID, "Should extract detection agent ID")
 	assert.Equal(t, "gpt-5.1-codex-mini", metadata.DetectionAgentModel, "Should extract detection agent model")
+	assert.Equal(t, "1.0.57", metadata.EngineVersions["copilot"], "Should extract engine versions")
+	assert.Equal(t, "2.1.160", metadata.EngineVersions["claude"], "Should extract engine versions")
+	assert.Equal(t, "1.0.0", metadata.EngineVersions["copilot-sdk"], "Should extract copilot-sdk version")
+	assert.Equal(t, `["self-hosted","linux"]`, metadata.AgentImageRunner, "Should extract agent image runner")
 }

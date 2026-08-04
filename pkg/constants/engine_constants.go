@@ -1,5 +1,7 @@
 package constants
 
+import "github.com/github/gh-aw/pkg/setutil"
+
 // EngineName represents an AI engine name identifier (copilot, claude, codex, custom).
 // This semantic type distinguishes engine names from arbitrary strings,
 // making engine selection explicit and type-safe.
@@ -20,6 +22,10 @@ const (
 	CodexEngine EngineName = "codex"
 	// GeminiEngine is the Google Gemini engine identifier
 	GeminiEngine EngineName = "gemini"
+	// AntigravityEngine is the Antigravity engine identifier
+	AntigravityEngine EngineName = "antigravity"
+	// PiEngine is the Pi engine identifier (experimental)
+	PiEngine EngineName = "pi"
 
 	// DefaultEngine is the default agentic engine used when no engine is explicitly specified.
 	// Currently defaults to CopilotEngine.
@@ -30,7 +36,7 @@ const (
 // Deprecated: Use workflow.NewEngineCatalog(workflow.NewEngineRegistry()).IDs() for a
 // catalog-derived list. This slice is maintained for backward compatibility and must
 // stay in sync with the built-in engines registered in NewEngineCatalog.
-var AgenticEngines = []string{string(ClaudeEngine), string(CodexEngine), string(CopilotEngine), string(GeminiEngine)}
+var AgenticEngines = []string{string(ClaudeEngine), string(CodexEngine), string(CopilotEngine), string(GeminiEngine), string(AntigravityEngine), string(PiEngine)}
 
 // EngineOption represents a selectable AI engine with its display metadata and secret configuration
 type EngineOption struct {
@@ -53,7 +59,7 @@ var EngineOptions = []EngineOption{
 		Value:       string(CopilotEngine),
 		Label:       "GitHub Copilot",
 		Description: "GitHub Copilot CLI with agent support",
-		SecretName:  "COPILOT_GITHUB_TOKEN",
+		SecretName:  CopilotGitHubToken,
 		KeyURL:      "https://github.com/settings/personal-access-tokens/new",
 		WhenNeeded:  "Copilot workflows (CLI, engine, agent tasks, etc.)",
 	},
@@ -61,7 +67,7 @@ var EngineOptions = []EngineOption{
 		Value:              string(ClaudeEngine),
 		Label:              "Claude",
 		Description:        "Anthropic Claude Code coding agent",
-		SecretName:         "ANTHROPIC_API_KEY",
+		SecretName:         AnthropicAPIKey,
 		AlternativeSecrets: []string{},
 		KeyURL:             "https://console.anthropic.com/settings/keys",
 		WhenNeeded:         "Claude engine workflows",
@@ -70,8 +76,8 @@ var EngineOptions = []EngineOption{
 		Value:              string(CodexEngine),
 		Label:              "Codex",
 		Description:        "OpenAI Codex/GPT engine",
-		SecretName:         "OPENAI_API_KEY",
-		AlternativeSecrets: []string{"CODEX_API_KEY"},
+		SecretName:         OpenAIAPIKey,
+		AlternativeSecrets: []string{CodexAPIKey},
 		KeyURL:             "https://platform.openai.com/api-keys",
 		WhenNeeded:         "Codex/OpenAI engine workflows",
 	},
@@ -79,9 +85,26 @@ var EngineOptions = []EngineOption{
 		Value:       string(GeminiEngine),
 		Label:       "Gemini",
 		Description: "Google Gemini CLI coding agent",
-		SecretName:  "GEMINI_API_KEY",
+		SecretName:  GeminiAPIKey,
 		KeyURL:      "https://aistudio.google.com/app/apikey",
 		WhenNeeded:  "Gemini engine workflows",
+	},
+	{
+		Value:       string(AntigravityEngine),
+		Label:       "Antigravity",
+		Description: "Antigravity CLI coding agent",
+		SecretName:  AntigravityAPIKey,
+		KeyURL:      "https://aistudio.google.com/app/apikey",
+		WhenNeeded:  "Antigravity engine workflows",
+	},
+	{
+		Value:              string(PiEngine),
+		Label:              "Pi",
+		Description:        "Pi AI coding agent (experimental)",
+		SecretName:         CopilotGitHubToken,
+		AlternativeSecrets: []string{AnthropicAPIKey, OpenAIAPIKey, CodexAPIKey},
+		KeyURL:             "https://github.com/settings/personal-access-tokens/new",
+		WhenNeeded:         "Pi engine workflows",
 	},
 }
 
@@ -129,18 +152,21 @@ func GetEngineOption(engineValue string) *EngineOption {
 // This includes primary secrets, alternative secrets, and system-level secrets.
 // The returned slice contains no duplicates.
 func GetAllEngineSecretNames() []string {
-	seen := make(map[string]bool)
+	seen := make(map[string]struct {
+	})
 	var secrets []string
 
 	// Add primary and alternative secrets from all engines
 	for _, opt := range EngineOptions {
-		if opt.SecretName != "" && !seen[opt.SecretName] {
-			seen[opt.SecretName] = true
+		if opt.SecretName != "" && !setutil.Contains(seen, opt.SecretName) {
+			seen[opt.SecretName] = struct {
+			}{}
 			secrets = append(secrets, opt.SecretName)
 		}
 		for _, alt := range opt.AlternativeSecrets {
-			if alt != "" && !seen[alt] {
-				seen[alt] = true
+			if alt != "" && !setutil.Contains(seen, alt) {
+				seen[alt] = struct {
+				}{}
 				secrets = append(secrets, alt)
 			}
 		}
@@ -148,14 +174,32 @@ func GetAllEngineSecretNames() []string {
 
 	// Add system-level secrets from SystemSecrets
 	for _, s := range SystemSecrets {
-		if s.Name != "" && !seen[s.Name] {
-			seen[s.Name] = true
+		if s.Name != "" && !setutil.Contains(seen, s.Name) {
+			seen[s.Name] = struct {
+			}{}
 			secrets = append(secrets, s.Name)
 		}
 	}
 
 	return secrets
 }
+
+// Primary secret names for each engine — the GitHub secret names that users configure
+// when setting up an engine workflow.
+const (
+	// CopilotGitHubToken is the GitHub token secret name required by the Copilot engine.
+	CopilotGitHubToken = "COPILOT_GITHUB_TOKEN"
+	// AnthropicAPIKey is the API key secret name required by the Claude engine.
+	AnthropicAPIKey = "ANTHROPIC_API_KEY"
+	// CodexAPIKey is the API key secret name used by the Codex engine.
+	CodexAPIKey = "CODEX_API_KEY"
+	// OpenAIAPIKey is the OpenAI API key secret name used by the Codex engine as an alternative.
+	OpenAIAPIKey = "OPENAI_API_KEY"
+	// GeminiAPIKey is the API key secret name required by the Gemini engine.
+	GeminiAPIKey = "GEMINI_API_KEY"
+	// AntigravityAPIKey is the API key secret name required by the Antigravity engine.
+	AntigravityAPIKey = "ANTIGRAVITY_API_KEY"
+)
 
 // Environment variable names for model configuration
 const (
@@ -169,6 +213,8 @@ const (
 	EnvVarModelAgentCustom = "GH_AW_MODEL_AGENT_CUSTOM"
 	// EnvVarModelAgentGemini configures the default Gemini model for agent execution
 	EnvVarModelAgentGemini = "GH_AW_MODEL_AGENT_GEMINI"
+	// EnvVarModelAgentAntigravity configures the default Antigravity model for agent execution
+	EnvVarModelAgentAntigravity = "GH_AW_MODEL_AGENT_ANTIGRAVITY"
 	// EnvVarModelDetectionCopilot configures the default Copilot model for detection
 	EnvVarModelDetectionCopilot = "GH_AW_MODEL_DETECTION_COPILOT"
 	// EnvVarModelDetectionClaude configures the default Claude model for detection
@@ -177,10 +223,115 @@ const (
 	EnvVarModelDetectionCodex = "GH_AW_MODEL_DETECTION_CODEX"
 	// EnvVarModelDetectionGemini configures the default Gemini model for detection
 	EnvVarModelDetectionGemini = "GH_AW_MODEL_DETECTION_GEMINI"
+	// EnvVarModelDetectionAntigravity configures the default Antigravity model for detection
+	EnvVarModelDetectionAntigravity = "GH_AW_MODEL_DETECTION_ANTIGRAVITY"
+	// EnvVarModelEvalsCopilot configures the default Copilot model for evals execution
+	EnvVarModelEvalsCopilot = "GH_AW_MODEL_EVALS_COPILOT"
+	// EnvVarModelEvalsClaude configures the default Claude model for evals execution
+	EnvVarModelEvalsClaude = "GH_AW_MODEL_EVALS_CLAUDE"
+	// EnvVarModelEvalsCodex configures the default Codex model for evals execution
+	EnvVarModelEvalsCodex = "GH_AW_MODEL_EVALS_CODEX"
+	// EnvVarModelEvalsGemini configures the default Gemini model for evals execution
+	EnvVarModelEvalsGemini = "GH_AW_MODEL_EVALS_GEMINI"
+	// EnvVarModelEvalsAntigravity configures the default Antigravity model for evals execution
+	EnvVarModelEvalsAntigravity = "GH_AW_MODEL_EVALS_ANTIGRAVITY"
+	// EnvVarModelAgentPi configures the default Pi model for agent execution
+	EnvVarModelAgentPi = "GH_AW_MODEL_AGENT_PI"
+	// EnvVarModelEvalsPi configures the default Pi model for evals execution
+	EnvVarModelEvalsPi = "GH_AW_MODEL_EVALS_PI"
+
+	// EnvVarModelFallback carries the standard org/enterprise/built-in model fallback
+	// expression for the current engine step. Runtime JavaScript harnesses can use this
+	// when a configured model expression resolves to an empty string.
+	EnvVarModelFallback = "GH_AW_MODEL_FALLBACK"
 
 	// CopilotCLIModelEnvVar is the native environment variable name supported by the Copilot CLI
 	// for selecting the model. Setting this env var is equivalent to passing --model to the CLI.
 	CopilotCLIModelEnvVar = "COPILOT_MODEL"
+
+	// COPILOT_PROVIDER_* environment variables activate Bring Your Own Key (BYOK) mode,
+	// routing Copilot CLI requests to an external LLM provider instead of GitHub's routing.
+	//
+	// CopilotProviderBaseURL (REQUIRED for BYOK) is the base URL of the external provider.
+	// Setting this variable activates BYOK mode. Example: https://api.openai.com/v1
+	CopilotProviderBaseURL = "COPILOT_PROVIDER_BASE_URL"
+
+	// CopilotProviderAPIKey (OPTIONAL) is the API key for authenticating to the external provider.
+	// Required for cloud APIs (e.g., OpenAI, Anthropic). Not needed for local providers (Ollama, vLLM).
+	CopilotProviderAPIKey = "COPILOT_PROVIDER_API_KEY"
+
+	// CopilotProviderBearerToken (OPTIONAL) is an alternative to CopilotProviderAPIKey.
+	// Sent as a Bearer token in the Authorization header. Takes precedence over COPILOT_PROVIDER_API_KEY.
+	CopilotProviderBearerToken = "COPILOT_PROVIDER_BEARER_TOKEN"
+
+	// CopilotProviderWireAPI (OPTIONAL) selects the HTTP wire API used when talking to a BYOK provider.
+	// Accepted values: "responses" (OpenAI Responses API), "completions" (legacy Chat Completions API).
+	// The Copilot CLI defaults to "completions" for custom providers; set to "responses" for Azure
+	// o-series models (e.g. o4-mini) that reject the legacy endpoint with HTTP 400.
+	CopilotProviderWireAPI = "COPILOT_PROVIDER_WIRE_API"
+
+	// CopilotCLIIntegrationIDEnvVar is the native environment variable name supported by the Copilot CLI
+	// for identifying the calling integration. This tells the Copilot CLI that it is being invoked
+	// by agentic workflows.
+	CopilotCLIIntegrationIDEnvVar = "GITHUB_COPILOT_INTEGRATION_ID"
+
+	// CopilotCLIIntegrationIDValue is the value of the integration ID for agentic workflows.
+	CopilotCLIIntegrationIDValue = "agentic-workflows"
+
+	// CopilotSDKURIEnvVar is the environment variable name for the Copilot SDK URI.
+	// When copilot-sdk: true is set, this env var holds the HTTP endpoint URI
+	// where the harness-managed Copilot CLI sidecar listens for SDK connections
+	// (e.g. "http://127.0.0.1:3002"). It is set on every child process so that the @github/copilot-sdk
+	// library can locate the running Copilot HTTP server.
+	CopilotSDKURIEnvVar = "COPILOT_SDK_URI"
+
+	// CopilotSDKServerArgsEnvVar is the environment variable that holds the JSON-encoded
+	// CLI argument array for the headless Copilot CLI sidecar started by copilot_harness.cjs
+	// in GH_AW_COPILOT_SDK_DRIVER mode.
+	// The array includes all server control and configuration flags
+	// (--headless, --no-auto-update, --port, --add-dir, --log-level, etc.)
+	// that the engine computes at compile time. The harness reads this variable at
+	// runtime to start the sidecar without any argument parsing.
+	CopilotSDKServerArgsEnvVar = "GH_AW_COPILOT_SDK_SERVER_ARGS"
+
+	// CopilotSDKDriverEnvVar is set to "1" when the copilot_sdk_driver.cjs program
+	// is used as the execution command instead of inline SDK handling inside the harness.
+	// The harness checks this flag to run the driver as a regular subprocess via runProcess
+	// while still managing sidecar start/stop itself.
+	CopilotSDKDriverEnvVar = "GH_AW_COPILOT_SDK_DRIVER"
+
+	// CopilotBYOKDummyAPIKey is the placeholder API key used to trigger AWF's
+	// runtime BYOK detection for Copilot offline mode. The real credential remains
+	// isolated in the AWF API proxy sidecar.
+	CopilotBYOKDummyAPIKey = "dummy-byok-key-for-offline-mode"
+
+	// CopilotBYOKDummyAPIKeyEnvVar is the environment variable that holds the
+	// CopilotBYOKDummyAPIKey sentinel value in generated lock files. Using a
+	// non-*_API_KEY-shaped name for the literal value prevents secret scanners from
+	// flagging the generated artifact. COPILOT_API_KEY is then exported in the run:
+	// shell script via shell variable expansion so the value is never written
+	// inline next to a *_API_KEY key in the YAML env: block.
+	CopilotBYOKDummyAPIKeyEnvVar = "COPILOT_DUMMY_BYOK"
+
+	// SonnetDefaultModel is the shared Sonnet-tier fallback model used when workflows
+	// need an explicit default and no engine-specific override is configured.
+	SonnetDefaultModel = "claude-sonnet-5"
+
+	// CopilotBYOKDefaultModel is the explicit fallback model used when no Copilot model
+	// is configured and the corresponding GH_AW_MODEL_*_COPILOT variable is unset.
+	//
+	// "auto" lets the Copilot API select the best available model automatically.
+	CopilotBYOKDefaultModel = "auto"
+
+	// CodexDefaultModel is the default model for the Codex agentic engine.
+	// Used as the fallback when no explicit model is configured and the
+	// GH_AW_MODEL_AGENT_CODEX / GH_AW_MODEL_DETECTION_CODEX variable is unset.
+	CodexDefaultModel = "gpt-5.4"
+
+	// AgentDefaultModel is the model display string returned for engines whose model is
+	// dynamically determined by the AI provider (e.g. Claude, Gemini, Pi).
+	// It is used as the GH_AW_INFO_MODEL value when no explicit model is configured.
+	AgentDefaultModel = "agent"
 
 	// ClaudeCLIModelEnvVar is the native environment variable name supported by the Claude Code CLI
 	// for selecting the model. Setting this env var is equivalent to passing --model to the CLI.
@@ -189,6 +340,14 @@ const (
 	// GeminiCLIModelEnvVar is the native environment variable name supported by the Gemini CLI
 	// for selecting the model. Setting this env var is equivalent to passing --model to the CLI.
 	GeminiCLIModelEnvVar = "GEMINI_MODEL"
+
+	// AntigravityCLIModelEnvVar is the native environment variable name supported by the Antigravity CLI
+	// for selecting the model. Setting this env var is equivalent to passing --model to the CLI.
+	AntigravityCLIModelEnvVar = "ANTIGRAVITY_MODEL"
+
+	// PiCLIModelEnvVar is the native environment variable name for Pi model selection.
+	// Setting PI_MODEL is equivalent to passing --model to the Pi CLI.
+	PiCLIModelEnvVar = "PI_MODEL"
 
 	// Common environment variable names used across all engines
 
@@ -204,6 +363,10 @@ const (
 	// EnvVarMaxTurns is the maximum number of turns for agent execution
 	EnvVarMaxTurns = "GH_AW_MAX_TURNS"
 
+	// EnvVarMaxToolDenials is the maximum number of repeated tool denials
+	// allowed in Copilot SDK driver mode before inference is stopped.
+	EnvVarMaxToolDenials = "GH_AW_MAX_TOOL_DENIALS"
+
 	// EnvVarStartupTimeout is the tool startup timeout in seconds
 	EnvVarStartupTimeout = "GH_AW_STARTUP_TIMEOUT"
 
@@ -212,6 +375,10 @@ const (
 
 	// EnvVarGitHubToken is the GitHub token for repository access
 	EnvVarGitHubToken = "GH_AW_GITHUB_TOKEN"
+
+	// EnvVarGitHubMCPServerToken is the optional token for the GitHub MCP server.
+	// When set, it takes precedence over GH_AW_GITHUB_TOKEN for GitHub MCP server requests.
+	EnvVarGitHubMCPServerToken = "GH_AW_GITHUB_MCP_SERVER_TOKEN"
 
 	// EnvVarGitHubBlockedUsers is the fallback variable for the tools.github.blocked-users guard policy field.
 	// When blocked-users is not explicitly set in the workflow frontmatter, this variable is used as
@@ -232,6 +399,12 @@ const (
 	EnvVarGitHubTrustedUsers = "GH_AW_GITHUB_TRUSTED_USERS"
 )
 
+const (
+	// DefaultMaxToolDenials is the default maximum number of repeated tool
+	// denials allowed in Copilot SDK mode before stopping inference.
+	DefaultMaxToolDenials = 5
+)
+
 // CopilotStemCommands defines commands that Copilot CLI treats as "stem" commands
 // (commands with subcommand matching via tree-sitter). When these appear in bash
 // tool lists without an explicit `:*` wildcard, the compiler automatically appends
@@ -242,6 +415,11 @@ const (
 //
 // This list must be kept in sync with the stem configurations in Copilot CLI's
 // shell command parser (tree-sitter based).
+//
+// NOTE: Network tools like curl and wget are also included here because the Copilot CLI
+// treats them as stem commands — shell(curl) only matches a bare "curl" invocation with
+// no arguments. Using shell(curl:*) ensures that "curl -s ...", "curl --max-time 30 ...",
+// etc. are all permitted when bash: ["curl"] is specified.
 var CopilotStemCommands = map[string]bool{
 	"git": true, "gh": true, "glab": true,
 	"npm": true, "npx": true, "yarn": true, "pnpm": true,
@@ -251,4 +429,5 @@ var CopilotStemCommands = map[string]bool{
 	"dotnet": true,
 	"bundle": true, "swift": true, "sbt": true, "flutter": true,
 	"mix": true, "cabal": true, "stack": true,
+	"curl": true, "wget": true,
 }

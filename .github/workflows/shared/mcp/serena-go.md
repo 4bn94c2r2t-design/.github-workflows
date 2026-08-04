@@ -20,23 +20,8 @@ imports:
       languages: ["go"]
 ---
 
-## Serena Go Code Analysis
+## Go-specific constraints
 
-The Serena MCP server is configured for Go code analysis in this workspace:
-- **Workspace**: `${{ github.workspace }}`
-- **Memory**: `/tmp/gh-aw/cache-memory/serena/`
-
-### Project Activation
-
-Before analyzing code, activate the Serena project:
-```
-Tool: activate_project
-Args: { "path": "${{ github.workspace }}" }
-```
-
-### Analysis Constraints
-
-1. **Only analyze `.go` files** — Ignore all other file types
-2. **Skip test files** — Never analyze files ending in `_test.go`
-3. **Focus on `pkg/` directory** — Primary analysis area
-4. **Use Serena for semantic analysis** — Leverage LSP capabilities for deeper insights
+1. Analyze only `.go` files.
+2. Skip files ending in `_test.go`.
+3. Prioritize `pkg/` as the primary analysis area.

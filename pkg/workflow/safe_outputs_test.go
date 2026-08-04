@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/github/gh-aw/pkg/stringutil"
+	"github.com/stretchr/testify/require"
 )
 
 // ========================================
@@ -661,7 +662,8 @@ func TestGenerateSafeOutputsConfig(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			result := generateSafeOutputsConfig(tt.workflowData)
+			result, err := generateSafeOutputsConfig(tt.workflowData)
+			require.NoError(t, err, "generateSafeOutputsConfig should not return an error")
 
 			if tt.expectEmpty {
 				if result != "" {
@@ -766,7 +768,7 @@ func TestBuildWorkflowMetadataEnvVarsWithTrackerID(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			result := buildWorkflowMetadataEnvVarsWithTrackerID(tt.workflowName, tt.workflowSource, tt.trackerID)
+			result := buildWorkflowMetadataEnvVarsWithTrackerID(tt.workflowName, tt.workflowSource, tt.trackerID, "")
 			resultStr := strings.Join(result, "")
 
 			for _, expected := range tt.expectedVars {
@@ -917,7 +919,7 @@ func TestBuildStandardSafeOutputEnvVars(t *testing.T) {
 			workflowData: &WorkflowData{
 				Name: "Test Workflow",
 				SafeOutputs: &SafeOutputsConfig{
-					Staged: true,
+					Staged: templatableBoolPtr("true"),
 				},
 			},
 			targetRepoSlug: "",
@@ -956,10 +958,10 @@ func TestBuildStandardSafeOutputEnvVars(t *testing.T) {
 			workflowData: &WorkflowData{
 				Name:        "Test Workflow",
 				SafeOutputs: &SafeOutputsConfig{},
+				Model:       "gpt-4",
 				EngineConfig: &EngineConfig{
 					ID:      "copilot",
 					Version: "1.0.0",
-					Model:   "gpt-4",
 				},
 			},
 			targetRepoSlug: "",

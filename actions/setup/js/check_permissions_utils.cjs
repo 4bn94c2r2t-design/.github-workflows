@@ -3,6 +3,21 @@
 
 const { getErrorMessage } = require("./error_helpers.cjs");
 
+const STANDARD_ROLES = new Set(["admin", "maintain", "write", "triage", "read"]);
+
+// Base roles a custom organization repository role can be derived from. `admin` is
+// deliberately excluded: custom repository roles can never confer admin access.
+const CUSTOM_ROLE_BASE_ROLES = new Set(["maintain", "write", "triage", "read"]);
+
+/**
+ * Normalize GitHub permission/role aliases to the canonical values used by on.roles.
+ * @param {string} role
+ * @returns {string}
+ */
+function normalizeRoleName(role) {
+  return role === "maintainer" ? "maintain" : role;
+}
+
 /**
  * Shared utility for repository permission validation
  * Used by both check_permissions.cjs and check_membership.cjs
@@ -44,6 +59,118 @@ function canonicalizeBotIdentifier(name) {
 function isAllowedBot(actor, allowedBots) {
   const canonicalActor = canonicalizeBotIdentifier(actor);
   return allowedBots.some(bot => canonicalizeBotIdentifier(bot) === canonicalActor);
+}
+
+/**
+ * Read the `allow_bot_authored_trigger_comment` flag from an inbound aw_context
+ * that was passed as a workflow input (`inputs.aw_context`) or as a
+ * `repository_dispatch` client payload (`client_payload.aw_context`).
+ *
+ * Returns `true` only when the flag is explicitly set to the boolean `true` in a
+ * valid JSON aw_context object.  Any parse error or missing field returns `false`.
+ *
+ * @param {any|undefined} payload - The GitHub event payload (context.payload)
+ * @returns {boolean}
+ */
+function readAllowBotAuthoredTriggerComment(payload) {
+  try {
+    const raw = payload?.inputs?.aw_context ?? payload?.client_payload?.aw_context;
+    if (raw == null) return false;
+    const parsed = typeof raw === "string" ? JSON.parse(raw.trim()) : raw;
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return false;
+    return parsed.allow_bot_authored_trigger_comment === true;
+  } catch (err) {
+    // Malformed aw_context is treated as absent — default to safe behaviour (flag is false).
+    // Log at debug level so workflow authors can diagnose issues with aw_context format.
+    core.debug?.(`readAllowBotAuthoredTriggerComment: failed to parse aw_context: ${getErrorMessage(err)}`);
+    return false;
+  }
+}
+
+/**
+ * Detect a potential Dependabot Confused Deputy attack.
+ *
+ * Attack vectors defended against:
+ *   - @dependabot recreate on a PR not authored by dependabot causes
+ *     github.actor = 'dependabot[bot]' while pull_request.user.login remains
+ *     the original (human) PR author.
+ *   - @dependabot show on an issue causes github.actor = 'dependabot[bot]'
+ *     while comment.user.login differs from the actor.
+ *
+ * Reference: https://labs.boostsecurity.io/articles/weaponizing-dependabot-pwn-request-at-its-finest/
+ *
+ * @param {string} actor - The current github.actor
+ * @param {string} eventName - The GitHub event name (e.g. "pull_request", "issue_comment")
+ * @param {any|undefined} payload - The GitHub event payload (context.payload)
+ * @returns {boolean} true if the event looks like a confused deputy attack
+ */
+function isConfusedDeputyAttack(actor, eventName, payload) {
+  if (!payload) return false;
+
+  // For pull_request events, only check on the `synchronize` action AND only when the
+  // actor is a bot (login ends with "[bot]").
+  // The confused deputy attack (@dependabot recreate) triggers a synchronize event
+  // with actor=dependabot[bot] but pull_request.user = original human author.
+  // Other pull_request actions (labeled, unlabeled, assigned, review_requested, etc.)
+  // legitimately have actor != pr_author — the actor is whoever performed the action,
+  // not the PR author — so checking those would cause false positives.
+  // Restricting to bot actors is necessary because a human team member pushing commits
+  // to a PR they did not open is legitimate collaboration, not a confused deputy attack.
+  // The permission check further down validates the human's own repository permissions.
+  if (eventName === "pull_request" && payload.action === "synchronize" && actor.endsWith("[bot]")) {
+    const prAuthor = payload.pull_request?.user?.login;
+    if (prAuthor !== undefined && prAuthor !== actor) {
+      return true;
+    }
+  }
+
+  // For pull_request_review events, the reviewer must match the actor.
+  // The PR author (pull_request.user.login) is irrelevant here — the actor
+  // is the person submitting the review, not the PR author.
+  if (eventName === "pull_request_review") {
+    const reviewAuthor = payload.review?.user?.login;
+    if (reviewAuthor !== undefined && reviewAuthor !== actor) {
+      return true;
+    }
+  }
+
+  // For pull_request_review_comment events, the comment author must match the actor.
+  // The PR author (pull_request.user.login) is irrelevant here — the actor
+  // is the person writing the review comment, not the PR author.
+  if (eventName === "pull_request_review_comment") {
+    const commentAuthor = payload.comment?.user?.login;
+    if (commentAuthor !== undefined && commentAuthor !== actor) {
+      return true;
+    }
+  }
+
+  // For issue_comment events, @dependabot show can trigger a comment from dependabot
+  // with actor=dependabot[bot]. Verify the comment itself was authored by the actor.
+  //
+  // Exception: when the comment was authored by a GitHub App bot (login ends with "[bot]")
+  // and the action is "edited", this is the legitimate "bot-posted-menu / user-checks-box"
+  // pattern — a workflow posts a checkbox-menu comment and a human maintainer edits it to
+  // tick a box. No permission elevation occurs: the human actor is who they appear to be and
+  // their permissions are still checked normally against the required roles. The Dependabot
+  // confused-deputy attack always goes through "created" (not "edited"), so this exception
+  // does not weaken protection against that vector.
+  //
+  // An explicit frontmatter opt-in (on: allow-bot-authored-trigger-comment: true) compiles to
+  // GH_AW_ALLOW_BOT_AUTHORED_TRIGGER_COMMENT=true and broadens the exception to cover bot
+  // accounts that don't follow the standard "[bot]" naming convention.
+  if (eventName === "issue_comment") {
+    const commentAuthor = payload.comment?.user?.login;
+    if (commentAuthor !== undefined && commentAuthor !== actor) {
+      const allowFromFrontmatter = process.env.GH_AW_ALLOW_BOT_AUTHORED_TRIGGER_COMMENT === "true";
+      const isBotAuthoredEdit = payload.action === "edited" && (allowFromFrontmatter || commentAuthor.endsWith("[bot]"));
+      if (isBotAuthoredEdit) {
+        return false;
+      }
+      return true;
+    }
+  }
+
+  return false;
 }
 
 /**
@@ -130,19 +257,67 @@ async function checkRepositoryPermission(actor, owner, repo, requiredPermissions
       username: actor,
     });
 
-    const permission = repoPermission.data.permission;
-    core.info(`Repository permission level: ${permission}`);
+    /** @type {{ permission: string, role_name?: unknown }} */
+    const repoPermissionData = repoPermission.data;
+    const permission = repoPermissionData.permission;
+    const rawRoleName = repoPermissionData.role_name;
+    const roleName = rawRoleName == null ? "" : typeof rawRoleName === "string" ? rawRoleName : "";
+    const normalizedRoleName = normalizeRoleName(roleName);
+    const normalizedPermission = normalizeRoleName(permission);
+    const effectiveRole = normalizedRoleName || normalizedPermission;
+    const logDetails = normalizedRoleName && normalizedRoleName !== normalizedPermission ? `${normalizedPermission} (role: ${normalizedRoleName})` : normalizedPermission;
+    core.info(`Repository permission level: ${logDetails}`);
 
-    // Check if user has one of the required permission levels
-    const hasPermission = requiredPermissions.some(requiredPerm => permission === requiredPerm || (requiredPerm === "maintainer" && permission === "maintain"));
-
-    if (hasPermission) {
-      core.info(`✅ User has ${permission} access to repository`);
-      return { authorized: true, permission };
+    // Standard GitHub repository permission levels. Custom org repository roles (e.g.
+    // "Security Champions") have a role_name that is not one of these — for those, fall back
+    // to the standard `permission` level reported by the same endpoint so the actor is not
+    // blocked simply because their custom role name is not literally listed in on.roles.
+    // A custom role can never grant admin: GitHub derives custom repository roles from the
+    // read/triage/write/maintain base roles only, so `admin` is refused here even if the API
+    // unexpectedly reports it for a custom role.
+    const isCustomRole = normalizedRoleName !== "" && !STANDARD_ROLES.has(normalizedRoleName);
+    const resolvedBaseRole = isCustomRole && CUSTOM_ROLE_BASE_ROLES.has(normalizedPermission) ? normalizedPermission : "";
+    const debugRoleName = normalizedRoleName || "<empty>";
+    const debugBaseRole = resolvedBaseRole || "<empty>";
+    core.debug?.(`Repository permission API fields for '${actor}': permission='${normalizedPermission}', role='${debugRoleName}'`);
+    core.debug?.(`Repository permission computed roles for '${actor}': effective='${effectiveRole}', custom_role=${isCustomRole}, base_role='${debugBaseRole}'`);
+    if (isCustomRole && normalizedPermission === "admin") {
+      core.warning(`Ignoring 'admin' permission reported for custom repository role '${normalizedRoleName}': custom roles cannot grant admin access`);
+    }
+    if (isCustomRole && resolvedBaseRole === "") {
+      core.info(`Repository permission fallback unavailable for custom role '${normalizedRoleName}' because GitHub did not report a standard permission level`);
     }
 
-    core.warning(`User permission '${permission}' does not meet requirements: ${requiredPermissions.join(", ")}`);
-    return { authorized: false, permission };
+    // Check if user has one of the required permission levels.
+    // For standard roles, use role_name (precise: maintain/triage are not collapsed to
+    // write/read). For custom org roles, fall back to the standard `permission` level that
+    // GitHub already computes for the actor (readable with the repository-scoped
+    // GITHUB_TOKEN); fail closed if it is not one of the non-admin base roles.
+    /** @type {{ permission: string, roleMatchType: string }|null} */
+    let permissionMatch = null;
+    for (const requiredPerm of requiredPermissions) {
+      const normalizedRequired = normalizeRoleName(requiredPerm);
+      if (normalizedRequired === effectiveRole) {
+        permissionMatch = { permission: normalizedRequired, roleMatchType: "effective-role" };
+        break;
+      }
+      if (resolvedBaseRole !== "" && normalizedRequired === resolvedBaseRole) {
+        permissionMatch = { permission: normalizedRequired, roleMatchType: "base-role" };
+        break;
+      }
+    }
+
+    if (permissionMatch) {
+      if (permissionMatch.roleMatchType === "base-role") {
+        core.info(`Custom repository role '${normalizedRoleName}' satisfied required role '${permissionMatch.permission}' via base role`);
+      }
+      core.info(`✅ User has ${effectiveRole} access to repository`);
+      return { authorized: true, permission: effectiveRole };
+    }
+
+    core.debug?.(`Repository permission did not match required roles: ${requiredPermissions.join(", ")}`);
+    core.warning(`User permission '${effectiveRole}' does not meet requirements: ${requiredPermissions.join(", ")}`);
+    return { authorized: false, permission: effectiveRole };
   } catch (repoError) {
     const errorMessage = getErrorMessage(repoError);
     core.warning(`Repository permission check failed: ${errorMessage}`);
@@ -155,6 +330,8 @@ module.exports = {
   parseAllowedBots,
   canonicalizeBotIdentifier,
   isAllowedBot,
+  readAllowBotAuthoredTriggerComment,
+  isConfusedDeputyAttack,
   checkRepositoryPermission,
   checkBotStatus,
 };

@@ -1,9 +1,12 @@
 ---
+private: true
+emoji: "🧪"
 description: Daily test workflow using Claude with custom safe-output job containing choice inputs
 on:
   schedule:
     - cron: "daily around 12:00 on weekdays"  # ~12 PM UTC, weekdays only
   workflow_dispatch:
+max-daily-ai-credits: 10000
 permissions:
   contents: read
   issues: read
@@ -17,8 +20,13 @@ network:
   allowed:
     - defaults
 
+sandbox:
+  agent:
+    sudo: false
 tools:
+  cli-proxy: true
   github:
+    mode: gh-proxy
     toolsets:
       - default
 
@@ -42,7 +50,7 @@ safe-outputs:
           options: ["smoke", "integration", "e2e"]
       output: "Environment test completed successfully"
       steps:
-        - name: Display test configuration
+        - name: Display Test Config
           run: |
             if [ -f "$GH_AW_AGENT_OUTPUT" ]; then
               ENVIRONMENT=$(cat "$GH_AW_AGENT_OUTPUT" | jq -r '.items[] | select(.type == "test_environment") | .environment')
@@ -57,7 +65,9 @@ safe-outputs:
               echo "No agent output found"
             fi
 imports:
-  - shared/observability-otlp.md
+  - shared/otlp.md
+features:
+  gh-aw-detection: true
 ---
 
 # Daily Choice Type Test
@@ -76,8 +86,6 @@ Make your selection based on the day of the week:
 
 Provide a brief explanation of why you chose this configuration.
 
-**Important**: If no action is needed after completing your analysis, you **MUST** call the `noop` safe-output tool with a brief explanation. Failing to call any safe-output tool is the most common cause of safe-output workflow failures.
+### Output Format
 
-```json
-{"noop": {"message": "No action needed: [brief explanation of what was analyzed and why]"}}
-```
+Respond with a single short paragraph explaining the chosen environment, test type, and day-based rationale.

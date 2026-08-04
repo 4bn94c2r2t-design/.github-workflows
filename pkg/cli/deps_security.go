@@ -1,16 +1,17 @@
 package cli
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"os"
-	"sort"
+	"slices"
 	"strings"
-	"time"
 
 	"github.com/github/gh-aw/pkg/console"
+	"github.com/github/gh-aw/pkg/constants"
 	"github.com/github/gh-aw/pkg/logger"
 )
 
@@ -47,7 +48,7 @@ type GitHubAdvisoryResponse struct {
 }
 
 // CheckSecurityAdvisories checks for security vulnerabilities in dependencies
-func CheckSecurityAdvisories(verbose bool) ([]SecurityAdvisory, error) {
+func CheckSecurityAdvisories(ctx context.Context, verbose bool) ([]SecurityAdvisory, error) {
 	depsSecurityLog.Print("Starting security advisory check")
 
 	// Find go.mod file
@@ -75,7 +76,7 @@ func CheckSecurityAdvisories(verbose bool) ([]SecurityAdvisory, error) {
 	}
 
 	// Query GitHub Security Advisory API
-	advisories, err := querySecurityAdvisories(depVersions, verbose)
+	advisories, err := querySecurityAdvisories(ctx, depVersions, verbose)
 	if err != nil {
 		return nil, fmt.Errorf("failed to query security advisories: %w", err)
 	}
@@ -99,8 +100,16 @@ func DisplaySecurityAdvisories(advisories []SecurityAdvisory) {
 	fmt.Fprintln(os.Stderr, "")
 
 	// Sort by severity (critical first)
-	sort.Slice(advisories, func(i, j int) bool {
-		return severityWeight(advisories[i].Severity) > severityWeight(advisories[j].Severity)
+	slices.SortFunc(advisories, func(a, b SecurityAdvisory) int {
+		aw := severityWeight(a.Severity)
+		bw := severityWeight(b.Severity)
+		if aw > bw {
+			return -1
+		}
+		if aw < bw {
+			return 1
+		}
+		return 0
 	})
 
 	// Display each advisory
@@ -130,12 +139,13 @@ func DisplaySecurityAdvisories(advisories []SecurityAdvisory) {
 }
 
 // querySecurityAdvisories queries the GitHub Security Advisory API
-func querySecurityAdvisories(depVersions map[string]string, verbose bool) ([]SecurityAdvisory, error) {
+func querySecurityAdvisories(ctx context.Context, depVersions map[string]string, verbose bool) ([]SecurityAdvisory, error) {
 	// GitHub Security Advisory API endpoint
 	url := "https://api.github.com/advisories?ecosystem=go&per_page=100"
 
-	client := &http.Client{Timeout: 30 * time.Second}
-	req, err := http.NewRequest(http.MethodGet, url, nil)
+	depsSecurityLog.Printf("Querying GitHub Security Advisory API: url=%s, dep_count=%d", url, len(depVersions))
+	client := &http.Client{Timeout: constants.DefaultHTTPClientTimeout}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -190,6 +200,7 @@ func querySecurityAdvisories(depVersions map[string]string, verbose bool) ([]Sec
 						adv.PatchedVers = []string{vuln.FirstPatchedVersion}
 					}
 
+					depsSecurityLog.Printf("Advisory matched dependency: package=%s, version=%s, severity=%s, id=%s", vuln.Package.Name, currentVersion, apiAdv.Severity, apiAdv.GHSAID)
 					matchingAdvisories = append(matchingAdvisories, adv)
 
 					if verbose {

@@ -19,6 +19,11 @@ type MCPRendererOptions struct {
 	// to ensure that as guard policies are rolled out, only GitHub inputs are filtered while outputs
 	// to non-GitHub servers are not restricted. Nil when no GitHub guard policies are configured.
 	WriteSinkGuardPolicies map[string]any
+	// ContainerPinMappings maps source container image references to their SHA-pinned
+	// replacements from aw.json container_pins. When set, built-in MCP server container
+	// references are redirected to the mapped private registry mirror (digest stripped for
+	// MCP Gateway compatibility). Nil when no container_pins are configured.
+	ContainerPinMappings map[string]string
 }
 
 // MCPConfigRendererUnified provides unified rendering methods for MCP configurations
@@ -32,9 +37,8 @@ type RenderCustomMCPToolConfigHandler func(yaml *strings.Builder, toolName strin
 
 // MCPToolRenderers holds engine-specific rendering functions for each MCP tool type
 type MCPToolRenderers struct {
-	RenderGitHub           func(yaml *strings.Builder, githubTool any, isLast bool, workflowData *WorkflowData)
+	RenderGitHub           func(yaml *strings.Builder, githubTool map[string]any, isLast bool, workflowData *WorkflowData)
 	RenderPlaywright       func(yaml *strings.Builder, playwrightTool any, isLast bool)
-	RenderQmd              func(yaml *strings.Builder, qmdTool any, isLast bool, workflowData *WorkflowData)
 	RenderCacheMemory      func(yaml *strings.Builder, isLast bool, workflowData *WorkflowData)
 	RenderAgenticWorkflows func(yaml *strings.Builder, isLast bool)
 	RenderSafeOutputs      func(yaml *strings.Builder, isLast bool, workflowData *WorkflowData)
@@ -44,7 +48,7 @@ type MCPToolRenderers struct {
 
 // JSONMCPConfigOptions defines configuration for JSON-based MCP config rendering
 type JSONMCPConfigOptions struct {
-	// ConfigPath is the file path for the MCP config (e.g., "/tmp/gh-aw/mcp-config/mcp-servers.json")
+	// ConfigPath is the file path for the MCP config (e.g., "${RUNNER_TEMP}/gh-aw/mcp-config/mcp-servers.json")
 	ConfigPath string
 	// Renderers contains engine-specific rendering functions for each tool
 	Renderers MCPToolRenderers
@@ -71,6 +75,9 @@ type GitHubMCPDockerOptions struct {
 	GuardPoliciesFromStep bool
 	// Toolsets specifies the GitHub toolsets to enable
 	Toolsets string
+	// Features is a comma-separated list of GitHub MCP feature flags to enable (e.g. "fields_param").
+	// Emitted as GITHUB_FEATURES env var for the Docker container.
+	Features string
 	// DockerImageVersion specifies the GitHub MCP server Docker image version
 	DockerImageVersion string
 	// CustomArgs are additional arguments to append to the Docker command
@@ -83,6 +90,10 @@ type GitHubMCPDockerOptions struct {
 	EffectiveToken string
 	// GuardPolicies specifies access control policies for the MCP gateway (e.g., allow-only repos/integrity)
 	GuardPolicies map[string]any
+	// ContainerPinMappings maps source container image references to their SHA-pinned replacements.
+	// When set, the GitHub MCP server container reference is redirected to the mapped private
+	// registry mirror (digest stripped for MCP Gateway compatibility). Nil → no redirect.
+	ContainerPinMappings map[string]string
 }
 
 // GitHubMCPRemoteOptions defines configuration for GitHub MCP remote mode rendering
@@ -98,6 +109,9 @@ type GitHubMCPRemoteOptions struct {
 	GuardPoliciesFromStep bool
 	// Toolsets specifies the GitHub toolsets to enable
 	Toolsets string
+	// Features is a comma-separated list of GitHub MCP feature flags to enable (e.g. "fields_param").
+	// Emitted as X-MCP-Features header for the hosted endpoint.
+	Features string
 	// AuthorizationValue is the value for the Authorization header
 	// For Claude: "Bearer {effectiveToken}"
 	// For Copilot: "Bearer \\${GITHUB_PERSONAL_ACCESS_TOKEN}"

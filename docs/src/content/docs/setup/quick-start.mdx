@@ -1,11 +1,53 @@
 ---
 title: Quick Start
-description: Get your first agentic workflow running in minutes. Install the extension, add a sample workflow, set up secrets, and run your first AI-powered automation.
+description: Get your first agentic workflow running in minutes. Install the gh-aw CLI extension, pick an AI engine (Copilot, Claude, Codex, or Gemini), add a workflow, and watch it run automatically in GitHub Actions.
 sidebar:
   order: 1
+head:
+  - tag: script
+    attrs:
+      type: application/ld+json
+    content: |
+      {
+        "@context": "https://schema.org",
+        "@type": "HowTo",
+        "name": "Set up GitHub Agentic Workflows in 10 minutes",
+        "description": "Install the gh-aw CLI extension, pick an AI engine, add a workflow, and watch it run automatically in GitHub Actions.",
+        "estimatedCost": { "@type": "MonetaryAmount", "currency": "USD", "value": "0" },
+        "totalTime": "PT10M",
+        "step": [
+          {
+            "@type": "HowToStep",
+            "name": "Install the gh-aw extension",
+            "text": "Run: gh extension install github/gh-aw",
+            "position": 1
+          },
+          {
+            "@type": "HowToStep",
+            "name": "Add a sample workflow and select an AI engine",
+            "text": "Run: gh aw add-wizard githubnext/agentics/daily-repo-status — then follow the interactive prompts to choose Copilot, Claude, Codex, or Gemini and set up the required secret.",
+            "position": 2
+          },
+          {
+            "@type": "HowToStep",
+            "name": "Wait for the workflow to complete",
+            "text": "After the workflow runs (2-3 minutes), a Daily Repo Report issue appears in your repository Issues tab.",
+            "position": 3
+          },
+          {
+            "@type": "HowToStep",
+            "name": "Customize your workflow (optional)",
+            "text": "Open .github/workflows/daily-repo-status.md, edit the instructions, run gh aw compile to regenerate the lock file, then commit and push both files.",
+            "position": 4
+          }
+        ]
+      }
 ---
 
 import Video from '../../../components/Video.astro';
+import { Tabs, TabItem } from '@astrojs/starlight/components';
+
+By the end of this guide you will have a live, recurring AI workflow running in GitHub Actions on your repository — using whichever AI engine you already have access to (GitHub Copilot, Claude Code, OpenAI Codex, or Google Gemini). The whole setup takes about 10 minutes and requires only the GitHub CLI.
 
 ## Adding an Automated Daily Status Workflow to Your Repo
 
@@ -20,16 +62,17 @@ In this guide you will add an existing, pre-baked workflow to an existing GitHub
   thumbnail="/gh-aw/videos/install-and-add-workflow-in-cli.png"
 />
 
-The aim here is to become familiar with **automated AI**: to install something that will run **automatically**, **recurringly**, in the context of your repository.
+The aim here is to become familiar with **automated AI**: to install something that will run **automatically**, **recurrently**, in the context of your repository.
 
 ## Prerequisites
 
 Before installing, ensure you have:
 
-- **AI Account** - [GitHub Copilot](https://github.com/features/copilot), [Anthropic Claude](https://www.anthropic.com/) or [OpenAI Codex](https://openai.com/api/)
+- **AI Account** - [GitHub Copilot](https://github.com/features/copilot), [Anthropic Claude](https://www.anthropic.com/), [OpenAI Codex](https://openai.com/api/), or [Google Gemini](https://ai.google.dev/gemini-api). If you already have GitHub Copilot, start there — it requires no extra account setup.
 - **GitHub Repository** - A repository where you have write access
 - **GitHub Actions** enabled - Check in [Settings → Actions](https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/enabling-features-for-your-repository/managing-github-actions-settings-for-a-repository)
 - **GitHub CLI** (`gh`) v2.0.0+ - [Install here](https://cli.github.com). Check version: `gh --version`
+- **Logged in to GitHub CLI** - Verify with `gh auth status` and run `gh auth login --scopes repo,workflow` if needed
 - **Operating System**: Linux, macOS, or Windows with WSL
 
 ### Step 1 - Install the extension
@@ -55,19 +98,68 @@ gh extension install github/gh-aw
 
 ### Step 2 - Add the sample workflow and trigger a run
 
-From your repository root run:
+`add-wizard` accepts workflow references in `<owner>/<repo>/<workflow-name>` format. In this guide, `githubnext/agentics` is the public [githubnext/agentics](https://github.com/githubnext/agentics) examples repository, and `daily-repo-status` is one of the sample workflows it publishes. Use `gh aw add-wizard` for guided interactive setup; use [`gh aw add`](/gh-aw/setup/cli/#add) when you want the non-interactive add command instead.
+
+From your repository root, run one of these commands:
 
 ```text wrap
+# default — wizard will ask you to choose an engine interactively
 gh aw add-wizard githubnext/agentics/daily-repo-status
+
+# pre-select Claude and skip the interactive engine prompt
+gh aw add-wizard githubnext/agentics/daily-repo-status --engine claude
 ```
+
+> [!IMPORTANT]
+> Passing `--engine claude` pre-selects Claude and skips the interactive engine-selection step (Step 2 below).
+> If you omit the flag, the wizard will ask you to choose.
+> Note: if `engine:` is later removed manually from the workflow frontmatter (the settings block at the top of the file, between the `---` lines), the runtime defaults to Copilot.
 
 This will take you through an interactive process to:
 
 1. **Check prerequisites** - Verify repository permissions.
-2. **Select an AI Engine** - Choose between Copilot, Claude, or Codex.
-3. **Set up the required secret** - [`COPILOT_GITHUB_TOKEN`](/gh-aw/reference/auth/#copilot_github_token) (a separate GitHub token with Copilot access — distinct from the default `GITHUB_TOKEN`), [`ANTHROPIC_API_KEY`](/gh-aw/reference/auth/#anthropic_api_key), or [`OPENAI_API_KEY`](/gh-aw/reference/auth/#openai_api_key). See [Authentication](/gh-aw/reference/auth/) for setup instructions.
-4. **Add the workflow** - Adds the workflow and lock file to `.github/workflows/`.
+2. **Select an AI Engine** - Choose between Copilot, Claude, Codex, or Gemini.
+3. **Set up the required secret** - [`COPILOT_GITHUB_TOKEN`](/gh-aw/reference/auth/#copilot_github_token) (a separate GitHub token with Copilot access — distinct from the default `GITHUB_TOKEN`), [`ANTHROPIC_API_KEY`](/gh-aw/reference/auth/#anthropic_api_key), [`OPENAI_API_KEY`](/gh-aw/reference/auth/#openai_api_key), or [`GEMINI_API_KEY`](/gh-aw/reference/auth/#gemini_api_key). See [Authentication](/gh-aw/reference/auth/) for setup instructions.
+4. **Add the workflow** - Adds the workflow file (`.md`) and its generated GitHub Actions lock file (`.lock.yml`, the compiled workflow that GitHub Actions actually runs) to `.github/workflows/`.
 5. **Optionally trigger an initial run** - Starts the workflow immediately.
+
+> [!NOTE]
+> The `.lock.yml` is the compiled GitHub Actions workflow generated from your markdown — it is what actually runs, and it is regenerated automatically, so you never edit it by hand. See [Lock File](/gh-aw/reference/workflow-structure/#lock-file-header) for the full explanation.
+
+**Setting up your API key?** Select the engine you chose above:
+
+<Tabs>
+  <TabItem label="Copilot">
+    **Setting up `COPILOT_GITHUB_TOKEN`:**
+
+    This is separate from the default `GITHUB_TOKEN` because the agent needs elevated Copilot API access that the ephemeral workflow token does not carry.
+
+    1. [Create a fine-grained Personal Access Token (PAT)](https://github.com/settings/personal-access-tokens/new) under your user account.
+    2. Under **Permissions → Account permissions**, set **Copilot Requests** to **Read**, then generate the token.
+    3. Add it as a repository secret from your repository root with `gh secret set COPILOT_GITHUB_TOKEN < /path/to/token.txt`, or use the GitHub UI. See [Authentication](/gh-aw/reference/auth/#copilot_github_token) for more detail.
+  </TabItem>
+  <TabItem label="Claude">
+    **Setting up `ANTHROPIC_API_KEY`:**
+    1. Create an API key in [Anthropic Console](https://console.anthropic.com/settings/keys).
+    2. Add it as a repository secret from your repository root with `gh secret set ANTHROPIC_API_KEY < /path/to/key.txt`, or use the GitHub UI. See [Authentication](/gh-aw/reference/auth/#anthropic_api_key) for more detail.
+
+    :::note
+    Claude subscription OAuth tokens (`CLAUDE_CODE_OAUTH_TOKEN`) are not supported and are ignored if set. Use an `ANTHROPIC_API_KEY` instead. See [Authentication](/gh-aw/reference/auth/#anthropic_api_key) for keyless alternatives.
+    :::
+  </TabItem>
+  <TabItem label="Codex">
+    **Setting up `OPENAI_API_KEY`:**
+    1. Create an API key in [OpenAI API keys](https://platform.openai.com/api-keys).
+    2. Add it as a repository secret from your repository root with `gh secret set OPENAI_API_KEY < /path/to/key.txt`, or use the GitHub UI. See [Authentication](/gh-aw/reference/auth/#openai_api_key) for more detail.
+
+    **Tip:** `CODEX_API_KEY` is also accepted and takes precedence over `OPENAI_API_KEY` — if you have already stored the key under that name, no action is needed. See [Authentication](/gh-aw/reference/auth/#openai_api_key) for details.
+  </TabItem>
+  <TabItem label="Gemini">
+    **Setting up `GEMINI_API_KEY`:**
+    1. Create an API key in [Google AI Studio](https://aistudio.google.com/api-keys).
+    2. Add it as a repository secret from your repository root with `gh secret set GEMINI_API_KEY < /path/to/key.txt`, or use the GitHub UI. See [Authentication](/gh-aw/reference/auth/#gemini_api_key) for more detail.
+  </TabItem>
+</Tabs>
 
 > [!TIP]
 > **Having trouble?** Check your [repository secrets](/gh-aw/reference/auth/), see the [FAQ](/gh-aw/reference/faq/) and [Common Issues](/gh-aw/troubleshooting/common-issues/).
@@ -75,6 +167,13 @@ This will take you through an interactive process to:
 ### Step 3 - Wait for the workflow to complete
 
 An automated workflow run can take 2-3 minutes.
+
+To watch the run while it's in flight:
+
+- **From the browser**: open the **Actions** tab of your repository and select the most recent workflow run.
+- **From the CLI**: run `gh aw status` to list workflow state, or `gh run watch` to stream the latest run.
+
+When the run succeeds, a new issue titled with "Daily Repo Report" appears in the **Issues** tab of your repository. If the run fails, open the run from the **Actions** tab to view step logs and error output.
 
 Once your initial run is complete, a new issue will be created in your repository with a "Daily Repo Report". The report will be automatically generated and will analyze:
 
@@ -98,15 +197,26 @@ To customize it now:
 
 1. Open the workflow markdown file located at `.github/workflows/daily-repo-status.md` in your repository.
 
-2. Edit the section "What to include" to list things you are having trouble with regularly in your repository: your issue blacklog, your CI setup, your testing, the performance of your software, your roadmap. Any or all of these, or anything else you want to improve. You can also customize the style and process sections to guide the coding agent's behavior.
+2. Edit the section "What to include" to list things you are having trouble with regularly in your repository: your issue backlog, your CI setup, your testing, the performance of your software, your roadmap. Any or all of these, or anything else you want to improve. You can also customize the style and process sections to guide the coding agent's behavior.
 
-3. If you have changed the [frontmatter](/gh-aw/reference/frontmatter/) (the YAML configuration block between `---` markers at the top of the file), regenerate the workflow YAML by running:
+3. If you changed the [frontmatter](/gh-aw/reference/frontmatter/) (the YAML configuration block between the `---` markers at the top of the file), regenerate the compiled workflow by running:
 
    ```text
    gh aw compile
    ```
 
-4. Commit and push to your repository.
+   For example, set your engine in frontmatter:
+
+   ```aw wrap
+   ---
+   engine: claude
+   ---
+   ```
+
+> [!NOTE]
+> Commit **both** files — the `.md` source and the generated `.lock.yml`. The lock file is intentional and required by GitHub Actions to run your workflow; committing a generated file here is correct.
+
+4. Commit and push both files to your repository.
 
 5. Optionally trigger another run by running:
 
@@ -118,10 +228,22 @@ After waiting for the workflow to complete, check the new issue created with you
 
 ## What's next?
 
-There are hundreds of other ways to use GitHub Agentic Workflows! Explore some of these in [Peli's Agent Factory](https://github.github.com/gh-aw/blog/2026-01-12-welcome-to-pelis-agent-factory/).
+> [!TIP]
+> **Want a structured, hands-on learning experience?** Check out the [**gh-aw-workshop**](https://github.com/githubnext/gh-aw-workshop) — a self-contained workshop repository that walks you through building and customizing agentic workflows step by step. Fork it and follow along at your own pace.
+
+There are hundreds of other ways to use GitHub Agentic Workflows! Explore the [Agent Factory blog series](https://github.github.com/gh-aw/blog/2026-01-12-welcome-to-pelis-agent-factory/) — a 19-part tour of real-world agentic workflows authored by the gh-aw maintainers — for examples covering issue triage, releases, quality checks, and more.
 
 Continue learning with these resources:
 
 - [Creating Agentic Workflows](/gh-aw/setup/creating-workflows/)
 - [How Agentic Workflows Work](/gh-aw/introduction/how-they-work/)
 - [Frequently Asked Questions](/gh-aw/reference/faq/)
+
+## Related guides
+
+These use-case guides show specific workflow patterns built on the same foundation you just set up:
+
+- [AI Issue Triage on GitHub](/gh-aw/guides/ai-issue-triage/) — label, deduplicate, and ask clarifying questions on new issues automatically
+- [Automated AI Pull Request Review](/gh-aw/guides/automated-pr-review/) — review diffs and post feedback comments when PRs are opened
+- [AI-Generated Release Notes and Reports](/gh-aw/guides/ai-release-notes/) — generate release summaries and repo reports on a schedule
+- [Keeping Documentation Up to Date Automatically](/gh-aw/guides/docs-automation/) — propose documentation updates as pull requests when code changes

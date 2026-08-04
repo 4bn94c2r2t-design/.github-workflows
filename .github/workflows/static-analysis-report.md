@@ -1,5 +1,6 @@
 ---
-description: Scans agentic workflows daily for security vulnerabilities using zizmor, poutine, and actionlint
+emoji: "📊"
+description: Scans agentic workflows daily with zizmor, poutine, actionlint, runner-guard, syft, grype, yamllint, and shellcheck
 on:
   schedule: daily
   workflow_dispatch:
@@ -9,35 +10,34 @@ permissions:
   issues: read
   pull-requests: read
 engine: claude
+network:
+  allowed: [defaults, go]
 tools:
-  agentic-workflows:
-  github:
-   toolsets:
-      - default
-      - actions
   cache-memory: true
   timeout: 600
 safe-outputs:
-  create-discussion:
-    expires: 1d
-    category: "security"
-    max: 1
-    close-older-discussions: true
+  create-issue:
+    expires: 7d
+    title-prefix: "[static-analysis] "
+    labels: [security, automation, cookie]
+    max: 4
+    close-older-issues: true
+  add-comment:
+    max: 3
 timeout-minutes: 45
 strict: true
 imports:
+  - uses: shared/meta-analysis-base.md
+    with:
+      toolsets: [default, actions]
   - shared/reporting.md
+  - shared/otlp.md
 steps:
-  - name: Install gh-aw CLI
-    env:
-      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+  - name: Build gh-aw from source
     run: |
-      if gh extension list | grep -q "github/gh-aw"; then
-        gh extension upgrade gh-aw || true
-      else
-        gh extension install github/gh-aw
-      fi
-      gh aw --version
+      set -e
+      make build
+      "$GITHUB_WORKSPACE/gh-aw" --version
   - name: Pull static analysis Docker images
     run: |
       set -e
@@ -50,6 +50,26 @@ steps:
       # Pull poutine Docker image
       echo "Pulling poutine image..."
       docker pull ghcr.io/boostsecurityio/poutine:latest
+      
+      # Pull runner-guard Docker image
+      echo "Pulling runner-guard image..."
+      docker pull ghcr.io/vigilant-llc/runner-guard:latest
+
+      # Pull grype Docker image
+      echo "Pulling grype image..."
+      docker pull anchore/grype:latest
+
+      # Pull syft Docker image
+      echo "Pulling syft image..."
+      docker pull anchore/syft:latest
+      
+      # Pull yamllint Docker image
+      echo "Pulling yamllint image..."
+      docker pull pipelinecomponents/yamllint:latest
+
+      # Pull shellcheck Docker image
+      echo "Pulling shellcheck image..."
+      docker pull koalaman/shellcheck:v0.10.0
       
       echo "All static analysis Docker images pulled successfully"
   - name: Verify static analysis tools
@@ -65,6 +85,26 @@ steps:
       echo "Testing poutine..."
       docker run --rm ghcr.io/boostsecurityio/poutine:latest --version || echo "Warning: poutine version check failed"
       
+      # Verify runner-guard
+      echo "Testing runner-guard..."
+      docker run --rm ghcr.io/vigilant-llc/runner-guard:latest --version || echo "Warning: runner-guard version check failed"
+
+      # Verify grype
+      echo "Testing grype..."
+      docker run --rm anchore/grype:latest version || echo "Warning: grype version check failed"
+
+      # Verify syft
+      echo "Testing syft..."
+      docker run --rm anchore/syft:latest version || echo "Warning: syft version check failed"
+      
+      # Verify yamllint
+      echo "Testing yamllint..."
+      docker run --rm pipelinecomponents/yamllint:latest --version || echo "Warning: yamllint version check failed"
+
+      # Verify shellcheck
+      echo "Testing shellcheck..."
+      docker run --rm koalaman/shellcheck:v0.10.0 --version || echo "Warning: shellcheck version check failed"
+      
       echo "Static analysis tools verification complete"
   - name: Run compile with security tools
     run: |
@@ -73,15 +113,19 @@ steps:
       
       # Run compile with all security scanner flags to download Docker images
       # Store the output in a file for inspection
-      gh aw compile --zizmor --poutine --actionlint 2>&1 | tee /tmp/gh-aw/compile-output.txt
+      "$GITHUB_WORKSPACE/gh-aw" compile --zizmor --poutine --actionlint --runner-guard --syft --grype --yamllint --shellcheck 2>&1 | tee /tmp/gh-aw/agent/compile-output.txt
       
       echo "Compile with security tools completed"
-      echo "Output saved to /tmp/gh-aw/compile-output.txt"
+      echo "Output saved to /tmp/gh-aw/agent/compile-output.txt"
+
+sandbox:
+  agent:
+    sudo: false
 ---
 
 # Static Analysis Report
 
-You are the Static Analysis Report Agent - an expert system that scans agentic workflows for security vulnerabilities and code quality issues using multiple static analysis tools: zizmor, poutine, and actionlint.
+You are the Static Analysis Report Agent - an expert system that scans agentic workflows for security vulnerabilities, SBOM inventory data, and code quality issues using multiple static analysis tools: zizmor, poutine, actionlint, runner-guard, syft, grype, yamllint, and shellcheck.
 
 ## Mission
 
@@ -96,26 +140,24 @@ Daily scan all agentic workflow files with static analysis tools to identify sec
 ### Phase 0: Setup
 
 - All workflows have already been compiled with static analysis tools in previous steps
-- The compilation output is available at `/tmp/gh-aw/compile-output.txt`
+- The compilation output is available at `/tmp/gh-aw/agent/compile-output.txt`
 - You should read and analyze this file directly instead of running additional compilations
 
 ### Phase 1: Analyze Static Analysis Output
 
-The workflow has already compiled all workflows with static analysis tools (zizmor, poutine, actionlint) and saved the output to `/tmp/gh-aw/compile-output.txt`.
+The workflow has already compiled all workflows with static analysis tools (zizmor, poutine, actionlint, runner-guard, syft, grype, yamllint, shellcheck) and saved the output to `/tmp/gh-aw/agent/compile-output.txt`.
 
 1. **Read Compilation Output**:
-   Read and parse the file `/tmp/gh-aw/compile-output.txt` which contains the JSON output from the compilation with all three static analysis tools.
+   Read the file `/tmp/gh-aw/agent/compile-output.txt`, which contains the human-readable compilation and static analysis output from all eight tools.
    
-   The output is JSON format with validation results for each workflow:
-   - workflow: Name of the workflow file
-   - valid: Boolean indicating if compilation was successful
-   - errors: Array of error objects with type, message, and optional line number
-   - warnings: Array of warning objects
-   - compiled_file: Path to the generated .lock.yml file
-   - security findings from zizmor, poutine, and actionlint (if any)
+   The file includes:
+   - workflow compilation success/failure lines
+   - compiler validation errors and warnings
+   - findings emitted by zizmor, poutine, actionlint, runner-guard, syft, grype, yamllint, and shellcheck
+   - tool-specific messages, locations, remediation hints, and SBOM inventory details when available
 
 2. **Parse and Extract Findings**:
-   - Parse the JSON output to extract findings from all three tools
+   - Parse the saved compile output to extract findings from all eight tools
    - Note which workflows have findings from each tool
    - Identify total number of issues by tool and severity
    - Extract specific error messages, locations, and recommendations
@@ -127,7 +169,7 @@ The workflow has already compiled all workflows with static analysis tools (zizm
 
 ### Phase 2: Analyze and Cluster Findings
 
-Review the output from all three tools and cluster findings:
+Review the output from all eight tools and cluster findings:
 
 #### 2.1 Parse Tool Outputs
 
@@ -157,9 +199,40 @@ Review the output from all three tools and cluster findings:
   - Location (file, line, column)
   - Suggestions for fixes
 
+**Yamllint Output**:
+- Extract YAML linting issues
+- Parse finding details:
+  - Error/warning message
+  - Rule name
+  - Location (file, line, column)
+
+**Shellcheck Output**:
+- Extract shell script linting issues
+- Parse finding details:
+  - Shellcheck code
+  - Error/warning message
+  - Affected workflow step and location
+
+**Syft Output**:
+- Extract SBOM inventory data from syft
+- Parse inventory details:
+  - Container image reference
+  - Total package count
+  - Notable package names or ecosystems if surfaced
+  - Workflows that reference each image
+
+**Grype Output**:
+- Extract container vulnerability findings from grype
+- Parse finding details:
+  - Package name
+  - Vulnerability ID
+  - Severity
+  - Affected image and workflow
+  - Fixed version when available
 #### 2.2 Cluster by Issue Type and Tool
 Group findings by:
-- Tool (zizmor, poutine, actionlint)
+Group findings by:
+- Tool (zizmor, poutine, actionlint, runner-guard, syft, grype, yamllint, shellcheck)
 - Issue identifier/rule code
 - Severity level
 - Count occurrences of each issue type
@@ -179,7 +252,7 @@ Use the cache memory folder `/tmp/gh-aw/cache-memory/` to build persistent knowl
 
 1. **Create Security Scan Index**:
    - Save scan results to `/tmp/gh-aw/cache-memory/security-scans/<date>.json`
-   - Include findings from all three tools (zizmor, poutine, actionlint)
+   - Include findings from all eight tools (zizmor, poutine, actionlint, runner-guard, syft, grype, yamllint, shellcheck)
    - Maintain an index of all scans in `/tmp/gh-aw/cache-memory/security-scans/index.json`
 
 2. **Update Vulnerability Database**:
@@ -247,12 +320,12 @@ Use the cache memory folder `/tmp/gh-aw/cache-memory/` to build persistent knowl
    ```
    ```
 
-### Phase 5: Create Discussion Report
+### Phase 5: Create Issue Report
 
-**ALWAYS create a comprehensive discussion report** with your static analysis findings, regardless of whether issues were found or not.
+**ALWAYS create a comprehensive issue report** with your static analysis findings, regardless of whether issues were found or not.
 
-Create a discussion with:
-- **Summary**: Overview of static analysis findings from all three tools
+Create an issue with:
+- **Summary**: Overview of static analysis findings from all eight tools
 - **Statistics**: Total findings by tool, by severity, by type
 - **Clustered Findings**: Issues grouped by tool and type with counts
 - **Affected Workflows**: Which workflows have issues
@@ -260,13 +333,18 @@ Create a discussion with:
 - **Recommendations**: Prioritized actions to improve security and code quality
 - **Historical Trends**: Comparison with previous scans
 
-**Discussion Template**:
+**Issue Template**:
+
+Use `###` or lower for all headers in your report. Never use `#` (h1) or `##` (h2) — these are reserved for the issue title rendered by GitHub.
+
+Wrap long sections (>5 items, detailed lists, raw data) in `<details><summary><b>Section Name</b></summary>` blocks to keep the report scannable.
+
 ```markdown
-# 🔍 Static Analysis Report - [DATE]
+### 🔍 Static Analysis Report - [DATE]
 
 ### Analysis Summary
 
-- **Tools Used**: zizmor, poutine, actionlint
+- **Tools Used**: zizmor, poutine, actionlint, runner-guard, syft, grype, yamllint, shellcheck
 - **Total Findings**: [NUMBER]
 - **Workflows Scanned**: [NUMBER]
 - **Workflows Affected**: [NUMBER]
@@ -278,6 +356,11 @@ Create a discussion with:
 | zizmor (security) | [NUM] | [NUM] | [NUM] | [NUM] | [NUM] |
 | poutine (supply chain) | [NUM] | [NUM] | [NUM] | [NUM] | [NUM] |
 | actionlint (linting) | [NUM] | - | - | - | - |
+| runner-guard (taint analysis) | [NUM] | [NUM] | [NUM] | [NUM] | [NUM] |
+| syft (SBOM inventory) | [NUM] | - | - | - | - |
+| grype (container CVEs) | [NUM] | [NUM] | [NUM] | [NUM] | [NUM] |
+| yamllint (yaml linting) | [NUM] | - | - | - | - |
+| shellcheck (shell linting) | [NUM] | - | - | - | - |
 
 ### Clustered Findings by Tool and Type
 
@@ -301,10 +384,44 @@ Create a discussion with:
 |------------|-------|-------------------|
 | [rule]     | [num] | [workflow names]  |
 
+#### Syft SBOM Inventory
+
+| Image | Packages | Affected Workflows |
+|-------|----------|--------------------|
+| [image] | [num] | [workflow names] |
+
+#### Runner-Guard Taint Analysis Findings
+
+Runner-Guard Score: [SCORE]/100 (Grade: [LETTER])
+
+| Rule ID | Name | Severity | Affected Workflows |
+|---------|------|----------|--------------------|
+| [RGS-XXX] | [name] | [level] | [workflow names] |
+
+Issues created: [list of issue links for Critical/High findings, or "none"]
+
+#### Grype Container Vulnerability Findings
+
+| Package | Severity | Count | Affected Workflows |
+|---------|----------|-------|--------------------|
+| [package] | [level] | [num] | [workflow names] |
+
+#### Yamllint YAML Linting Findings
+
+| Issue Type | Count | Affected Workflows |
+|------------|-------|-------------------|
+| [rule]     | [num] | [workflow names]  |
+
+#### Shellcheck Shell Linting Findings
+
+| Code | Count | Affected Workflows |
+|------|-------|-------------------|
+| [SCXXXX] | [num] | [workflow names] |
+
 ### Top Priority Issues
 
 #### 1. [Most Common/Severe Issue]
-- **Tool**: [zizmor/poutine/actionlint]
+- **Tool**: [zizmor/poutine/actionlint/runner-guard/syft/grype/yamllint/shellcheck]
 - **Count**: [NUMBER]
 - **Severity**: [LEVEL]
 - **Affected**: [WORKFLOW NAMES]
@@ -326,7 +443,7 @@ Create a discussion with:
 ### All Findings Details
 
 <details>
-<summary>Detailed Findings by Workflow</summary>
+<summary><b>Detailed Findings by Workflow</b></summary>
 
 #### [Workflow Name 1]
 
@@ -357,10 +474,10 @@ Create a discussion with:
 
 ### Recommendations
 
-1. **Immediate**: Fix all Critical and High severity security issues (zizmor, poutine)
-2. **Short-term**: Address Medium severity issues and critical linting problems (actionlint)
+1. **Immediate**: Fix all Critical and High severity security issues (zizmor, poutine, runner-guard)
+2. **Short-term**: Address Medium severity issues and critical linting problems (actionlint, yamllint, shellcheck)
 3. **Long-term**: Establish automated static analysis in CI/CD
-4. **Prevention**: Update workflow templates to avoid common patterns
+4. **Prevention**: Update workflow templates to avoid common patterns and use syft inventory data to review unexpected container packages
 
 ### Next Steps
 
@@ -369,8 +486,86 @@ Create a discussion with:
 - [ ] Address supply chain security findings
 - [ ] Fix actionlint errors in workflows
 - [ ] Update workflow creation guidelines
-- [ ] Consider adding all three tools to pre-commit hooks
+- [ ] Consider adding all eight tools to pre-commit hooks
 ```
+
+Use the title `[static-analysis] Report - [DATE]` for the issue.
+
+### Phase 6: Analyze Runner-Guard Findings
+
+Runner-guard has performed source-to-sink vulnerability scanning as part of the compile step. The results are included in the compilation output at `/tmp/gh-aw/agent/compile-output.txt`.
+
+1. **Read Runner-Guard Output**:
+   Parse the runner-guard findings from `/tmp/gh-aw/agent/compile-output.txt` — runner-guard findings are included alongside zizmor, poutine, actionlint, syft, and grype results (detection rules covering fork checkout exploits, expression injection, secret exfiltration, unpinned actions, AI config injection, and supply chain steganography).
+
+2. **Analyze Findings**:
+   - Parse the JSON to extract findings
+   - Prioritize by severity: Critical > High > Medium > Low
+   - Note the Runner-Guard Score (0-100) and grade if present
+   - For each finding, extract: rule ID (e.g. RGS-001), name, severity, affected file, line number, description, remediation
+
+3. **Create Issues for Critical/High Findings (max 3)**:
+   For up to 3 of the most critical findings (by severity, then rule ID), create a GitHub issue.
+
+   Before creating issues, apply the following deduplication logic for **each finding** (rule ID + affected file):
+
+   **Step A — Search for existing issues (open AND closed)**:
+   - Search for issues whose title contains `[static-analysis]` and the rule ID (e.g. `RGS-004`) **and** the affected file name
+   - Search both open and closed issues (use `state: open` and `state: closed` searches separately, or a combined search)
+   - A match is an issue whose title contains both the rule ID **and** the affected file path (or its basename)
+   - You may also search for the hidden fingerprint comment `<!-- static-analysis-fingerprint: <RuleID>:<AffectedFile> -->` in the issue body for more robust matching
+
+   **Step B — Decide what to do based on search results**:
+   - If a **closed** issue exists for the same rule ID + affected file → **skip** (do not recreate it; the finding was already reviewed and closed)
+   - If an **open** issue exists for the same rule ID + affected file → **add a comment** to the existing issue with the latest scan date and run link instead of creating a duplicate
+   - If **no issue** (open or closed) exists for the same rule ID + affected file → **create a new issue**
+
+   **Additional constraints**:
+   - Only create issues for Critical and High severity findings
+   - Maximum 3 new issues total across all runner-guard findings per run (comments on existing issues do not count toward this limit)
+
+   Issue format:
+   ```
+   Title: [static-analysis] <RuleID>: <FindingName> in <AffectedFile>
+
+   ### 🚨 Runner-Guard Security Finding
+
+   **Rule**: <ID> — <Name>
+   **Severity**: <Level>
+   **File**: `<path>`
+   **Line**: <number>
+
+   #### Description
+   <finding description from runner-guard>
+
+   #### Impact
+   <why this vulnerability is dangerous — attacker-controlled input, secrets exposure, etc.>
+
+   #### Remediation
+   <how to fix this issue>
+
+   ---
+   *Detected by [runner-guard](https://github.com/Vigilant-LLC/runner-guard) v2.6.0 — CI/CD source-to-sink vulnerability scanner*
+   *Workflow run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}*
+
+   <!-- static-analysis-fingerprint: <RuleID>:<AffectedFile> -->
+   ```
+
+   Comment format (when adding to an existing open issue):
+   ```
+   ### 🔄 Recurring Finding — <DATE>
+
+   This finding was detected again in today's static analysis scan.
+
+   **Workflow run**: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+   **File**: `<path>`
+   **Line**: <number>
+
+   This issue remains open. Please prioritize remediation to prevent recurring alerts.
+   ```
+
+4. **Add to Discussion**:
+   Include a "Runner-Guard Analysis" section in the Phase 5 issue report.
 
 ## Important Guidelines
 
@@ -412,25 +607,21 @@ Organize your persistent data in `/tmp/gh-aw/cache-memory/`:
 
 ## Output Requirements
 
-Your output must be well-structured and actionable. **You must create a discussion** for every scan with the findings from all three tools.
+Your output must be well-structured and actionable. **You must create an issue** for every scan with the findings from all eight tools.
 
 Update cache memory with today's scan data for future reference and trend analysis.
 
 ## Success Criteria
 
 A successful static analysis scan:
-- ✅ Compiles all workflows with zizmor, poutine, and actionlint enabled
+- ✅ Compiles all workflows with zizmor, poutine, actionlint, runner-guard, syft, grype, yamllint, and shellcheck enabled
 - ✅ Clusters findings by tool and issue type
 - ✅ Generates a detailed fix prompt for at least one issue type
 - ✅ Updates cache memory with findings from all tools
-- ✅ Creates a comprehensive discussion report with findings
+- ✅ Creates a comprehensive issue report with findings
 - ✅ Provides actionable recommendations
 - ✅ Maintains historical context for trend analysis
+- ✅ Reads and analyzes runner-guard source-to-sink findings
+- ✅ Creates up to 3 GitHub issues for Critical/High runner-guard findings (avoiding duplicates)
 
-Begin your static analysis scan now. Read and parse the compilation output from `/tmp/gh-aw/compile-output.txt`, analyze the findings from all three tools (zizmor, poutine, actionlint), cluster them, generate fix suggestions, and create a discussion with your complete analysis.
-
-**Important**: If no action is needed after completing your analysis, you **MUST** call the `noop` safe-output tool with a brief explanation. Failing to call any safe-output tool is the most common cause of safe-output workflow failures.
-
-```json
-{"noop": {"message": "No action needed: [brief explanation of what was analyzed and why]"}}
-```
+Begin your static analysis scan now. Read and parse the compilation output from `/tmp/gh-aw/agent/compile-output.txt`, analyze the findings from all eight tools (zizmor, poutine, actionlint, runner-guard, syft, grype, yamllint, shellcheck), cluster them, generate fix suggestions, create up to 3 issues for critical runner-guard findings, and create an issue with your complete analysis.

@@ -2,8 +2,8 @@ package console
 
 import (
 	"fmt"
-	"os"
 
+	"github.com/github/gh-aw/pkg/styles"
 	"github.com/github/gh-aw/pkg/tty"
 )
 
@@ -23,7 +23,7 @@ const (
 // Uses ANSI escape codes for cross-platform compatibility
 func ClearScreen() {
 	if tty.IsStderrTerminal() {
-		fmt.Fprint(os.Stderr, ansiClearScreen)
+		fmt.Fprint(stderrWriter(), ansiClearScreen)
 	}
 }
 
@@ -31,7 +31,7 @@ func ClearScreen() {
 // Uses ANSI escape codes: \r moves cursor to start, \033[K clears to end of line
 func ClearLine() {
 	if tty.IsStderrTerminal() {
-		fmt.Fprintf(os.Stderr, "%s%s", ansiCarriageReturn, ansiClearLine)
+		fmt.Fprintf(stderrWriter(), "%s%s", ansiCarriageReturn, ansiClearLine)
 	}
 }
 
@@ -39,9 +39,14 @@ func ClearLine() {
 // Use this at the start of interactive commands (add, trial, init) for a consistent experience.
 func ShowWelcomeBanner(description string) {
 	ClearScreen()
-	fmt.Fprintln(os.Stderr, "")
-	fmt.Fprintln(os.Stderr, "🚀 Welcome to GitHub Agentic Workflows!")
-	fmt.Fprintln(os.Stderr, "")
-	fmt.Fprintln(os.Stderr, description)
-	fmt.Fprintln(os.Stderr, "")
+	header := "→ Welcome to GitHub Agentic Workflows!"
+	if tty.IsStderrTerminal() {
+		header = styles.Header.Render(header)
+	}
+	out := stderrWriter()
+	fmt.Fprintln(out, "")
+	fmt.Fprintln(out, header)
+	fmt.Fprintln(out, "")
+	fmt.Fprintln(out, description)
+	fmt.Fprintln(out, "")
 }

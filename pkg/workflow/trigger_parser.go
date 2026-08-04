@@ -4,9 +4,15 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"path/filepath"
 	"strings"
 
+	"github.com/goccy/go-yaml"
+
 	"github.com/github/gh-aw/pkg/logger"
+	"github.com/github/gh-aw/pkg/parser"
+	"github.com/github/gh-aw/pkg/setutil"
+	"github.com/github/gh-aw/pkg/sliceutil"
 )
 
 var triggerParserLog = logger.New("workflow:trigger_parser")
@@ -84,6 +90,11 @@ func ParseTriggerShorthand(input string) (*TriggerIR, error) {
 
 	// 9. External integration patterns
 	if ir, err := parseExternalTrigger(input); ir != nil || err != nil {
+		return ir, err
+	}
+
+	// 10. Deployment patterns
+	if ir, err := parseDeploymentTrigger(input); ir != nil || err != nil {
 		return ir, err
 	}
 
@@ -229,17 +240,18 @@ func parsePullRequestTrigger(tokens []string) (*TriggerIR, error) {
 	activityType := tokens[1]
 
 	// Map common activity types
-	validTypes := map[string]bool{
-		"opened":           true,
-		"edited":           true,
-		"closed":           true,
-		"reopened":         true,
-		"synchronize":      true,
-		"assigned":         true,
-		"unassigned":       true,
-		"labeled":          true,
-		"unlabeled":        true,
-		"review_requested": true,
+	validTypes := map[string]struct {
+	}{
+		"opened":           {},
+		"edited":           {},
+		"closed":           {},
+		"reopened":         {},
+		"synchronize":      {},
+		"assigned":         {},
+		"unassigned":       {},
+		"labeled":          {},
+		"unlabeled":        {},
+		"review_requested": {},
 	}
 
 	// Special case: "merged" is not a real type, it's a condition on "closed"
@@ -255,7 +267,7 @@ func parsePullRequestTrigger(tokens []string) (*TriggerIR, error) {
 		}, nil
 	}
 
-	if validTypes[activityType] {
+	if setutil.Contains(validTypes, activityType) {
 		ir := &TriggerIR{
 			Event: "pull_request",
 			Types: []string{activityType},
@@ -319,20 +331,21 @@ func parseIssueTrigger(tokens []string) (*TriggerIR, error) {
 	activityType := tokens[1]
 
 	// Map common activity types
-	validTypes := map[string]bool{
-		"opened":      true,
-		"edited":      true,
-		"closed":      true,
-		"reopened":    true,
-		"assigned":    true,
-		"unassigned":  true,
-		"labeled":     true,
-		"unlabeled":   true,
-		"deleted":     true,
-		"transferred": true,
+	validTypes := map[string]struct {
+	}{
+		"opened":      {},
+		"edited":      {},
+		"closed":      {},
+		"reopened":    {},
+		"assigned":    {},
+		"unassigned":  {},
+		"labeled":     {},
+		"unlabeled":   {},
+		"deleted":     {},
+		"transferred": {},
 	}
 
-	if !validTypes[activityType] {
+	if !setutil.Contains(validTypes, activityType) {
 		return nil, fmt.Errorf("invalid issue activity type: '%s'. Valid types: opened, edited, closed, reopened, assigned, unassigned, labeled, unlabeled, deleted, transferred. Example: 'issue opened'", activityType)
 	}
 
@@ -367,23 +380,24 @@ func parseDiscussionTrigger(tokens []string) (*TriggerIR, error) {
 	activityType := tokens[1]
 
 	// Map common activity types
-	validTypes := map[string]bool{
-		"created":          true,
-		"edited":           true,
-		"deleted":          true,
-		"transferred":      true,
-		"pinned":           true,
-		"unpinned":         true,
-		"labeled":          true,
-		"unlabeled":        true,
-		"locked":           true,
-		"unlocked":         true,
-		"category_changed": true,
-		"answered":         true,
-		"unanswered":       true,
+	validTypes := map[string]struct {
+	}{
+		"created":          {},
+		"edited":           {},
+		"deleted":          {},
+		"transferred":      {},
+		"pinned":           {},
+		"unpinned":         {},
+		"labeled":          {},
+		"unlabeled":        {},
+		"locked":           {},
+		"unlocked":         {},
+		"category_changed": {},
+		"answered":         {},
+		"unanswered":       {},
 	}
 
-	if !validTypes[activityType] {
+	if !setutil.Contains(validTypes, activityType) {
 		return nil, fmt.Errorf("invalid discussion activity type: '%s'. Valid types: created, edited, deleted, transferred, pinned, unpinned, labeled, unlabeled, locked, unlocked, category_changed, answered, unanswered. Example: 'discussion created'", activityType)
 	}
 
@@ -491,17 +505,18 @@ func parseReleaseTrigger(tokens []string) (*TriggerIR, error) {
 
 	activityType := tokens[1]
 
-	validTypes := map[string]bool{
-		"published":   true,
-		"unpublished": true,
-		"created":     true,
-		"edited":      true,
-		"deleted":     true,
-		"prereleased": true,
-		"released":    true,
+	validTypes := map[string]struct {
+	}{
+		"published":   {},
+		"unpublished": {},
+		"created":     {},
+		"edited":      {},
+		"deleted":     {},
+		"prereleased": {},
+		"released":    {},
 	}
 
-	if !validTypes[activityType] {
+	if !setutil.Contains(validTypes, activityType) {
 		return nil, fmt.Errorf("invalid release activity type: '%s'. Valid types: published, unpublished, created, edited, deleted, prereleased, released. Example: 'release published'", activityType)
 	}
 
@@ -554,11 +569,14 @@ func parseSecurityTrigger(input string) (*TriggerIR, error) {
 	}
 
 	if tokens[0] == "dependabot" && len(tokens) >= 3 && tokens[1] == "pull" && tokens[2] == "request" {
-		// "dependabot pull request" - filter pull requests by Dependabot author
+		// "dependabot pull request" - filter pull requests by Dependabot author.
+		// Guard against the Dependabot Confused Deputy attack (@dependabot recreate) by
+		// requiring the PR author to also be dependabot[bot], not just the current actor.
+		// Reference: https://labs.boostsecurity.io/articles/weaponizing-dependabot-pwn-request-at-its-finest/
 		return &TriggerIR{
 			Event:      "pull_request",
 			Types:      []string{"opened", "synchronize", "reopened"},
-			Conditions: []string{"github.actor == 'dependabot[bot]'"},
+			Conditions: []string{"github.actor == 'dependabot[bot]' && github.event.pull_request.user.login == 'dependabot[bot]'"},
 			AdditionalEvents: map[string]any{
 				"workflow_dispatch": nil,
 			},
@@ -609,4 +627,397 @@ func parseExternalTrigger(input string) (*TriggerIR, error) {
 	}
 
 	return nil, nil
+}
+
+// parseDeploymentTrigger parses deployment status triggers with optional state filtering.
+// Supported patterns:
+//   - "deployment failed"          → deployment_status filtered to failure
+//   - "deployment error"           → deployment_status filtered to error
+//   - "deployment failed or error" → deployment_status filtered to failure or error
+//   - "deployment_status"          → deployment_status (all states, no filter)
+func parseDeploymentTrigger(input string) (*TriggerIR, error) {
+	tokens := strings.Fields(input)
+	if len(tokens) == 0 {
+		return nil, nil
+	}
+
+	// Only handle "deployment" or "deployment_status" prefix
+	if tokens[0] != "deployment" && tokens[0] != "deployment_status" {
+		return nil, nil
+	}
+
+	// Bare "deployment_status" with no further args - let it fall through as a simple string
+	if len(tokens) == 1 {
+		return nil, nil
+	}
+
+	// Map common words to GitHub deployment_status state values
+	stateAliases := map[string]string{
+		"failed":    "failure",
+		"failure":   "failure",
+		"error":     "error",
+		"errored":   "error",
+		"success":   "success",
+		"succeeded": "success",
+		"pending":   "pending",
+		"inactive":  "inactive",
+	}
+
+	// Parse remaining tokens to collect states, skipping conjunctions
+	var states []string
+	seenStates := make(map[string]struct {
+	})
+	conjunctions := map[string]struct {
+	}{"or": {}, "and": {}}
+	for _, tok := range tokens[1:] {
+		tok = strings.ToLower(strings.TrimRight(tok, ","))
+		if setutil.Contains(conjunctions, tok) {
+			continue
+		}
+		if state, ok := stateAliases[tok]; ok {
+			if !setutil.Contains(seenStates, state) {
+				states = append(states, state)
+				seenStates[state] = struct {
+				}{}
+			}
+		} else {
+			// Unknown token - not a deployment shorthand we can handle
+			return nil, nil
+		}
+	}
+
+	if len(states) == 0 {
+		return nil, nil
+	}
+
+	// Build the if condition expression
+	parts := make([]string, 0, len(states))
+	for _, s := range states {
+		parts = append(parts, "github.event.deployment_status.state == '"+s+"'")
+	}
+	stateExpr := strings.Join(parts, " || ")
+
+	// Guard with event_name so the condition is transparent when the workflow is
+	// triggered by other events (e.g. workflow_dispatch combined with deployment_status).
+	condition := "github.event_name != 'deployment_status' || (" + stateExpr + ")"
+
+	triggerParserLog.Printf("Parsed deployment trigger with states %v, condition: %s", states, condition)
+
+	return &TriggerIR{
+		Event:      "deployment_status",
+		Conditions: []string{condition},
+	}, nil
+}
+
+func mergeCommandOtherEvents(existing map[string]any, incoming map[string]any) map[string]any {
+	if len(existing) == 0 {
+		return incoming
+	}
+	if len(incoming) == 0 {
+		return existing
+	}
+	merged := maps.Clone(existing)
+	for eventName, incomingValue := range incoming {
+		if existingValue, hasExisting := merged[eventName]; hasExisting {
+			merged[eventName] = mergeEventConfig(existingValue, incomingValue)
+			continue
+		}
+		merged[eventName] = incomingValue
+	}
+	return merged
+}
+
+func mergeEventConfig(existing any, incoming any) any {
+	existingMap, existingOK := existing.(map[string]any)
+	incomingMap, incomingOK := incoming.(map[string]any)
+	if !existingOK || !incomingOK {
+		return incoming
+	}
+	merged := maps.Clone(existingMap)
+	maps.Copy(merged, incomingMap)
+
+	existingTypes, existingTypesOK := parseEventTypes(existingMap["types"])
+	incomingTypes, incomingTypesOK := parseEventTypes(incomingMap["types"])
+	if existingTypesOK && incomingTypesOK {
+		combined := sliceutil.MergeUnique(existingTypes, incomingTypes...)
+		merged["types"] = combined
+	}
+
+	return merged
+}
+
+func parseEventTypes(value any) ([]string, bool) {
+	switch typed := value.(type) {
+	case []string:
+		return typed, true
+	case []any:
+		out := make([]string, 0, len(typed))
+		for _, entry := range typed {
+			entryStr, ok := entry.(string)
+			if !ok {
+				return nil, false
+			}
+			out = append(out, entryStr)
+		}
+		return out, true
+	default:
+		return nil, false
+	}
+}
+
+// parseOnSection handles parsing of the "on" section from frontmatter, extracting command triggers,
+// reactions, and stop-after configurations while detecting conflicts with other event types.
+func (c *Compiler) parseOnSection(frontmatter map[string]any, workflowData *WorkflowData, markdownPath string) error {
+	triggerParserLog.Printf("Parsing on section: workflow=%s, markdownPath=%s", workflowData.Name, markdownPath)
+	var hasCommand bool
+	var hasLabelCommand bool
+	var hasReaction bool
+	var hasStopAfter bool
+	var hasStatusComment bool
+	var otherEvents map[string]any
+
+	// Use cached On field from ParsedFrontmatter if available, otherwise fall back to map access
+	var onValue any
+	var exists bool
+	if workflowData.ParsedFrontmatter != nil && workflowData.ParsedFrontmatter.On != nil {
+		onValue = workflowData.ParsedFrontmatter.On
+		exists = true
+	} else {
+		onValue, exists = frontmatter["on"]
+	}
+
+	if exists {
+		if onMap, ok := onValue.(map[string]any); ok {
+			var err error
+			hasReaction, hasStopAfter, hasStatusComment, err = parseOnMapPreamble(onMap, workflowData)
+			if err != nil {
+				return err
+			}
+			hasCommand, err = parseCommandTriggerFromOnMap(onMap, workflowData, markdownPath)
+			if err != nil {
+				return err
+			}
+			hasLabelCommand, err = parseLabelCommandFromOnMap(onMap, workflowData, markdownPath)
+			if err != nil {
+				return err
+			}
+			otherEvents = excludeMapKeys(onMap, "slash_command", "command", "label_command", "reaction", "status-comment", "stop-after", "github-token", "github-app", "needs")
+		}
+	}
+
+	return c.finalizeCommandTriggerState(workflowData, hasCommand, hasLabelCommand, hasReaction, hasStopAfter, hasStatusComment, otherEvents, frontmatter)
+}
+
+// parseOnMapPreamble parses the stop-after, reaction, status-comment, and lock-for-agent fields
+// from the on-section map, returning the has-* flags for each.
+func parseOnMapPreamble(onMap map[string]any, workflowData *WorkflowData) (hasReaction, hasStopAfter, hasStatusComment bool, err error) {
+	if _, hasStopAfterKey := onMap["stop-after"]; hasStopAfterKey {
+		hasStopAfter = true
+	}
+	if reactionValue, hasReactionField := onMap["reaction"]; hasReactionField {
+		hasReaction = true
+		reactionStr, reactionIssues, reactionPullRequests, reactionDiscussions, parseErr := parseReactionConfig(reactionValue)
+		if parseErr != nil {
+			return false, false, false, parseErr
+		}
+		if !isValidReaction(reactionStr) {
+			return false, false, false, fmt.Errorf("invalid reaction value '%s': must be one of %v", reactionStr, getValidReactions())
+		}
+		workflowData.AIReaction = reactionStr
+		workflowData.ReactionIssues = reactionIssues
+		workflowData.ReactionPullRequests = reactionPullRequests
+		workflowData.ReactionDiscussions = reactionDiscussions
+	}
+	if statusCommentValue, hasStatusCommentField := onMap["status-comment"]; hasStatusCommentField {
+		hasStatusComment = true
+		if parseErr := parseStatusCommentFromOnMap(statusCommentValue, workflowData); parseErr != nil {
+			return false, false, false, parseErr
+		}
+	}
+	parseLockForAgentFromOnMap(onMap, workflowData)
+	return hasReaction, hasStopAfter, hasStatusComment, nil
+}
+
+// parseCommandTriggerFromOnMap detects slash_command (or deprecated command) in the on-map,
+// sets the command name, validates for event conflicts, and clears On so applyDefaults
+// will generate the command trigger events.
+func parseCommandTriggerFromOnMap(onMap map[string]any, workflowData *WorkflowData, markdownPath string) (bool, error) {
+	triggerKey := ""
+	if _, has := onMap["slash_command"]; has {
+		triggerKey = "slash_command"
+	} else if _, has := onMap["command"]; has {
+		triggerKey = "command"
+	}
+	if triggerKey == "" {
+		return false, nil
+	}
+	if len(workflowData.Command) == 0 {
+		baseName := strings.TrimSuffix(filepath.Base(markdownPath), ".md")
+		workflowData.Command = []string{baseName}
+	}
+	// Centralized mode allows slash and non-slash events to coexist.
+	if !workflowData.CommandCentralized {
+		conflictingEvents := []string{"issues", "issue_comment", "pull_request", "pull_request_review_comment"}
+		for _, eventName := range conflictingEvents {
+			if eventValue, hasConflict := onMap[eventName]; hasConflict {
+				if (eventName == "issues" || eventName == "pull_request") && parser.IsNonConflictingCommandEvent(eventValue) {
+					continue
+				}
+				return false, fmt.Errorf("cannot use '%s' with '%s' in the same workflow", triggerKey, eventName)
+			}
+		}
+	}
+	workflowData.On = ""
+	return true, nil
+}
+
+// parseLabelCommandFromOnMap detects label_command in the on-map, sets the label name,
+// validates for event conflicts, and clears On so applyDefaults will generate the trigger events.
+func parseLabelCommandFromOnMap(onMap map[string]any, workflowData *WorkflowData, markdownPath string) (bool, error) {
+	if _, hasLabelCommandKey := onMap["label_command"]; !hasLabelCommandKey {
+		return false, nil
+	}
+	if len(workflowData.LabelCommand) == 0 {
+		baseName := strings.TrimSuffix(filepath.Base(markdownPath), ".md")
+		workflowData.LabelCommand = []string{baseName}
+	}
+	// Decentralized mode allows label and non-label events to coexist.
+	if !workflowData.LabelCommandDecentralized {
+		labelConflictingEvents := []string{"issues", "pull_request", "discussion"}
+		for _, eventName := range labelConflictingEvents {
+			if eventValue, hasConflict := onMap[eventName]; hasConflict {
+				if !parser.IsLabelOnlyEvent(eventValue) {
+					return false, fmt.Errorf("cannot use 'label_command' with '%s' trigger (non-label types); use only labeled/unlabeled types or remove this trigger", eventName)
+				}
+			}
+		}
+	}
+	workflowData.On = ""
+	return true, nil
+}
+
+// finalizeCommandTriggerState applies post-parse state updates: clears fields for absent triggers,
+// auto-enables the eyes reaction and status-comment, and stores other events for applyDefaults.
+func (c *Compiler) finalizeCommandTriggerState(
+	workflowData *WorkflowData,
+	hasCommand, hasLabelCommand, hasReaction, hasStopAfter, hasStatusComment bool,
+	otherEvents map[string]any,
+	frontmatter map[string]any,
+) error {
+	if !hasCommand {
+		workflowData.Command = nil
+	}
+	if !hasLabelCommand {
+		workflowData.LabelCommand = nil
+		workflowData.LabelCommandEvents = nil
+		workflowData.LabelCommandDecentralized = false
+	}
+	if (hasCommand || hasLabelCommand) && !hasReaction && workflowData.AIReaction == "" {
+		workflowData.AIReaction = "eyes"
+	}
+	if (hasCommand || hasLabelCommand) && !hasStatusComment && workflowData.StatusComment == nil {
+		trueVal := true
+		workflowData.StatusComment = &trueVal
+	}
+	if hasCommand && len(otherEvents) > 0 {
+		workflowData.On = ""
+		workflowData.CommandOtherEvents = mergeCommandOtherEvents(workflowData.CommandOtherEvents, otherEvents)
+	} else if hasLabelCommand && len(otherEvents) > 0 {
+		workflowData.On = ""
+		workflowData.LabelCommandOtherEvents = otherEvents
+	} else if (hasReaction || hasStopAfter || hasStatusComment) && len(otherEvents) > 0 {
+		onEventsYAML, err := yaml.MarshalWithOptions(map[string]any{"on": otherEvents}, yaml.IndentSequence(true))
+		if err == nil {
+			yamlStr := strings.TrimSuffix(string(onEventsYAML), "\n")
+			yamlStr = parser.QuoteCronExpressions(yamlStr)
+			yamlStr = c.commentOutProcessedFieldsInOnSection(yamlStr, frontmatter)
+			yamlStr = c.addZizmorIgnoreForWorkflowRun(yamlStr)
+			workflowData.On = yamlStr
+		} else {
+			workflowData.On = c.extractTopLevelYAMLSection(frontmatter, "on")
+		}
+	}
+	return nil
+}
+
+// parseStatusCommentFromOnMap parses the status-comment value from the "on" section map
+// and populates the corresponding fields on workflowData.
+func parseStatusCommentFromOnMap(statusCommentValue any, workflowData *WorkflowData) error {
+	if statusCommentBool, ok := statusCommentValue.(bool); ok {
+		workflowData.StatusComment = &statusCommentBool
+		triggerParserLog.Printf("status-comment set to: %v", statusCommentBool)
+		return nil
+	}
+	statusCommentMap, ok := statusCommentValue.(map[string]any)
+	if !ok {
+		return fmt.Errorf("status-comment must be a boolean or object value, got %T", statusCommentValue)
+	}
+
+	statusCommentIssues := true
+	if issuesValue, hasIssues := statusCommentMap["issues"]; hasIssues {
+		issuesBool, ok := issuesValue.(bool)
+		if !ok {
+			return fmt.Errorf("status-comment.issues must be a boolean value, got %T", issuesValue)
+		}
+		statusCommentIssues = issuesBool
+	}
+
+	statusCommentPullRequests := true
+	if pullRequestsValue, hasPullRequests := statusCommentMap["pull-requests"]; hasPullRequests {
+		pullRequestsBool, ok := pullRequestsValue.(bool)
+		if !ok {
+			return fmt.Errorf("status-comment.pull-requests must be a boolean value, got %T", pullRequestsValue)
+		}
+		statusCommentPullRequests = pullRequestsBool
+	}
+
+	statusCommentDiscussions := true
+	if discussionsValue, hasDiscussions := statusCommentMap["discussions"]; hasDiscussions {
+		discussionsBool, ok := discussionsValue.(bool)
+		if !ok {
+			return fmt.Errorf("status-comment.discussions must be a boolean value, got %T", discussionsValue)
+		}
+		statusCommentDiscussions = discussionsBool
+	}
+
+	if !statusCommentIssues && !statusCommentPullRequests && !statusCommentDiscussions {
+		return errors.New("status-comment object requires at least one target to be enabled (issues, pull-requests, or discussions)")
+	}
+	statusCommentEnabled := true
+	workflowData.StatusComment = &statusCommentEnabled
+	workflowData.StatusCommentIssues = &statusCommentIssues
+	workflowData.StatusCommentPullRequests = &statusCommentPullRequests
+	workflowData.StatusCommentDiscussions = &statusCommentDiscussions
+	triggerParserLog.Printf(
+		"status-comment object set: issues=%v pullRequests=%v discussions=%v",
+		statusCommentIssues,
+		statusCommentPullRequests,
+		statusCommentDiscussions,
+	)
+	return nil
+}
+
+// parseLockForAgentFromOnMap extracts the lock-for-agent flag from on.issues and on.issue_comment
+// sections and sets workflowData.LockForAgent accordingly.
+func parseLockForAgentFromOnMap(onMap map[string]any, workflowData *WorkflowData) {
+	if issuesValue, hasIssues := onMap["issues"]; hasIssues {
+		if issuesMap, ok := issuesValue.(map[string]any); ok {
+			if lockForAgent, hasLockForAgent := issuesMap["lock-for-agent"]; hasLockForAgent {
+				if lockBool, ok := lockForAgent.(bool); ok {
+					workflowData.LockForAgent = lockBool
+					triggerParserLog.Printf("lock-for-agent enabled for issues: %v", lockBool)
+				}
+			}
+		}
+	}
+	if issueCommentValue, hasIssueComment := onMap["issue_comment"]; hasIssueComment {
+		if issueCommentMap, ok := issueCommentValue.(map[string]any); ok {
+			if lockForAgent, hasLockForAgent := issueCommentMap["lock-for-agent"]; hasLockForAgent {
+				if lockBool, ok := lockForAgent.(bool); ok {
+					workflowData.LockForAgent = lockBool
+					triggerParserLog.Printf("lock-for-agent enabled for issue_comment: %v", lockBool)
+				}
+			}
+		}
+	}
 }

@@ -3,9 +3,15 @@
 package cli
 
 import (
+	"bytes"
+	"context"
+	"io"
 	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 
+	"github.com/github/gh-aw/pkg/console"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -14,7 +20,7 @@ func TestAddInteractiveConfig_resolveEngineApiKeyCredential(t *testing.T) {
 	tests := []struct {
 		name            string
 		engineOverride  string
-		existingSecrets map[string]bool
+		existingSecrets map[string]struct{}
 		envVars         map[string]string
 		wantName        string
 		wantValueEmpty  bool
@@ -33,8 +39,8 @@ func TestAddInteractiveConfig_resolveEngineApiKeyCredential(t *testing.T) {
 		{
 			name:           "copilot secret already exists",
 			engineOverride: "copilot",
-			existingSecrets: map[string]bool{
-				"COPILOT_GITHUB_TOKEN": true,
+			existingSecrets: map[string]struct{}{
+				"COPILOT_GITHUB_TOKEN": {},
 			},
 			wantName:       "COPILOT_GITHUB_TOKEN",
 			wantValueEmpty: true,
@@ -76,7 +82,7 @@ func TestAddInteractiveConfig_resolveEngineApiKeyCredential(t *testing.T) {
 			}
 
 			if config.existingSecrets == nil {
-				config.existingSecrets = make(map[string]bool)
+				config.existingSecrets = make(map[string]struct{})
 			}
 
 			name, value, err := config.resolveEngineApiKeyCredential()
@@ -121,7 +127,7 @@ func TestAddInteractiveConfig_configureEngineAPISecret_noWriteAccess(t *testing.
 				EngineOverride:  tt.engine,
 				RepoOverride:    "owner/repo",
 				hasWriteAccess:  false,
-				existingSecrets: make(map[string]bool),
+				existingSecrets: make(map[string]struct{}),
 			}
 
 			// When the user doesn't have write access, configureEngineAPISecret should
@@ -158,7 +164,7 @@ func TestAddInteractiveConfig_configureEngineAPISecret_skipSecret(t *testing.T) 
 				RepoOverride:    "owner/repo",
 				hasWriteAccess:  true,
 				SkipSecret:      true,
-				existingSecrets: make(map[string]bool),
+				existingSecrets: make(map[string]struct{}),
 			}
 
 			// When SkipSecret is true, configureEngineAPISecret should return nil without
@@ -167,6 +173,37 @@ func TestAddInteractiveConfig_configureEngineAPISecret_skipSecret(t *testing.T) 
 			require.NoError(t, err, "configureEngineAPISecret should succeed when SkipSecret is true")
 		})
 	}
+}
+
+func TestAddInteractiveConfig_selectAIEngineAndKey_engineOverrideFormatsInfoMessage(t *testing.T) {
+	config := &AddInteractiveConfig{
+		Ctx:            context.Background(),
+		EngineOverride: "copilot",
+		SkipSecret:     true,
+		RepoOverride:   "owner/repo",
+	}
+
+	oldStderr := os.Stderr
+	r, w, err := os.Pipe()
+	require.NoError(t, err, "Failed to create stderr pipe")
+	os.Stderr = w
+	t.Cleanup(func() { os.Stderr = oldStderr })
+
+	err = config.selectAIEngineAndKey()
+
+	w.Close()
+
+	var buf bytes.Buffer
+	_, copyErr := io.Copy(&buf, r)
+	require.NoError(t, copyErr, "Failed to read stderr output")
+	require.NoError(t, err, "selectAIEngineAndKey should succeed with an explicit engine override")
+
+	assert.Contains(
+		t,
+		buf.String(),
+		console.FormatInfoMessage("Using coding agent: copilot"),
+		"Expected engine override path to use formatted info output",
+	)
 }
 
 func TestParseSecretNames(t *testing.T) {
@@ -218,6 +255,37 @@ func TestParseSecretNames(t *testing.T) {
 			assert.Equal(t, tt.expected, result, "parseSecretNames output should match expected")
 		})
 	}
+}
+
+func TestAddInteractiveConfig_addRepositorySecret_UsesStdinForSecretValue(t *testing.T) {
+	fakeBinDir := t.TempDir()
+	fakeGH := filepath.Join(fakeBinDir, "gh")
+	argsLog := filepath.Join(fakeBinDir, "gh-args.log")
+	stdinLog := filepath.Join(fakeBinDir, "gh-stdin.log")
+	script := "#!/bin/sh\n" +
+		"printf '%s\\n' \"$*\" >> \"" + argsLog + "\"\n" +
+		"cat > \"" + stdinLog + "\"\n" +
+		"exit 0\n"
+	require.NoError(t, os.WriteFile(fakeGH, []byte(script), 0o755))
+	t.Setenv("PATH", fakeBinDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	config := &AddInteractiveConfig{
+		Ctx:          t.Context(),
+		RepoOverride: "owner/repo",
+	}
+	err := config.addRepositorySecret("TEST_SECRET", "super-secret-value")
+	require.NoError(t, err)
+
+	argsBytes, readArgsErr := os.ReadFile(argsLog)
+	require.NoError(t, readArgsErr)
+	args := string(argsBytes)
+	assert.Contains(t, args, "secret set TEST_SECRET --repo owner/repo")
+	assert.NotContains(t, args, "--body")
+	assert.NotContains(t, args, "super-secret-value")
+
+	stdinBytes, readStdinErr := os.ReadFile(stdinLog)
+	require.NoError(t, readStdinErr)
+	assert.Equal(t, "super-secret-value", strings.TrimSpace(string(stdinBytes)))
 }
 
 func TestAddInteractiveConfig_checkExistingSecrets(t *testing.T) {

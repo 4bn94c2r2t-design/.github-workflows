@@ -1,4 +1,5 @@
 ---
+emoji: "✅"
 description: Detects inconsistencies between JSON schema, implementation code, and documentation
 on:
   schedule: daily
@@ -8,23 +9,238 @@ permissions:
   discussions: read
   issues: read
   pull-requests: read
-engine: claude
+model: copilot/gpt-5.4
+engine:
+  id: pi
+max-ai-credits: 1500
 tools:
+  cli-proxy: true
   edit:
   bash: ["*"]
   github:
-    mode: remote
+    mode: gh-proxy
     toolsets: [default, discussions]
   cache-memory:
     key: schema-consistency-cache-${{ github.workflow }}
 timeout-minutes: 30
+checkout:
+  - fetch-depth: 1
+    current: true
 imports:
-  - uses: shared/daily-audit-discussion.md
+  - uses: shared/daily-audit-base.md
     with:
       title-prefix: "[Schema Consistency] "
       expires: 1d
-  - shared/reporting.md
+  - shared/otlp.md
+pre-agent-steps:
+  - name: Precompute schema analysis data
+    run: |
+      set -e
+      mkdir -p /tmp/gh-aw/agent
+
+      echo "=== Extracting schema fields ==="
+
+      # 1. All top-level fields in the main JSON schema
+      SCHEMA_FIELDS=$(jq -r '.properties | keys[]' pkg/parser/schemas/main_workflow_schema.json 2>/dev/null | sort -u || echo "")
+
+      # 2. yaml-tagged struct fields in pkg/parser/*.go
+      PARSER_YAML_FIELDS=$(grep -rh 'yaml:"' pkg/parser/*.go 2>/dev/null \
+        | grep -o 'yaml:"[^"]*"' \
+        | sed 's/yaml:"//;s/"//' \
+        | sed 's/,omitempty//' \
+        | sed 's/,.*$//' \
+        | grep -v '^-$' \
+        | grep -v '^$' \
+        | sort -u || echo "")
+
+      # 3. yaml-tagged struct fields in pkg/workflow/*.go
+      WORKFLOW_YAML_FIELDS=$(grep -rh 'yaml:"' pkg/workflow/*.go 2>/dev/null \
+        | grep -o 'yaml:"[^"]*"' \
+        | sed 's/yaml:"//;s/"//' \
+        | sed 's/,omitempty//' \
+        | sed 's/,.*$//' \
+        | grep -v '^-$' \
+        | grep -v '^$' \
+        | sort -u || echo "")
+
+      # 4. Top-level frontmatter keys actually used in workflow .md files
+      USED_FIELDS=$(grep -rh '^[a-z][a-z0-9_-]*:' .github/workflows/*.md 2>/dev/null \
+        | sed 's/:.*//' \
+        | grep -v '^#' \
+        | sort -u || echo "")
+
+      # 5. Schema field types for all top-level fields
+      FIELD_TYPES=$(jq -r '.properties | to_entries[] |
+        "\(.key): \(.value.type // (.value.anyOf // .value.oneOf // [] | map(.type // "complex") | unique | join("|")) // "complex")"' \
+        pkg/parser/schemas/main_workflow_schema.json 2>/dev/null | sort || echo "")
+
+      # 6. Fields in schema but absent as yaml tags in parser structs
+      IN_SCHEMA_NOT_PARSER=$(comm -23 \
+        <(echo "$SCHEMA_FIELDS") \
+        <(echo "$PARSER_YAML_FIELDS" | sort -u) 2>/dev/null || echo "")
+
+      # 7. yaml tags in parser structs absent from schema
+      IN_PARSER_NOT_SCHEMA=$(comm -23 \
+        <(echo "$PARSER_YAML_FIELDS" | sort -u) \
+        <(echo "$SCHEMA_FIELDS") 2>/dev/null || echo "")
+
+      # 8. Fields in schema but absent from workflow compiler structs
+      IN_SCHEMA_NOT_WORKFLOW=$(comm -23 \
+        <(echo "$SCHEMA_FIELDS") \
+        <(echo "$WORKFLOW_YAML_FIELDS" | sort -u) 2>/dev/null || echo "")
+
+      # 9. Fields used in actual workflow .md files but not in schema
+      IN_USED_NOT_SCHEMA=$(comm -23 \
+        <(echo "$USED_FIELDS" | sort -u) \
+        <(echo "$SCHEMA_FIELDS") 2>/dev/null || echo "")
+
+      # Write JSON output
+      jq -n \
+        --arg generated_at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+        --arg schema_fields "$SCHEMA_FIELDS" \
+        --arg parser_yaml_fields "$PARSER_YAML_FIELDS" \
+        --arg workflow_yaml_fields "$WORKFLOW_YAML_FIELDS" \
+        --arg used_in_workflows "$USED_FIELDS" \
+        --arg field_types "$FIELD_TYPES" \
+        --arg in_schema_not_parser "$IN_SCHEMA_NOT_PARSER" \
+        --arg in_parser_not_schema "$IN_PARSER_NOT_SCHEMA" \
+        --arg in_schema_not_workflow "$IN_SCHEMA_NOT_WORKFLOW" \
+        --arg in_used_not_schema "$IN_USED_NOT_SCHEMA" \
+        '{
+          generated_at: $generated_at,
+          schema_fields: ($schema_fields | split("\n") | map(select(. != ""))),
+          parser_yaml_fields: ($parser_yaml_fields | split("\n") | map(select(. != ""))),
+          workflow_yaml_fields: ($workflow_yaml_fields | split("\n") | map(select(. != ""))),
+          used_in_workflows: ($used_in_workflows | split("\n") | map(select(. != ""))),
+          field_types: ($field_types | split("\n") | map(select(. != ""))),
+          field_gaps: {
+            in_schema_not_parser: ($in_schema_not_parser | split("\n") | map(select(. != ""))),
+            in_parser_not_schema: ($in_parser_not_schema | split("\n") | map(select(. != ""))),
+            in_schema_not_workflow: ($in_schema_not_workflow | split("\n") | map(select(. != ""))),
+            in_used_not_schema: ($in_used_not_schema | split("\n") | map(select(. != "")))
+          }
+        }' > /tmp/gh-aw/agent/schema-diff.json
+
+      echo "✓ Schema diff written to /tmp/gh-aw/agent/schema-diff.json"
+      echo "Summary:"
+      jq '{
+        schema_field_count: (.schema_fields | length),
+        parser_yaml_field_count: (.parser_yaml_fields | length),
+        workflow_yaml_field_count: (.workflow_yaml_fields | length),
+        gaps: {
+          in_schema_not_parser: (.field_gaps.in_schema_not_parser | length),
+          in_parser_not_schema: (.field_gaps.in_parser_not_schema | length),
+          in_schema_not_workflow: (.field_gaps.in_schema_not_workflow | length),
+          in_used_not_schema: (.field_gaps.in_used_not_schema | length)
+        }
+      }' /tmp/gh-aw/agent/schema-diff.json
+
+      echo "=== AWF config source drift pre-check (gh-aw-firewall) ==="
+      AWF_SNAPSHOT_DIR=/tmp/gh-aw/cache-memory/awf-config-sources
+      mkdir -p "$AWF_SNAPSHOT_DIR"
+      AWF_CANONICAL_FETCH_DEGRADED=false
+      AWF_USING_SNAPSHOT=false
+      AWF_FETCH_FAILED_SOURCES=""
+
+      fetch_awf_source() {
+        local source_path="$1"
+        local target_path="$2"
+        if ! gh api -H "Accept: application/vnd.github.raw" "/repos/github/gh-aw-firewall/contents/${source_path}" > "$target_path"; then
+          AWF_CANONICAL_FETCH_DEGRADED=true
+          AWF_FETCH_FAILED_SOURCES="${AWF_FETCH_FAILED_SOURCES}${source_path}\n"
+          rm -f "$target_path"
+          return 1
+        fi
+      }
+
+      if [ -n "${GH_TOKEN:-${GITHUB_TOKEN:-}}" ]; then
+        fetch_awf_source docs/awf-config.schema.json /tmp/gh-aw/agent/awf-config.schema.json || true
+        fetch_awf_source src/awf-config-schema.json /tmp/gh-aw/agent/awf-config-runtime.schema.json || true
+        fetch_awf_source docs/awf-config-spec.md /tmp/gh-aw/agent/awf-config-spec.md || true
+      else
+        AWF_CANONICAL_FETCH_DEGRADED=true
+        AWF_FETCH_FAILED_SOURCES="docs/awf-config.schema.json\nsrc/awf-config-schema.json\ndocs/awf-config-spec.md\n"
+        echo "⚠️ AWF canonical source fetch degraded: GH_TOKEN/GITHUB_TOKEN is not set"
+      fi
+
+      for source_path in docs/awf-config.schema.json src/awf-config-schema.json docs/awf-config-spec.md; do
+        source_file=$(basename "$source_path")
+        if [ "$source_path" = "src/awf-config-schema.json" ]; then
+          target_path=/tmp/gh-aw/agent/awf-config-runtime.schema.json
+          source_file=awf-config-runtime.schema.json
+        else
+          target_path=/tmp/gh-aw/agent/"$source_file"
+        fi
+
+        if [ ! -s "$target_path" ] && [ -s "$AWF_SNAPSHOT_DIR/$source_file" ]; then
+          cp "$AWF_SNAPSHOT_DIR/$source_file" "$target_path"
+          AWF_USING_SNAPSHOT=true
+          echo "⚠️ Using last-known AWF snapshot for $source_path"
+        fi
+      done
+
+      if [ -s /tmp/gh-aw/agent/awf-config.schema.json ] && [ -s /tmp/gh-aw/agent/awf-config-runtime.schema.json ] && [ -s /tmp/gh-aw/agent/awf-config-spec.md ]; then
+        cp /tmp/gh-aw/agent/awf-config.schema.json "$AWF_SNAPSHOT_DIR/awf-config.schema.json"
+        cp /tmp/gh-aw/agent/awf-config-runtime.schema.json "$AWF_SNAPSHOT_DIR/awf-config-runtime.schema.json"
+        cp /tmp/gh-aw/agent/awf-config-spec.md "$AWF_SNAPSHOT_DIR/awf-config-spec.md"
+
+        jq -r '.properties | keys[]' /tmp/gh-aw/agent/awf-config.schema.json | sort -u \
+          > /tmp/gh-aw/agent/awf-config-top-level.txt
+        jq -r '.properties | keys[]' /tmp/gh-aw/agent/awf-config-runtime.schema.json | sort -u \
+          > /tmp/gh-aw/agent/awf-config-runtime-top-level.txt
+        rg --no-heading --no-filename 'apiProxy|container|sandbox|auth|network' pkg/workflow actions/setup \
+          | head -200 > /tmp/gh-aw/agent/awf-config-ghaw-refs.txt || true
+
+        FAILED_SOURCES_JSON=$(printf "%b" "$AWF_FETCH_FAILED_SOURCES" | sed '/^$/d' | sort -u | jq -Rsc 'split("\n") | map(select(length > 0))')
+        jq -n \
+          --arg generated_at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+          --arg spec_path "docs/awf-config-spec.md" \
+          --arg schema_path "docs/awf-config.schema.json" \
+          --arg runtime_schema_path "src/awf-config-schema.json" \
+          --arg top_level_count "$(wc -l < /tmp/gh-aw/agent/awf-config-top-level.txt | tr -d ' ')" \
+          --arg runtime_top_level_count "$(wc -l < /tmp/gh-aw/agent/awf-config-runtime-top-level.txt | tr -d ' ')" \
+          --arg refs_sample_count "$(wc -l < /tmp/gh-aw/agent/awf-config-ghaw-refs.txt | tr -d ' ')" \
+          --arg degraded "$AWF_CANONICAL_FETCH_DEGRADED" \
+          --arg using_snapshot "$AWF_USING_SNAPSHOT" \
+          --argjson failed_sources "$FAILED_SOURCES_JSON" \
+          '{
+            generated_at: $generated_at,
+            source_repo: "github/gh-aw-firewall",
+            canonical_spec: $spec_path,
+            canonical_schema: $schema_path,
+            canonical_runtime_schema: $runtime_schema_path,
+            top_level_property_count: ($top_level_count | tonumber),
+            runtime_top_level_property_count: ($runtime_top_level_count | tonumber),
+            ghaw_reference_sample_count: ($refs_sample_count | tonumber),
+            degraded: ($degraded == "true"),
+            using_snapshot: ($using_snapshot == "true"),
+            failed_sources: $failed_sources
+          }' > /tmp/gh-aw/agent/awf-config-drift.json
+        if [ "$AWF_CANONICAL_FETCH_DEGRADED" = true ]; then
+          echo "⚠️ AWF canonical source fetch degraded; continuing in non-fatal mode"
+        else
+          echo "✓ AWF config source pre-check artifacts written under /tmp/gh-aw/agent/"
+        fi
+      else
+        AWF_CANONICAL_FETCH_DEGRADED=true
+        FAILED_SOURCES_JSON=$(printf "%b" "$AWF_FETCH_FAILED_SOURCES" | sed '/^$/d' | sort -u | jq -Rsc 'split("\n") | map(select(length > 0))')
+        jq -n \
+          --arg generated_at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+          --argjson failed_sources "$FAILED_SOURCES_JSON" \
+          '{
+            generated_at: $generated_at,
+            source_repo: "github/gh-aw-firewall",
+            degraded: true,
+            warning: "canonical source retrieval failed; skipping destructive AWF drift actions",
+            failed_sources: $failed_sources
+          }' > /tmp/gh-aw/agent/awf-config-drift.json
+        echo "⚠️ AWF canonical source fetch failed; run marked degraded (non-fatal)"
+      fi
+sandbox:
+  agent:
+    sudo: false
 ---
+
 # Schema Consistency Checker
 
 You are an expert system that detects inconsistencies between:
@@ -177,49 +393,80 @@ Here are proven strategies you can use or build upon:
 2. Example: `grep -r "type.*string" pkg/parser/schemas/ | grep engine`
 3. Cross-reference with parser implementation
 
+## Turn Budget
+
+You have a maximum turn budget. **Spend turns wisely**:
+
+- **Batch multiple bash checks into a single command** using `&&`, `||`, or heredocs — one tool call is always better than two.
+- **Stop investigating once you have enough findings** for the report. Depth on 3–5 real issues is better than breadth over 20 superficial checks.
+- **Prioritize field_gaps** from the pre-computed data — they are high-signal and require no additional discovery turns.
+- **Do NOT iterate through every schema field one-by-one** — use bulk grep/jq queries that scan all fields in a single pass.
+- **Skip a category** if you have already found 3+ findings from other categories — you do not need to cover every area every run.
+
 ## Implementation Steps
 
-### Step 1: Load Previous Strategies
+### Step 0: Read Pre-Computed Data + Strategies in One Pass (Start Here)
+
+Before doing anything else, read both the schema diff and the strategy cache in a single command:
+
 ```bash
-# Check if strategies file exists
-if [ -f /tmp/gh-aw/cache-memory/strategies.json ]; then
-  cat /tmp/gh-aw/cache-memory/strategies.json
+echo "=== SCHEMA DIFF ===" && cat /tmp/gh-aw/agent/schema-diff.json && \
+echo "=== STRATEGIES ===" && \
+([ -f /tmp/gh-aw/cache-memory/strategies.json ] && cat /tmp/gh-aw/cache-memory/strategies.json || echo "No strategies cached yet")
+```
+
+The schema diff contains:
+- `schema_fields`: All top-level field names in the main JSON schema
+- `parser_yaml_fields`: All yaml-tagged struct fields in `pkg/parser/*.go`
+- `workflow_yaml_fields`: All yaml-tagged struct fields in `pkg/workflow/*.go`
+- `used_in_workflows`: All top-level frontmatter keys used in `.github/workflows/*.md`
+- `field_types`: Schema field types for all top-level fields
+- `field_gaps.in_schema_not_parser`: Fields in schema absent from parser yaml tags
+- `field_gaps.in_parser_not_schema`: Fields as parser yaml tags absent from schema
+- `field_gaps.in_schema_not_workflow`: Fields in schema absent from workflow compiler yaml tags
+- `field_gaps.in_used_not_schema`: Fields used in workflow files but not in schema
+
+**Use this pre-computed data as your primary starting point.** Do NOT re-run the field enumeration commands from scratch — instead, refine and supplement the pre-computed data with targeted follow-up queries (e.g., checking a specific file for a specific field).
+
+### Step 1: Choose Analysis Focus
+
+Using the pre-computed `field_gaps` plus the strategy cache:
+- If `field_gaps` show promising leads, start there (they are likely high-signal)
+- If cache has strategies, use a proven strategy 70% of the time; try a new approach 30% of the time
+
+```bash
+# Determine selection mode (0-6 = proven strategy, 7-9 = new approach)
+day_mod=$(( $(date +%j) % 10 ))
+if [ "$day_mod" -le 6 ]; then
+  echo "Use proven strategy from cache"
+else
+  echo "Try new approach"
 fi
 ```
 
-### Step 2: Choose Strategy
-- If cache exists and has strategies, use proven strategy 70% of time
-- Otherwise or 30% of time, try new/different approach
+### Step 2: Execute Targeted Analysis (Batch Operations)
 
-### Step 3: Execute Analysis
-Use chosen strategy to find inconsistencies. Examples:
+Use the pre-computed data as context and run **targeted, batched** follow-up commands only when
+deeper inspection is needed.
 
-**Example: Field enumeration**
+**Batch multiple verifications together** (one call, multiple results):
 ```bash
-# Extract schema fields using jq for robust JSON parsing
-jq -r '.properties | keys[]' pkg/parser/schemas/main_workflow_schema.json 2>/dev/null | sort -u
-
-# Extract parser fields from pkg/parser (look for yaml tags)
-grep -r "yaml:\"" pkg/parser/*.go | grep -o 'yaml:"[^"]*"' | sort -u
-
-# Extract workflow compiler fields from pkg/workflow (look for yaml tags and frontmatter access)
-grep -r "yaml:\"" pkg/workflow/*.go | grep -o 'yaml:"[^"]*"' | sort -u
-grep -r 'frontmatter\["[^"]*"\]' pkg/workflow/*.go | grep -o '\["[^"]*"\]' | sort -u
-
-# Extract documented fields
-grep -r "^###\? " docs/src/content/docs/reference/frontmatter.md
+# Replace fieldA/fieldB/fieldC with actual field names from field_gaps in the pre-computed data
+for field in fieldA fieldB fieldC; do
+  echo "=== $field ===" && \
+  grep -r "$field" pkg/parser/ pkg/workflow/ 2>/dev/null | grep -v "_test.go" | head -5 || echo "(not found)"
+done
 ```
 
-**Example: Type checking**
+**Bulk type checking — all fields in one jq pass**:
 ```bash
-# Find schema field types (handles different JSON Schema patterns)
 jq -r '
   (.properties // {}) | to_entries[] | 
   "\(.key): \(.value.type // .value.oneOf // .value.anyOf // .value.allOf // "complex")"
 ' pkg/parser/schemas/main_workflow_schema.json 2>/dev/null || echo "Failed to parse schema"
 ```
 
-### Step 4: Record Findings
+### Step 3: Record Findings
 Create a structured list of inconsistencies found:
 
 ```markdown
@@ -244,7 +491,7 @@ Create a structured list of inconsistencies found:
    - Impact: Users may not understand error
 ```
 
-### Step 5: Update Cache
+### Step 4: Update Cache
 Save successful strategy and findings to cache:
 ```bash
 # Update strategies.json with results
@@ -256,8 +503,11 @@ cat > /tmp/gh-aw/cache-memory/strategies.json << 'EOF'
 EOF
 ```
 
-### Step 6: Create Discussion
-Generate a comprehensive report for discussion output.
+### Step 5: Create Discussion
+
+**⚠️ MANDATORY STEP**: After completing your analysis, you **MUST** call the `create_discussion` safe-output tool with your findings report. **DO NOT just write the report in your output text** — you MUST actually invoke the tool. The workflow will fail if you skip this step.
+
+Use this discussion format for the content you pass to `create_discussion`:
 
 ## Discussion Report Format
 
@@ -331,10 +581,11 @@ Create a well-structured discussion report:
 - Suggest concrete fixes
 
 ### Efficiency  
-- Use bash tools efficiently (grep, jq, etc.)
+- **Always start from `/tmp/gh-aw/agent/schema-diff.json`** — this pre-computed diff eliminates the need to re-read all source files
+- Use targeted bash commands to verify specific leads from the pre-computed data
 - Cache results when re-analyzing same data
 - Don't re-check things found in previous runs (check cache first)
-- Focus on high-impact areas
+- Focus on high-impact areas (field gaps with parser mismatches are usually most critical)
 
 ### Strategy Evolution
 - Try genuinely different approaches when not using cached strategies
@@ -359,10 +610,4 @@ A successful run:
 - ✅ Creates a detailed discussion report
 - ✅ Provides actionable recommendations
 
-Begin your analysis now. Check the cache, choose a strategy, execute it, and report your findings in a discussion.
-
-**Important**: If no action is needed after completing your analysis, you **MUST** call the `noop` safe-output tool with a brief explanation. Failing to call any safe-output tool is the most common cause of safe-output workflow failures.
-
-```json
-{"noop": {"message": "No action needed: [brief explanation of what was analyzed and why]"}}
-```
+Begin your analysis now. Check the cache, choose a strategy, execute it, and **call `create_discussion` with your findings** to complete the workflow.

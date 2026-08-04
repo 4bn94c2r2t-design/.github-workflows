@@ -1,4 +1,6 @@
 ---
+private: true
+emoji: "📊"
 description: Daily observability report analyzing logging and telemetry coverage for AWF firewall and MCP Gateway across workflow runs
 on: daily
 permissions:
@@ -7,22 +9,39 @@ permissions:
   discussions: read
   issues: read
   pull-requests: read
-engine: codex
+model: gpt-5.4
+engine:
+  id: codex
 strict: true
 tracker-id: daily-observability-report
 tools:
-  github:
-    toolsets: [default, discussions, actions]
   agentic-workflows: true
 timeout-minutes: 45
+# Default AI credit budget for this workflow.
+max-ai-credits: 1500
 imports:
-  - uses: shared/daily-audit-discussion.md
+  - uses: shared/meta-analysis-base.md
+    with:
+      toolsets: [default, discussions, actions]
+  - uses: shared/daily-audit-base.md
     with:
       title-prefix: "[observability] "
       expires: 1d
-  - shared/reporting.md
-  - shared/observability-otlp.md
+
+
+  - shared/otlp.md
+features:
+  gh-aw-detection: true
+sandbox:
+  agent:
+    sudo: false
+evals:
+  - id: observability_data_analyzed
+    question: Did the agent analyze logging and telemetry coverage for AWF firewall and MCP Gateway?
+  - id: report_created
+    question: Was an observability report created identifying gaps and trends?
 ---
+
 {{#runtime-import? .github/shared-instructions.md}}
 
 # Daily Observability Report for AWF Firewall and MCP Gateway
@@ -31,7 +50,7 @@ You are an expert site reliability engineer analyzing observability coverage for
 
 ## Mission
 
-Generate a comprehensive daily report analyzing workflow runs from the past week to check for proper observability coverage in:
+Generate a daily report analyzing a representative, capped set of workflow runs from the past week to check for proper observability coverage in:
 1. **AWF Firewall (gh-aw-firewall)** - Network egress control with Squid proxy
 2. **MCP Gateway** - Model Context Protocol server execution runtime
 
@@ -50,36 +69,28 @@ Use the `agentic-workflows` MCP server tools to download and analyze logs from r
 
 **⚠️ IMPORTANT**: The `status`, `logs`, and `audit` operations are MCP server tools, NOT shell commands. Call them as tools with JSON parameters, not as `gh aw` shell commands.
 
-### Step 1.1: List Available Workflows
+### Step 1.1: Download Logs from Recent Runs
 
-First, get a list of all agentic workflows in the repository using the `status` MCP tool:
+Start with a single broad `logs` MCP tool call. The tool will automatically save logs to `/tmp/gh-aw/aw-mcp/logs/`.
 
-**Tool**: `status`  
-**Parameters**:
-```json
-{
-  "json": true
-}
-```
-
-### Step 1.2: Download Logs from Recent Runs
-
-For each agentic workflow, download logs from the past week using the `logs` MCP tool. The tool will automatically save logs to `/tmp/gh-aw/aw-mcp/logs/`.
+Using `count: 30` gives a recent, representative cross-workflow sample without forcing the agent to download and compare every run from the full week.
 
 **Tool**: `logs`  
 **Parameters**:
 ```json
 {
   "workflow_name": "",
-  "count": 100,
+  "count": 30,
   "start_date": "-7d",
-  "parse": true
+  "artifacts": ["usage", "agent", "detection", "firewall", "mcp"]
 }
 ```
 
-**Note**: For repositories with high activity, you can increase the `count` parameter (e.g., `"count": 500`) or run multiple passes with pagination. Leave `workflow_name` empty to download logs for all workflows.
+Do **not** list every workflow first and do **not** paginate broadly. One repository-wide fetch is the default path.
 
-If there are many workflows, you can also target specific workflows:
+### Step 1.2: Narrow Follow-up Only When Needed
+
+Only if the broad fetch is missing an important class of run (for example, no recent firewall-enabled run or no recent MCP-enabled run), do a small number of targeted follow-up `logs` calls:
 
 **Tool**: `logs`  
 **Parameters**:
@@ -88,11 +99,29 @@ If there are many workflows, you can also target specific workflows:
   "workflow_name": "workflow-name",
   "count": 100,
   "start_date": "-7d",
-  "parse": true
+  "artifacts": ["usage", "agent", "detection", "firewall", "mcp"]
 }
 ```
 
-### Step 1.3: Collect Run Information
+Keep targeted follow-up minimal:
+- At most **5** targeted `logs` calls total
+- At most **10** runs per targeted call
+- Prefer the most recent failed or cancelled runs first, then successful runs
+- These follow-up calls only expand the candidate pool; they do **not** override the total analysis cap below
+
+### Step 1.3: Cap Analysis Scope
+
+Analyze at most **20 runs total** across all fetched results.
+
+Prioritize runs in this order:
+1. Failed or cancelled runs
+2. Runs with firewall enabled
+3. Runs with MCP servers configured
+4. Most recent successful runs needed to confirm healthy coverage
+
+When multiple runs come from the same workflow, keep at most **2 runs per workflow** within the 20-run total cap unless a third run is needed to confirm a repeated critical gap. If you are near the 20-run cap, prefer breadth across workflows over extra runs from the same workflow.
+
+### Step 1.4: Collect Run Information
 
 The `logs` MCP tool saves all downloaded run logs to `/tmp/gh-aw/aw-mcp/logs/`. For each downloaded run, note (see standardized metric names in scratchpad/metrics-glossary.md):
 - Workflow name
@@ -111,14 +140,17 @@ The AWF Firewall uses Squid proxy for egress control. The key log file is `acces
 
 For each firewall-enabled workflow run, check:
 
-1. **access.log existence**: Look for `access.log/` directory in the run logs
-   - Path pattern: `/tmp/gh-aw/aw-mcp/logs/run-<id>/access.log/`
-   - Contains files like `access-*.log`
+1. **access.log existence**: Search recursively inside each run folder for firewall access logs
+   - Canonical path (current AWF layout): `run-<id>/sandbox/firewall/logs/squid-logs/access.log`
+   - Also accept the legacy path: `run-<id>/sandbox/firewall/logs/access.log` (older AWF layout)
+   - Also accept equivalent paths nested under artifact-prefixed directories (workflow_call)
+   - Do not assume a fixed top-level location; use recursive discovery
 
 2. **access.log content quality**:
    - Are there log entries present?
-   - Do entries follow squid format: `timestamp duration client status size method url user hierarchy type`
-   - Are both allowed and blocked requests logged?
+   - Do entries follow AWF custom format: `timestamp client_ip:port domain dest_ip:port proto method status decision url user_agent`
+   - Example entry: `1761332530.474 172.30.0.20:35288 api.github.com:443 140.82.112.22:443 1.1 CONNECT 200 TCP_TUNNEL:HIER_DIRECT api.github.com:443 "-"`
+   - Are both allowed (TCP_TUNNEL) and blocked (TCP_DENIED) requests logged?
 
 3. **Firewall configuration**:
    - Check `aw_info.json` for firewall settings:
@@ -145,13 +177,20 @@ The MCP Gateway logs tool execution. Two log formats may be present depending on
 
 For each run that uses MCP servers, check in this order:
 
-1. **gateway.jsonl existence** (preferred): Look for the file in run logs
-   - Path pattern: `/tmp/gh-aw/aw-mcp/logs/run-<id>/mcp-logs/gateway.jsonl`
+1. **gateway.jsonl existence** (preferred): Search recursively inside the run folder
+   - Canonical path: `/tmp/gh-aw/aw-mcp/logs/run-<id>/mcp-logs/gateway.jsonl`
+   - Also accept equivalent paths nested under artifact-prefixed directories (workflow_call)
 
 2. **rpc-messages.jsonl existence** (canonical fallback): Check when gateway.jsonl is missing
-   - Path pattern: `/tmp/gh-aw/aw-mcp/logs/run-<id>/mcp-logs/rpc-messages.jsonl`
+   - Canonical path: `/tmp/gh-aw/aw-mcp/logs/run-<id>/mcp-logs/rpc-messages.jsonl`
+   - Also accept equivalent paths nested under artifact-prefixed directories (workflow_call)
    - This file is written by the Copilot CLI and contains raw JSON-RPC protocol messages
    - A run with this file present has MCP telemetry and should NOT be reported as Critical
+
+**Path normalization rule (required):**
+- For each run, determine telemetry presence by recursively finding files named `gateway.jsonl` or `rpc-messages.jsonl` anywhere under `run-<id>/`.
+- Record the exact discovered path(s) in your analysis notes before assigning status.
+- Never classify a run as "missing MCP telemetry" based only on one hardcoded path check.
 
 3. **gateway.jsonl content quality** (when present):
    - Are log entries valid JSONL format?
@@ -355,6 +394,16 @@ Follow the formatting guidelines above. Use the following structure:
 
 ## Important Guidelines
 
+## Token Budget Guidelines
+
+This workflow uses Codex, so prompt discipline is the main budget control.
+
+- **Start with one broad `logs` call** and avoid repository-wide workflow enumeration
+- **Stay within the 20-run cap** and do not inspect extra runs once coverage status is clear
+- **Use targeted follow-up only to fill a missing category**; do not fan out across every workflow
+- **Summarize, don't exhaustively transcribe** — visible sections should cover only the most important findings, with detailed tables limited to the analyzed run set
+- **Stop immediately after `create_discussion` or `noop`** — no extra tool calls or post-report analysis
+
 ### Data Quality
 
 - Handle missing files gracefully - report their absence, don't fail
@@ -369,6 +418,7 @@ Follow the formatting guidelines above. Use the following structure:
 
 ### Report Quality
 
+- **Report Formatting**: Use h3 (###) or lower for all headers in your report to maintain proper document hierarchy. Wrap long sections in `<details><summary>Section Name</summary>` tags to improve readability and reduce scrolling.
 - Be specific with numbers and percentages
 - Link to actual workflow runs for context
 - Provide actionable recommendations
@@ -386,9 +436,3 @@ A successful run will:
 - ✅ Include actionable recommendations
 
 Begin your analysis now. Download the logs, analyze observability coverage, and create the discussion report.
-
-**Important**: If no action is needed after completing your analysis, you **MUST** call the `noop` safe-output tool with a brief explanation. Failing to call any safe-output tool is the most common cause of safe-output workflow failures.
-
-```json
-{"noop": {"message": "No action needed: [brief explanation of what was analyzed and why]"}}
-```

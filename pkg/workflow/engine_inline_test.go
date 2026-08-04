@@ -15,15 +15,17 @@ import (
 // into an EngineConfig with IsInlineDefinition=true.
 func TestExtractEngineConfig_InlineDefinition(t *testing.T) {
 	tests := []struct {
-		name                  string
-		frontmatter           map[string]any
-		expectedID            string
-		expectedVersion       string
-		expectedModel         string
-		expectedProviderID    string
-		expectedSecret        string
-		expectInlineFlag      bool
-		expectedEngineSetting string
+		name                     string
+		frontmatter              map[string]any
+		expectedID               string
+		expectedVersion          string
+		expectedModel            string
+		expectedProviderID       string
+		expectedSecret           string
+		expectedPermission       string
+		expectInlineFlag         bool
+		expectedEngineSetting    string
+		expectDeprecationWarning bool // true when engine.model (deprecated) is used
 	}{
 		{
 			name: "runtime only",
@@ -51,6 +53,21 @@ func TestExtractEngineConfig_InlineDefinition(t *testing.T) {
 			expectedID:            "codex",
 			expectedVersion:       "0.105.0",
 			expectedEngineSetting: "codex",
+			expectInlineFlag:      true,
+		},
+		{
+			name: "runtime with permission mode",
+			frontmatter: map[string]any{
+				"engine": map[string]any{
+					"permission-mode": "plan",
+					"runtime": map[string]any{
+						"id": "claude",
+					},
+				},
+			},
+			expectedID:            "claude",
+			expectedPermission:    "plan",
+			expectedEngineSetting: "claude",
 			expectInlineFlag:      true,
 		},
 		{
@@ -93,21 +110,73 @@ func TestExtractEngineConfig_InlineDefinition(t *testing.T) {
 			expectedEngineSetting: "claude",
 			expectInlineFlag:      true,
 		},
+		{
+			name: "top-level model overrides deprecated engine.model in inline engine",
+			frontmatter: map[string]any{
+				"engine": map[string]any{
+					"runtime": map[string]any{
+						"id": "codex",
+					},
+					"model": "gpt-4o",
+				},
+				"model": "gpt-5",
+			},
+			expectedID:               "codex",
+			expectedModel:            "gpt-5",
+			expectedEngineSetting:    "codex",
+			expectInlineFlag:         true,
+			expectDeprecationWarning: true,
+		},
+		{
+			name: "deprecated engine.model in inline engine (no top-level model)",
+			frontmatter: map[string]any{
+				"engine": map[string]any{
+					"runtime": map[string]any{
+						"id": "codex",
+					},
+					"model": "gpt-4o",
+				},
+			},
+			expectedID:               "codex",
+			expectedModel:            "gpt-4o",
+			expectedEngineSetting:    "codex",
+			expectInlineFlag:         true,
+			expectDeprecationWarning: true,
+		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			c := NewCompiler()
-			engineSetting, config := c.ExtractEngineConfig(tt.frontmatter)
+			var engineSetting string
+			var config *EngineConfig
+			var model string
+			stderr := captureStderr(func() {
+				engineSetting, config, model = c.ExtractEngineConfig(tt.frontmatter)
+			})
 
 			require.NotNil(t, config, "should return non-nil EngineConfig for inline definition")
 			assert.Equal(t, tt.expectedEngineSetting, engineSetting, "engineSetting should equal runtime.id")
 			assert.Equal(t, tt.expectedID, config.ID, "config.ID should equal runtime.id")
 			assert.Equal(t, tt.expectInlineFlag, config.IsInlineDefinition, "IsInlineDefinition flag should be set")
 			assert.Equal(t, tt.expectedVersion, config.Version, "Version should match runtime.version")
-			assert.Equal(t, tt.expectedModel, config.Model, "Model should match provider.model")
+			assert.Equal(t, tt.expectedModel, model, "Model should match provider.model")
 			assert.Equal(t, tt.expectedProviderID, config.InlineProviderID, "InlineProviderID should match provider.id")
-			assert.Equal(t, tt.expectedSecret, config.InlineProviderSecret, "InlineProviderSecret should match provider.auth.secret")
+			if tt.expectedSecret != "" {
+				require.NotNil(t, config.InlineProviderAuth, "InlineProviderAuth should be set when secret is expected")
+				assert.Equal(t, tt.expectedSecret, config.InlineProviderAuth.Secret, "InlineProviderAuth.Secret should match provider.auth.secret")
+			} else {
+				assert.Nil(t, config.InlineProviderAuth, "InlineProviderAuth should be nil when provider.auth is omitted")
+			}
+			assert.Equal(t, tt.expectedPermission, config.PermissionMode, "PermissionMode should match engine.permission-mode")
+
+			if tt.expectDeprecationWarning {
+				assert.Contains(t, stderr, "engine.model' is deprecated",
+					"expected deprecation warning in stderr")
+			} else {
+				assert.NotContains(t, stderr, "engine.model' is deprecated",
+					"unexpected deprecation warning in stderr for non-deprecated path")
+			}
 		})
 	}
 }
@@ -121,7 +190,7 @@ func TestExtractEngineConfig_InlineDefinition_NotTriggeredByIDField(t *testing.T
 			"id": "copilot",
 		},
 	}
-	_, config := c.ExtractEngineConfig(frontmatter)
+	_, config, _ := c.ExtractEngineConfig(frontmatter)
 
 	require.NotNil(t, config, "should return non-nil EngineConfig")
 	assert.Equal(t, "copilot", config.ID, "ID should be set from 'id' field")
@@ -137,7 +206,7 @@ func TestExtractEngineConfig_LegacyStringFormat_Regression(t *testing.T) {
 	for _, engineID := range []string{"copilot", "claude", "codex", "gemini"} {
 		t.Run(engineID, func(t *testing.T) {
 			frontmatter := map[string]any{"engine": engineID}
-			engineSetting, config := c.ExtractEngineConfig(frontmatter)
+			engineSetting, config, _ := c.ExtractEngineConfig(frontmatter)
 
 			require.NotNil(t, config, "should return non-nil EngineConfig for string format")
 			assert.Equal(t, engineID, engineSetting, "engineSetting should equal the engine string")
@@ -159,8 +228,8 @@ func TestValidateEngineInlineDefinition_MissingRuntimeID(t *testing.T) {
 
 	err := c.validateEngineInlineDefinition(config)
 	require.Error(t, err, "missing runtime.id should return an error")
-	assert.Contains(t, err.Error(), "runtime.id", "error should mention the missing field")
-	assert.Contains(t, err.Error(), string(constants.DocsEnginesURL), "error should include docs URL")
+	require.ErrorContains(t, err, "runtime.id", "error should mention the missing field")
+	require.ErrorContains(t, err, string(constants.DocsEnginesURL), "error should include docs URL")
 }
 
 // TestValidateEngineInlineDefinition_ValidRuntimeID verifies that a valid inline
@@ -203,10 +272,12 @@ func TestRegisterInlineEngineDefinition_PreservesBuiltInDisplayName(t *testing.T
 	originalDisplayName := builtIn.DisplayName
 
 	config := &EngineConfig{
-		IsInlineDefinition:   true,
-		ID:                   "codex",
-		InlineProviderID:     "openai",
-		InlineProviderSecret: "MY_KEY",
+		IsInlineDefinition: true,
+		ID:                 "codex",
+		InlineProviderID:   "openai",
+		InlineProviderAuth: &AuthDefinition{
+			Secret: "MY_KEY",
+		},
 	}
 	c.registerInlineEngineDefinition(config)
 
@@ -216,9 +287,9 @@ func TestRegisterInlineEngineDefinition_PreservesBuiltInDisplayName(t *testing.T
 		"display name should be preserved from built-in definition")
 	assert.Equal(t, "openai", updated.Provider.Name,
 		"provider should be overridden by inline definition")
-	require.Len(t, updated.Auth, 1,
-		"auth binding should be set from inline definition")
-	assert.Equal(t, "MY_KEY", updated.Auth[0].Secret,
+	require.NotNil(t, updated.Provider.Auth,
+		"auth should be set from inline definition")
+	assert.Equal(t, "MY_KEY", updated.Provider.Auth.Secret,
 		"auth secret should be set from inline provider auth")
 }
 
@@ -239,7 +310,7 @@ func TestInlineEngineDefinition_ResolvesViaCatalog(t *testing.T) {
 		},
 	}
 
-	_, config := c.ExtractEngineConfig(frontmatter)
+	_, config, _ := c.ExtractEngineConfig(frontmatter)
 	require.NotNil(t, config, "should extract EngineConfig from inline definition")
 	require.True(t, config.IsInlineDefinition, "should be flagged as inline definition")
 
@@ -270,10 +341,63 @@ func TestInlineEngineDefinition_UnknownRuntimeID(t *testing.T) {
 	// validateEngineInlineDefinition should catch the unknown runtime ID with a clear error.
 	err := c.validateEngineInlineDefinition(config)
 	require.Error(t, err, "unknown runtime.id should produce a validation error")
-	assert.Contains(t, err.Error(), "nonexistent-runtime",
+	require.ErrorContains(t, err, "nonexistent-runtime",
 		"error should mention the unknown runtime ID")
-	assert.Contains(t, err.Error(), "runtime.id",
+	require.ErrorContains(t, err, "runtime.id",
 		"error should mention the 'runtime.id' field")
-	assert.Contains(t, err.Error(), string(constants.DocsEnginesURL),
+	require.ErrorContains(t, err, string(constants.DocsEnginesURL),
 		"error should include the docs URL")
+}
+
+// TestExtractEngineConfig_InlineDefinition_Bare verifies that engine.bare is
+// parsed correctly in the inline engine definition path.
+func TestExtractEngineConfig_InlineDefinition_Bare(t *testing.T) {
+	compiler := NewCompiler()
+
+	t.Run("bare true with inline definition", func(t *testing.T) {
+		frontmatter := map[string]any{
+			"engine": map[string]any{
+				"runtime": map[string]any{
+					"id": "claude",
+				},
+				"bare": true,
+			},
+		}
+
+		_, config, _ := compiler.ExtractEngineConfig(frontmatter)
+		require.NotNil(t, config, "inline definition with bare:true should produce a config")
+		assert.True(t, config.IsInlineDefinition, "Expected inline definition")
+		assert.True(t, config.Bare, "Expected Bare=true for inline definition with bare:true")
+	})
+
+	t.Run("bare false with inline definition", func(t *testing.T) {
+		frontmatter := map[string]any{
+			"engine": map[string]any{
+				"runtime": map[string]any{
+					"id": "codex",
+				},
+				"bare": false,
+			},
+		}
+
+		_, config, _ := compiler.ExtractEngineConfig(frontmatter)
+		require.NotNil(t, config, "inline definition with bare:false should produce a config")
+		assert.True(t, config.IsInlineDefinition, "Expected inline definition")
+		assert.False(t, config.Bare, "Expected Bare=false")
+	})
+
+	t.Run("bare not set defaults to false with inline definition", func(t *testing.T) {
+		frontmatter := map[string]any{
+			"engine": map[string]any{
+				"runtime": map[string]any{
+					"id": "claude",
+				},
+			},
+		}
+
+		_, config, _ := compiler.ExtractEngineConfig(frontmatter)
+		require.NotNil(t, config, "inline definition without bare field should produce a config")
+		assert.True(t, config.IsInlineDefinition, "Expected inline definition")
+		assert.False(t, config.Bare, "Expected Bare=false by default for inline definition")
+	})
 }

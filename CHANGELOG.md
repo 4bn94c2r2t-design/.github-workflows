@@ -438,6 +438,29 @@ Run `gh aw fix --write` to apply automatic updates across your repository.
 
 ### Breaking Changes
 
+#### `gh aw add` errors for packages with `aw.yml` config
+
+Running `gh aw add <package>` on a package that declares interactive config
+steps in `aw.yml` now returns an error instead of installing with a TODO
+placeholder message.
+
+**Migration:**
+- Replace `gh aw add <package>` with `gh aw add-wizard <package>` for any
+  package that declares interactive config steps in `aw.yml`.
+- If running in non-interactive automation, check whether the package supports
+  a non-interactive installation path.
+
+#### Remove `imports.if` from workflow frontmatter
+
+`imports:` entries no longer accept an `if` condition. Conditional imports are
+now rejected so the compiled workflow structure stays explicit and stable at
+compile time.
+
+**Migration:**
+- Remove `if:` from `imports:` entries and keep imports unconditional
+- For experiment-specific prompt variants, move the condition into the workflow
+  body and use `{{#if ...}}` with `{{#runtime-import ...}}`
+
 #### Terminology Change: "Agent Task" → "Agent Session"
 
 The terminology for creating Copilot coding agent work items has been updated from "agent task" to "agent session" to better reflect their purpose and avoid confusion with other task concepts.
@@ -451,6 +474,65 @@ The terminology for creating Copilot coding agent work items has been updated fr
 Run `gh aw fix` to automatically update your workflow files to use the new terminology. The deprecated `create-agent-task` key is still supported during the transition period with a deprecation warning.
 
 **Note:** The external `gh agent-task` CLI command name remains unchanged as it is maintained separately.
+
+#### Replace removed `app:` with `github-app:`
+
+The deprecated `app:` workflow frontmatter field was removed and replaced with
+`github-app:`. Workflows still using top-level `app:` or nested `app:` auth
+blocks will now fail validation.
+
+**Migration:**
+- Replace `app:` with `github-app:` everywhere in workflow frontmatter
+- Run `gh aw fix` to apply the codemod automatically
+
+#### Replace `supportsLLMGateway` flag with `llmGatewayPort`
+
+Engine configuration now requires an explicit `llmGatewayPort` value instead of
+the old `supportsLLMGateway: true` flag. The `SupportsLLMGateway` interface
+hooks were also removed.
+
+**Migration:**
+- Replace `supportsLLMGateway: true` with `llmGatewayPort: <port>`
+- Update custom engine implementations that relied on `SupportsLLMGateway`
+
+#### Decouple status comment from AI reaction defaults
+
+Status comments are no longer enabled implicitly. Workflows that relied on the
+default started/completed status comment must now enable it explicitly.
+
+**Migration:**
+- Add `status-comment: true` to workflow frontmatter when status comments are needed
+
+#### Remove top-level `sandbox: false`
+
+The deprecated top-level `sandbox: false` flag was removed. Workflows using it
+will fail validation.
+
+**Migration:**
+- Replace `sandbox: false` with:
+  ```yaml
+  sandbox:
+    agent: false
+  ```
+- Run `gh aw fix` to apply the codemod automatically
+
+#### MCP Gateway v0.1.5 validation tightening
+
+MCP Gateway v0.1.5 introduces stricter MCP server validation:
+- stdio servers must use Docker-based TOML configuration (non-Docker stdio
+  definitions are no longer supported)
+- mounts must include explicit mount modes
+- HTTP servers cannot define mounts
+
+**Migration:**
+- Review and update MCP server definitions for the new requirements
+- Run `gh aw compile` to detect and fix invalid configurations before upgrading
+
+### Bug Fixes
+
+#### Bump the default gh-aw-firewall version to v0.27.7 and sync the embedded AWF config schema.
+
+This updates `DefaultFirewallVersion`, refreshes the embedded AWF schema for the new terminal-cap HTTP 403 behavior and `maxCacheMisses` support, and regenerates pinned workflow artifacts.
 
 ## v0.35.1 - 2026-01-06
 
@@ -2966,4 +3048,3 @@ Updated the Codex engine's remote GitHub MCP server configuration to use the new
 
 - Convert TypeScript safe output files to CommonJS and remove TypeScript compilation
 - Update Claude Code CLI to version 2.0.10
-

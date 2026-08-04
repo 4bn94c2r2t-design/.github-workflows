@@ -61,12 +61,12 @@ func TestExtractSecretName(t *testing.T) {
 func TestExtractSecretsFromConfig(t *testing.T) {
 	tests := []struct {
 		name            string
-		config          parser.MCPServerConfig
+		config          parser.RegistryMCPServerConfig
 		expectedSecrets []string
 	}{
 		{
 			name: "HTTP headers with secrets",
-			config: parser.MCPServerConfig{BaseMCPServerConfig: types.BaseMCPServerConfig{Type: "http",
+			config: parser.RegistryMCPServerConfig{BaseMCPServerConfig: types.BaseMCPServerConfig{Type: "http",
 				Headers: map[string]string{
 					"DD_API_KEY":         "${{ secrets.DD_API_KEY }}",
 					"DD_APPLICATION_KEY": "${{ secrets.DD_APPLICATION_KEY }}",
@@ -77,7 +77,7 @@ func TestExtractSecretsFromConfig(t *testing.T) {
 		},
 		{
 			name: "env vars with secrets",
-			config: parser.MCPServerConfig{BaseMCPServerConfig: types.BaseMCPServerConfig{Type: "stdio",
+			config: parser.RegistryMCPServerConfig{BaseMCPServerConfig: types.BaseMCPServerConfig{Type: "stdio",
 				Env: map[string]string{
 					"API_KEY": "${{ secrets.API_KEY }}",
 					"TOKEN":   "${{ secrets.TOKEN }}",
@@ -87,7 +87,7 @@ func TestExtractSecretsFromConfig(t *testing.T) {
 		},
 		{
 			name: "mixed headers and env",
-			config: parser.MCPServerConfig{BaseMCPServerConfig: types.BaseMCPServerConfig{Type: "http",
+			config: parser.RegistryMCPServerConfig{BaseMCPServerConfig: types.BaseMCPServerConfig{Type: "http",
 				Headers: map[string]string{
 					"Authorization": "Bearer ${{ secrets.AUTH_TOKEN }}",
 				},
@@ -99,7 +99,7 @@ func TestExtractSecretsFromConfig(t *testing.T) {
 		},
 		{
 			name: "no secrets",
-			config: parser.MCPServerConfig{BaseMCPServerConfig: types.BaseMCPServerConfig{Type: "stdio",
+			config: parser.RegistryMCPServerConfig{BaseMCPServerConfig: types.BaseMCPServerConfig{Type: "stdio",
 				Env: map[string]string{
 					"SIMPLE_VAR": "plain value",
 				}}, Name: "simple-server",
@@ -108,7 +108,7 @@ func TestExtractSecretsFromConfig(t *testing.T) {
 		},
 		{
 			name: "duplicate secrets (should only appear once)",
-			config: parser.MCPServerConfig{BaseMCPServerConfig: types.BaseMCPServerConfig{Type: "http",
+			config: parser.RegistryMCPServerConfig{BaseMCPServerConfig: types.BaseMCPServerConfig{Type: "http",
 				Headers: map[string]string{
 					"Header1": "${{ secrets.API_KEY }}",
 					"Header2": "${{ secrets.API_KEY }}",
@@ -127,25 +127,25 @@ func TestExtractSecretsFromConfig(t *testing.T) {
 			}
 
 			// Create a map of expected secrets for easier lookup
-			expectedMap := make(map[string]bool)
+			expectedMap := make(map[string]struct{})
 			for _, name := range tt.expectedSecrets {
-				expectedMap[name] = true
+				expectedMap[name] = struct{}{}
 			}
 
 			// Check that all extracted secrets are expected
 			for _, secret := range secrets {
-				if !expectedMap[secret.Name] {
+				if _, ok := expectedMap[secret.Name]; !ok {
 					t.Errorf("Unexpected secret: %s", secret.Name)
 				}
 			}
 
 			// Check that all expected secrets were extracted
-			actualMap := make(map[string]bool)
+			actualMap := make(map[string]struct{})
 			for _, secret := range secrets {
-				actualMap[secret.Name] = true
+				actualMap[secret.Name] = struct{}{}
 			}
 			for _, expected := range tt.expectedSecrets {
-				if !actualMap[expected] {
+				if _, ok := actualMap[expected]; !ok {
 					t.Errorf("Missing expected secret: %s", expected)
 				}
 			}

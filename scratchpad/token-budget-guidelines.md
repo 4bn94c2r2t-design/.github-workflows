@@ -239,7 +239,7 @@ Explicit instructions in workflow prompts to reduce token consumption:
 **Previous Configuration:**
 - No max-turns limit
 - 30-minute timeout
-- Scans all lock files comprehensively
+- Scans all lock files
 - No issue-creation cap per run
 - Re-reads glossary multiple times
 
@@ -268,15 +268,177 @@ Explicit instructions in workflow prompts to reduce token consumption:
 - Issue-creation cap prevents excessive GitHub API calls
 - Cache-based skip logic avoids redundant re-scanning
 
+### Daily Syntax Error Quality Check
+
+**Engine**: Copilot - max-turns not available
+
+**Previous Configuration (2026-04-06 optimization):**
+- 20-minute timeout
+- Tests 2 workflows with 2 different error categories
+- Compact one-line scoring format (no verbose JSON)
+- Early stop (noop) when average score ≥ 70 and no individual score < 55
+- 235 candidate workflows listed for agent selection → agent often read many to compare complexity
+- `cat .github/workflows/*.md` bash permission allowed reading all 235 files
+- Verbose per-dimension rubrics (~115 lines) added to every prompt context
+
+**Re-optimized Configuration (2026-04-29):**
+- `timeout-minutes: 20` (unchanged)
+- **Pre-select 5 random candidates** in the pre-step (`shuf -n 5`) — agent only sees 5 choices instead of 235
+- **Removed `cat .github/workflows/*.md` bash permission** — agent can only preview with `head -n 30`
+- **Removed `find` and `head -n *` bash permissions** — prevents unbounded file reads
+- Lowered early-stop threshold: ≥ 70 → **≥ 65** (fires more often, skipping issue generation)
+- Lowered individual score floor: < 55 → **< 50**
+- Condensed verbose scoring rubric to a single compact table (~15 lines vs ~115 lines)
+- Turn target enforced: **≤ 20 turns** (was accidentally set to 30)
+
+**Expected Impact:**
+- **Token Reduction**: 90-95% vs the 6M run; 50-70% vs the 2026-04-06 baseline
+- **Quality**: Maintained — compiler error quality still evaluated across all 5 dimensions
+- **Runtime**: ≤ 20 turns; most runs end with noop when scores ≥ 65
+
+**Budget Target:**
+- **Target tokens/run**: 150K–400K (typical, early-stop); up to 1.5M (issue-creating run)
+- **Alert threshold**: >2M tokens
+- **Cost estimate**: $2.63-7.00 per run (typical)
+
+### Dead Code Remover
+
+**Engine**: Copilot - max-turns not available
+
+**Previous Configuration:**
+- No token budget controls
+- 30-minute timeout
+- Batch of up to 10 functions per run
+- Unlimited grep output for caller checks
+- Full test output captured per run
+
+**Optimized Configuration:**
+- `timeout-minutes: 30` (unchanged)
+- Added `## Token Budget Guidelines` section in prompt:
+  - Reduce batch from 10 to 5 functions per run
+  - Limit grep output to 5 matches (`grep -m 5`) per safety check
+  - Limit test output to last 20 lines (`tail -20`)
+  - Immediate noop (after Phase 2) if deadcode finds 0 unprocessed functions
+  - No re-read of full cache before appending
+
+**Expected Impact:**
+- **Token Reduction**: 45-55% (from ~9.1M to ~4M-5M per run)
+- **Quality**: Maintained — safety checks unchanged, build verification still required
+- **Runtime**: Reduced processing turns
+
+**Budget Target:**
+- **Target tokens/run**: 4M–5M
+- **Alert threshold**: >7M tokens
+- **Cost estimate**: $70-87.50 per run
+
+**Optimization Strategy:**
+- Half the batch size → half the safety checks, edits, and build iterations
+- Truncated grep output → avoids large result dumps increasing context
+- Truncated test output → avoids multi-MB test logs inflating token count
+- Early-stop condition (Phase 2) → skips all phases when nothing new to process
+
+### Daily Community Attribution Updater
+
+**Engine**: Copilot (claude-haiku-4.5) - max-turns not available
+
+**Previous Configuration (runaway — 2026-04-30):**
+- No token budget controls
+- 30-minute timeout
+- Unbounded Tier 3 candidate lookups (one `issue_read` per issue, up to hundreds)
+- No early-stop after PR creation / noop
+- README.md not pre-fetched (agent spent extra turns locating it)
+- 159 turns, 8.7M tokens, 35.6% firewall block rate (88/247)
+
+**Optimized Configuration (2026-04-30):**
+- `timeout-minutes: 20` (reduced from 30)
+- Tier 3 candidates capped at **5 per run** in the bash pre-step
+- `README.md` pre-copied to `/tmp/gh-aw/agent/community-data/README_current.md`
+- Added `## Token Budget Guidelines` section in prompt:
+  - Read each data file at most once
+  - At most 1 `issue_read` call per Tier 3 candidate
+  - Stop immediately after `create_pull_request` or `noop`
+  - PR body capped at 400 words
+  - No direct external HTTP calls
+
+**Expected Impact:**
+- **Token Reduction**: 90-95% (from ~8.7M to ~200K-600K per run)
+- **Quality**: Maintained — Tier 3 deferred items processed in subsequent daily runs
+- **Firewall blocks**: Eliminated — agent no longer loops retrying blocked calls
+
+**Budget Target:**
+- **Target tokens/run**: 200K–600K
+- **Alert threshold**: >1.5M tokens
+- **Cost estimate**: $3.50-10.50 per run
+
 ## Alert Thresholds (Updated)
 
-| Workflow | Target Tokens | Alert Threshold | Critical Threshold |
-|----------|--------------|-----------------|-------------------|
-| Agent Persona Explorer | 120K-180K | >200K | >250K |
-| CI Cleaner | 68K-90K | >120K | >150K |
-| Issue Monster | 50K-150K | >300K | >500K |
-| CI Optimization Coach | 300K-600K | >1M | >1.5M |
-| Step Name Alignment | 300K-500K | >800K | >1.2M |
+### Agent Performance Analyzer
+
+**Engine**: Copilot — max-turns not available
+
+**Configuration (2026-05-20):**
+- `timeout-minutes: 30`
+- `max-ai-credits: 40000000` (40M — raised above default; meta-orchestrator doing deep cross-agent analysis)
+- `file-glob` narrowed from `"**"` to `["*.json", "*.md"]` — reduces repo-memory context load
+- Added `## Token Budget Guidelines` section in both caveman and verbose prompt variants:
+  - Analyze top 20 agents by output volume; skip zero-output agents
+  - Use pre-loaded metrics JSON; avoid redundant API calls
+  - Cap sampled outputs to 3 per agent for quality scoring
+  - Create at most 3 improvement issues per run
+  - Stop immediately after `create_discussion` + issues are filed
+- Prompt compression experiment active (`caveman` — stripped minimal prompt vs `verbose` — full structured prompt; measures `effective_tokens`; see `experiments.prompt_compression` in workflow frontmatter)
+
+**Budget Target:**
+- **Target tokens/run**: 5M–15M (verbose variant); 3M–9M (caveman variant — ≥20% reduction goal)
+- **Alert threshold**: >25M tokens
+- **Cost estimate**: varies by model
+
+### Workflow Health Manager
+
+**Engine**: Copilot — max-turns not available
+
+**Configuration (2026-05-20):**
+- `timeout-minutes: 30`
+- `max-ai-credits: 30000000` (30M — raised above default; monitors all workflows daily)
+- `file-glob` narrowed from `"**"` to `["*.json", "*.md"]` — reduces repo-memory context load
+- Added `## Token Budget Guidelines` section in prompt:
+  - Use pre-computed `failing-workflows.json` from pre-agent step
+  - Prioritize P0/P1 issues; skip detailed P3 analysis
+  - Create at most 5 issues per run
+  - Stop after issues created and shared memory updated
+
+**Budget Target:**
+- **Target tokens/run**: 3M–10M
+- **Alert threshold**: >20M tokens
+
+### PR Triage Agent
+
+**Engine**: Copilot — max-turns not available
+
+**Configuration (2026-05-20):**
+- `timeout-minutes: 30`
+- `max-ai-credits: 10000000` (10M — firm ceiling for 6-hourly classification workflow)
+- `file-glob` narrowed from `"**"` to `["*.json", "*.md"]` — reduces repo-memory context load
+
+**Budget Target:**
+- **Target tokens/run**: 500K–2M
+- **Alert threshold**: >5M tokens
+
+
+| Workflow | Target Tokens | Alert Threshold | Critical Threshold | `max-ai-credits` |
+|----------|--------------|-----------------|-------------------|------------------------|
+| Agent Persona Explorer | 120K-180K | >200K | >250K | (default) |
+| CI Cleaner | 68K-90K | >120K | >150K | (default) |
+| Issue Monster | 50K-150K | >300K | >500K | (default) |
+| CI Optimization Coach | 300K-600K | >1M | >1.5M | (default) |
+| Step Name Alignment | 300K-500K | >800K | >1.2M | (default) |
+| Daily Syntax Error Quality Check | 150K-1.5M | >2M | >4M | (default) |
+| Dead Code Remover | 4M-5M | >7M | >9M | (default) |
+| Daily Community Attribution Updater | 200K-600K | >1.5M | >3M | (default) |
+| Agent Performance Analyzer | 5M-15M | >25M | >35M | 40000000 |
+| Workflow Health Manager | 3M-10M | >20M | >25M | 30000000 |
+| PR Triage Agent (6-hourly) | 500K-2M | >5M | >8M | 10000000 |
+| Daily Observability Report | 10M-40M | >60M | >70M | 80000000 |
 
 ## Optimization Strategies
 
@@ -410,6 +572,28 @@ When adding token budgets to a workflow:
 - 300K tokens ≈ $5.25
 
 ## Revision History
+
+- **2026-04-30**: Fixed Daily Community Attribution Updater runaway (159 turns, 8.7M tokens)
+  - Capped Tier 3 candidate lookups to 5 per run in bash pre-step (was unbounded)
+  - Pre-copied README.md to pre-fetched data directory (eliminated extra agent turns)
+  - Added `## Token Budget Guidelines` section: read-once, 1 call/candidate, stop-after-safe-output
+  - Reduced `timeout-minutes`: 30 → 20
+  - New target: 200K-600K/run; see issue #29308
+
+- **2026-04-29**: Re-optimized Daily Syntax Error Quality Check after 6.07M token run
+  - Pre-select 5 random candidates in pre-step (was 235 → agent reads many to compare)
+  - Removed `cat .github/workflows/*.md` bash permission (prevented mass file reads)
+  - Removed `find` and `head -n *` open-ended bash permissions
+  - Fixed turn target: 30 → 20 (was accidentally set to 30)
+  - Lowered early-stop threshold: ≥ 70 → ≥ 65 (fires more often)
+  - Condensed scoring rubric: ~115 lines → compact table (~15 lines)
+  - New target: 150K-400K/run (typical); see issue #29104
+
+- **2026-04-06**: Added token budget guardrails for two high-cost workflows
+  - Daily Syntax Error Quality Check: reduced to 2 test cases, compact scoring, early-stop noop (target 500K-1M/run)
+  - Dead Code Remover: reduced batch to 5 functions, truncated grep/test output, early-stop noop (target 1M-2M/run)
+  - Updated alert thresholds table to cover all seven tracked workflows
+  - See [DeepReport #24882](https://github.com/github/gh-aw/discussions/24882)
 
 - **2026-03-23**: Added token budget guardrails for top-cost workflows
   - Issue Monster: added prompt-level efficiency & early-stop guidelines (target 50K-150K/run)

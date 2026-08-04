@@ -1,4 +1,5 @@
 ---
+emoji: "🔧"
 timeout-minutes: 5
 strict: true
 on:
@@ -6,17 +7,35 @@ on:
   workflow_dispatch:
 permissions:
   issues: read
+
+sandbox:
+  agent:
+    sudo: false
+
 tools:
+  cli-proxy: true
   github:
     min-integrity: approved
     toolsets: [issues, labels]
 safe-outputs:
+  data:
+    issue_number: integer
+    label: string
+    confidence: string
+    reasoning: string
   add-labels:
     allowed: [bug, feature, enhancement, documentation, question, help-wanted, good-first-issue]
   add-comment: {}
 imports:
   - shared/github-guard-policy.md
   - shared/reporting.md
+
+  - shared/otlp.md
+evals:
+  - id: labels_applied_or_noop
+    question: Did the agent apply at least one label to an unlabeled issue, or correctly skip when no unlabeled issues were found?
+  - id: allowed_labels_only
+    question: Does the agent output show that only labels from the allowed set were applied to issues?
 ---
 
 # Issue Triage Agent
@@ -80,9 +99,3 @@ This provides both per-issue context and batch visibility.
 - `help-wanted`: Indicates that the issue is a good candidate for external contributions and help
 - `good-first-issue`: Marks issues that are suitable for newcomers to the project, often with simpler scope.
 - `community`: Indicates that the issue is related to community engagement, such as events, discussions, or contributions that don't fit into the other categories. From authors who are not contributors to the codebase but are engaging with the project in other ways.
-
-**Important**: If no action is needed after completing your analysis, you **MUST** call the `noop` safe-output tool with a brief explanation. Failing to call any safe-output tool is the most common cause of safe-output workflow failures.
-
-```json
-{"noop": {"message": "No action needed: [brief explanation of what was analyzed and why]"}}
-```

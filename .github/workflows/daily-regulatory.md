@@ -1,4 +1,6 @@
 ---
+private: true
+emoji: "⚖️"
 description: Daily regulatory workflow that monitors and cross-checks other daily report agents' outputs for data consistency and anomalies
 on:
   schedule: daily
@@ -9,22 +11,38 @@ permissions:
   issues: read
   pull-requests: read
   discussions: read
+
+sandbox:
+  agent:
+    sudo: false
+
 strict: true
 tracker-id: daily-regulatory
+max-ai-credits: 1000
 tools:
+  cli-proxy: true
   github:
     toolsets: [default, discussions]
   bash:
     - "*"
   edit:
+safe-outputs:
+  close-discussion:
+    required-title-prefix: "[daily regulatory] "
 timeout-minutes: 30
 imports:
-  - uses: shared/daily-audit-discussion.md
+  - uses: shared/daily-audit-base.md
     with:
       title-prefix: "[daily regulatory] "
   - shared/github-queries-mcp-script.md
-  - shared/reporting.md
-  - shared/observability-otlp.md
+
+
+  - shared/otlp.md
+evals:
+  - id: report_outputs_cross_checked
+    question: Did the agent cross-check other daily report agents' outputs for consistency and anomalies?
+  - id: regulatory_report_created_or_noop
+    question: Was a regulatory report created with findings, or was noop used when all outputs were consistent?
 ---
 {{#runtime-import? .github/shared-instructions.md}}
 
@@ -187,9 +205,9 @@ Example parsing approach (for each discussion in your data):
 # For each discussion body extracted from the query results, parse metrics
 
 # Extract numeric patterns from discussion body content
-grep -oE '[0-9,]+\s+(issues|PRs|tokens|runs)' /tmp/report.md
-grep -oE '\$[0-9]+\.[0-9]+' /tmp/report.md  # Cost values
-grep -oE '[0-9]+%' /tmp/report.md  # Percentages
+grep -oE '[0-9,]+\s+(issues|PRs|tokens|runs)' /tmp/gh-aw/agent/report.md
+grep -oE '\$[0-9]+\.[0-9]+' /tmp/gh-aw/agent/report.md  # Cost values
+grep -oE '[0-9]+%' /tmp/gh-aw/agent/report.md  # Percentages
 ```
 
 ## Phase 3: Cross-Check Data Consistency
@@ -255,6 +273,8 @@ fi
 Create a comprehensive discussion report with findings.
 
 ### Discussion Format
+
+- **Report Formatting**: Use h3 (###) or lower for all headers in your report to maintain proper document hierarchy. Wrap long sections in `<details><summary>Section Name</summary>` tags to improve readability and reduce scrolling.
 
 **Title**: `[daily regulatory] Regulatory Report - YYYY-MM-DD`
 
@@ -446,9 +466,3 @@ A successful regulatory run will:
 - ✅ Provide actionable recommendations for data quality improvement
 
 Begin your regulatory analysis now. First verify prerequisites, then find the daily reports, extract metrics, cross-check for consistency, and create the regulatory report.
-
-**Important**: If no action is needed after completing your analysis, you **MUST** call the `noop` safe-output tool with a brief explanation. Failing to call any safe-output tool is the most common cause of safe-output workflow failures.
-
-```json
-{"noop": {"message": "No action needed: [brief explanation of what was analyzed and why]"}}
-```

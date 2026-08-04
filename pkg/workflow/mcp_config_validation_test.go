@@ -81,6 +81,20 @@ func TestValidateMCPMountsSyntax(t *testing.T) {
 			errMsg:    "mode must be 'ro' or 'rw'",
 		},
 		{
+			name:      "empty source path",
+			toolName:  "my-tool",
+			mountsRaw: []string{":/container/path:ro"},
+			wantErr:   true,
+			errMsg:    "source path cannot be empty",
+		},
+		{
+			name:      "empty destination path",
+			toolName:  "my-tool",
+			mountsRaw: []string{"/host/path::ro"},
+			wantErr:   true,
+			errMsg:    "destination path cannot be empty",
+		},
+		{
 			name:      "error message includes tool name",
 			toolName:  "special-tool",
 			mountsRaw: []string{"/host/path:/container/path"},
@@ -115,7 +129,7 @@ func TestValidateMCPMountsSyntax(t *testing.T) {
 			if tt.wantErr {
 				require.Error(t, err, "expected an error")
 				if tt.errMsg != "" {
-					assert.Contains(t, err.Error(), tt.errMsg,
+					require.ErrorContains(t, err, tt.errMsg,
 						"error message should contain %q", tt.errMsg)
 				}
 			} else {

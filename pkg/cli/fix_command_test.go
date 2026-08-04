@@ -3,11 +3,16 @@
 package cli
 
 import (
+	"context"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // getCodemodByID is a helper function to find a codemod by ID
@@ -19,6 +24,37 @@ func getCodemodByID(id string) *Codemod {
 		}
 	}
 	return nil
+}
+
+func TestProcessWorkflowFileWithInfo_WriteOutputUsesSingleCheckmark(t *testing.T) {
+	tmpDir := t.TempDir()
+	workflowFile := filepath.Join(tmpDir, "test-workflow.md")
+
+	content := `---
+timeout_minutes: 30
+---`
+	require.NoError(t, os.WriteFile(workflowFile, []byte(content), 0644))
+
+	timeoutCodemod := getCodemodByID("timeout-minutes-migration")
+	require.NotNil(t, timeoutCodemod)
+
+	originalStderr := os.Stderr
+	r, w, err := os.Pipe()
+	require.NoError(t, err)
+	os.Stderr = w
+	t.Cleanup(func() { os.Stderr = originalStderr })
+
+	fixed, _, err := processWorkflowFileWithInfo(workflowFile, []Codemod{*timeoutCodemod}, true, false)
+	require.NoError(t, err)
+	require.True(t, fixed)
+
+	require.NoError(t, w.Close())
+	outputBytes, err := io.ReadAll(r)
+	require.NoError(t, err)
+	output := string(outputBytes)
+
+	assert.Contains(t, output, "✓ test-workflow.md")
+	assert.NotContains(t, output, "✓ ✓ test-workflow.md")
 }
 
 func TestFixCommand_TimeoutMinutesMigration(t *testing.T) {
@@ -186,9 +222,11 @@ This is a test workflow.
 		t.Error("Expected firewall field to be removed, but it still exists")
 	}
 
-	// firewall: null should NOT add sandbox.agent (only true values do)
-	if strings.Contains(updatedStr, "sandbox:") {
-		t.Errorf("Expected sandbox field NOT to be added for null firewall, got:\n%s", updatedStr)
+	if !strings.Contains(updatedStr, "sandbox:") {
+		t.Errorf("Expected sandbox field to be added for null firewall, got:\n%s", updatedStr)
+	}
+	if !strings.Contains(updatedStr, "agent: awf") {
+		t.Errorf("Expected sandbox.agent: awf to be added for null firewall, got:\n%s", updatedStr)
 	}
 }
 
@@ -261,9 +299,14 @@ This is a test workflow.
 		t.Error("Expected version field to be removed, but it still exists")
 	}
 
-	// firewall with nested properties (non-boolean) should NOT add sandbox.agent
-	if strings.Contains(updatedStr, "sandbox:") {
-		t.Errorf("Expected sandbox field NOT to be added for nested firewall, got:\n%s", updatedStr)
+	if !strings.Contains(updatedStr, "sandbox:") {
+		t.Errorf("Expected sandbox field to be added for nested firewall, got:\n%s", updatedStr)
+	}
+	if !strings.Contains(updatedStr, "agent:") {
+		t.Errorf("Expected sandbox.agent object to be added for nested firewall, got:\n%s", updatedStr)
+	}
+	if !strings.Contains(updatedStr, `version: "v1.0.0"`) {
+		t.Errorf("Expected firewall version to be migrated to sandbox.agent.version, got:\n%s", updatedStr)
 	}
 
 	// Verify compilation works
@@ -358,9 +401,8 @@ This workflow tests comment and empty line handling.
 		t.Error("Expected comment within firewall block to be removed, but it still exists")
 	}
 
-	// firewall with nested properties should NOT add sandbox.agent
-	if strings.Contains(updatedStr, "sandbox:") {
-		t.Errorf("Expected sandbox field NOT to be added for nested firewall, got:\n%s", updatedStr)
+	if !strings.Contains(updatedStr, "sandbox:") {
+		t.Errorf("Expected sandbox field to be added for nested firewall, got:\n%s", updatedStr)
 	}
 
 	// Verify other network fields are preserved
@@ -441,7 +483,6 @@ func TestGetAllCodemods(t *testing.T) {
 	if len(codemods) == 0 {
 		t.Fatal("Expected at least one codemod, got none")
 	}
-
 	// Check for required codemods
 	expectedIDs := []string{
 		"timeout-minutes-migration",
@@ -474,6 +515,41 @@ func TestGetAllCodemods(t *testing.T) {
 			t.Errorf("Expected codemod with ID %s not found", expectedID)
 		}
 	}
+}
+
+func TestNewFixCommand_HasDisableCodemodFlag(t *testing.T) {
+	cmd := NewFixCommand()
+	require.NotNil(t, cmd)
+
+	flag := cmd.Flags().Lookup("disable-codemod")
+	require.NotNil(t, flag, "fix command should register --disable-codemod")
+	assert.Equal(t, "stringSlice", flag.Value.Type())
+	assert.Contains(t, flag.Usage, "Disable specific codemod IDs")
+}
+
+func TestRunFix_DisabledCodemodSkipsMatchingFix(t *testing.T) {
+	tmpDir := t.TempDir()
+	workflowFile := filepath.Join(tmpDir, "test.md")
+
+	content := `---
+on: workflow_dispatch
+timeout_minutes: 30
+---
+# Test Workflow
+`
+	require.NoError(t, os.WriteFile(workflowFile, []byte(content), 0644))
+
+	err := RunFix(FixConfig{
+		Write:              true,
+		WorkflowDir:        tmpDir,
+		DisabledCodemodIDs: []string{"timeout-minutes-migration"},
+	})
+	require.NoError(t, err)
+
+	updatedContent, err := os.ReadFile(workflowFile)
+	require.NoError(t, err)
+	assert.Contains(t, string(updatedContent), "timeout_minutes: 30")
+	assert.NotContains(t, string(updatedContent), "timeout-minutes: 30")
 }
 
 func TestFixCommand_CommandToSlashCommandMigration(t *testing.T) {
@@ -616,32 +692,86 @@ This is a test workflow with mcp-scripts mode field.
 	}
 }
 
-func TestFixCommand_UpdatesPromptAndAgentFiles(t *testing.T) {
+func stubAgenticWorkflowsMarkdownFilesForTest(t *testing.T) {
+	t.Helper()
+
+	original := listAgenticWorkflowsMarkdownFiles
+	listAgenticWorkflowsMarkdownFiles = func(context.Context) ([]string, error) {
+		return []string{
+			"create-agentic-workflow.md",
+			"update-agentic-workflow.md",
+		}, nil
+	}
+	t.Cleanup(func() {
+		listAgenticWorkflowsMarkdownFiles = original
+	})
+}
+
+func TestWriteGeneratedRepositoryInstructionFile_RefusesDryRun(t *testing.T) {
+	tmpDir := t.TempDir()
+	targetPath := filepath.Join(tmpDir, ".github", "skills", "agentic-workflows", "SKILL.md")
+	originalContent := []byte("existing content\n")
+
+	require.NoError(t, os.MkdirAll(filepath.Dir(targetPath), 0755))
+	require.NoError(t, os.WriteFile(targetPath, originalContent, 0644))
+
+	err := writeGeneratedRepositoryInstructionFile(
+		targetPath,
+		[]byte("new content\n"),
+		false,
+		".github/skills/agentic-workflows directory",
+		"dispatcher skill",
+	)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "refusing to write dispatcher skill without --write")
+
+	content, readErr := os.ReadFile(targetPath)
+	require.NoError(t, readErr)
+	assert.Equal(t, string(originalContent), string(content))
+
+	missingPath := filepath.Join(tmpDir, ".github", "agents", "nested", "agentic-workflows.md")
+	err = writeGeneratedRepositoryInstructionFile(
+		missingPath,
+		[]byte("new content\n"),
+		false,
+		".github/agents directory",
+		"Agentic Workflows custom agent",
+	)
+	require.Error(t, err)
+	assert.NoFileExists(t, missingPath)
+	assert.NoDirExists(t, filepath.Dir(missingPath))
+}
+
+func TestFixCommand_DryRunDoesNotUpdatePromptAndAgentFiles(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		// Skip when git isn't available in the test environment.
+		t.Skip("Git not available")
+	}
+	stubAgenticWorkflowsMarkdownFilesForTest(t)
+
 	// Create a temporary directory for test files
 	tmpDir := t.TempDir()
 	workflowFile := filepath.Join(tmpDir, "test-workflow.md")
+	skillPath := filepath.Join(tmpDir, ".github", "skills", "agentic-workflows", "SKILL.md")
+	agentPath := filepath.Join(tmpDir, ".github", "agents", "agentic-workflows.md")
 
 	// Save and restore original directory
 	originalDir, err := os.Getwd()
-	if err != nil {
-		t.Fatalf("Failed to get current directory: %v", err)
-	}
-	defer func() {
-		_ = os.Chdir(originalDir)
-	}()
+	require.NoError(t, err, "Failed to get current directory")
+	t.Cleanup(func() {
+		if chdirErr := os.Chdir(originalDir); chdirErr != nil {
+			t.Errorf("Failed to restore current directory: %v", chdirErr)
+		}
+	})
 
-	if err := os.Chdir(tmpDir); err != nil {
-		t.Fatalf("Failed to change to temp directory: %v", err)
-	}
+	require.NoError(t, os.Chdir(tmpDir), "Failed to change to temp directory")
 
 	// Initialize git repo (required for ensure functions)
-	if err := exec.Command("git", "init").Run(); err != nil {
-		t.Skip("Git not available")
-	}
+	require.NoError(t, exec.Command("git", "init").Run(), "Failed to initialize git repo")
 
 	// Configure git
-	exec.Command("git", "config", "user.name", "Test User").Run()
-	exec.Command("git", "config", "user.email", "test@example.com").Run()
+	require.NoError(t, exec.Command("git", "config", "user.name", "Test User").Run(), "Failed to configure git user.name")
+	require.NoError(t, exec.Command("git", "config", "user.email", "test@example.com").Run(), "Failed to configure git user.email")
 
 	// Create a simple workflow file (no fixes needed)
 	content := `---
@@ -657,11 +787,22 @@ permissions:
 This is a test workflow.
 `
 
-	if err := os.WriteFile(workflowFile, []byte(content), 0644); err != nil {
-		t.Fatalf("Failed to create test file: %v", err)
-	}
+	require.NoError(t, os.WriteFile(workflowFile, []byte(content), 0644), "Failed to create test file")
+	require.NoError(t, os.MkdirAll(filepath.Dir(skillPath), 0755), "Failed to create skill directory")
+	require.NoError(t, os.MkdirAll(filepath.Dir(agentPath), 0755), "Failed to create agent directory")
 
-	// Run fix command (which checks prompt and agent files exist)
+	originalSkill := "local skill change\n"
+	originalAgent := "local agent change\n"
+	require.NoError(t, os.WriteFile(skillPath, []byte(originalSkill), 0644), "Failed to create skill file")
+	require.NoError(t, os.WriteFile(agentPath, []byte(originalAgent), 0644), "Failed to create agent file")
+
+	originalStderr := os.Stderr
+	r, w, err := os.Pipe()
+	require.NoError(t, err)
+	os.Stderr = w
+	t.Cleanup(func() { os.Stderr = originalStderr })
+
+	// Run fix command (which refreshes the generated skill and agent files)
 	config := FixConfig{
 		WorkflowIDs: []string{"test-workflow"},
 		Write:       false,
@@ -669,15 +810,150 @@ This is a test workflow.
 		WorkflowDir: tmpDir,
 	}
 
-	err = RunFix(config)
-	if err != nil {
-		t.Fatalf("RunFix failed: %v", err)
+	require.NoError(t, RunFix(config), "RunFix failed")
+	require.NoError(t, w.Close())
+
+	outputBytes, err := io.ReadAll(r)
+	require.NoError(t, err)
+	output := string(outputBytes)
+
+	skillContent, err := os.ReadFile(skillPath)
+	require.NoError(t, err, "Expected skill file to remain in place after dry-run")
+	assert.Equal(t, originalSkill, string(skillContent))
+
+	agentContent, err := os.ReadFile(agentPath)
+	require.NoError(t, err, "Expected agent file to remain in place after dry-run")
+	assert.Equal(t, originalAgent, string(agentContent))
+
+	assert.Contains(t, output, "Would update dispatcher skill: "+skillPath)
+	assert.Contains(t, output, "Would update Agentic Workflows custom agent: "+agentPath)
+	assert.Contains(t, output, "✓ No workflow fixes needed")
+}
+
+func TestFixCommand_WriteUpdatesPromptAndAgentFiles(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("Git not available")
+	}
+	stubAgenticWorkflowsMarkdownFilesForTest(t)
+
+	tmpDir := t.TempDir()
+	workflowFile := filepath.Join(tmpDir, "test-workflow.md")
+	skillPath := filepath.Join(tmpDir, ".github", "skills", "agentic-workflows", "SKILL.md")
+	agentPath := filepath.Join(tmpDir, ".github", "agents", "agentic-workflows.md")
+
+	originalDir, err := os.Getwd()
+	require.NoError(t, err, "Failed to get current directory")
+	t.Cleanup(func() {
+		if chdirErr := os.Chdir(originalDir); chdirErr != nil {
+			t.Errorf("Failed to restore current directory: %v", chdirErr)
+		}
+	})
+
+	require.NoError(t, os.Chdir(tmpDir), "Failed to change to temp directory")
+	require.NoError(t, exec.Command("git", "init").Run(), "Failed to initialize git repo")
+	require.NoError(t, exec.Command("git", "config", "user.name", "Test User").Run(), "Failed to configure git user.name")
+	require.NoError(t, exec.Command("git", "config", "user.email", "test@example.com").Run(), "Failed to configure git user.email")
+
+	content := `---
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+---
+
+# Test Workflow
+
+This is a test workflow.
+`
+
+	require.NoError(t, os.WriteFile(workflowFile, []byte(content), 0644), "Failed to create test file")
+	require.NoError(t, os.MkdirAll(filepath.Dir(skillPath), 0755), "Failed to create skill directory")
+	require.NoError(t, os.MkdirAll(filepath.Dir(agentPath), 0755), "Failed to create agent directory")
+	require.NoError(t, os.WriteFile(skillPath, []byte("local skill change\n"), 0644), "Failed to create skill file")
+	require.NoError(t, os.WriteFile(agentPath, []byte("local agent change\n"), 0644), "Failed to create agent file")
+
+	config := FixConfig{
+		WorkflowIDs: []string{"test-workflow"},
+		Write:       true,
+		Verbose:     false,
+		WorkflowDir: tmpDir,
 	}
 
-	// Note: The ensure functions no longer create files from templates.
-	// They just check if files exist. Since we're in a temp directory,
-	// the files won't exist, but that's expected behavior.
-	// This test now just verifies that RunFix completes without error.
+	require.NoError(t, RunFix(config), "RunFix failed")
+
+	skillContent, err := os.ReadFile(skillPath)
+	require.NoError(t, err, "Expected generated skill file to exist after RunFix")
+	assert.Contains(t, string(skillContent), "# Agentic Workflows Router")
+	assert.NotContains(t, string(skillContent), "local skill change")
+
+	agentContent, err := os.ReadFile(agentPath)
+	require.NoError(t, err, "Expected generated agent file to exist after RunFix")
+	assert.Contains(t, string(agentContent), ".github/aw/create-agentic-workflow.md")
+	assert.NotContains(t, string(agentContent), ".github/skills/agentic-workflows/SKILL.md")
+	assert.NotContains(t, string(agentContent), "local agent change")
+}
+
+func TestFixCommand_DryRunTreatsExistingEmptyDispatcherArtifactsAsUpdates(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("Git not available")
+	}
+	stubAgenticWorkflowsMarkdownFilesForTest(t)
+
+	tmpDir := t.TempDir()
+	workflowFile := filepath.Join(tmpDir, "test-workflow.md")
+	skillPath := filepath.Join(tmpDir, ".github", "skills", "agentic-workflows", "SKILL.md")
+	agentPath := filepath.Join(tmpDir, ".github", "agents", "agentic-workflows.md")
+
+	originalDir, err := os.Getwd()
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		if chdirErr := os.Chdir(originalDir); chdirErr != nil {
+			t.Errorf("Failed to restore current directory: %v", chdirErr)
+		}
+	})
+
+	require.NoError(t, os.Chdir(tmpDir))
+	require.NoError(t, exec.Command("git", "init").Run())
+	require.NoError(t, exec.Command("git", "config", "user.name", "Test User").Run())
+	require.NoError(t, exec.Command("git", "config", "user.email", "test@example.com").Run())
+
+	content := `---
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+---
+`
+	require.NoError(t, os.WriteFile(workflowFile, []byte(content), 0644))
+	require.NoError(t, os.MkdirAll(filepath.Dir(skillPath), 0755))
+	require.NoError(t, os.MkdirAll(filepath.Dir(agentPath), 0755))
+	require.NoError(t, os.WriteFile(skillPath, []byte{}, 0644))
+	require.NoError(t, os.WriteFile(agentPath, []byte{}, 0644))
+
+	originalStderr := os.Stderr
+	r, w, err := os.Pipe()
+	require.NoError(t, err)
+	// NOTE: this test redirects os.Stderr and must not run in parallel.
+	os.Stderr = w
+	t.Cleanup(func() { os.Stderr = originalStderr })
+
+	require.NoError(t, RunFix(FixConfig{
+		WorkflowIDs: []string{"test-workflow"},
+		Write:       false,
+		WorkflowDir: tmpDir,
+	}))
+
+	require.NoError(t, w.Close())
+	outputBytes, err := io.ReadAll(r)
+	require.NoError(t, err)
+	output := string(outputBytes)
+
+	assert.Contains(t, output, "Would update dispatcher skill: "+skillPath)
+	assert.Contains(t, output, "Would update Agentic Workflows custom agent: "+agentPath)
+	assert.NotContains(t, output, "Would create dispatcher skill:")
+	assert.NotContains(t, output, "Would create Agentic Workflows custom agent:")
 }
 
 func TestFixCommand_GrepToolRemoval(t *testing.T) {
@@ -868,6 +1144,141 @@ This workflow has sandbox disabled.
 	}
 }
 
+func TestFixCommand_AppToGitHubAppMigration(t *testing.T) {
+	// Create a temporary directory for test files
+	tmpDir := t.TempDir()
+	workflowFile := filepath.Join(tmpDir, "test-workflow.md")
+
+	content := `---
+on:
+  workflow_dispatch:
+
+engine: copilot
+app:
+  app-id: ${{ vars.APP_ID }}
+  private-key: ${{ secrets.APP_PRIVATE_KEY }}
+
+permissions:
+  contents: read
+---
+
+# Test Workflow
+
+This workflow uses top-level app auth.
+`
+
+	if err := os.WriteFile(workflowFile, []byte(content), 0644); err != nil {
+		t.Fatalf("Failed to create test file: %v", err)
+	}
+
+	appCodemod := getCodemodByID("app-to-github-app")
+	if appCodemod == nil {
+		t.Fatal("app-to-github-app codemod not found")
+	}
+
+	fixed, _, err := processWorkflowFileWithInfo(workflowFile, []Codemod{*appCodemod}, true, false)
+	if err != nil {
+		t.Fatalf("Failed to process workflow file: %v", err)
+	}
+
+	if !fixed {
+		t.Error("Expected file to be modified")
+	}
+
+	updated, err := os.ReadFile(workflowFile)
+	if err != nil {
+		t.Fatalf("Failed to read updated file: %v", err)
+	}
+	updatedStr := string(updated)
+
+	if strings.Contains(updatedStr, "\napp:\n") {
+		t.Error("Expected top-level 'app:' to be removed")
+	}
+
+	if !strings.Contains(updatedStr, "\ngithub-app:\n") {
+		t.Error("Expected top-level 'github-app:' to be added")
+	}
+
+	if !strings.Contains(updatedStr, "# Test Workflow") {
+		t.Error("Expected markdown heading to be preserved")
+	}
+
+	if !strings.Contains(updatedStr, "This workflow uses top-level app auth.") {
+		t.Error("Expected markdown body to be preserved")
+	}
+}
+
+func TestFixCommand_AppToGitHubAppMigration_Combined(t *testing.T) {
+	// Combined scenario: top-level app: and nested app: under tools.github both renamed in one pass.
+	tmpDir := t.TempDir()
+	workflowFile := filepath.Join(tmpDir, "test-workflow.md")
+
+	content := `---
+on:
+  workflow_dispatch:
+
+engine: copilot
+app:
+  app-id: ${{ vars.APP_ID }}
+  private-key: ${{ secrets.APP_PRIVATE_KEY }}
+
+tools:
+  github:
+    mode: remote
+    app:
+      app-id: ${{ vars.APP_ID }}
+      private-key: ${{ secrets.APP_PRIVATE_KEY }}
+
+permissions:
+  contents: read
+---
+
+# Test Workflow
+
+This workflow uses both top-level app auth and nested app auth.
+`
+
+	if err := os.WriteFile(workflowFile, []byte(content), 0644); err != nil {
+		t.Fatalf("Failed to create test file: %v", err)
+	}
+
+	appCodemod := getCodemodByID("app-to-github-app")
+	if appCodemod == nil {
+		t.Fatal("app-to-github-app codemod not found")
+	}
+
+	fixed, _, err := processWorkflowFileWithInfo(workflowFile, []Codemod{*appCodemod}, true, false)
+	if err != nil {
+		t.Fatalf("Failed to process workflow file: %v", err)
+	}
+
+	if !fixed {
+		t.Error("Expected file to be modified")
+	}
+
+	updated, err := os.ReadFile(workflowFile)
+	if err != nil {
+		t.Fatalf("Failed to read updated file: %v", err)
+	}
+	updatedStr := string(updated)
+
+	if strings.Contains(updatedStr, "\napp:\n") {
+		t.Error("Expected all 'app:' occurrences to be removed")
+	}
+
+	if strings.Count(updatedStr, "github-app:") != 2 {
+		t.Errorf("Expected two 'github-app:' occurrences, got %d", strings.Count(updatedStr, "github-app:"))
+	}
+
+	if !strings.Contains(updatedStr, "# Test Workflow") {
+		t.Error("Expected markdown heading to be preserved")
+	}
+
+	if !strings.Contains(updatedStr, "This workflow uses both top-level app auth and nested app auth.") {
+		t.Error("Expected markdown body to be preserved")
+	}
+}
+
 func TestFixCommand_SandboxFalseToAgentFalseMigration_NoSandbox(t *testing.T) {
 	// Create a temporary directory for test files
 	tmpDir := t.TempDir()
@@ -906,4 +1317,290 @@ permissions:
 	if fixed {
 		t.Error("Expected file to not be modified when sandbox is not present")
 	}
+}
+
+func TestFixCommand_ScaffoldsSerenaSharedWorkflow(t *testing.T) {
+	tmpDir := t.TempDir()
+	workflowDir := filepath.Join(tmpDir, ".github", "workflows")
+	workflowFile := filepath.Join(workflowDir, "test-workflow.md")
+	if err := os.MkdirAll(workflowDir, 0755); err != nil {
+		t.Fatalf("Failed to create workflow directory: %v", err)
+	}
+
+	content := `---
+engine: copilot
+tools:
+  serena: ["typescript"]
+---
+
+# Test Workflow
+`
+	if err := os.WriteFile(workflowFile, []byte(content), 0644); err != nil {
+		t.Fatalf("Failed to create workflow file: %v", err)
+	}
+
+	serenaCodemod := getCodemodByID("serena-tools-to-shared-import")
+	if serenaCodemod == nil {
+		t.Fatal("serena-tools-to-shared-import codemod not found")
+	}
+
+	fixed, _, err := processWorkflowFileWithInfo(workflowFile, []Codemod{*serenaCodemod}, true, false)
+	if err != nil {
+		t.Fatalf("Failed to process workflow file: %v", err)
+	}
+	if !fixed {
+		t.Fatal("Expected workflow file to be modified")
+	}
+
+	scaffoldedPath := filepath.Join(workflowDir, "shared", "mcp", "serena.md")
+	scaffoldedContent, err := os.ReadFile(scaffoldedPath)
+	if err != nil {
+		t.Fatalf("Expected scaffolded Serena workflow to exist: %v", err)
+	}
+
+	scaffolded := string(scaffoldedContent)
+	if !strings.Contains(scaffolded, "github/gh-aw/.github/workflows/shared/mcp/serena.md@main") {
+		t.Errorf("Expected scaffolded Serena workflow to import upstream shared workflow, got:\n%s", scaffolded)
+	}
+
+	// The scaffolded file must declare import-schema so that the caller's
+	// "languages" input is accepted and can be forwarded to the upstream.
+	if !strings.Contains(scaffolded, "import-schema:") {
+		t.Errorf("Expected scaffolded Serena workflow to declare import-schema, got:\n%s", scaffolded)
+	}
+	if !strings.Contains(scaffolded, "languages:") {
+		t.Errorf("Expected scaffolded Serena workflow to declare 'languages' in import-schema, got:\n%s", scaffolded)
+	}
+
+	// The scaffolded file must forward the languages input to the upstream import via
+	// ${{ github.aw.import-inputs.languages }}, otherwise compilation fails with:
+	// "required 'with' input 'languages' is missing (declared in import-schema)".
+	if !strings.Contains(scaffolded, "github.aw.import-inputs.languages") {
+		t.Errorf("Expected scaffolded Serena workflow to pass languages through to upstream import, got:\n%s", scaffolded)
+	}
+}
+
+func TestRunFix_GuidedErrorReturnsExitCode2(t *testing.T) {
+	tmpDir := t.TempDir()
+	workflowFile := filepath.Join(tmpDir, "byok-workflow.md")
+
+	// Workflow with a secret in top-level env (triggers the guided-error codemod)
+	content := `---
+on: workflow_dispatch
+env:
+  AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+---
+
+# BYOK Workflow
+`
+	require.NoError(t, os.WriteFile(workflowFile, []byte(content), 0644))
+
+	err := RunFix(FixConfig{
+		Write:       false,
+		WorkflowDir: tmpDir,
+	})
+
+	require.Error(t, err, "RunFix should return an error when a guided error is triggered")
+	var exitErr *ExitCodeError
+	require.ErrorAs(t, err, &exitErr, "error should be an ExitCodeError")
+	assert.Equal(t, 2, exitErr.Code, "exit code should be 2 for guided errors")
+}
+
+func TestRunFix_GuidedErrorDoesNotPrintNoFixesNeeded(t *testing.T) {
+	tmpDir := t.TempDir()
+	workflowFile := filepath.Join(tmpDir, "byok-workflow.md")
+
+	// Workflow with a secret in top-level env (triggers the guided-error codemod)
+	content := `---
+on: workflow_dispatch
+env:
+  AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+---
+
+# BYOK Workflow
+`
+	require.NoError(t, os.WriteFile(workflowFile, []byte(content), 0644))
+
+	// Capture stderr
+	origStderr := os.Stderr
+	r, w, err := os.Pipe()
+	require.NoError(t, err)
+	os.Stderr = w
+	t.Cleanup(func() { os.Stderr = origStderr })
+
+	_ = RunFix(FixConfig{
+		Write:       false,
+		WorkflowDir: tmpDir,
+	})
+
+	require.NoError(t, w.Close())
+	output, err := io.ReadAll(r)
+	require.NoError(t, err)
+	outputStr := string(output)
+
+	assert.NotContains(t, outputStr, "No fixes needed", "should not print 'No fixes needed' when a guided error is present")
+	assert.Contains(t, outputStr, "1 file needs a manual fix", "should print singular form for a single guided error")
+}
+
+func TestRunFix_GuidedErrorWithMultipleFiles(t *testing.T) {
+	tmpDir := t.TempDir()
+
+	// File 1: has guided error
+	content1 := `---
+on: workflow_dispatch
+env:
+  TOKEN: ${{ secrets.MY_TOKEN }}
+---
+
+# Workflow 1
+`
+	// File 2: has guided error
+	content2 := `---
+on: workflow_dispatch
+env:
+  API_KEY: ${{ secrets.API_KEY }}
+---
+
+# Workflow 2
+`
+	require.NoError(t, os.WriteFile(filepath.Join(tmpDir, "workflow-one.md"), []byte(content1), 0644))
+	require.NoError(t, os.WriteFile(filepath.Join(tmpDir, "workflow-two.md"), []byte(content2), 0644))
+
+	// Capture stderr
+	origStderr := os.Stderr
+	r, w, err := os.Pipe()
+	require.NoError(t, err)
+	os.Stderr = w
+	t.Cleanup(func() { os.Stderr = origStderr })
+
+	runErr := RunFix(FixConfig{
+		Write:       false,
+		WorkflowDir: tmpDir,
+	})
+
+	require.NoError(t, w.Close())
+	output, err := io.ReadAll(r)
+	require.NoError(t, err)
+	outputStr := string(output)
+
+	require.Error(t, runErr)
+	var exitErr *ExitCodeError
+	require.ErrorAs(t, runErr, &exitErr)
+	assert.Equal(t, 2, exitErr.Code)
+
+	assert.Contains(t, outputStr, "2 files need a manual fix", "should report plural count")
+}
+
+func TestProcessWorkflowFileWithInfo_GuidedErrorWrapped(t *testing.T) {
+	tmpDir := t.TempDir()
+	workflowFile := filepath.Join(tmpDir, "test.md")
+
+	content := `---
+on: workflow_dispatch
+env:
+  TOKEN: ${{ secrets.MY_TOKEN }}
+---
+
+# Test
+`
+	require.NoError(t, os.WriteFile(workflowFile, []byte(content), 0644))
+
+	guidedCodemod := getCodemodByID("top-level-env-secrets-guided-error")
+	require.NotNil(t, guidedCodemod)
+
+	_, _, err := processWorkflowFileWithInfo(workflowFile, []Codemod{*guidedCodemod}, false, false)
+
+	require.Error(t, err)
+	var guidedErr *GuidedError
+	assert.ErrorAs(t, err, &guidedErr, "error should be wrapped as GuidedError")
+}
+
+func TestRunFix_HardProcessingErrorReturnsExitCode1(t *testing.T) {
+	tmpDir := t.TempDir()
+
+	// Create a directory where a file is expected — reading it will fail
+	subdir := filepath.Join(tmpDir, "not-a-file.md")
+	require.NoError(t, os.Mkdir(subdir, 0755))
+
+	err := RunFix(FixConfig{
+		Write:       false,
+		WorkflowDir: tmpDir,
+	})
+
+	require.Error(t, err, "RunFix should return an error when a hard processing error occurs")
+	var exitErr *ExitCodeError
+	require.ErrorAs(t, err, &exitErr, "error should be an ExitCodeError")
+	assert.Equal(t, 1, exitErr.Code, "exit code should be 1 for hard processing errors")
+}
+
+func TestRunFix_HardProcessingErrorDoesNotPrintNoFixesNeeded(t *testing.T) {
+	tmpDir := t.TempDir()
+
+	// Create a directory where a file is expected — reading it will fail
+	subdir := filepath.Join(tmpDir, "not-a-file.md")
+	require.NoError(t, os.Mkdir(subdir, 0755))
+
+	origStderr := os.Stderr
+	r, w, err := os.Pipe()
+	require.NoError(t, err)
+	os.Stderr = w
+	t.Cleanup(func() { os.Stderr = origStderr })
+
+	_ = RunFix(FixConfig{
+		Write:       false,
+		WorkflowDir: tmpDir,
+	})
+
+	require.NoError(t, w.Close())
+	output, readErr := io.ReadAll(r)
+	require.NoError(t, readErr)
+
+	assert.NotContains(t, string(output), "No fixes needed", "should not print 'No fixes needed' when a hard processing error occurred")
+}
+
+func TestRunFix_GuidedErrorCountsInTotalFiles(t *testing.T) {
+	tmpDir := t.TempDir()
+
+	// File 1: clean (no fixes needed)
+	clean := `---
+on: workflow_dispatch
+---
+
+# Clean Workflow
+`
+	// File 2: guided error
+	guided := `---
+on: workflow_dispatch
+env:
+  TOKEN: ${{ secrets.MY_TOKEN }}
+---
+
+# BYOK Workflow
+`
+	require.NoError(t, os.WriteFile(filepath.Join(tmpDir, "a-clean.md"), []byte(clean), 0644))
+	require.NoError(t, os.WriteFile(filepath.Join(tmpDir, "b-guided.md"), []byte(guided), 0644))
+
+	origStderr := os.Stderr
+	r, w, err := os.Pipe()
+	require.NoError(t, err)
+	os.Stderr = w
+	t.Cleanup(func() { os.Stderr = origStderr })
+
+	runErr := RunFix(FixConfig{
+		Write:       false,
+		WorkflowDir: tmpDir,
+	})
+
+	require.NoError(t, w.Close())
+	output, readErr := io.ReadAll(r)
+	require.NoError(t, readErr)
+
+	// Should still report guided error count and exit 2
+	require.Error(t, runErr)
+	var exitErr *ExitCodeError
+	require.ErrorAs(t, runErr, &exitErr)
+	assert.Equal(t, 2, exitErr.Code)
+
+	// "No fixes needed" must be absent
+	assert.NotContains(t, string(output), "No fixes needed")
 }

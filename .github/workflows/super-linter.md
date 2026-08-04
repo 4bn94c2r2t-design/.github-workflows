@@ -1,4 +1,6 @@
 ---
+private: true
+emoji: "🔍"
 description: Runs Markdown quality checks using Super Linter and creates issues for violations
 on:
   workflow_dispatch:
@@ -19,6 +21,7 @@ name: Super Linter Report
 timeout-minutes: 15
 imports:
   - shared/reporting.md
+  - shared/otlp.md
 jobs:
   super_linter:
     runs-on: ubuntu-latest
@@ -29,26 +32,30 @@ jobs:
       statuses: write
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6.0.2
+        uses: actions/checkout@v7.0.1
         with:
           # super-linter needs the full git history to get the
           # list of files that changed across commits
           fetch-depth: 0
           persist-credentials: false
       
-      - name: Super-linter
-        uses: super-linter/super-linter@v8.6.0 # x-release-please-version
+      - name: Run super-linter
+        # zizmor: ignore[github_action_from_unverified_creator_used]
+        uses: super-linter/super-linter@v8.7.0 # x-release-please-version
         id: super-linter
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           CREATE_LOG_FILE: "true"
           LOG_FILE: super-linter.log
           DEFAULT_BRANCH: main
-          ENABLE_GITHUB_ACTIONS_STEP_SUMMARY: "true"
           # Only validate Markdown - other linters (Go, JS, YAML, Shell) run in CI
           VALIDATE_MARKDOWN: "true"
           # Disable all other linters to improve performance
           VALIDATE_ALL_CODEBASE: "false"
+          # Avoid false-negative failures from super-linter summary formatter
+          ENABLE_GITHUB_ACTIONS_STEP_SUMMARY: "false"
+          ENABLE_GITHUB_PULL_REQUEST_SUMMARY_COMMENT: "false"
+          FILTER_REGEX_EXCLUDE: "(^|.*/)super-linter-output/.*"
       
       - name: Check for linting issues
         id: check-results
@@ -63,25 +70,44 @@ jobs:
           else
             echo "needs-linting=false" >> "$GITHUB_OUTPUT"
           fi
+
+      - name: Prepare super-linter log for upload
+        if: always()
+        run: |
+          if [ -f "super-linter.log" ]; then
+            if sudo cp super-linter.log /tmp/super-linter.log 2>/dev/null || cp super-linter.log /tmp/super-linter.log; then
+              if ! (sudo chmod 644 /tmp/super-linter.log 2>/dev/null || chmod 644 /tmp/super-linter.log); then
+                echo "::warning::Unable to set permissions on /tmp/super-linter.log"
+              fi
+            else
+              echo "::warning::Unable to copy super-linter.log to /tmp for artifact upload"
+            fi
+          fi
       
       - name: Upload super-linter log
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@v7.0.1
         with:
           name: super-linter-log
-          path: super-linter.log
+          path: /tmp/super-linter.log
+          if-no-files-found: ignore
           retention-days: 7
 steps:
   - name: Download super-linter log
     uses: actions/download-artifact@v8.0.1
     with:
       name: super-linter-log
-      path: /tmp/gh-aw/
+      path: /tmp/gh-aw/agent/
 tools:
+  cli-proxy: true
   cache-memory: true
   edit:
   bash:
     - "*"
+
+sandbox:
+  agent:
+    sudo: false
 ---
 
 # Super Linter Analysis Report
@@ -97,7 +123,7 @@ You are an expert code quality analyst for a Go-based GitHub CLI extension proje
 
 ## Your Task
 
-1. **Read the linter output** from `/tmp/gh-aw/super-linter.log` using the bash tool
+1. **Read the linter output** from `/tmp/gh-aw/agent/super-linter.log` using the bash tool
 2. **Analyze the findings**:
    - Categorize errors by severity (critical, high, medium, low)
    - Identify patterns in the errors
@@ -199,9 +225,3 @@ docker run --rm \
 ## Security Note
 
 Treat linter output as potentially sensitive. Do not expose credentials, API keys, or other secrets that might appear in file paths or error messages.
-
-**Important**: If no action is needed after completing your analysis, you **MUST** call the `noop` safe-output tool with a brief explanation. Failing to call any safe-output tool is the most common cause of safe-output workflow failures.
-
-```json
-{"noop": {"message": "No action needed: [brief explanation of what was analyzed and why]"}}
-```
