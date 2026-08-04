@@ -15,7 +15,6 @@ import (
 
 // TestArgumentSyntaxConsistency verifies that command argument syntax is consistent with validators
 func TestArgumentSyntaxConsistency(t *testing.T) {
-	t.Parallel()
 	tests := []struct {
 		name           string
 		command        *cobra.Command
@@ -128,7 +127,6 @@ func TestArgumentSyntaxConsistency(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
 			// Setup step - ensure command is valid
 			require.NotNil(t, tt.command, "Test case %q requires valid command", tt.name)
 
@@ -158,7 +156,6 @@ func TestArgumentSyntaxConsistency(t *testing.T) {
 
 // TestMCPSubcommandArgumentSyntax verifies MCP subcommands have consistent syntax
 func TestMCPSubcommandArgumentSyntax(t *testing.T) {
-	t.Parallel()
 	mcpCmd := cli.NewMCPCommand()
 
 	tests := []struct {
@@ -190,7 +187,6 @@ func TestMCPSubcommandArgumentSyntax(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
 			// Find the subcommand - setup step
 			foundCmd := findSubcommand(mcpCmd, tt.subcommand)
 			require.NotNil(t, foundCmd,
@@ -211,7 +207,6 @@ func TestMCPSubcommandArgumentSyntax(t *testing.T) {
 
 // TestPRSubcommandArgumentSyntax verifies PR subcommands have consistent syntax
 func TestPRSubcommandArgumentSyntax(t *testing.T) {
-	t.Parallel()
 	prCmd := cli.NewPRCommand()
 
 	tests := []struct {
@@ -228,7 +223,6 @@ func TestPRSubcommandArgumentSyntax(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
 			// Find the subcommand - setup step
 			foundCmd := findSubcommand(prCmd, tt.subcommand)
 			require.NotNil(t, foundCmd,
@@ -310,7 +304,6 @@ func isValidUseSyntax(use string) bool {
 
 // TestArgumentNamingConventions verifies that argument names follow conventions
 func TestArgumentNamingConventions(t *testing.T) {
-	t.Parallel()
 	// Collect all commands
 	commands := []*cobra.Command{
 		newCmd,

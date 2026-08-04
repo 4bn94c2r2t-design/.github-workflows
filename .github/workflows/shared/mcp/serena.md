@@ -28,7 +28,7 @@ import-schema:
 
 mcp-servers:
   serena:
-    container: "ghcr.io/github/serena-mcp-server:sha-891c160"
+    container: "ghcr.io/github/serena-mcp-server:sha-2491b68"
     args:
       - "--network"
       - "host"
